@@ -1,0 +1,7 @@
+node_modules/
+*.log
+.DS_Store
+# The private deny list of the leak check: never committed.
+.leakcheck.local
+# Scratch roots of the local-transport tests.
+.mq-test/

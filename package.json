@@ -1,0 +1,13 @@
+{
+  "name": "machine-queue",
+  "version": "0.0.0",
+  "description": "A job queue, remote runner and gate runner for building and testing on several machines.",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "leakcheck": "node dev/leakcheck.mjs",
+    "test": "node --test"
+  }
+}
