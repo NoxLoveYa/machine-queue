@@ -138,7 +138,7 @@ function Get-ProjectHook($Ranking, [string]$Name) {
 }
 # Calls the project's hook $Name with $HookArgs in a runspace of its own and waits at most $script:HookTimeoutSec (10) seconds: a hook that hangs (a share, a lock, a
 # prompt) must not hold the queue, least of all under an admission lock. The hooks file is dot-sourced into that runspace first (its own helper functions are there; a
-# runspace for a file is kept between calls, so script variables of the file keep their values), a hook with no file (a hand-made table) runs from its text.
+# runspace for a file is kept between calls, so script variables of the file keep their values; each call starts in the caller's current folder), a hook with no file (a hand-made table) runs from its text.
 # A timeout throws "timed out after N s" (the callers count a throw as a refusal or an error) and the stuck runspace is dropped; an error the hook throws is thrown again.
 # A call that a stop cannot end stays in its runspace (one per hook, $script:HookStuck): until it ends the hook's calls answer "timed out" at once and start no runspace.
 $script:HookTimeoutSec = 10
@@ -186,7 +186,7 @@ function Invoke-ProjectHook($Ranking, [string]$Name, [object[]]$HookArgs = @()) 
     $done = $false
     try {
         # (the wrapper runs in a local scope with names no hooks file uses: a hosted runspace's script scope is its global scope, and a plain `$n` here would be the hooks file's `$script:n`)
-        [void]$ps.AddScript({ param($__mqName, $__mqText, $__mqArgs) if (Test-Path -LiteralPath "function:$__mqName") { & $__mqName @__mqArgs } else { & ([scriptblock]::Create($__mqText)) @__mqArgs } }, $true).AddArgument($(if ($file) { $Name } else { '-' })).AddArgument($hook.ToString()).AddArgument($HookArgs)
+        [void]$ps.AddScript({ param($__mqName, $__mqText, $__mqArgs, $__mqLoc) try { Set-Location -LiteralPath $__mqLoc -ErrorAction Stop } catch { }; if (Test-Path -LiteralPath "function:$__mqName") { & $__mqName @__mqArgs } else { & ([scriptblock]::Create($__mqText)) @__mqArgs } }, $true).AddArgument($(if ($file) { $Name } else { '-' })).AddArgument($hook.ToString()).AddArgument($HookArgs).AddArgument((Get-Location).ProviderPath)
         $ar = $ps.BeginInvoke()
         if (-not $ar.AsyncWaitHandle.WaitOne([int]($script:HookTimeoutSec * 1000))) {
             # stuck: stop it without waiting for it, and never use that runspace again

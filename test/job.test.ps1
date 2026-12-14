@@ -1151,6 +1151,19 @@ CheckTry 'hooks: a hook runs in a runspace of its own and still calls the cargo 
     $x = Invoke-ProjectHook $r 'Get-ProjectJobClass' @(, @('x'))
     $x.Reason -eq 'b|test|True|True|mine'
 }
+CheckTry 'hooks: a hook starts in the caller''s current folder (the runspace is kept between calls, the folder is not)' {
+    $lf = Join-Path $xRoot 'where.ps1'
+    Write-TestFile $lf 'function Get-ProjectJobClass($Command) { @{ Class = ''c''; Reason = (Get-Location).ProviderPath } }'
+    $cc = [pscustomobject]@{ Dispatcher = @{ Name = 'desktop' }; Classify = @(); Presets = @(); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'app'; Hooks = $lf }
+    $r = Import-Ranking $rankingFile $cc
+    $d1 = Join-Path $xRoot 'where1'; $d2 = Join-Path $xRoot 'where2'; New-Item -ItemType Directory -Force $d1, $d2 | Out-Null
+    $here = Get-Location
+    try {
+        Set-Location $d1; $a = (Invoke-ProjectHook $r 'Get-ProjectJobClass' @(, @('x'))).Reason
+        Set-Location $d2; $b = (Invoke-ProjectHook $r 'Get-ProjectJobClass' @(, @('x'))).Reason
+    } finally { Set-Location $here }
+    $a -eq $d1 -and $b -eq $d2
+}
 CheckTry 'hooks: a hook that throws names itself in the error' {
     $r = Import-Ranking $rankingFile $hkCfg; $r.Hooks['Get-ProjectJobClass'] = { param($c) throw 'boom' }
     $m = ''; try { Get-JobClass @('x') $r } catch { $m = $_.Exception.Message }
