@@ -24,8 +24,9 @@
 #   Without -Journal, a run (and -Attach of a run nobody follows) writes its own job-journal entry: placement direct.
 # What it does: (1) HEAD plus every uncommitted and untracked (not ignored) file becomes one temporary commit built in a temporary index (this
 # worktree's files, index and branch are untouched); untracked files that must not travel (*.exe *.dll *.node *.pdb *.run *.idx *.dmp *.etl .env*, the
-# project's `SyncDenyPath`, or over `SyncMaxMb`, default 20 MB) stop it with exit 1 before anything is written; (2) pushed to a bare repo on the machine
-# (<root>/repo.git, ref wip/<worktree key>); (3) a DETACHED runner (Windows: Win32_Process.Create; macOS: nohup under caffeinate -i) takes a slot,
+# project's `SyncDenyPath`, or over `SyncMaxMb`, default 20 MB) stop it with exit 1 before anything is written; every initialised submodule (nested ones too) gets
+# the same, a sync commit of its own that its parent's commit names as the gitlink (a submodule with no commit: exit 1; docs/transport.md, "Submodules");
+# (2) pushed to a bare repo on the machine (<root>/repo.git, ref wip/<worktree key>, a submodule's ref wipsub/<worktree key>/<key>); (3) a DETACHED runner (Windows: Win32_Process.Create; macOS: nohup under caffeinate -i) takes a slot,
 # stops leftover processes of this worktree, checks the commit out in <root>/wt/<worktree key> (its own build output, kept between runs), runs the
 # command and writes run/<id>/{log,exit,heartbeat,infra}; (4) this command polls every 5 s and streams the log. A dropped SSH connection or a killed
 # poller loses nothing: -Attach follows the same run. A run nobody polls for 5 minutes is stopped by its runner (infrastructure). The worktree key is
@@ -226,53 +227,20 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
         # Untracked files that are not ignored travel with it: those that must not (programs, secrets, the project's own deny list, big blobs) stop it
         # here, before git writes anything.
         try { [Console]::OutputEncoding = $utf8 } catch { }
-        $rawUntracked = (@(git -c core.quotepath=false ls-files --others --exclude-standard -z) -join '')
-        if ($LASTEXITCODE -ne 0) { Fail 'git ls-files failed: cannot list the untracked files' }
+        # The same for every initialised submodule below (nested ones too): its own untracked files, its own sync commit (docs/transport.md, "Submodules").
         $deny = @('*.exe', '*.dll', '*.node', '*.pdb', '*.run', '*.idx', '*.dmp', '*.etl', '.env*') + @($project.SyncDenyPath)
         $maxMb = if ($project.SyncMaxMb) { [int]$project.SyncMaxMb } else { 20 }
-        $refused = @()
-        foreach ($f in ($rawUntracked -split "`0" | Where-Object { $_ })) {
-            $leaf = Split-Path $f -Leaf
-            if (@($Allow | Where-Object { $f -like $_ -or $leaf -like $_ }).Count) { continue }
-            $why = ''
-            foreach ($p in $deny) { if ($leaf -like $p -or $f -like $p) { $why = "matches $p"; break } }
-            if (-not $why) { try { $len = (Get-Item -LiteralPath $f -Force -ErrorAction Stop).Length; if ($len -gt ($maxMb * 1MB)) { $why = "$([int]($len / 1MB)) MB, over $maxMb MB" } } catch { } }
-            if ($why) { $refused += "  $f ($why)" }
-        }
+        $syncTree = $null; $refused = @()
+        try { $syncTree = Get-SyncRepo $top ''; $refused = @(Get-SyncRefusals $syncTree $deny $maxMb $Allow) } catch { Fail $_.Exception.Message }
         if ($refused.Count) { Fail ("not syncing: untracked files that must not travel to another machine:`n" + ($refused -join "`n") + "`n  delete or ignore them (.gitignore), or pass -AllowUntracked <glob>") 1 }
 
         $sync = [Diagnostics.Stopwatch]::StartNew()
-        $index = Join-Path ([IO.Path]::GetTempPath()) ("mq-remote-index-" + [Guid]::NewGuid().ToString('N'))
-        # The temporary index starts as a copy of the real one: its stat cache lets `git add -A` skip hashing every unchanged file.
-        # (Starting from `read-tree HEAD` loses that and rehashes the whole tree; it is the fallback when the copy cannot be written.)
-        $realIndex = (git rev-parse --git-path index)
-        if ($realIndex -and -not [IO.Path]::IsPathRooted($realIndex)) { $realIndex = Join-Path $top $realIndex }
+        $syncAcc = New-Object Collections.ArrayList
         $commit = $null
-        foreach ($attempt in 'copy', 'read-tree') {
-            $env:GIT_INDEX_FILE = $index
-            try {
-                Remove-Item $index -ErrorAction SilentlyContinue
-                if ($attempt -eq 'copy') {
-                    if (-not ($realIndex -and (Test-Path $realIndex))) { continue }
-                    Copy-Item $realIndex $index
-                } else {
-                    git read-tree HEAD
-                    if ($LASTEXITCODE -ne 0) { Fail 'git read-tree HEAD failed' }
-                }
-                $addOut = git add -A 2>&1
-                if ($LASTEXITCODE -ne 0) { if ($attempt -eq 'copy') { continue }; Fail "git add -A failed: $($addOut | Out-String)" }
-                $tree = (git write-tree)
-                if ($LASTEXITCODE -ne 0 -or -not $tree) { if ($attempt -eq 'copy') { continue }; Fail 'git write-tree failed' }
-                $commit = (git -c user.name=mq-remote -c user.email=remote@localhost commit-tree $tree -p HEAD -m "remote sync of $name")
-                if ($LASTEXITCODE -ne 0) { $commit = $null; if ($attempt -eq 'copy') { continue } }
-                break
-            } finally {
-                Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue
-                Remove-Item $index -ErrorAction SilentlyContinue
-            }
-        }
-        if (-not $commit) { Fail 'could not make the sync commit' }
+        try { $commit = New-SyncCommit $syncTree $name $syncAcc } catch { Fail $_.Exception.Message }
         $ref = "wip/$name"
+        $pushItems = @($syncAcc | ForEach-Object { [pscustomobject]@{ Dir = $_.Dir; Commit = $_.Commit; Ref = $(if ($_.Rel) { Get-SubRef $name $_.Rel } else { $ref }); Rel = $_.Rel } })
+        $subItems = @($pushItems | Where-Object { $_.Rel })
         if ($RunIdArg -and -not (Test-RunId $RunIdArg)) { Fail "'$RunIdArg' is not a run id" }
         $runId = if ($RunIdArg) { $RunIdArg } else { New-RunId }
         $st.Run = $runId
@@ -280,6 +248,8 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
         $owner = Get-NormPath $top
         $clone = Get-CloneDir $top
         Write-Host "remote: worktree '$name', sync commit $($commit.Substring(0, 10)) (HEAD $((git rev-parse --short HEAD)) + local changes), run id $runId"
+        if ($subItems.Count) { Write-Host "remote: submodules synced with it: $((@($subItems | ForEach-Object { "$($_.Rel) ($($_.Commit.Substring(0, 10)))" })) -join ', ')" }
+        foreach ($sk in @(Get-SkippedSubmodules $syncTree)) { Write-Host "remote: submodule $sk has no checkout here: not synced (its folder stays empty on the machine)" }
 
         if ($DryRun) {
             foreach ($m in $machines) { Format-Plan $m $name $commit $runId $Command $repoId $owner $clone | ForEach-Object { Write-Host $_ } }
@@ -309,9 +279,15 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 # before the machine counts as one that did not take the job.
                 for ($pushTry = 1; $pushTry -le 3 -and -not $pushed; $pushTry++) {
                     foreach ($url in (Get-PushUrls $m)) {
-                        git push -q --force $url "${commit}:refs/heads/$ref" 2>&1 | Where-Object { "$_" -notmatch '^\*\*|post-quantum|^\s*$' } | ForEach-Object { Write-Host "  git: $_" }
-                        if ($LASTEXITCODE -eq 0) { $pushed = $true; break }
-                        Write-Host "remote: push to $url failed (exit $LASTEXITCODE; try $pushTry of 3)"
+                        # the worktree's commit and each submodule's, from the repository that holds it (a repeat of one already there is a no-op)
+                        $pushCode = 0
+                        foreach ($item in $pushItems) {
+                            git -C $item.Dir push -q --force $url "$($item.Commit):refs/heads/$($item.Ref)" 2>&1 | Where-Object { "$_" -notmatch '^\*\*|post-quantum|^\s*$' } | ForEach-Object { Write-Host "  git: $_" }
+                            $pushCode = $LASTEXITCODE
+                            if ($pushCode -ne 0) { if ($item.Rel) { Write-Host "remote: push of submodule $($item.Rel) failed" }; break }
+                        }
+                        if ($pushCode -eq 0) { $pushed = $true; break }
+                        Write-Host "remote: push to $url failed (exit $pushCode; try $pushTry of 3)"
                     }
                     if (-not $pushed -and $pushTry -lt 3) { Start-Sleep -Seconds 3 }
                 }

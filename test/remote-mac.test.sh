@@ -421,5 +421,75 @@ env ACTION=stop ROOT="$W/root" RUN_ID="$RS2" bash "$REMOTE_DIR/agent.sh" > "$W/s
 wait_for "$RDS2/exit" '^[0-9]+$' 100
 check "stop (any other kind): exit 3 and 'stopped by -Stop' as before (the follower's own limit stop, an internal stop)" [ "$(val "$RDS2/exit")" = 3 -a "$(val "$RDS2/infra")" = 'stopped by -Stop' ]
 
+# ---- 7. submodules: the runner builds each one from repo.git (refs wipsub/<worktree>/<key of its path>), nested ones too, never from the URL ----
+# The repositories are made by hand the way the controller's sync leaves them: the parent's commit has the gitlinks, the submodule's commit has the nested
+# gitlink, each commit is pushed to the bare repo under its own ref. .gitmodules names a URL nothing can reach: a runner that used it would fail.
+M="$ROOT_TMP/subs"; mkdir -p "$M/root/run/20261214-100000-aaaa" "$M/root/run/20261214-100001-bbbb" "$M/root/run/20261214-100002-cccc"
+g() { git -c user.name=t -c user.email=t@t "$@"; }
+sub_key_of() { printf %s "$1" | shasum | cut -c1-16; }
+check "submodule key: the keys of libs/sub and libs/sub/inner are the ones the controller computes (pinned)" [ "$(sub_key_of libs/sub)" = 2848795fc7d0df61 -a "$(sub_key_of libs/sub/inner)" = 4f4cb1834023d0f6 ]
+g init -q "$M/inner" && echo nested > "$M/inner/n.txt" && echo keep > "$M/inner/k.txt" && g -C "$M/inner" add -A && g -C "$M/inner" commit -q -m inner
+INNER_SHA="$(git -C "$M/inner" rev-parse HEAD)"
+g init -q "$M/sub" && echo sub-one > "$M/sub/s.txt" && printf '[submodule "inner"]\n\tpath = inner\n\turl = https://invalid.invalid/inner.git\n' > "$M/sub/.gitmodules" \
+  && g -C "$M/sub" add -A && git -C "$M/sub" update-index --add --cacheinfo "160000,$INNER_SHA,inner" && g -C "$M/sub" commit -q -m sub
+SUB_SHA="$(git -C "$M/sub" rev-parse HEAD)"
+g init -q "$M/par" && echo top > "$M/par/p.txt" && printf '[submodule "libs/sub"]\n\tpath = libs/sub\n\turl = https://invalid.invalid/sub.git\n' > "$M/par/.gitmodules" \
+  && g -C "$M/par" add -A && git -C "$M/par" update-index --add --cacheinfo "160000,$SUB_SHA,libs/sub" \
+  && git -C "$M/par" update-index --add --cacheinfo "160000,$INNER_SHA,libs/uninit" && g -C "$M/par" commit -q -m par
+git init -q --bare "$M/root/repo.git"
+git -C "$M/inner" push -q "$M/root/repo.git" "HEAD:refs/heads/wipsub/t/$(sub_key_of libs/sub/inner)"
+git -C "$M/sub" push -q "$M/root/repo.git" "HEAD:refs/heads/wipsub/t/$(sub_key_of libs/sub)"
+git -C "$M/par" push -q "$M/root/repo.git" HEAD:refs/heads/wip/t
+sub_job() {     # $1 run id, $2 the command words
+  cat > "$M/root/run/$1/job.sh" <<EOS
+JOB_RUN_ID='$1'
+JOB_ROOT='$M/root'
+JOB_WORKTREE='t'
+JOB_REF='wip/t'
+JOB_SLOTS=1
+JOB_AUTOCRLF='input'
+JOB_REPO_ID=''
+JOB_OWNER_PATH=''
+JOB_CLONE_PATH=''
+JOB_POLL_LIMIT=300
+JOB_SLOT_LIMIT=60
+JOB_CMD=($2)
+EOS
+}
+RM1="$M/root/run/20261214-100000-aaaa"
+sub_job 20261214-100000-aaaa "bash -c 'cat libs/sub/s.txt libs/sub/inner/n.txt; ls -A libs/uninit | wc -l | tr -d \" \"'"
+bash "$REMOTE_DIR/runner.sh" "$RM1" </dev/null >/dev/null 2>&1 &
+track "$!"
+wait_for "$RM1/exit" '^[0-9]+$' 300
+check "submodules: the run ended with exit 0" has "$RM1/exit" '^0$'
+check "submodules: the submodule and the nested one arrive whole (the URL is never used)" bash -c "grep -qx 'sub-one' '$RM1/log' && grep -qx 'nested' '$RM1/log' && [ -f '$M/root/wt/t/libs/sub/inner/k.txt' ]"
+check "submodules: a gitlink the controller sent nothing for stays an empty folder, with a log line" bash -c "grep -qx '0' '$RM1/log' && grep -q 'submodule libs/uninit not synced' '$RM1/log' && [ -d '$M/root/wt/t/libs/uninit' ]"
+check "submodules: the log names both, the nested one by its path from the top" bash -c "grep -q 'submodule libs/sub at ' '$RM1/log' && grep -q 'submodule libs/sub/inner at ' '$RM1/log'"
+stat_of() { stat -f '%i %Fm' "$1"; }
+BEFORE_N="$(stat_of "$M/root/wt/t/libs/sub/inner/n.txt")"; BEFORE_P="$(stat_of "$M/root/wt/t/p.txt")"
+# a second sync: only libs/sub/s.txt changed
+echo sub-two > "$M/sub/s.txt" && g -C "$M/sub" commit -q -am sub2
+SUB2_SHA="$(git -C "$M/sub" rev-parse HEAD)"
+git -C "$M/sub" push -q -f "$M/root/repo.git" "HEAD:refs/heads/wipsub/t/$(sub_key_of libs/sub)"
+git -C "$M/par" update-index --cacheinfo "160000,$SUB2_SHA,libs/sub" && g -C "$M/par" commit -q -m par2
+git -C "$M/par" push -q -f "$M/root/repo.git" HEAD:refs/heads/wip/t
+RM2="$M/root/run/20261214-100001-bbbb"
+sub_job 20261214-100001-bbbb "bash -c 'cat libs/sub/s.txt'"
+bash "$REMOTE_DIR/runner.sh" "$RM2" </dev/null >/dev/null 2>&1 &
+track "$!"
+wait_for "$RM2/exit" '^[0-9]+$' 300
+check "submodules: a second run brings the changed file" bash -c "grep -qx 'sub-two' '$RM2/log' && grep -q '^0\$' '$RM2/exit'"
+check "submodules: a second run leaves the unchanged files alone (inode and mtime of the nested file and of the parent's)" [ "$(stat_of "$M/root/wt/t/libs/sub/inner/n.txt")" = "$BEFORE_N" -a "$(stat_of "$M/root/wt/t/p.txt")" = "$BEFORE_P" ]
+# a gitlink whose commit was never pushed (the ref holds an older one) is not synced, and the run goes on
+echo three > "$M/sub/s.txt" && g -C "$M/sub" commit -q -am sub3
+git -C "$M/par" update-index --cacheinfo "160000,$(git -C "$M/sub" rev-parse HEAD),libs/sub" && g -C "$M/par" commit -q -m par3
+git -C "$M/par" push -q -f "$M/root/repo.git" HEAD:refs/heads/wip/t
+RM3="$M/root/run/20261214-100002-cccc"
+sub_job 20261214-100002-cccc "true"
+bash "$REMOTE_DIR/runner.sh" "$RM3" </dev/null >/dev/null 2>&1 &
+track "$!"
+wait_for "$RM3/exit" '^[0-9]+$' 300
+check "submodules: a gitlink whose commit was never pushed is not synced and the run goes on (the command runs)" bash -c "grep -q '^0\$' '$RM3/exit' && grep -q 'submodule libs/sub not synced' '$RM3/log'"
+
 echo "remote-mac: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

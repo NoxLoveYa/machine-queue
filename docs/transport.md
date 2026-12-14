@@ -120,9 +120,34 @@ per-class `Limit` and `Idle`, and `Rules` (`@{ Class; Match; Limit }`, a regular
 header of `lib/remote-main.ps1`. Exit codes: the command's, 124, 130, 3 (infrastructure: `-ResultFile` says `infra: true`), 1 (refused locally).
 The sync commit is HEAD plus every uncommitted and untracked file in a temporary index; an untracked file that matches `*.exe *.dll *.node *.pdb *.run
 *.idx *.dmp *.etl .env*`, the project's `SyncDenyPath`, or is over `SyncMaxMb` (20) stops the run before anything is written (`-AllowUntracked <glob>`
-lets one through). The local copy of a run's log is `<jobs dir>/remote-logs/<machine>-<run id>.log`. `lib/remote-main.ps1` runs by itself when started
+lets one through). The same holds in every initialised submodule ([Submodules](#submodules)). The local copy of a run's log is `<jobs dir>/remote-logs/<machine>-<run id>.log`. `lib/remote-main.ps1` runs by itself when started
 as a script and exposes `Invoke-RemoteMain [string[]]` (it returns the exit code) when dot-sourced. A checkout without the queue's libraries
 (`lib/job-lib.ps1`, `job-queue.ps1`, `job-journal.ps1`) runs without a journal entry.
+
+## Submodules
+
+A worktree with submodules (a project that uses `machine-queue` as a submodule, or any other) arrives whole: the worker never fetches from a URL.
+
+- **What is sent.** Every submodule that is initialised on the controller (its folder has a `.git`), nested ones to any depth, gets a sync commit of
+  its own: its HEAD plus every uncommitted and untracked file, built in a temporary index like the parent's. The commit of a submodule becomes the
+  gitlink in the temporary index of its parent, so the parent's sync commit names exactly the files that were on disk. Children are built first.
+- **Where it goes.** The same bare repository as the parent, `<root>/repo.git`, one ref per submodule: `refs/heads/wipsub/<worktree key>/<key>`, where `<key>`
+  is the first 8 bytes (16 hex) of the SHA-1 of the submodule's path from the worktree's top (forward slashes; `libs/sub` is `2848795fc7d0df61`, pinned
+  by the tests). The runner derives the same ref from the gitlinks of the tree it checked out. One `git push` per repository, the parent's last; a failed push
+  of any of them is the same retry (three tries) and failure as the parent's alone.
+- **What the runner does.** After `checkout -f --detach` of the parent it reads the gitlinks of the checked-out tree (`ls-files -s`, mode 160000). For each one
+  whose ref in `repo.git` holds exactly the gitlink's commit, the submodule's folder becomes a repository of its own (`git init`, origin = `repo.git`,
+  `core.autocrlf` as the parent's), `fetch` of that ref and `checkout -f --detach`, then the same for the gitlinks inside it. A later run rewrites only
+  the files that differ, so the rest keep their modification times. `.gitmodules` and its URLs are never read, and every fetch runs with `--no-recurse-submodules` (git otherwise fetches a changed submodule from its URL): an unreachable URL changes nothing. A fetch
+  or checkout that fails ends the run as infrastructure (exit 3), naming the submodule.
+- **Not initialised.** A gitlink whose folder has no `.git` on the controller is not sent. The sync says `submodule <path> has no checkout here`, and the
+  folder stays empty on the worker (the runner logs `submodule <path> not synced`).
+- **No commit.** An initialised submodule with no commit (an empty `git init`, or a broken repository) stops the sync with exit 1 and
+  `submodule '<path>' has no commit ...`, before anything is written or sent.
+- **Leak rules.** `ls-files --others --exclude-standard` runs in every submodule, so its own `.gitignore` applies. The built-in deny list, `SyncDenyPath`
+  and `SyncMaxMb` apply to its untracked files; a glob matches the file's leaf, its path inside the submodule, or its path from the top
+  (`libs/sub/vault/*`), and `-AllowUntracked` does the same. A refusal names the path from the top. Nothing is written for any repository when one refuses.
+- **Cost.** The first run pushes each submodule's history; later runs push the new objects. `repo.git` grows by the submodules' objects like it does by the parent's.
 
 ## `lib/hidden-run.js`
 
