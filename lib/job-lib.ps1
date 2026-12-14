@@ -13,7 +13,7 @@
 $script:RankingTableKeys = @('Free', 'Jobs', 'Limit')
 function Get-RankingDefaults {
     @{
-        Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; CpuIdle = 30; ProbeSeconds = 30 }
+        Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; ProbeSeconds = 30 }
         Jobs = @{ HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Threads = 2 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300 }
         Limit = @{ Factor = 3; PlusSeconds = 120; ColdFactor = 2 }
         Needs = @{}; Classes = @{}; First = @(); Unforced = @(); DefaultClass = ''; FallbackSeconds = 180
@@ -90,6 +90,8 @@ function Get-MachineClassList($m) { @(Get-MachineProp $m 'Classes' | Where-Objec
 function Get-RankingWarnings($Ranking, [object[]]$Machines) {
     $known = @($Machines | Where-Object { $_ } | ForEach-Object { "$($_.Name)" }) + @(Get-DispatcherName $Ranking)
     $w = @((Read-LearnConfig $Ranking).Problems)
+    # Free.CpuIdle was a gate that refused a machine whose CPU was over it while none of our jobs ran there; it is gone (the thread room subtracts foreign load, CpuFullPct stops a saturated machine)
+    if ($Ranking.Free -is [hashtable] -and $Ranking.Free.ContainsKey('CpuIdle')) { $w += "ranking: Free.CpuIdle is ignored (a machine's foreign load is taken off its thread room, and Jobs.Learn.CpuFullPct stops a saturated one): remove it" }
     foreach ($cn in ($Ranking.Classes.Keys | Sort-Object)) {
         $tbl = $Ranking.Classes[$cn]
         if ($tbl -isnot [hashtable]) { continue }
@@ -385,9 +387,8 @@ function Get-MachineAbsence($m, [datetime]$Now = (Get-Date), [int]$GiveUpSeconds
 # $probe: Ok, Rustc (the worker's toolchain id; with a `Toolchains` map the id of each channel is in it, see Get-ProbeToolchainIdFor), FreeGb, MemFreeGb, CpuPct, Busy, Ac, Runners (our runs alive there), Heavy (non-empty: a heavy run is there)
 # ($null or Ok = $false: unreachable). $toolchain: the controller's toolchain id, '' = the toolchains are not compared; $channel: the project's `Toolchain` (the key of the probe's
 # `Toolchains` map; '' = the probe's `Rustc`). $held = how many of our jobs run there by
-# this controller's leases; runs the machine itself reports (other sessions, a drained job) count too: held = the larger of the two. "Free" is binary and says
-# only that the machine may take jobs at all; whether one more job FITS (memory, threads, MaxJobs) is Get-MachineRoom + Test-JobFits. The CPU limit applies only
-# while none of our jobs run there (then a busy CPU is somebody at work); with jobs there the thread room (Get-MachineRoom) accounts for it.
+# this controller's leases ($held is no longer read: the CPU idle rule it served is gone). "Free" is binary and says only that the machine may take jobs at all; whether one
+# more job FITS (memory, threads, MaxJobs, a CPU full in two probes) is Get-MachineRoom + Test-JobFits: the load that is not ours comes off the thread room there.
 # Returns @{ Free; Reason; Permanent }. Permanent: waiting will not change the answer (the toolchain is missing or differs): the queue does not wait for the machine.
 function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [datetime]$now, $m = $null, [string]$channel = '') {
     $t = $Ranking.Free
@@ -407,12 +408,7 @@ function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [date
     # A heavy run there (the machine's `Heavy` key) does not make the machine not free: its memory and threads are RESERVED in the room (Get-MachineRoom), and
     # only a job that needs the whole machine waits for it (Test-JobFits).
     if ($probe.Ac -eq 'no') { return (& $no 'on battery') }
-    if ($probe.Runners -ne $null -and "$($probe.Runners)" -ne '') { $held = [Math]::Max($held, [int]$probe.Runners) }
-    $limit = [int]$t.CpuIdle
-    $cpu = if ($probe.CpuPct -ne $null -and "$($probe.CpuPct)" -ne '') { [double]$probe.CpuPct } else { $null }
-    # the heavy run's own threads are not "somebody at work": take their share off the CPU the idle rule looks at
-    if ($null -ne $cpu -and (Test-HeavyProbe $probe)) { $jt = Get-HeavyReserve $Ranking $probe $m; $cpus = ConvertTo-OptionalNumber (Get-MachineProp $probe 'Cpus'); if ($cpus -and $cpus -ge 1) { $cpu = [Math]::Max(0.0, $cpu - 100.0 * [double]$jt.Threads / [double]$cpus) } }
-    if ($held -eq 0 -and $null -ne $cpu -and [int][Math]::Round($cpu) -ge $limit) { return (& $no "cpu $([int][Math]::Round($cpu)) % (limit $limit)") }
+    # No CPU rule here: what the CPU does beyond our jobs is taken off the thread room (Get-MachineRoom, `foreign`), and a CPU full in two probes in a row admits no job (Test-RoomCpuFull).
     [pscustomobject]@{ Free = $true; Reason = ''; Permanent = $false }
 }
 # The toolchain rule per ticket (docs/scheduler.md, "Toolchain per ticket"). A machine's state is shared by every ticket of a round, whichever dispatcher made it, so its Free carries no
@@ -752,7 +748,7 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
         if ($u -and -not $learnedL -and $cls) { $after = 0.8 * [double](Get-RunStats $cls "$(Get-MachineProp $m 'Name')" $Ranking $Durations).Median }
         $eff = Get-EffectiveReservation $memN $thrN $u $learnedL $Ranking $after
         [pscustomobject]@{
-            Mem = $memN; Thr = $thrN; EffMem = $eff.Mem; EffThr = $eff.Thr; U = $u; RunId = $rid
+            Mem = $memN; Thr = $thrN; EffMem = $eff.Mem; EffThr = $eff.Thr; U = $u; RunId = $rid; Learned = $learnedL
             Excl = $excl; Adm = $adm; Closed = (ConvertTo-OptionalTicks (Get-MachineProp $l 'closed'))
         } }
     $rows = @($leases | ForEach-Object { & $row $_ })
@@ -769,7 +765,7 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
     $probeTerms = [bool]$learn.ProbeTerms
     $room = @{ MemGb = $null; Threads = $null; Jobs = ($rows.Count + $orphans); Cap = $max; Exclusive = (@($rows | Where-Object { $_.Excl }).Count -gt 0); Orphans = $orphans; Known = $false
         MemFreeGb = (ConvertTo-OptionalNumber (Get-MachineProp $probe 'MemFreeGb')); Capacity = $cap; ThreadLimit = $null; EmptyMemGb = $null; EmptyThreads = $null; Heavy = $false
-        Admitted = $unseen.Count; AdmitLimit = [int]$learn.AdmitPerProbe; CpuPct = (ConvertTo-OptionalNumber (Get-MachineProp $probe 'CpuPct')); CpuFullPct = [double]$learn.CpuFullPct
+        Admitted = @($unseen | Where-Object { -not $_.Learned }).Count; AdmitLimit = [int]$learn.AdmitPerProbe; CpuPct = (ConvertTo-OptionalNumber (Get-MachineProp $probe 'CpuPct')); CpuFullPct = [double]$learn.CpuFullPct
         CpuPrevPct = (ConvertTo-OptionalNumber (Get-MachineProp $probe 'PrevCpuPct'))
         MemPressure = $(if ($probeTerms) { ConvertTo-OptionalNumber (Get-MachineProp $probe 'MemPressure') } else { $null }) }
     if (Test-NoResourceModel $m) { return $room }
@@ -954,6 +950,22 @@ function Get-AttemptEnv([string]$class, [string]$machine, $m, $Ranking) {
     $out
 }
 
+# The folder mode of the class on the machine, 'shared' (the worktree's one build folder) or 'per-run' (a folder of its own per run: `Checkout = 'per-run'` in the class entry,
+# docs/scheduler.md "Checkout"): Get-ClassCheckout of lib/remote-lib.ps1 (job-main loads it); where that library is not loaded (a test of this file alone) everything is shared.
+function Get-AttemptCheckout([string]$class, [string]$machine, $Ranking) {
+    if (Test-Path -LiteralPath 'function:Get-ClassCheckout') { return (Get-ClassCheckout $class $machine $Ranking) }
+    'shared'
+}
+# Does a run of $worktree of $class on $machine have to wait for a run that holds the worktree's folder? Only a SHARED class takes the worktree's one folder (and its lock) there: a
+# per-run class runs in `wt/<key>@<n>` under `lock/<key>@<n>`, so it neither waits for a shared run nor blocks one (docs/transport.md "Folders: shared and per-run"). $taken: the
+# machine state's Worktrees, the worktrees of the runs that hold their shared folder there (Get-SharedWorktrees).
+function Test-WorktreeTaken([string]$class, [string]$machine, [string]$worktree, $taken, $Ranking) {
+    [bool]($worktree -and @($taken) -contains $worktree -and (Get-AttemptCheckout $class $machine $Ranking) -eq 'shared')
+}
+# The worktrees of the leases that hold their worktree's shared folder on $machine (a lease of a per-run class holds none): what a machine state's `Worktrees` carries.
+function Get-SharedWorktrees([object[]]$leases, [string]$machine, $Ranking) {
+    @($leases | Where-Object { $_ } | Where-Object { (Get-AttemptCheckout "$($_.class)" $machine $Ranking) -eq 'shared' } | ForEach-Object { $_.worktree })
+}
 # A class entry marked `Split`: the dispatcher of the classes that build or test. It takes the class only when every machine that
 # could take the job is full or held (Test-SplitOpen), or, like a Fallback entry, while they are all unreachable.
 function Test-SplitEntry([string]$class, [string]$machine, $Ranking) {
@@ -1041,7 +1053,7 @@ function Get-Placement([string]$class, [object[]]$states, $Ranking, [string[]]$e
             if ($pinned.Count -and $pinned -notcontains $s.Name) { continue }
             if ($only) { if ($s.Name -ne $only) { continue } }
             elseif (-not ($table -and $table.ContainsKey($s.Name))) { continue }
-            if ($worktree -and @($s.Worktrees) -contains $worktree) { continue }
+            if (Test-WorktreeTaken $class $s.Name $worktree $s.Worktrees $Ranking) { continue }
             if ($isSplit) {
                 $open = Test-SplitOpen $class $states $Ranking $exclude $worktree $names $pinned
                 if (-not $open.Open) { continue }
@@ -1153,7 +1165,7 @@ function Test-SplitOpen([string]$class, [object[]]$states, $Ranking, [string[]]$
         if (-not (& $alive $n)) { continue }
         $st = & $stateOf $n
         if (-not $st -or -not $st.Free) { return @{ Open = $false; Split = $false; Machines = @() } }
-        if ($worktree -and @($st.Worktrees) -contains $worktree) { return @{ Open = $false; Split = $false; Machines = @() } }
+        if (Test-WorktreeTaken $class $n $worktree $st.Worktrees $Ranking) { return @{ Open = $false; Split = $false; Machines = @() } }
         $full += $n
     }
     @{ Open = $true; Split = ($full.Count -gt 0); Machines = $full }
@@ -1406,12 +1418,14 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
             $s = $copy | Where-Object { $_.Name -eq $name }
             # a short job that went first on a machine held for a gate: the jump counts against the holder's budget (the next ticket of this round sees it)
             if ($w.ContainsKey('_jump')) { $jp = $w['_jump']; $jumped["$($t.Id)"] = $jp; $s.Jumps = @{ Id = "$($jp.Holder)"; Seconds = [double]$jp.Total } }
-            $s.FreeSlots--; [void]$s.Worktrees.Add("$($t.Worktree)")
+            $s.FreeSlots--
+            # the worktree's shared folder is taken by a shared class only: a per-run job has a folder of its own (Test-WorktreeTaken)
+            if ((Get-AttemptCheckout "$($t.Class)" $s.Name $Ranking) -eq 'shared') { [void]$s.Worktrees.Add("$($t.Worktree)") }
             [void]$s.Leases.Add([pscustomobject]@{ class = "$($t.Class)"; admitted = $nowT })
             if ($s.Room) {
                 $need = Get-TicketNeed $t $s.Machine $Ranking $s.Room.Capacity
                 $s.Room.Jobs = [int]$s.Room.Jobs + 1
-                if ($s.Room.ContainsKey('Admitted')) { $s.Room.Admitted = [int]$s.Room.Admitted + 1 }      # (one more lease after the probe: AdmitPerProbe counts it in this round)
+                if ($s.Room.ContainsKey('Admitted') -and "$($need.From)" -ne 'history') { $s.Room.Admitted = [int]$s.Room.Admitted + 1 }      # (one more first-run lease after the probe: AdmitPerProbe counts it in this round; a job of known size does not)
                 if ($null -ne $s.Room.MemGb) { $s.Room.MemGb = [double]$s.Room.MemGb - [double]$need.MemGb }
                 if ($null -ne $s.Room.Threads) { $s.Room.Threads = [int]$s.Room.Threads - [int]$need.Threads }
                 if ($need.Exclusive) { $s.Room.Exclusive = $true }
@@ -1450,7 +1464,7 @@ function Get-FirstChoice($t, [object[]]$states, $Ranking) {
         if (-not $s.Free -or -not $s.Reachable -or -not $table.ContainsKey($s.Name)) { continue }
         if ($pinned.Count -and $pinned -notcontains $s.Name) { continue }
         if (@($t.Exclude) -contains $s.Name -or (Test-FallbackEntry "$($t.Class)" $s.Name $Ranking)) { continue }
-        if ("$($t.Worktree)" -and @($s.Worktrees) -contains "$($t.Worktree)") { continue }
+        if (Test-WorktreeTaken "$($t.Class)" $s.Name "$($t.Worktree)" $s.Worktrees $Ranking) { continue }
         $score = [double]$table[$s.Name].Run + [double]$table[$s.Name].Sync
         if ($score -lt $bestScore -or ($score -eq $bestScore -and $best -and $s.Name -lt $best)) { $best = $s.Name; $bestScore = $score }
     }

@@ -75,7 +75,7 @@ Check 'learned 1: the journal keeps the reservation in placement.need (1 GB, 2 t
 New-Item "$rL1\g1" -ItemType File | Out-Null
 [void](& $finish $b1)
 
-# 2. six tickets of a learned small command start within a few probes (two per probe); with learning off they run at most two at a time
+# 2. six tickets of a learned small command start at once (the per-probe limit counts first runs only); with learning off they run at most two at a time
 $rL2 = & $newLearn 'l2'
 $rL2off = & $newLearn 'l2off' 'Learn = @{ Enabled = $false }'
 foreach ($rr in $rL2, $rL2off) { [void](& $learnOnce $rr 'S2' 'g2' 'test' 200) }
@@ -85,10 +85,9 @@ $s2 = @(1..6 | ForEach-Object { & $session "L2$_" "L2$_" 'test' (& $gateOf $rL2 
 Remove-Item "$rL2\busy\builder"
 $all6 = & $until { @(& $heldOf $rL2).Count -eq 6 } 60
 $l2 = @(& $heldOf $rL2)
-# a fake probe period is one second of the leases' own `admitted` clock (ProbeEvery = 1: the probe's start is the start of the second): the leases are counted per period from their
-# admitted times, no wall clock is read. Six leases at most two per period take at least three periods; how long that took is not asserted.
-$perProbe = @($l2 | Group-Object { [long][Math]::Floor([long]$_.admitted / 10000000.0) } | ForEach-Object { $_.Count })
-Check "learned 2: six tickets of a learned 0.6 GB, 2-thread command all run at once, at most two admitted per probe, in $($perProbe.Count) probes ($($perProbe -join ','))" ($all6 -and @($l2 | Where-Object { $_.from -eq 'history' -and $_.memGb -le 1 }).Count -eq 6 -and ($perProbe | Measure-Object -Maximum).Maximum -le 2 -and $perProbe.Count -ge 3)
+# AdmitPerProbe counts first runs only (docs/scheduler.md "Admission gates"): six leases whose need came from history are not held to two per probe, so all six are held at once.
+# (A fake probe period is one second of the leases' own `admitted` clock, ProbeEvery = 1; the pairs of first runs are tested in test/job.test.ps1, "admit (MA 3)".)
+Check 'learned 2: six tickets of a learned 0.6 GB, 2-thread command all run at once (the per-probe limit counts first runs only)' ($all6 -and @($l2 | Where-Object { $_.from -eq 'history' -and $_.memGb -le 1 }).Count -eq 6)
 New-Item "$rL2\g2" -ItemType File | Out-Null
 $c2 = @($s2 | ForEach-Object { & $finish $_ })
 Check 'learned 2: all six end with exit 0' (($c2 | Where-Object { $_ -ne 0 }).Count -eq 0)

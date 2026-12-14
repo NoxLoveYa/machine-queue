@@ -487,7 +487,7 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
         if ($env:MQ_ADMIT_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:MQ_ADMIT_DELAY_MS) }      # test hook: widens the window between the read and the write
         if ($afterRead) { & $afterRead }
         $tickets2 = @(Get-Tickets $dir | Where-Object { -not $_.Running })
-        $states2 = @($states | ForEach-Object { if ($_.Name -eq $m.Name) { $s2 = [pscustomobject]@{ Name = $_.Name; Free = $_.Free; FreeSlots = [Math]::Max(0, [int]$room2.Cap - [int]$room2.Jobs); Reachable = $_.Reachable; Worktrees = @($held2 | ForEach-Object { $_.worktree }); Machine = $m; Room = $room2; DispatcherHold = $(if ($null -ne $hb) { $hb } elseif ($_.PSObject.Properties['DispatcherHold']) { "$($_.DispatcherHold)" } else { '' }); Leases = @($held2); Jumps = (Read-Jumps $dir $m.Name) }
+        $states2 = @($states | ForEach-Object { if ($_.Name -eq $m.Name) { $s2 = [pscustomobject]@{ Name = $_.Name; Free = $_.Free; FreeSlots = [Math]::Max(0, [int]$room2.Cap - [int]$room2.Jobs); Reachable = $_.Reachable; Worktrees = @(Get-SharedWorktrees $held2 $m.Name $c.Ranking); Machine = $m; Room = $room2; DispatcherHold = $(if ($null -ne $hb) { $hb } elseif ($_.PSObject.Properties['DispatcherHold']) { "$($_.DispatcherHold)" } else { '' }); Leases = @($held2); Jumps = (Read-Jumps $dir $m.Name) }
                 if ($_.PSObject.Properties['Rustc']) { $s2 | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($_.Rustc)" }
                 if ($_.PSObject.Properties['Toolchains']) { $s2 | Add-Member -NotePropertyName Toolchains -NotePropertyValue $_.Toolchains }
                 $s2 } else { $_ } })
@@ -673,7 +673,7 @@ function Invoke-JobQueue([hashtable]$c) {
                     if ($dt -gt 0) { $downTicks[$m.Name] = $dt }
                 }
                 $reach = if ($inMaint) { $true } else { Test-MachineReachable $probe $nowT $fb ([long]$downAt[$m.Name]) }
-                $mstate = [pscustomobject]@{ Name = $m.Name; Free = $fs.Free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $reach; Worktrees = @($held | ForEach-Object { $_.worktree }); Machine = $m; Room = $room; DispatcherHold = ''; Leases = @($held); Jumps = (Read-Jumps $dir $m.Name) }
+                $mstate = [pscustomobject]@{ Name = $m.Name; Free = $fs.Free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $reach; Worktrees = @(Get-SharedWorktrees $held $m.Name $c.Ranking); Machine = $m; Room = $room; DispatcherHold = ''; Leases = @($held); Jumps = (Read-Jumps $dir $m.Name) }
                 # (the dispatcher is this controller, whatever the probe says; an unreachable machine has no toolchain to compare)
                 if ($probe.Ok -and -not (Test-NoResourceModel $m)) {
                     $mstate | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($probe.Rustc)"

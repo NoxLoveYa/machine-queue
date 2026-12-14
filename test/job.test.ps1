@@ -48,9 +48,9 @@ Check 'free: disk under 20 GB' (-not (Get-MachineFree (& $p @{ FreeGb = 19 }) 'R
 Check 'free: on battery' (-not (Get-MachineFree (& $p @{ Ac = 'no' }) 'R' 0 $ranking $now).Free)
 Check 'free: no battery (desktop-like) counts as AC' ((Get-MachineFree (& $p @{ Ac = 'none' }) 'R' 0 $ranking $now).Free)
 Check 'free: toolchain missing' (-not (Get-MachineFree (& $p @{ Rustc = '' }) 'R' 0 $ranking $now).Free)
-Check 'free: CPU 29 % idle machine is free, 30 % is not' ((Get-MachineFree (& $p @{ CpuPct = 29 }) 'R' 0 $ranking $now).Free -and -not (Get-MachineFree (& $p @{ CpuPct = 30 }) 'R' 0 $ranking $now).Free)
+Check 'free: CPU does not decide (the idle rule is gone: a machine at 30 % or 90 % with none of our jobs is free; the thread room takes the foreign load off, CpuFullPct stops a saturated one)' ((Get-MachineFree (& $p @{ CpuPct = 29 }) 'R' 0 $ranking $now).Free -and (Get-MachineFree (& $p @{ CpuPct = 30 }) 'R' 0 $ranking $now).Free -and (Get-MachineFree (& $p @{ CpuPct = 90 }) 'R' 0 $ranking $now).Free)
 Check 'free: free memory is no longer part of "free" (the room decides whether a job fits: Get-MachineRoom, Test-JobFits)' ((Get-MachineFree (& $p @{ MemFreeGb = 2 }) 'R' 0 $ranking $now).Free -and (Get-MachineFree (& $p @{ MemFreeGb = 8 }) 'R' 0 $ranking $now).Free -and (Get-MachineFree (& $p @{ MemFreeGb = '' }) 'R' 0 $ranking $now).Free)
-Check 'free: a runner of ours that the leases do not know (another desktop session) counts as held: the idle CPU limit does not apply' ((Get-MachineFree (& $p @{ CpuPct = 40; Runners = 1 }) 'R' 0 $ranking $now).Free -and -not (Get-MachineFree (& $p @{ CpuPct = 40; Runners = 0 }) 'R' 0 $ranking $now).Free -and (Get-MachineFree (& $p @{ CpuPct = 95; Runners = 1 }) 'R' 0 $ranking $now).Free)
+Check 'free: a runner of ours or none, the CPU does not decide' ((Get-MachineFree (& $p @{ CpuPct = 40; Runners = 1 }) 'R' 0 $ranking $now).Free -and (Get-MachineFree (& $p @{ CpuPct = 40; Runners = 0 }) 'R' 0 $ranking $now).Free -and (Get-MachineFree (& $p @{ CpuPct = 95; Runners = 1 }) 'R' 0 $ranking $now).Free)
 Check 'free: a heavy run (the probe''s heavy field) no longer makes the machine not free: its memory and threads are reserved in the room instead' ((Get-MachineFree (& $p @{ Heavy = '1' }) 'R' 0 $ranking $now).Free)
 Check 'ranking: MinFreeMemGb 8 and the attempt limit 3 x median + 120 s' ($ranking.Free.MinFreeMemGb -eq 8 -and $ranking.Limit.Factor -eq 3 -and $ranking.Limit.PlusSeconds -eq 120)
 Check 'limit: max(3 x the class median + 120 s, 2 x the cold build there): build on the mini is max(150, 2 x 240) = 480' ((Get-AttemptLimit 'build' 'mini' $ranking) -eq 480 -and (Get-AttemptLimit 'build' 'nowhere' $ranking) -eq 0)
@@ -58,7 +58,7 @@ Check 'limit: every machine in a class table has a cold value, and the limit is 
     $e = $ranking.Classes[$c][$mn]; $l = Get-AttemptLimit $c $mn $ranking
     if ($mn -ne 'desktop') { ($e.Cold -gt 0) -and $l -ge (3 * $e.Run + 120) -and $l -ge (2 * $e.Cold) } } }) -notcontains $false)
 Check 'limit: a builder test run (median 100 s) after a cold build gets room: max(420, 2 x cold)' ((Get-AttemptLimit 'test' 'builder' $ranking) -ge 600)
-Check 'free: with one of our jobs there the CPU does not decide (CpuHeld is gone: the foreign-thread term of the room replaces it)' ((Get-MachineFree (& $p @{ CpuPct = 95 }) 'R' 1 $ranking $now).Free -and -not (Get-MachineFree (& $p @{ CpuPct = 30 }) 'R' 0 $ranking $now).Free -and -not $ranking.Free.ContainsKey('CpuHeld'))
+Check 'free: the CPU does not decide, with one of our jobs there or none (CpuHeld and CpuIdle are gone: the foreign-thread term of the room replaces them)' ((Get-MachineFree (& $p @{ CpuPct = 95 }) 'R' 1 $ranking $now).Free -and (Get-MachineFree (& $p @{ CpuPct = 95 }) 'R' 0 $ranking $now).Free -and -not $ranking.Free.ContainsKey('CpuHeld') -and -not $ranking.Free.ContainsKey('CpuIdle'))
 # ---- fairness and assignments ----
 $tk = { param($id, $t, $wt, $ClassOf = 'test', $grp = '') [pscustomobject]@{ Id = $id; Time = [long]$t; Worktree = $wt; Class = $ClassOf; Group = $grp; Exclude = @(); Only = '' } }
 $o = Get-TicketOrder @((& $tk 'a1' 1 'A'), (& $tk 'a2' 2 'A'), (& $tk 'b1' 3 'B'), (& $tk 'a3' 4 'A'), (& $tk 'b2' 5 'B'))
@@ -963,7 +963,7 @@ CheckTry 'R5: a mini with a heavy run (9 GB free, 6 of 12 threads busy; the mach
     $a = & $wait @((& $tkAt 'a1' 0 'A' 'build')) @($st, (& $stateOf $lapM (& $probeAt 1)), $deskFree) @{}
     $fWhole = Test-JobFits (Get-JobNeed 'timing' $miniHv $ranking $st.Room.Capacity) $st.Room
     $busyHigh = Get-MachineFree ([pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 9; CpuPct = 90; Busy = 'none'; Ac = 'yes'; Runners = 0; Heavy = '1'; Cpus = 12 }) 'R' 0 $ranking (Get-Date) $miniHv
-    $f.Free -and $st.Room.Heavy -and $a.Assign['a1'] -eq 'mini' -and $st.Room.MemGb -eq 6 -and $st.Room.Threads -eq 6 -and -not $fWhole.Fits -and $fWhole.Why -eq 'a heavy run is there' -and -not $busyHigh.Free -and $busyHigh.Reason -eq 'cpu 40 % (limit 30)'
+    $f.Free -and $st.Room.Heavy -and $a.Assign['a1'] -eq 'mini' -and $st.Room.MemGb -eq 6 -and $st.Room.Threads -eq 6 -and -not $fWhole.Fits -and $fWhole.Why -eq 'a heavy run is there' -and $busyHigh.Free
 }
 CheckTry 'R5: with the heavy run there only one build fits (the threads: 6 of 12 are the run''s); the second waits ("full: ..."), and without the run the mini takes both as before' {
     $macG = [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 9; CpuPct = 50; Busy = 'none'; Ac = 'yes'; Runners = 0; Heavy = '1'; MemTotalGb = 24; Cpus = 12; ProbeStart = $T0 }
@@ -2383,5 +2383,56 @@ CheckTry 'grant: Get-JobThreadEnv uses the grant, not the reservation (CARGO_BUI
     $pr = @{ Presets = @('cargo') }
     $a = Get-JobThreadEnv @{ Threads = 2; Grant = 16 } $lapM $pr; $b = Get-JobThreadEnv @{ Threads = 8 } $lapM $pr
     $a['CARGO_BUILD_JOBS'] -eq '16' -and $a['RUST_TEST_THREADS'] -eq '16' -and $b['CARGO_BUILD_JOBS'] -eq '8' }
+
+# ---- a looser admission (docs/scheduler.md "Admission", "Checkout"): the per-probe limit counts first runs only, a per-run class does not wait for its worktree, the CPU idle rule is gone ----
+$lap8 = & $dyn 'builder' 32 32 6 8 16
+$tkC = { param($id, [double]$sec, $wt, $cl = 'script-test', $cmd = 'x') [pscustomobject]@{ Id = $id; Time = [long]($T0 + $sec * $S10); Worktree = $wt; Class = $cl; Group = ''; Exclude = @(); Only = ''; Pinned = @(); Command = $cmd } }
+$sampleOk = @{ t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); outcome = 'ok'; sec = 30; peakMemMb = 300; avgCores = 0.5; peakCores = 1; cpuSec = 15 }
+$rkHist = & $withLearn @{}; $rkHist.NeedStore = (@{ schema = 'job-needs/1'; entries = @(@{ machine = 'builder'; kind = 'exact'; key = 'x'; class = 'script-test'; used = 1; samples = @($sampleOk) }) } | ConvertTo-Json -Depth 6 | ConvertFrom-Json)
+CheckTry 'admit (MA 3): six script-test tickets with a learned size are all admitted within one probe; three first-run tickets are still held to 2 ("full: 2 jobs since the last probe")' {
+    $st = & $stateOf $lap8 (& $lp)
+    $six = @(1..6 | ForEach-Object { & $tkC "h$_" $_ "W$_" })
+    $hist = Get-Assignments $six @($st) $rkHist $null (& $nowAt 10)
+    $three = @(1..3 | ForEach-Object { & $tkC "f$_" $_ "V$_" 'script-test' 'unknown-command' })
+    $first = Get-Assignments $three @($st) $rkHist $null (& $nowAt 10)
+    $histOk = $hist.Assign.Count -eq 6 -and @($hist.Assign.Values | Where-Object { $_ -eq 'builder' }).Count -eq 6
+    $histOk -and $first.Assign.Count -eq 2 -and $first.Why['f3']['builder'] -eq 'full: 2 jobs since the last probe' }
+CheckTry 'admit (MA 3): the room counts only first-run leases toward AdmitPerProbe (a lease from history does not); two first-run leases still fill it' {
+    $h = Get-MachineRoom (& $lp) @((& $ll 1 1 ($T0 + 1 * $S10) 'a' 'history'), (& $ll 1 1 ($T0 + 2 * $S10) 'b' 'history'), (& $ll 1 1 ($T0 + 3 * $S10) 'c' 'history')) $lap8 $ranking
+    $m = Get-MachineRoom (& $lp) @((& $ll 1 1 ($T0 + 1 * $S10) 'a' 'history'), (& $ll 1 1 ($T0 + 2 * $S10) 'b' 'class'), (& $ll 1 1 ($T0 + 3 * $S10) 'c' 'class')) $lap8 $ranking
+    $h.Admitted -eq 0 -and (Test-JobFits $needS $h).Fits -and $m.Admitted -eq 2 -and -not (Test-JobFits $needS $m).Fits }
+$tblPR = @{} + $ranking.Classes['script-test']; $tblPR['builder'] = @{} + $tblPR['builder']; $tblPR['builder'].Checkout = 'per-run'
+$rkPR = @{} + $ranking; $rkPR.Classes = @{} + $ranking.Classes; $rkPR.Classes['script-test'] = $tblPR
+CheckTry 'checkout (MA 1/2): Get-AttemptCheckout is per-run only for the class entry that says so' {
+    (Get-AttemptCheckout 'script-test' 'builder' $rkPR) -eq 'per-run' -and (Get-AttemptCheckout 'script-test' 'builder' $ranking) -eq 'shared' -and (Get-AttemptCheckout 'test' 'builder' $rkPR) -eq 'shared' -and (Get-AttemptCheckout 'script-test' 'mini' $rkPR) -eq 'shared' -and (Get-AttemptCheckout 'nope' 'builder' $rkPR) -eq 'shared' }
+CheckTry 'checkout (MA 2): two per-run tickets of one worktree are placed on one machine at once; a shared class still waits for the worktree (and says nothing: the machine is skipped)' {
+    $st = & $stateOf $lap8 (& $lp)
+    $two = @((& $tkC 'p1' 1 'W'), (& $tkC 'p2' 2 'W'))
+    $pr = Get-Assignments $two @($st) $rkPR $null (& $nowAt 5)
+    $sh = Get-Assignments $two @($st) $ranking $null (& $nowAt 5)
+    $pr.Assign['p1'] -eq 'builder' -and $pr.Assign['p2'] -eq 'builder' -and $sh.Assign['p1'] -eq 'builder' -and -not $sh.Assign.ContainsKey('p2') }
+CheckTry 'checkout (MA 2): per-run and shared runs of one worktree never block each other (two folders, two locks): a per-run job beside a shared one, a shared one beside a per-run lease; two shared ones still wait' {
+    $st = & $stateOf $lap8 (& $lp)
+    $mixed = Get-Assignments @((& $tkC 's1' 1 'W' 'test'), (& $tkC 'p1' 2 'W')) @($st) $rkPR $null (& $nowAt 5)
+    $leasePR = [pscustomobject]@{ pid = 1; memGb = 1.5; threads = 2; exclusive = $false; admitted = ($T0 - 200 * $S10); class = 'script-test'; worktree = 'W' }
+    $leaseSh = [pscustomobject]@{ pid = 1; memGb = 6; threads = 16; exclusive = $false; admitted = ($T0 - 200 * $S10); class = 'test'; worktree = 'W' }
+    $wtPR = @(Get-SharedWorktrees @($leasePR) 'builder' $rkPR); $wtSh = @(Get-SharedWorktrees @($leasePR, $leaseSh) 'builder' $rkPR)
+    $beside = Get-Assignments @((& $tkC 's2' 1 'W' 'test')) @(& $stateOf $lap8 (& $lp) @($leasePR) $true $wtPR) $rkPR $null (& $nowAt 5)
+    $blocked = Get-Assignments @((& $tkC 's3' 1 'W' 'test'), (& $tkC 'p3' 2 'W')) @(& $stateOf $lap8 (& $lp) @($leaseSh) $true $wtSh) $rkPR $null (& $nowAt 5)
+    $mixed.Assign['s1'] -eq 'builder' -and $mixed.Assign['p1'] -eq 'builder' -and $wtPR.Count -eq 0 -and ($wtSh -join ',') -eq 'W' -and $beside.Assign['s2'] -eq 'builder' -and -not $blocked.Assign.ContainsKey('s3') -and $blocked.Assign['p3'] -eq 'builder' }
+CheckTry 'checkout (MA 2): Test-WorktreeTaken: a shared class on a taken worktree is taken, a per-run class, another worktree and an empty worktree never' {
+    (Test-WorktreeTaken 'script-test' 'builder' 'W' @('W') $ranking) -and -not (Test-WorktreeTaken 'script-test' 'builder' 'W' @('W') $rkPR) -and -not (Test-WorktreeTaken 'script-test' 'builder' 'X' @('W') $ranking) -and -not (Test-WorktreeTaken 'script-test' 'builder' '' @('') $ranking) }
+$rkOver = & $withLearn @{}; $rkOver.Jobs.ThreadOvercommit = 1.5
+$stOver = { param($probe, $ls = @()) $room = Get-MachineRoom $probe $ls $lap8 $rkOver; [pscustomobject]@{ Name = 'builder'; Free = (Get-MachineFree $probe 'R' @($ls).Count $rkOver (Get-Date) $lap8).Free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $true; Worktrees = @(); Machine = $lap8; Room = $room; Leases = @($ls) } }
+CheckTry 'free (MA 4): a machine with 60 % foreign CPU and free threads is free and takes a job; one whose CPU is full (97 % in two probes) is free but admits none' {
+    $pb = { param($cpu, $prev = $null) $o = @{ Rustc = 'R'; FreeGb = 100; CpuPct = $cpu; Busy = 'none'; Ac = 'yes' }; if ($null -ne $prev) { $o.PrevCpuPct = $prev }; & $lp $o }
+    $warm = & $stOver (& $pb 60); $hot = & $stOver (& $pb 97 97)
+    $aw = Get-Assignments @((& $tkC 'c1' 1 'W' 'script-test')) @($warm) $rkOver $null (& $nowAt 5)
+    $ah = Get-Assignments @((& $tkC 'c1' 1 'W' 'script-test')) @($hot) $rkOver $null (& $nowAt 5)
+    $warm.Free -and $hot.Free -and $warm.Room.Threads -eq (48 - 19) -and $aw.Assign['c1'] -eq 'builder' -and -not $ah.Assign.ContainsKey('c1') -and $ah.Why['c1']['builder'] -eq 'full: CPU 97 %' }
+CheckTry 'free (MA 4): a Free.CpuIdle key in a ranking file still loads, is ignored (a machine at 90 % is free) and is a ranking warning; the default ranking has none' {
+    $rkCI = @{} + $ranking; $rkCI.Free = @{} + $ranking.Free; $rkCI.Free.CpuIdle = 30
+    $w = @(Get-RankingWarnings $rkCI @($lapM, $macM) | Where-Object { $_ -match 'CpuIdle' })
+    $w.Count -eq 1 -and (Get-MachineFree ([pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; CpuPct = 90; Busy = 'none'; Ac = 'yes' }) 'R' 0 $rkCI (Get-Date)).Free -and -not (Get-RankingDefaults).Free.ContainsKey('CpuIdle') -and @(Get-RankingWarnings $ranking @($lapM, $macM) | Where-Object { $_ -match 'CpuIdle' }).Count -eq 0 }
 
 Complete-Tests

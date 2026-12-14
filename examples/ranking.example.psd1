@@ -18,9 +18,10 @@
     # The class of a command that no rule and no preset classifies. Empty (the default): such a command needs -Class. 'other' (see Needs) is a light class: 6 GB, 2 threads.
     DefaultClass = 'other'
 
-    # "Free" = a probe says the machine is reachable, has disk, is not flagged busy, is on AC power, and (with none of our jobs there) its CPU is under CpuIdle.
+    # "Free" = a probe says the machine is reachable, has disk, is not flagged busy and is on AC power. There is no CPU rule (the old `CpuIdle` key is read and ignored): a load that is not ours
+    # comes off the thread room, and Jobs.Learn.CpuFullPct stops a saturated machine.
     # KeepFreeGb = the memory left for the OS and the user, by the machine's Os; a machine file's KeepFreeGb wins. Whether one more job FITS is not part of "free".
-    Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; CpuIdle = 30; ProbeSeconds = 30 }
+    Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; ProbeSeconds = 30 }
 
     # HoldSeconds: a ticket that fits nowhere and has waited that long holds its first-choice machine: later tickets are not admitted there.
     # ThreadOvercommit: the threads the jobs of a machine may reserve together = floor(logical CPUs x this). RampSeconds: a job admitted less than this before a probe
@@ -32,7 +33,8 @@
     # Learn (optional; every key is shown with its default): what a command used before sets what it reserves next (docs/scheduler.md, "Learned reservations"). Needs below is then the
     # first-run guess. Enabled = $false: the Needs table only. Live = $false: a running job's reservation is not corrected from the probe. Window, MaxAgeDays: the runs an estimate
     # looks at. Memory = peak x (1 + MemMarginPct %) + MemPlusGb (the margin doubled below 3 runs), at least MemMinGb; threads = the p75 of the cores used x (1 + CoresMarginPct %).
-    # FirstRunFloor: a first run's reservation never drops below this share of the class value once its ramp is over. AdmitPerProbe: the most jobs one probe admits (0 = no limit).
+    # FirstRunFloor: a first run's reservation never drops below this share of the class value once its ramp is over. AdmitPerProbe: the most first-run jobs one probe admits (0 = no limit);
+    # a job whose size history knows does not count.
     # CpuFullPct: two probes in a row at or over this CPU % admit no job that shares the machine (0 = off). ProbeTerms = $false: the probe's commit headroom and memory pressure are not read.
     # The rollback to the decisions before learning: Learn = @{ Enabled = $false; Live = $false; ProbeTerms = $false; AdmitPerProbe = 0; CpuFullPct = 0 }
     #   Learn = @{ Enabled = $true; Live = $true; ProbeTerms = $true; Window = 10; MaxAgeDays = 30; MemMarginPct = 20; MemPlusGb = 0.25; MemMinGb = 0.5; CoresMarginPct = 25; FirstRunFloor = 0.5; AdmitPerProbe = 2; CpuFullPct = 95 }
@@ -61,7 +63,9 @@
     # machine wins, else its OS's os: entry (so a new worker of that OS takes the class with no edit here). The dispatcher takes a class only through an entry of its own name.
     # Entry keys: Run (median seconds), Sync (seconds to copy the work there), Cold (seconds of the first build in a fresh folder; sets the limit), MemGb / Share / Threads
     # (this machine's need), NoProgress (seconds without log output before the run is stopped), Lost (seconds without a poll answer before it is given up), Interactive (run in the
-    # logged-on user's session), Env (variables for the command; {root} is the machine's root), and on the dispatcher's entry:
+    # logged-on user's session), Env (variables for the command; {root} is the machine's root), Checkout ('shared', the default: the worktree's one build folder on the machine, so two runs of
+    # one worktree there run one after the other; 'per-run': a folder of its own per run, so they run side by side: for a class that builds nothing, scripts and text tests; docs/scheduler.md "Checkout"),
+    # and on the dispatcher's entry:
     #   Split    = the dispatcher takes the class only while every machine that could run it is full or held AND the estimated wait for them is over SplitWaitMinutes,
     #              or while they are all unreachable (the offline fallback);
     #   Fallback = the dispatcher takes the class only while the other machines are unreachable (never because they are busy), for classes that must stay on the workers.
@@ -72,8 +76,8 @@
         # the DefaultClass: a command no rule classifies, light (6 GB, 2 threads) wherever it runs
         'other'       = @{ 'os:windows' = @{ Run = 60; Sync = 3; Cold = 120 }; desktop = @{ Run = 60; Sync = 0; Split = $true } }
         'portable'    = @{ mini = @{ Run = 5; Sync = 3; Cold = 120 }; builder = @{ Run = 15; Sync = 3; Cold = 280 }; desktop = @{ Run = 10; Sync = 0; Split = $true } }
-        # every Windows worker takes it, with no edit here: an os: entry only
-        'script-test' = @{ 'os:windows' = @{ Run = 200; Sync = 3; Cold = 120 }; desktop = @{ Run = 200; Sync = 0; Split = $true } }
+        # every Windows worker takes it, with no edit here: an os: entry only; it builds nothing, so each run gets a folder of its own (Checkout)
+        'script-test' = @{ 'os:windows' = @{ Run = 200; Sync = 3; Cold = 120; Checkout = 'per-run' }; desktop = @{ Run = 200; Sync = 0; Split = $true } }
         'gate'        = @{ builder = @{ Run = 900; Sync = 3; Cold = 1200; NoProgress = 900; Interactive = $true; Lost = 600 }; desktop = @{ Run = 900; Sync = 0; Split = $true } }
         # alone on a machine, never split to the dispatcher: a Fallback entry
         'timing'      = @{ builder = @{ Run = 900; Sync = 3; Cold = 1200; NoProgress = 900; Interactive = $true; Lost = 600 }; desktop = @{ Run = 600; Sync = 0; Fallback = $true } }

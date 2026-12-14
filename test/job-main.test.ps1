@@ -126,6 +126,11 @@ $txt = @($ra.All) -join ' '
 Assert-True ($txt -notmatch '-RunId' -and $txt -notmatch '-Limit' -and $txt -match '-IdleLimit 0 -IdleCpu 2' -and $txt -match '-NoProgress 900' -and $txt -notmatch '-Threads') 'remote args: with no run id, limit or threads none is passed; with the hang rule off the class''s NoProgress is'
 $ra = Get-RemoteAttemptArgs $S $mb @('make') ([pscustomobject]@{ Id = 'id3'; Class = 'prepared' }) '' $null 0 @{ Seconds = 600; CpuSeconds = 0.5 } 'rf.json'
 Assert-True ((@($ra.All) -join ' ') -match '-IdleCpu 0\.5 ' -and (@($ra.All) -join ' ') -match '-Env APP_DATA=C:\\mq\\data -Env APP_DATA_REQUIRED=1') 'remote args: a class entry''s Env goes as -Env NAME=VALUE with {root} replaced by the machine''s root; the idle CPU keeps its decimals'
+$rankPR = Import-Ranking $rankingFile; $rankPR.Classes['prepared'].builder.Checkout = 'per-run'
+$S2 = @{} + $S; $S2.Ranking = $rankPR
+$raPR = Get-RemoteAttemptArgs $S2 $mb @('make') ([pscustomobject]@{ Id = 'id4'; Class = 'prepared' }) '20261214-120000-ab12' $null 0 @{ Seconds = 600; CpuSeconds = 2 } 'rf.json'
+$raSh = Get-RemoteAttemptArgs $S $mb @('make') ([pscustomobject]@{ Id = 'id5'; Class = 'prepared' }) '20261214-120000-ab12' $null 0 @{ Seconds = 600; CpuSeconds = 2 } 'rf.json'
+Assert-True ((@($raPR.All) -join ' ') -match ' -Checkout per-run -Env ' -and (@($raPR.All) -join ' ') -notmatch '-Checkout shared' -and (@($raSh.All) -join ' ') -notmatch '-Checkout') 'remote args: a class entry with Checkout = per-run passes -Checkout per-run (the folder per run); a shared class passes nothing (the runner''s default)'
 
 # ---- a remote attempt against a stub of `mq remote` ----
 $realRemoteScript = ${function:Invoke-RemoteScript}

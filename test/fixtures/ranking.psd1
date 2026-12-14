@@ -3,7 +3,7 @@
     FallbackSeconds = 180
     First = @('desktop-only')
     DefaultClass = 'test'
-    Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; CpuIdle = 30; ProbeSeconds = 30 }
+    Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; ProbeSeconds = 30 }
     Jobs = @{ HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Share = 0.5 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300 }
     Needs = @{
         'build'       = @{ MemGb = 4; Share = 0.5 }
