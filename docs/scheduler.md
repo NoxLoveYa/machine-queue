@@ -318,6 +318,11 @@ Queue state that cannot be written (the disk is full) ends the job with `cannot 
 
 - `Get-AttemptLimit` (`max(Factor x Run + PlusSeconds, ColdFactor x Cold)`, 0 = none), `Get-AttemptNoProgress`, `Get-AttemptLost`, `Get-AttemptInteractive`, `Get-AttemptEnv` read the class entry. The limit
   lookup is one function so a limits file can replace it later.
+- <a id="checkout"></a>**Checkout.** A class entry of a machine may say `Checkout = 'per-run'` (default `'shared'`; read by `Get-ClassCheckout` in `lib/remote-lib.ps1`, anything but `per-run` is shared). A **shared** class
+  builds in the worktree's one folder `wt/<key>` on the machine, so two runs of one worktree there run one after the other (the second waits on the worktree's lock). A **per-run** class
+  builds nothing that has to survive (scripts, text tests): each run gets a folder of its own, `wt/<key>@<n>` (the lowest free `n`, reused), so two runs of one worktree run side by side on one machine
+  ([transport.md](transport.md#folders-shared-and-per-run)). A direct `mq remote` run reads the key from its class entry; `mq remote -Checkout per-run|shared` says it by hand (the queue passes its
+  class's value that way). Admission: a machine that is running a job of the same worktree is skipped for a **shared** class only (the machine's one folder is taken); for a per-run class it is not.
 - An abandoned attempt: `Get-RetryAfterAbandon` says `same` (the machine again, up to 6 times when only a Fallback machine is left, else 2), `move` (the next capable machine) or `giveup` (exit 3).
 - Files in the jobs dir: `queue/<id>.json`, `lease/<machine>-<n>.lease`, `lease/<machine>.admit` (lock), `lease/<machine>.jumps`, `probe-<machine>.json` (+ `.lock`; shared by all sessions, 30 s).
 - Environment: `MQ_BLOCKED_SECONDS` (`MQ_UNREACHABLE_SECONDS`, its older name), `MQ_MAX_WAIT_SECONDS`, `MQ_PUSH_LIMIT_SECONDS`, `MQ_FALLBACK_SECONDS`, `MQ_HOLD_SECONDS`, `MQ_SHORT_SECONDS`, `MQ_SPLIT_WAIT_MINUTES`, `MQ_ADMIT_DELAY_MS` (a test hook), `MQ_REMOTE_RUN` (set by the runners; the self test reads it), `MQ_JOB_START_DELAY_MS` (a test hook: holds a dispatcher run before its exit code is read), `MQ_SELFTEST_THROW` (a test hook: the self test throws, to show an error ends it as a failure).

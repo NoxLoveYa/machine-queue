@@ -17,6 +17,8 @@
 #   -Limit is also given to the runner, which ends the command itself at that time (the same 124, `time limit N s`), even when nobody polls.
 #   -Stop <id> by hand ends with 130 (`stopped by hand`): not infrastructure, so the queue never retries it.
 #   -Interactive: run in the logged-on user's session (a hidden scheduled task; Windows machines): window tests.
+#   -Checkout per-run|shared: the runner's folder for this run: `per-run` = <root>/wt/<worktree key>@<n> (the lowest free n; runs of one worktree then run side by side, for a class that builds
+#   nothing), `shared` (default) = the worktree's one build folder. A direct run reads it from its class entry (`Checkout`); the queue passes it.
 #   -Lost <s>: seconds without a poll answer after which the run is given up as infrastructure (default 60).
 #   -Env NAME=VALUE: set that variable for the command on the machine (repeatable; the job file's `env`, set by the runner before it starts the command).
 #   -Threads <n>: the threads the queue granted this job: CARGO_BUILD_JOBS and RUST_TEST_THREADS on the machine, each at most the machine's own CargoBuildJobs / TestThreads.
@@ -28,7 +30,7 @@
 # worktree's files, index and branch are untouched); untracked files that must not travel (*.exe *.dll *.node *.pdb *.run *.idx *.dmp *.etl .env*, the
 # project's `SyncDenyPath`, or over `SyncMaxMb`, default 20 MB) stop it with exit 1 before anything is written; every initialised submodule (nested ones too) gets
 # the same, a sync commit of its own that its parent's commit names as the gitlink (a submodule with no commit: exit 1; docs/transport.md, "Submodules");
-# (2) pushed to a bare repo on the machine (<root>/repo.git, ref wip/<worktree key>, a submodule's ref wipsub/<worktree key>/<key>); (3) a DETACHED runner (Windows: Win32_Process.Create; macOS: nohup under caffeinate -i) takes a slot,
+# (2) pushed to a bare repo on the machine (<root>/repo.git, ref wip-run/<run id>, a submodule's ref wipsub-run/<run id>/<key>: refs of this run alone); (3) a DETACHED runner (Windows: Win32_Process.Create; macOS: nohup under caffeinate -i) takes a slot,
 # stops leftover processes of this worktree, checks the commit out in <root>/wt/<worktree key> (its own build output, kept between runs), runs the
 # command and writes run/<id>/{log,exit,heartbeat,infra}; (4) this command polls every 5 s and streams the log. A dropped SSH connection or a killed
 # poller loses nothing: -Attach follows the same run. A run nobody polls for 5 minutes is stopped by its runner (infrastructure). The worktree key is
@@ -67,7 +69,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
     $Probe = $false; $DryRun = $false; $IgnoreBusy = $false
     $MachineNames = @(); $Command = @(); $Attach = ''; $StopId = ''; $PollSeconds = 5
     $RunIdArg = ''; $JournalId = ''; $ResultFile = ''; $Limit = 0; $NoProgress = 300; $Allow = @(); $Interactive = $false; $Lost = 60; $EnvPairs = [ordered]@{}; $Threads = 0
-    $IdleLimit = 600; $IdleCpu = 2.0; $Internal = $false; $ProbeItems = ''; $Force = $false; $EnvRefusal = ''
+    $CheckoutArg = ''; $IdleLimit = 600; $IdleCpu = 2.0; $Internal = $false; $ProbeItems = ''; $Force = $false; $EnvRefusal = ''
     for ($i = 0; $i -lt $a.Count; $i++) {
         switch -Regex ("$($a[$i])") {
             '^-Env$' {
@@ -82,6 +84,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             '^-DryRun$' { $DryRun = $true }
             '^-IgnoreBusy$' { $IgnoreBusy = $true }
             '^-Interactive$' { $Interactive = $true }
+            '^-Checkout$' { $i++; $CheckoutArg = "$($a[$i])".Trim().ToLowerInvariant(); if ($CheckoutArg -notin 'per-run', 'shared') { Write-Host "remote: -Checkout wants per-run or shared, got '$($a[$i])'"; return 1 } }
             '^-Lost$' { $i++; $Lost = [int]"$($a[$i])" }
             '^-Threads$' { $i++; $Threads = [int]"$($a[$i])" }
             '^-Machine$' { $i++; $MachineNames += "$($a[$i])" -split ',' }
@@ -344,12 +347,13 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
         $syncAcc = New-Object Collections.ArrayList
         $commit = $null
         try { $commit = New-SyncCommit $syncTree $name $syncAcc } catch { Fail $_.Exception.Message }
-        $ref = "wip/$name"
-        $pushItems = @($syncAcc | ForEach-Object { [pscustomobject]@{ Dir = $_.Dir; Commit = $_.Commit; Ref = $(if ($_.Rel) { Get-SubRef $name $_.Rel } else { $ref }); Rel = $_.Rel } })
-        $subItems = @($pushItems | Where-Object { $_.Rel })
         if ($RunIdArg -and -not (Test-RunId $RunIdArg)) { Fail "'$RunIdArg' is not a run id" }
         $runId = if ($RunIdArg) { $RunIdArg } else { New-RunId }
         $st.Run = $runId
+        # The run's own refs (docs/transport.md, "Sync"): a second run of this worktree, or a retry, pushes its own, so no run can fetch another's code.
+        $ref = Get-RunRef $runId
+        $pushItems = @($syncAcc | ForEach-Object { [pscustomobject]@{ Dir = $_.Dir; Commit = $_.Commit; Ref = $(if ($_.Rel) { Get-SubRef $runId $_.Rel } else { $ref }); Rel = $_.Rel } })
+        $subItems = @($pushItems | Where-Object { $_.Rel })
         $repoId = Get-RepoId $top
         $owner = Get-NormPath $top
         $clone = Get-CloneDir $top
@@ -357,8 +361,24 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
         if ($subItems.Count) { Write-Host "remote: submodules synced with it: $((@($subItems | ForEach-Object { "$($_.Rel) ($($_.Commit.Substring(0, 10)))" })) -join ', ')" }
         foreach ($sk in @(Get-SkippedSubmodules $syncTree)) { Write-Host "remote: submodule $sk has no checkout here: not synced (its folder stays empty on the machine)" }
 
+        # The folder a machine's runner uses (docs/scheduler.md, "Checkout"): -Checkout says it; else a run of the queue (-Journal) is told by its caller, and a direct run reads its own class
+        # entry of the machine (`Checkout = 'per-run'`). Anything the ranking cannot say is the shared folder.
+        $ckState = @{ Done = $false; Rank = $null; Class = '' }
+        $checkoutOf = {
+            param($mm)
+            if ($CheckoutArg) { return $CheckoutArg }
+            if ($JournalId) { return 'shared' }
+            if (-not $ckState.Done) {
+                $ckState.Done = $true
+                # (-DryRun loads none of the queue's libraries: the class table needs job-lib.ps1; a checkout without it has no class table, hence the shared folder)
+                if (-not (Get-Command Import-Ranking -ErrorAction SilentlyContinue)) { try { $jlib = Join-Path $PSScriptRoot 'job-lib.ps1'; if (Test-Path -LiteralPath $jlib) { . $jlib } } catch { } }
+                try { $ckState.Rank = Expand-RankingForMachines (Import-Ranking $project.Ranking $project) @($cfg.Machines.Keys | ForEach-Object { $cfg.Machines[$_] }); $ckState.Class = (Get-JobClass $Command $ckState.Rank).Class } catch { $ckState.Rank = $null }
+            }
+            if ($ckState.Rank) { Get-ClassCheckout $ckState.Class $mm.Name $ckState.Rank } else { 'shared' }
+        }
+
         if ($DryRun) {
-            foreach ($m in $machines) { Format-Plan $m $name $commit $runId $Command $repoId $owner $clone | ForEach-Object { Write-Host $_ } }
+            foreach ($m in $machines) { Format-Plan $m $name $commit $runId $Command $repoId $owner $clone (& $checkoutOf $m) | ForEach-Object { Write-Host $_ } }
             Exit-With 0
         }
 
@@ -405,7 +425,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 }
                 if (-not $pushed) { continue }
                 # (a backstop: a job file that cannot be made is a refusal with a result file, never an exception that leaves none)
-                try { $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $name; Ref = $ref; Command = $Command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone; Interactive = ($Interactive -and $m.Os -eq 'windows'); PollLimit = [Math]::Max(300, $Lost + 120); Env = $EnvPairs; Threads = $Threads; Limit = $Limit; IdleSeconds = $IdleLimit; IdleCpu = $IdleCpu }) } catch { Fail $_.Exception.Message 1 }
+                try { $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $name; Ref = $ref; Commit = $commit; Checkout = (& $checkoutOf $m); Command = $Command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone; Interactive = ($Interactive -and $m.Os -eq 'windows'); PollLimit = [Math]::Max(300, $Lost + 120); Env = $EnvPairs; Threads = $Threads; Limit = $Limit; IdleSeconds = $IdleLimit; IdleCpu = $IdleCpu }) } catch { Fail $_.Exception.Message 1 }
                 $b64 = { param($t) [Convert]::ToBase64String($utf8.GetBytes($t)) }
                 $startVars = [ordered]@{ RunId = $runId; JobB64 = (& $b64 $job); RunnerB64 = (& $b64 (Get-RunnerText $m)); Interactive = $(if ($Interactive -and $m.Os -eq 'windows') { 1 } else { 0 }) }
                 # the lease comes before the start: from the moment the runner may be there, the room counts the run (a machine that does not take the job gives it back below)

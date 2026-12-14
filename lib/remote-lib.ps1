@@ -147,7 +147,7 @@ $script:RunnerHooks = [ordered]@{
     testDelayInSyncMs = 'DELAY_IN_SYNC_MS'; testStopHeartbeat = 'STOP_HEARTBEAT'; testWatchdogThrow = 'WATCHDOG_THROW'; testWatchdogExit = 'WATCHDOG_EXIT'
     testHoldTick = 'HOLD_TICK'; testHoldFinalUsage = 'HOLD_FINAL_USAGE'; testUsageReplaceFails = 'USAGE_REPLACE_FAILS'
     testSyncChild = 'SYNC_CHILD'; testSyncCaptureChild = 'SYNC_CAPTURE_CHILD'
-    testDelayInTickMs = 'DELAY_IN_TICK_MS'; testDelayInSpawnMs = 'DELAY_IN_SPAWN_MS'; testSamplePsFail = 'SAMPLE_PS_FAIL'; testNoPerl = 'NO_PERL'
+    testHoldSync = 'HOLD_SYNC'; testDelayInTickMs = 'DELAY_IN_TICK_MS'; testDelayInSpawnMs = 'DELAY_IN_SPAWN_MS'; testSamplePsFail = 'SAMPLE_PS_FAIL'; testNoPerl = 'NO_PERL'
 }
 function Get-TestHook([string]$suffix) { [Environment]::GetEnvironmentVariable("MQ_REMOTE_TEST_$suffix") }
 function Get-AgentScript($m, [string]$action, [System.Collections.IDictionary]$vars) {
@@ -209,6 +209,10 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     $idleCpu = if ($j.Contains('IdleCpu') -and $j.IdleCpu) { [double]$j.IdleCpu } else { 2.0 }
     $idleCpuText = $idleCpu.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture)
     $maxJobs = if ($m.MaxJobs) { [int]$m.MaxJobs } else { 1 }
+    # Commit = the sha the runner must find at HEAD after its checkout (the pushed ref is the run's own, but a ref is only a name); Checkout = 'per-run' (a folder of the run's own,
+    # wt/<worktree key>@<n>) or 'shared' (the worktree's one build folder).
+    $commit = if ($j.Contains('Commit') -and $j.Commit) { "$($j.Commit)".Trim().ToLowerInvariant() } else { '' }
+    $checkout = if ($j.Contains('Checkout') -and "$($j.Checkout)" -eq 'per-run') { 'per-run' } else { 'shared' }
     $autocrlf = if ($m.PSObject.Properties['Autocrlf']) { "$($m.Autocrlf)" } elseif ($m.Os -eq 'windows') { 'true' } else { 'input' }
     # the command's environment: the machine's `Env`, then the thread grant, then the job's own pairs (they win)
     $envMap = [ordered]@{}
@@ -222,7 +226,7 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     foreach ($k in $envMap.Keys) { if (Test-ReservedEnvName "$k") { throw ('remote: ' + (Get-ReservedEnvMessage "$k" 'the variable')) } }
     if ($m.Os -eq 'windows') {
         $o = [ordered]@{
-            runId = $j.RunId; root = $m.Root; worktree = $j.Worktree; ref = $j.Ref; slots = $maxJobs
+            runId = $j.RunId; root = $m.Root; worktree = $j.Worktree; ref = $j.Ref; commit = $commit; checkout = $checkout; slots = $maxJobs
             interactive = [bool]$j.Interactive; autocrlf = $autocrlf; repoId = "$($j.RepoId)"; ownerPath = "$($j.OwnerPath)"
             clonePath = "$($j.Clone)"; pollLimit = $pollLimit; slotLimit = $slotLimit; limit = $limit; idleSeconds = $idleSec; idleCpuSeconds = $idleCpu
             command = @($j.Command | ForEach-Object { "$_" })
@@ -236,7 +240,7 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     }
     $root = if ($m.Root.StartsWith('~/')) { '"$HOME"' + (QSh $m.Root.Substring(1)) } else { QSh $m.Root }
     $lines = @(
-        "JOB_RUN_ID=$(QSh $j.RunId)", "JOB_ROOT=$root", "JOB_WORKTREE=$(QSh $j.Worktree)", "JOB_REF=$(QSh $j.Ref)",
+        "JOB_RUN_ID=$(QSh $j.RunId)", "JOB_ROOT=$root", "JOB_WORKTREE=$(QSh $j.Worktree)", "JOB_REF=$(QSh $j.Ref)", "JOB_COMMIT=$(QSh $commit)", "JOB_CHECKOUT=$(QSh $checkout)",
         "JOB_SLOTS=$maxJobs", "JOB_AUTOCRLF=$(QSh $autocrlf)",
         "JOB_REPO_ID=$(QSh "$($j.RepoId)")", "JOB_OWNER_PATH=$(QSh "$($j.OwnerPath)")", "JOB_CLONE_PATH=$(QSh "$($j.Clone)")",
         "JOB_POLL_LIMIT=$pollLimit", "JOB_SLOT_LIMIT=$slotLimit", "JOB_LIMIT=$limit", "JOB_IDLE_SECONDS=$idleSec", "JOB_IDLE_CPU=$idleCpuText", "JOB_PREFIX=$(QSh (Get-RemotePrefix))"
@@ -440,10 +444,21 @@ function Get-RunnerEnd($exit, [string]$infra) {
 
 # ---- the sync commit, submodules included (docs/transport.md, "Submodules") ----
 # A submodule's files travel as a sync commit of its own (its HEAD + every change, in a temporary index), pushed to the machine's repo.git as
-# refs/heads/wipsub/<worktree key>/<key of its path>, and the parent's commit names it as the gitlink: the machine never reads the submodule's URL.
+# refs/heads/wipsub-run/<run id>/<key of its path>, and the parent's commit names it as the gitlink: the machine never reads the submodule's URL.
 # Key: the first 8 bytes (16 hex) of the SHA-1 of the path from the worktree's top, forward slashes; remote/runner.* compute the same.
 function Get-SubKey([string]$rel) { (([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($rel)) | Select-Object -First 8 | ForEach-Object { '{0:x2}' -f $_ }) -join '') }
-function Get-SubRef([string]$worktree, [string]$rel) { "wipsub/$worktree/$(Get-SubKey $rel)" }
+# The refs of ONE run (docs/transport.md, "Sync"): the worktree's commit goes to refs/heads/wip-run/<run id>, a submodule's to refs/heads/wipsub-run/<run id>/<key>. The run id
+# (never the worktree's name: it may hold `..`) is unique per run, so two runs of one worktree never share a ref; `wip-run/<id>` and `wipsub-run/<id>/<key>` are different
+# folders of the ref tree, so a file/folder clash is not possible. The runner deletes them after its checkout; the agent's prune deletes the leftovers of a run that died.
+function Get-RunRef([string]$runId) { "wip-run/$runId" }
+function Get-SubRef([string]$runId, [string]$rel) { "wipsub-run/$runId/$(Get-SubKey $rel)" }
+# Whether the class runs in a folder of its own per run (`Checkout = 'per-run'` in the class entry of the machine, docs/scheduler.md), else the one shared build folder
+# of the worktree. $Ranking is the class table (Import-Ranking). Anything but `per-run` is 'shared'.
+function Get-ClassCheckout([string]$class, [string]$machine, $Ranking) {
+    $table = if ($Ranking -and $class -and $Ranking.Classes) { $Ranking.Classes[$class] } else { $null }
+    if ($table -and $table.ContainsKey($machine) -and $table[$machine] -is [System.Collections.IDictionary] -and $table[$machine].ContainsKey('Checkout') -and "$($table[$machine].Checkout)".Trim().ToLowerInvariant() -eq 'per-run') { return 'per-run' }
+    'shared'
+}
 
 # The repositories one sync covers: the worktree's top and, below it, every initialised submodule (nested ones too). @{ Dir; Rel; Subs; Skipped }:
 # Rel is the path from the top ('' for the top), each sub is @{ Path (from its parent); Repo }, Skipped the gitlinks of this repository with no
@@ -532,16 +547,16 @@ function New-SyncCommit($repo, [string]$name, $acc) {
 }
 
 # ---- plan (-DryRun) ----
-function Format-Plan($m, [string]$worktree, [string]$commit, [string]$runId, [string[]]$command, [string]$repoId = '', [string]$owner = '', [string]$clone = '') {
-    $ref = "wip/$worktree"
-    $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $worktree; Ref = $ref; Command = $command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone })
+function Format-Plan($m, [string]$worktree, [string]$commit, [string]$runId, [string[]]$command, [string]$repoId = '', [string]$owner = '', [string]$clone = '', [string]$checkout = 'shared') {
+    $ref = Get-RunRef $runId
+    $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $worktree; Ref = $ref; Commit = $commit; Checkout = $checkout; Command = $command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone })
     $start = Get-AgentScript $m 'start' ([ordered]@{ RunId = $runId; JobB64 = '<job file>'; RunnerB64 = '<runner script>' })
     $lines = @(
         "plan for machine '$($m.Name)' ($($m.Os), transport $($m.Transport), alias $($m.Alias), max jobs $($m.MaxJobs)):",
         "  1. prepare   : $(Join-RemotePath $m 'repo.git') (bare), wt, run, bin, slot, lock; reads the busy flag $(Join-RemotePath $m 'busy')",
         "  2. push      : $($commit.Substring(0, 10)) -> refs/heads/$ref via $((Get-PushUrls $m) -join '  or  ')",
         "  3. start     : run id $runId, runner detached ($(if ($m.Os -eq 'windows') { 'Win32_Process.Create' } else { 'nohup caffeinate -i bash' })), $(($start -split "`n").Count) script lines",
-        "     the runner: waits for slot 1..$($m.MaxJobs), stops leftover processes under $(Join-RemotePath $m 'wt', $worktree), fetch + checkout -f ($($m.Autocrlf) autocrlf), runs the command",
+        "     the runner: waits for slot 1..$($m.MaxJobs), stops leftover processes under $(Join-RemotePath $m 'wt', $(if ($checkout -eq 'per-run') { "$worktree@<n>" } else { $worktree })), fetch + checkout -f ($($m.Autocrlf) autocrlf), runs the command",
         "  4. poll      : every 5 s, $(Join-RemotePath $m 'run', $runId, 'log|exit|heartbeat'); exit 3 = infrastructure",
         "  ssh call     : $((Get-CallArgs $m).File) $((Get-CallArgs $m).Args)",
         "  job file:"
