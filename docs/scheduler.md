@@ -18,7 +18,7 @@ them, `mq job` (`lib/job-main.ps1`), starts a job. The functions and their argum
 
 `Get-JobClass` returns `@{ Class; Reason; Warning; Force; Source }`, in this order:
 
-1. The hook `Get-ProjectJobClass($Command)`. `$null` passes. `@{ Class; Reason; Force }` decides. `@{ Warning }` alone adds the warning to the class the rest decides.
+1. The hook `Get-ProjectJobClass($Command)`. `$null` passes. `@{ Class; Reason; Force }` decides. `@{ Warning }` alone adds the warning to the class the rest decides. The warning is printed (`job: warning: ...`) once, when an attempt starts on a machine that is not the dispatcher; never for a dispatcher run or `-Plan`.
 2. The project's `Classify` rules, in order, first match. A rule needs a `Class` and any of these conditions; all it has must hold:
    - `Match`: a regular expression on the whole command (words joined by a space), or with `Part = 'head'` on the words before the first ` -- `.
    - `Position`: wildcard patterns for the command's first words (`@('bash', 'test/*.sh')`); word 0 is compared by its file name without `.exe`. It never sees text inside an argument.

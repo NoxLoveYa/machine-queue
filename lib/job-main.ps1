@@ -614,9 +614,8 @@ function Invoke-JobMainCore($o) {
     if (-not $info.Class) { Write-JobError "no class for this command: the project's rules and ranking name none (give -Class <name>; have: $(@($ranking.Classes.Keys | Sort-Object) -join ', '))"; return 1 }
     Write-JobLine "job: class $($info.Class) ($($info.Reason))"
     # The class's warning (a hook's: what goes wrong when the job runs off the dispatcher) is said when an attempt starts on a machine that is not the dispatcher
-    # (Invoke-JobAttempt), once; a -Plan has no placement, so it says it at once.
+    # (Invoke-JobAttempt), once; a -Plan has no placement and says nothing.
     $S.ClassWarning = "$($info.Warning)"
-    if ($info.Warning -and $o.Plan) { Write-JobLine "job: warning: $($info.Warning)" }
     if ($o.Plan) {
         $now = Get-Date
         foreach ($m in $machines) {
