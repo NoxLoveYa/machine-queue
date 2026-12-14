@@ -2,20 +2,28 @@
 #   - the learning key: Get-NeedKey gives a command an exact key and a family key, so the same job run from another worktree, with another --target-dir or through a
 #     wrapper script keeps one history. The rules for a tool's command line live in its preset (lib/presets/cargo.ps1: Get-CargoNeedKey).
 #   - the store: <jobs dir>/needs.json (schema job-needs/1), one entry per machine, kind (exact or family) and key, each with its last samples. Add-NeedSample appends
-#     one under needs.lock; Read-NeedStore reads it, cached by its write time. A sample is dropped, never a failed job.
+#     one under needs.lock; Read-NeedStore reads it, cached by its write time. A sample is dropped, never a failed job, and a store that cannot be read is never overwritten.
 # Dot-source it after lib/job-lib.ps1 (which loads the cargo preset). Windows PowerShell 5.1 and pwsh 7.
 
 $script:NeedScriptPattern = '\.(ps1|sh|js|mjs|cjs|py|cmd|bat)$'
-$script:NeedStoreCache = @{}      # needs.json path -> @{ Stamp; Store }
+$script:NeedStoreCache = @{}      # needs.json path -> @{ Stamp; Store } (Store $null: a file that is not usable, cached so a poll costs a stat)
 $script:NeedWarned = $false       # one warning per process for a store that could not be read
-$script:NeedDefaults = @{ Window = 10; MaxAgeDays = 30; MaxEntries = 1000; MaxBytes = 1048576; LockSeconds = 2 }
+$script:NeedDefaults = @{ Window = 10; MaxAgeDays = 30; MaxEntries = 1000; MaxBytes = 262144; LockSeconds = 2 }
+$script:NeedSweepMs = 3600000     # the age of samples is checked over the whole store at most this often (the `swept` stamp in the file)
+$script:NeedSep = [string][char]31
+$script:NeedSampleNumbers = 't', 'sec', 'peakMemMb', 'avgCores', 'peakCores', 'cpuSec'
+$script:NeedHook = $null          # test seam: a scriptblock called as ($name, $arg) at 'read', 'lock-wait' and 'locked'
+$script:NeedFastJson = $null      # $null = not tried yet, $true = System.Web.Extensions' serializer is used, $false = ConvertFrom-Json / ConvertTo-Json (also a test switch)
+$script:NeedJs = $null
 
 function Get-NeedLeaf([string]$p) { (("$p" -replace '\\', '/').TrimEnd('/')) -replace '^.*/', '' }
+function Invoke-NeedHook([string]$name, $arg = $null) { if ($script:NeedHook) { & $script:NeedHook $name $arg } }
 
 # ---- the key ----
-# One word of the command in key form: `\` is `/`, no leading `./`, a path inside the worktree is relative to it, and the worktree's own name in a path is `{wt}` (two
-# worktrees of one project give one key). A word that is not a path keeps its name (`-p core` stays, whatever the worktree is called).
-function Format-NeedWord([string]$w, [string]$wt, [string]$wtName, [bool]$ignoreCase) {
+# One word of the command in key form: `\` is `/`, no leading `./`, a path inside the worktree is relative to it, and the worktree's own name in an ABSOLUTE path is
+# `{wt}` (two worktrees of one project give one key; a relative path such as crates/core/run.sh in a worktree called `core` keeps its name). The user's home folder,
+# %USERPROFILE% and $HOME are `~`, so a key does not carry the owner's name. A word that is not a path keeps its name (`-p core` stays, whatever the worktree is called).
+function Format-NeedWord([string]$w, [string]$wt, [string]$wtName, [bool]$ignoreCase, [string]$homeDir = '') {
     $w = $w.Replace('\', '/')
     $opt = if ($ignoreCase) { [Text.RegularExpressions.RegexOptions]::IgnoreCase } else { [Text.RegularExpressions.RegexOptions]::None }
     if ($wt) {
@@ -23,25 +31,44 @@ function Format-NeedWord([string]$w, [string]$wt, [string]$wtName, [bool]$ignore
         else { $w = [regex]::Replace($w, '(?<![A-Za-z0-9_])' + [regex]::Escape($wt) + '/', '', $opt) }
     }
     while ($w.StartsWith('./')) { $w = $w.Substring(2) }
-    if ($wtName.Length -ge 3 -and $w.Contains('/')) { $w = [regex]::Replace($w, '(?<![A-Za-z0-9._-])' + [regex]::Escape($wtName) + '(?![A-Za-z0-9._-])', '{wt}', $opt) }
+    if ($homeDir) { $w = [regex]::Replace($w, '(?<![A-Za-z0-9_])' + [regex]::Escape($homeDir) + '(?=/|$)', '~', $opt) }
+    $w = [regex]::Replace($w, '%USERPROFILE%', '~', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $w = [regex]::Replace($w, '\$HOME(?![A-Za-z0-9_])', '~')
+    if ($wtName.Length -ge 3) {
+        $v = if ($w -match '^-[^=/]*=') { $w.Substring($w.IndexOf('=') + 1) } else { $w }      # --out=E:/x/{wt}: the value is the path
+        if ($v -match '^([A-Za-z]:/|/|~/)') { $w = [regex]::Replace($w, '(?<![A-Za-z0-9._-])' + [regex]::Escape($wtName) + '(?![A-Za-z0-9._-])', '{wt}', $opt) }
+    }
     $w
 }
 
+# 12 hex digits of the SHA-256 of a text: what stands in a key for a command line that is only text (-EncodedCommand, -Command, bash -c).
+function Get-NeedHash([string]$text) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)) | Select-Object -First 6 | ForEach-Object { '{0:x2}' -f $_ })
+}
+
 # The words of a command as its interpreter sees them: @{ Kind ('powershell', 'bash' or ''); Words (the interpreter named by its short name, its noise flags dropped);
-# ScriptAt (the index in $t of the script it runs, -1 = none); Encoded (the -EncodedCommand text) }.
+# ScriptAt (the index in $t of the script it runs, -1 = none); Hashed (the text of -EncodedCommand, -Command or bash -c, $null = none; Words then end with its flag) }.
 function Read-NeedCommand([string[]]$t) {
-    $r = @{ Kind = ''; Words = @($t); ScriptAt = -1; Encoded = '' }
+    $r = @{ Kind = ''; Words = @($t); ScriptAt = -1; Hashed = $null }
     if (-not $t.Count) { return $r }
     $exe = ((Get-NeedLeaf $t[0]).ToLowerInvariant()) -replace '\.exe$', ''
     if ($exe -eq 'powershell' -or $exe -eq 'pwsh') {
         $r.Kind = 'powershell'; $w = @('powershell'); $i = 1
         while ($i -lt $t.Count) {
             $f = $t[$i]; $lf = $f.ToLowerInvariant()
+            $nm = $lf; $colon = $false
+            if ($lf -match '^(-[a-z]+):') { $nm = $Matches[1]; $colon = $true }      # -ExecutionPolicy:Bypass
             if ($lf -in '-noprofile', '-nologo', '-noninteractive') { $i++; continue }
-            if ($lf -in '-executionpolicy', '-ep') { $i += 2; continue }
+            # -ExecutionPolicy, -ep and every abbreviation PowerShell accepts (-ex, -exe, ...; -e is -EncodedCommand)
+            if ($nm -eq '-ep' -or ($nm.Length -ge 3 -and '-executionpolicy'.StartsWith($nm))) { $i += $(if ($colon) { 1 } else { 2 }); continue }
             if ($lf.Length -ge 2 -and ('-encodedcommand'.StartsWith($lf) -or $lf -eq '-ec')) {
-                $r.Encoded = if ($i + 1 -lt $t.Count) { $t[$i + 1] } else { '' }
+                if ($i + 1 -lt $t.Count) { $r.Hashed = $t[$i + 1] }
                 $w += '-EncodedCommand'; $i = $t.Count; break
+            }
+            if ($lf.Length -ge 2 -and '-command'.StartsWith($lf) -and $i + 1 -lt $t.Count) {
+                $r.Hashed = (@($t | Select-Object -Skip ($i + 1)) -join ' ')
+                $w += '-Command'; $i = $t.Count; break
             }
             if (($lf -eq '-file' -or $lf -eq '-f') -and $i + 1 -lt $t.Count) { $r.ScriptAt = $i + 1; $w += '-File'; $i++; $w += @($t | Select-Object -Skip $i); $i = $t.Count; break }
             $w += $f; $i++
@@ -51,8 +78,16 @@ function Read-NeedCommand([string[]]$t) {
     }
     if ($exe -eq 'bash') {
         $r.Kind = 'bash'
-        for ($i = 1; $i -lt $t.Count; $i++) { if (-not $t[$i].StartsWith('-')) { if ($t[$i] -match $script:NeedScriptPattern) { $r.ScriptAt = $i }; break } }
         $r.Words = @('bash') + @($t | Select-Object -Skip 1)
+        for ($i = 1; $i -lt $t.Count; $i++) {
+            $a = $t[$i]
+            if ($a -ceq '-o' -or $a -ceq '+o' -or $a -ceq '-O' -or $a -ceq '+O') { $i++; continue }      # an option name follows
+            if ($a -cmatch '^-[A-Za-z]*c[A-Za-z]*$') {      # -c, -lc, -ec ...: the rest is the command text
+                if ($i + 1 -lt $t.Count) { $r.Hashed = (@($t | Select-Object -Skip ($i + 1)) -join ' '); $r.Words = @('bash') + @($t[1..$i]) }
+                break
+            }
+            if (-not $a.StartsWith('-')) { if ($a -match $script:NeedScriptPattern) { $r.ScriptAt = $i }; break }
+        }
         return $r
     }
     if ($t[0] -match $script:NeedScriptPattern) { $r.ScriptAt = 0 }
@@ -62,7 +97,8 @@ function Read-NeedCommand([string[]]$t) {
 
 # The keys of a command: @{ Exact; Family }. $Command: the words (a single string is split on blanks). $Class and $Machine: the machine object or its name (only its Os
 # matters, for the case of script paths). $Config: @{ Wrappers (scripts that only run the rest of the line, by file name); Presets; Os (windows lowercases script paths);
-# Worktree (its path) and WorktreeName }. Family '' = none (an -EncodedCommand has no readable parts). The rules are in docs/needs.md.
+# Worktree (its path) and WorktreeName; Home (the home folder shown as `~`, default $HOME) }. Family '' = none (a command line that is only text has no readable parts).
+# The rules are in docs/needs.md.
 function Get-NeedKey($Command, [string]$Class = '', $Machine = $null, $Config = $null) {
     $cfg = if ($Config -is [hashtable]) { $Config } else { @{} }
     $words = if ($Command -is [string]) { @($Command -split '\s+' | Where-Object { $_ }) } else { @($Command | ForEach-Object { "$_" }) }
@@ -71,7 +107,10 @@ function Get-NeedKey($Command, [string]$Class = '', $Machine = $null, $Config = 
     $win = ($os -eq 'windows')
     $wt = ("$($cfg.Worktree)").Replace('\', '/').TrimEnd('/')
     $wtName = if ($cfg.WorktreeName) { "$($cfg.WorktreeName)" } elseif ($wt) { Get-NeedLeaf $wt } else { '' }
-    $t = @($words | ForEach-Object { Format-NeedWord $_ $wt $wtName $win })
+    $homeRaw = if ($cfg.ContainsKey('Home')) { "$($cfg.Home)" } else { "$HOME" }
+    $homeDir = $homeRaw.Replace('\', '/').TrimEnd('/')
+    if ($homeDir.Length -lt 3) { $homeDir = '' }
+    $t = @($words | ForEach-Object { Format-NeedWord $_ $wt $wtName $win $homeDir })
     if (-not $t.Count) { return @{ Exact = ''; Family = '' } }
     # wrappers: a script of the project's list that only runs the rest of the line is not part of the key (it may be called through an interpreter, and wrap another wrapper)
     $wrappers = @($cfg.Wrappers | Where-Object { $_ } | ForEach-Object { (Get-NeedLeaf "$_").ToLowerInvariant() })
@@ -80,11 +119,8 @@ function Get-NeedKey($Command, [string]$Class = '', $Machine = $null, $Config = 
         if ($p.ScriptAt -lt 0 -or $p.ScriptAt + 1 -ge $t.Count -or $wrappers -notcontains (Get-NeedLeaf $t[$p.ScriptAt]).ToLowerInvariant()) { break }
         $t = @($t | Select-Object -Skip ($p.ScriptAt + 1)); $p = Read-NeedCommand $t
     }
-    if ($p.Kind -eq 'powershell' -and $p.Encoded) {
-        $sha = [Security.Cryptography.SHA256]::Create()
-        $hex = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($p.Encoded)) | Select-Object -First 6 | ForEach-Object { '{0:x2}' -f $_ })
-        return @{ Exact = "powershell -EncodedCommand #$hex"; Family = '' }
-    }
+    # a command line that is only text (-EncodedCommand, -Command, bash -c) is a hash of that text: the key keeps no command text, and it has no family
+    if ($null -ne $p.Hashed) { return @{ Exact = ((@($p.Words) + "#$(Get-NeedHash $p.Hashed)") -join ' '); Family = '' } }
     # a tool's preset knows its own command line (the cargo preset: Get-CargoNeedKey)
     if ($p.Kind -eq '') {
         foreach ($pr in @($cfg.Presets | Where-Object { "$_" -cmatch '^[a-z][a-z0-9-]*$' })) {
@@ -122,9 +158,60 @@ function Get-NeedKeyConfig($Source) {
 function Get-NeedStorePath([string]$Dir) { Join-Path $Dir 'needs.json' }
 function Write-NeedWarning([string]$text) { if (-not $script:NeedWarned) { $script:NeedWarned = $true; Write-Warning "needs: $text" } }
 
-# The store as read from disk: @{ schema; entries = [...] } (objects of ConvertFrom-Json), or $null when there is none or it cannot be used. A file that cannot be used
-# (not JSON, another schema, entries that are not a list) is renamed to needs.json.bad, with one warning per process; the class table then applies, and the next
-# write starts afresh. Cached by the file's write time and size, so a poll costs a stat.
+# JSON text <-> objects. The fast path is System.Web.Extensions' serializer (Windows PowerShell 5.1): about ten times quicker than ConvertFrom-Json on a store of this
+# size, and it gives dictionaries, where ConvertFrom-Json gives objects; Get-NeedValue reads both. pwsh 7 has no such assembly and uses ConvertFrom-Json.
+function Get-NeedSerializer {
+    if ($script:NeedFastJson -eq $false) { return $null }
+    if (-not $script:NeedJs) {
+        try {
+            Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+            $js = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+            $js.MaxJsonLength = [int]::MaxValue; $js.RecursionLimit = 32
+            $script:NeedJs = $js; $script:NeedFastJson = $true
+        } catch { $script:NeedFastJson = $false; return $null }
+    }
+    $script:NeedJs
+}
+function ConvertFrom-NeedText([string]$text) {
+    $js = Get-NeedSerializer
+    if ($js) { return $js.DeserializeObject($text) }
+    $text | ConvertFrom-Json
+}
+# a plain Dictionary[string,object] of an ordered table: what the serializer takes without wrapping (the model is built of these)
+function ConvertTo-NeedDict($o) {
+    $d = New-Object 'Collections.Generic.Dictionary[string,object]'
+    foreach ($k in @($o.Keys)) { $d[[string]$k] = $o[$k] }
+    $d
+}
+function ConvertTo-NeedText($o) {
+    $js = Get-NeedSerializer
+    if ($js) { try { return $js.Serialize($o) } catch { } }      # (a value it cannot take: the slower writer below)
+    ConvertTo-Json -InputObject $o -Depth 8 -Compress
+}
+function Get-NeedValue($o, [string]$name, [switch]$Whole) {
+    # a value, or $null. A list comes out as its items (an empty list as nothing, a list of one as that one item): wrap the call in @(). -Whole keeps the list as one object.
+    $v = $null
+    if ($o -is [Collections.Generic.Dictionary[string, object]]) { [void]$o.TryGetValue($name, [ref]$v) }
+    elseif ($o -is [Collections.IDictionary]) { if ($o.Contains($name)) { $v = $o[$name] } }
+    elseif ($null -ne $o) { $p = $o.PSObject.Properties[$name]; if ($p) { $v = $p.Value } }
+    if ($Whole) { return , $v }
+    $v
+}
+# What a parsed file is: @{ State = 'ok' | 'other' | 'bad'; Reason }. 'other' is a schema of this family that this code does not know (job-needs/2 from a newer controller
+# sharing the folder): it is read-only here, never renamed and never written. 'bad' is not a store at all.
+function Get-NeedDocState($doc) {
+    if ($null -eq $doc -or ($doc -isnot [Collections.IDictionary] -and $doc -isnot [pscustomobject])) { return @{ State = 'bad'; Reason = 'not a JSON object' } }
+    $schema = "$(Get-NeedValue $doc 'schema')"
+    if ($schema -cmatch '^job-needs/\d+$' -and $schema -cne 'job-needs/1') { return @{ State = 'other'; Reason = "schema $schema" } }
+    if ($schema -cne 'job-needs/1') { return @{ State = 'bad'; Reason = "schema '$schema'" } }
+    $e = Get-NeedValue $doc 'entries' -Whole
+    if ($null -eq $e -or $e -is [string] -or $e -is [Collections.IDictionary] -or $e -isnot [Collections.IEnumerable]) { return @{ State = 'bad'; Reason = 'entries is not a list' } }
+    @{ State = 'ok'; Reason = '' }
+}
+
+# The store as read from disk: @{ schema; entries = [...] } (objects of ConvertFrom-Json), or $null when there is none or it cannot be used (busy right now, not JSON,
+# a schema this code does not know). Reading never changes a file, whatever it finds, and never takes the lock: a file that is not a store is moved to needs.json.bad
+# only by the next write, which holds the lock (Add-NeedSample). One warning per process. Cached by the file's write time and size, so a poll costs a stat.
 function Read-NeedStore([string]$Dir) {
     $path = Get-NeedStorePath $Dir
     $fi = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
@@ -132,63 +219,130 @@ function Read-NeedStore([string]$Dir) {
     $stamp = "$($fi.LastWriteTimeUtc.Ticks)/$($fi.Length)"
     $hit = $script:NeedStoreCache[$path]
     if ($hit -and $hit.Stamp -eq $stamp) { return $hit.Store }
-    $store = $null; $bad = ''
-    try {
-        $store = [IO.File]::ReadAllText($path) | ConvertFrom-Json
-        if ($null -eq $store -or $store.schema -ne 'job-needs/1' -or -not $store.PSObject.Properties['entries']) { $bad = "schema $(if ($store) { $store.schema })"; $store = $null }
-    } catch [IO.IOException] { return $null }       # busy right now: no figures this time, not a bad file
-    catch { $bad = $_.Exception.Message; $store = $null }
-    if ($bad) {
-        # only a file that is still the one that was read goes: a writer may have replaced it meanwhile
-        $now = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
-        if ($now -and "$($now.LastWriteTimeUtc.Ticks)/$($now.Length)" -eq $stamp) { try { Move-Item -LiteralPath $path -Destination "$path.bad" -Force } catch { } }
-        Write-NeedWarning "$path could not be read ($bad); moved to needs.json.bad, the class table applies"
-        $script:NeedStoreCache.Remove($path)
-        return $null
+    try { $text = [IO.File]::ReadAllText($path) } catch { return $null }      # busy right now: no figures this time, and nothing is cached
+    Invoke-NeedHook 'read' $path
+    $store = $null; $st = $null
+    try { $store = $text | ConvertFrom-Json; $st = Get-NeedDocState $store } catch { $st = @{ State = 'bad'; Reason = $_.Exception.Message } }
+    if ($st.State -ne 'ok') {
+        $store = $null
+        if ($st.State -eq 'other') { Write-NeedWarning "$path has $($st.Reason), which this version does not read; it is left as it is, the class table applies" }
+        else { Write-NeedWarning "$path could not be read ($($st.Reason)); the class table applies, and the next write moves it to needs.json.bad" }
     }
     $script:NeedStoreCache[$path] = @{ Stamp = $stamp; Store = $store }
     $store
 }
 
-# the store file as the writer's own model: a list of ordered entries, each with a list of ordered samples
-function ConvertTo-NeedModel($store) {
-    $list = New-Object Collections.ArrayList
-    foreach ($e in @($store.entries)) {
-        if (-not $e -or -not "$($e.key)" -or "$($e.kind)" -notin 'exact', 'family') { continue }
-        $ss = New-Object Collections.ArrayList
-        foreach ($s in @($e.samples)) {
-            if (-not $s -or $null -eq $s.t) { continue }
-            [void]$ss.Add([ordered]@{ t = [long]$s.t; outcome = "$($s.outcome)"; sec = [int]$s.sec; peakMemMb = [long]$s.peakMemMb; avgCores = [double]$s.avgCores; peakCores = [double]$s.peakCores; cpuSec = [double]$s.cpuSec })
-        }
-        [void]$list.Add([ordered]@{ machine = "$($e.machine)"; kind = "$($e.kind)"; key = "$($e.key)"; class = "$($e.class)"; used = [long]$e.used; samples = $ss })
-    }
-    , $list      # (the comma: the list itself, not its items, leaves the function)
-}
-function ConvertTo-NeedJson($model) {
-    $entries = @(foreach ($e in $model) { [ordered]@{ machine = $e.machine; kind = $e.kind; key = $e.key; class = $e.class; used = $e.used; samples = @($e.samples.ToArray()) } })
-    ConvertTo-Json -InputObject ([ordered]@{ schema = 'job-needs/1'; entries = $entries }) -Depth 6 -Compress
+# A number of a stored sample: $null when absent, NaN when it is no usable number (a string such as "abc", infinity, past 9e15).
+function ConvertTo-NeedNumber($v) {
+    if ($null -eq $v) { return $null }
+    $d = 0.0
+    if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) { $d = [double]$v }
+    elseif ($v -is [string]) { if (-not [double]::TryParse($v, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { return [double]::NaN } }
+    else { return [double]::NaN }
+    if ([double]::IsNaN($d) -or [double]::IsInfinity($d) -or [Math]::Abs($d) -ge 9e15) { return [double]::NaN }
+    $d
 }
 
+# A stored sample as the writer keeps it: the same object when its numbers are numbers already, else a rebuilt one; $null for a sample that cannot be used (a field
+# that is no number, no time or no measured peak). One bad sample is dropped; it never stops a write.
+function Repair-NeedSample($s) {
+    if ($null -eq $s) { return $null }
+    if ($s -is [Collections.IDictionary] -and $s['outcome'] -is [string]) {
+        $ok = $true
+        foreach ($f in $script:NeedSampleNumbers) { $v = $s[$f]; if (-not ($v -is [long] -or $v -is [int] -or $v -is [double] -or $v -is [decimal])) { $ok = $false; break } }
+        if ($ok -and $s['t'] -gt 0 -and $s['peakMemMb'] -gt 0) { return $s }
+    }
+    $n = @{}
+    foreach ($f in $script:NeedSampleNumbers) {
+        $d = ConvertTo-NeedNumber (Get-NeedValue $s $f)
+        if ($null -ne $d -and [double]::IsNaN($d)) { return $null }
+        if ($null -eq $d) { if ($f -in 't', 'sec', 'peakMemMb') { return $null }; $d = 0.0 }
+        $n[$f] = $d
+    }
+    if ($n.t -le 0 -or $n.peakMemMb -le 0) { return $null }
+    ConvertTo-NeedDict ([ordered]@{ t = [long][Math]::Round($n.t); outcome = "$(Get-NeedValue $s 'outcome')"; sec = [int][Math]::Min([Math]::Max([Math]::Round($n.sec), 0), 2147483647); peakMemMb = [long][Math]::Round($n.peakMemMb)
+        avgCores = [Math]::Round([Math]::Max(0.0, $n.avgCores), 2); peakCores = [Math]::Round([Math]::Max(0.0, $n.peakCores), 2); cpuSec = [Math]::Round([Math]::Max(0.0, $n.cpuSec), 2) })
+}
+
+# The samples of an entry after the age and window rules: only usable ones, none older than $oldest (ms), the newest $window, in time order.
+function Select-NeedSamples($samples, [long]$oldest, [int]$window) {
+    $keep = New-Object Collections.ArrayList; $sorted = $true; $prev = 0L
+    foreach ($x in $samples) {
+        $s = Repair-NeedSample $x
+        if ($null -eq $s -or [long]$s['t'] -lt $oldest) { continue }
+        if ([long]$s['t'] -lt $prev) { $sorted = $false }
+        $prev = [long]$s['t']; [void]$keep.Add($s)
+    }
+    if (-not $sorted) { $keep = New-Object Collections.ArrayList (, @($keep | Sort-Object { [long]$_['t'] })) }
+    if ($keep.Count -gt $window) { $keep.RemoveRange(0, $keep.Count - $window) }
+    , $keep      # (the comma: the list itself, not its items, leaves the function)
+}
+
+# The entries of a parsed store as the writer's model: an ArrayList of ordered entries (machine, kind, key, class, used, samples), and the index of their identities
+# (machine, kind, key; case-sensitive). Entries that are not usable (no key, another kind) and repeated identities are left out; the samples are not touched here.
+function ConvertTo-NeedEntries($doc) {
+    $list = New-Object Collections.ArrayList
+    $index = New-Object Collections.Hashtable ([StringComparer]::Ordinal)
+    foreach ($e in @(Get-NeedValue $doc 'entries')) {
+        if ($null -eq $e) { continue }
+        if ($e -is [Collections.Generic.Dictionary[string, object]]) {
+            # what the fast serializer gives: the entry itself is the model when its fields are of the right type (no copy of 1,000 entries)
+            $key = $e['key']; $kind = $e['kind']; $machine = $e['machine']; $used = $e['used']; $ss = $e['samples']
+            if ($key -is [string] -and $key -and $machine -is [string] -and ($kind -ceq 'exact' -or $kind -ceq 'family') -and ($used -is [long] -or $used -is [int]) -and $e['class'] -is [string] -and ($ss -is [Collections.ArrayList] -or $ss -is [object[]])) {
+                $id = $machine + $script:NeedSep + $kind + $script:NeedSep + $key
+                if ($index.ContainsKey($id)) { continue }
+                if ($ss -is [object[]]) { $e['samples'] = New-Object Collections.ArrayList (, $ss) }      # (the serializer gives arrays; the model appends to a list)
+                [void]$list.Add($e); $index[$id] = $e
+                continue
+            }
+        }
+        $key = "$(Get-NeedValue $e 'key')"; $kind = "$(Get-NeedValue $e 'kind')"; $machine = "$(Get-NeedValue $e 'machine')"
+        if (-not $key -or ($kind -cne 'exact' -and $kind -cne 'family')) { continue }
+        $id = $machine + $script:NeedSep + $kind + $script:NeedSep + $key
+        if ($index.ContainsKey($id)) { continue }
+        $used = ConvertTo-NeedNumber (Get-NeedValue $e 'used')
+        $ss = New-Object Collections.ArrayList
+        foreach ($x in @(Get-NeedValue $e 'samples')) { if ($null -ne $x) { [void]$ss.Add($x) } }
+        $entry = ConvertTo-NeedDict ([ordered]@{ machine = $machine; kind = $kind; key = $key; class = "$(Get-NeedValue $e 'class')"; used = $(if ($null -eq $used -or [double]::IsNaN($used)) { 0L } else { [long]$used }); samples = $ss })
+        [void]$list.Add($entry); $index[$id] = $entry
+    }
+    @{ List = $list; Index = $index }
+}
 # A lock on <dir>\needs.lock: an exclusive open, tried every 50 ms for $Seconds. Returns the stream to Dispose, or $null.
 function Enter-NeedLock([string]$Dir, [double]$Seconds = 2) {
     if (-not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Force $Dir | Out-Null }
-    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+    $until = [DateTime]::UtcNow.AddSeconds($Seconds); $waited = $false
     while ($true) {
         try { return (New-Object IO.FileStream (Join-Path $Dir 'needs.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
         catch [IO.DirectoryNotFoundException], [UnauthorizedAccessException] { return $null }      # no folder, no access: lasting, not a lock held by somebody
-        catch [IO.IOException] { }
+        catch [IO.IOException] { if (-not $waited) { $waited = $true; Invoke-NeedHook 'lock-wait' $Dir } }
         if ([DateTime]::UtcNow -ge $until) { return $null }
         Start-Sleep -Milliseconds 50
     }
 }
 
+# Cuts the entries (an ArrayList) in place to at most $maxEntries and to about $budget bytes of JSON, keeping the most recently used. The size of an entry is estimated from
+# its text and its number of samples (no serializing); an entry over 16 KB (a command line of that size) is never kept. Removed entries leave $touched too.
+function Limit-NeedEntries($entries, $touched, [int]$maxEntries, [long]$budget) {
+    $byUse = @($entries | Sort-Object -Property @{ Expression = { $_['used'] }; Descending = $true })
+    $total = 80L; $keep = New-Object 'Collections.Generic.HashSet[object]'
+    foreach ($e in $byUse) {
+        $b = 150 + "$($e['key'])".Length + "$($e['machine'])".Length + "$($e['class'])".Length + 115 * $e['samples'].Count
+        if ($b -gt 16384 -or $keep.Count -ge $maxEntries -or $total + $b -gt $budget) { continue }
+        $total += $b; [void]$keep.Add($e)
+    }
+    foreach ($e in $byUse) { if (-not $keep.Contains($e)) { $entries.Remove($e); [void]$touched.Remove($e) } }
+}
 # Adds the sample of one attempt to the entry of its exact key and to the entry of its family key (docs/needs.md). $Sample: Machine (name), Os,
-# Class, Command, Worktree (the path), Config (Get-NeedKeyConfig; also Window, MaxAgeDays, MaxEntries), Outcome (ok, failed, limit, infra, stopped), Sec (the command's
-# seconds), PeakMb, AvgCores, PeakCores, CpuSec; optional Key (@{ Exact; Family }, else computed), Now (epoch ms), LockSeconds. Returns $true when it was stored.
+# Class, Command, Worktree (the path), Config (Get-NeedKeyConfig; also Window, MaxAgeDays, MaxEntries, MaxBytes), Outcome (ok, failed, limit, infra, stopped), Sec (the
+# command's seconds), PeakMb, AvgCores, PeakCores, CpuSec; optional Key (@{ Exact; Family }, else computed), Now (epoch ms), LockSeconds. Returns $true when it was stored.
 # It stores only a usable sample: a measured peak, 2 s or more, and an outcome that counts: `ok` always, `failed` and `limit` only when the peak is above every one
 # the entry holds (a test that fails in 6 s must not drag down the figures of the 2-minute run), `infra` and `stopped` never. It never throws: no lock in 2 s, a
-# store that cannot be written, a corrupt one (it starts afresh) cost this sample and nothing else.
+# store that cannot be written cost this sample and nothing else. A file that exists but cannot be read (busy) or is of a schema this code does not know is never
+# written: the sample is dropped. Only a file that is not a store at all (not JSON) is moved to needs.json.bad, and the store starts afresh.
+# The cost: one read and one write of a file of at most MaxBytes (256 KB), the entries of this sample touched, and the age of every sample checked once an hour.
 function Add-NeedSample([string]$Dir, [hashtable]$Sample) {
+    $tmp = ''
     try {
         $s = $Sample
         $cfg = if ($s.Config -is [hashtable]) { $s.Config } else { @{} }
@@ -199,49 +353,76 @@ function Add-NeedSample([string]$Dir, [hashtable]$Sample) {
         $key = if ($s.Key) { $s.Key } else { Get-NeedKey $s.Command "$($s.Class)" $null $kc }
         if (-not "$($key.Exact)") { return $false }
         $now = if ($s.Now) { [long]$s.Now } else { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
-        $sample = [ordered]@{ t = $now; outcome = $outcome; sec = [int][Math]::Round($sec); peakMemMb = $peak
-            avgCores = [Math]::Round([Math]::Max(0.0, [double]$s.AvgCores), 2); peakCores = [Math]::Round([Math]::Max(0.0, [double]$s.PeakCores), 2); cpuSec = [Math]::Round([Math]::Max(0.0, [double]$s.CpuSec), 2) }
+        $sample = ConvertTo-NeedDict ([ordered]@{ t = $now; outcome = $outcome; sec = [int][Math]::Round($sec); peakMemMb = $peak
+            avgCores = [Math]::Round([Math]::Max(0.0, [double]$s.AvgCores), 2); peakCores = [Math]::Round([Math]::Max(0.0, [double]$s.PeakCores), 2); cpuSec = [Math]::Round([Math]::Max(0.0, [double]$s.CpuSec), 2) })
         $lockSec = if ($s.LockSeconds) { [double]$s.LockSeconds } else { $lim.LockSeconds }
         $lock = Enter-NeedLock $Dir $lockSec
         if (-not $lock) { return $false }
         try {
+            Invoke-NeedHook 'locked' $Dir
             $path = Get-NeedStorePath $Dir
-            $model = New-Object Collections.ArrayList
-            if (Test-Path -LiteralPath $path) {
-                $script:NeedStoreCache.Remove($path)
-                $read = Read-NeedStore $Dir      # (a corrupt file is moved aside here: the model stays empty)
-                if ($read) { $model = ConvertTo-NeedModel $read }
+            $tmp = "$path.$PID.tmp"
+            # temp files of writers that died (only the holder of the lock writes one)
+            foreach ($old in [IO.Directory]::GetFiles($Dir, 'needs.json.*.tmp')) { try { [IO.File]::Delete($old) } catch { } }
+            $fileBytes = 0; $swept = 0L; $model = @{ List = (New-Object Collections.ArrayList); Index = (New-Object Collections.Hashtable ([StringComparer]::Ordinal)) }
+            if ([IO.File]::Exists($path)) {
+                try { $text = [IO.File]::ReadAllText($path) } catch { return $false }      # busy or unreadable: the file stays exactly as it is
+                $fileBytes = $text.Length
+                $doc = $null; $st = $null
+                try { $doc = ConvertFrom-NeedText $text; $st = Get-NeedDocState $doc } catch { $st = @{ State = 'bad'; Reason = $_.Exception.Message } }
+                if ($st.State -eq 'other') { Write-NeedWarning "$path has $($st.Reason), which this version does not read; it is left as it is"; return $false }
+                if ($st.State -eq 'bad') {
+                    # not a store at all, and we hold the lock, so nobody replaces it meanwhile: keep it as .bad and start afresh
+                    try { Move-Item -LiteralPath $path -Destination "$path.bad" -Force } catch { return $false }
+                    Write-NeedWarning "$path could not be read ($($st.Reason)); moved to needs.json.bad, the class table applies"
+                } else {
+                    $model = ConvertTo-NeedEntries $doc
+                    $sw = ConvertTo-NeedNumber (Get-NeedValue $doc 'swept'); if ($null -ne $sw -and -not [double]::IsNaN($sw)) { $swept = [long]$sw }
+                }
             }
-            $targets = New-Object Collections.ArrayList
-            [void]$targets.Add(@('exact', "$($key.Exact)"))
-            if ("$($key.Family)") { [void]$targets.Add(@('family', "$($key.Family)")) }
+            $entries = $model.List; $index = $model.Index
+            $touched = New-Object Collections.ArrayList
             $added = $false
+            $targets = @(, @('exact', "$($key.Exact)")); if ("$($key.Family)") { $targets += , @('family', "$($key.Family)") }
             foreach ($tg in $targets) {
-                $entry = $model | Where-Object { $_.machine -ceq "$($s.Machine)" -and $_.kind -ceq $tg[0] -and $_.key -ceq $tg[1] } | Select-Object -First 1
-                if (-not $entry) { $entry = [ordered]@{ machine = "$($s.Machine)"; kind = $tg[0]; key = $tg[1]; class = ''; used = $now; samples = (New-Object Collections.ArrayList) }; [void]$model.Add($entry) }
-                $entry.class = "$($s.Class)"; $entry.used = $now
-                $top = 0; foreach ($x in $entry.samples) { if ($x.peakMemMb -gt $top) { $top = $x.peakMemMb } }
-                if ($outcome -ne 'ok' -and $entry.samples.Count -gt 0 -and $peak -le $top) { continue }
-                [void]$entry.samples.Add($sample); $added = $true
+                $id = "$($s.Machine)" + $script:NeedSep + $tg[0] + $script:NeedSep + $tg[1]
+                $entry = $index[$id]
+                if (-not $entry) { $entry = ConvertTo-NeedDict ([ordered]@{ machine = "$($s.Machine)"; kind = $tg[0]; key = $tg[1]; class = ''; used = $now; samples = (New-Object Collections.ArrayList) }); [void]$entries.Add($entry); $index[$id] = $entry }
+                [void]$touched.Add($entry)
+                $entry['class'] = "$($s.Class)"; $entry['used'] = $now
+                $entry['samples'] = Select-NeedSamples $entry['samples'] 0 ([int]::MaxValue)      # (the samples we are about to compare with must be usable ones)
+                $top = 0; foreach ($x in $entry['samples']) { if ($x['peakMemMb'] -gt $top) { $top = $x['peakMemMb'] } }
+                if ($outcome -ne 'ok' -and $entry['samples'].Count -gt 0 -and $peak -le $top) { continue }
+                [void]$entry['samples'].Add($sample); $added = $true
             }
             if (-not $added) { return $false }       # (nothing changed, nothing is written)
-            # trim: samples older than MaxAgeDays go, then all but the newest Window; an entry with none left goes; then the least recently used entries until at most
-            # MaxEntries remain and the file is under MaxBytes
+            # trim the entries of this sample: samples older than MaxAgeDays go, then all but the newest Window
             $oldest = $now - [long]$lim.MaxAgeDays * 86400000
-            foreach ($e in @($model)) {
-                $keep = @($e.samples | Where-Object { $_.t -ge $oldest } | Sort-Object { $_.t } | Select-Object -Last $lim.Window)
-                $e.samples = New-Object Collections.ArrayList; foreach ($x in $keep) { [void]$e.samples.Add($x) }
-                if ($e.samples.Count -eq 0) { $model.Remove($e) }
+            foreach ($e in $touched) { $e['samples'] = Select-NeedSamples $e['samples'] $oldest $lim.Window }
+            foreach ($e in @($touched)) { if (-not $e['samples'].Count) { $entries.Remove($e); [void]$touched.Remove($e) } }
+            # at most MaxEntries, and a store that was over the size already is cut before anything else is looked at: the least recently used go first
+            if ($entries.Count -gt $lim.MaxEntries) { Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]::MaxValue) }
+            $utf8 = New-Object Text.UTF8Encoding $false
+            if ($fileBytes -gt $lim.MaxBytes * 0.9) { Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]($lim.MaxBytes * 0.8)) }
+            # the other entries are aged out once an hour (the `swept` stamp), and every sample is checked then
+            if ($swept -le 0 -or $swept -gt $now -or ($now - $swept) -ge $script:NeedSweepMs) {
+                foreach ($e in @($entries)) {
+                    if ($touched.Contains($e)) { continue }
+                    $e['samples'] = Select-NeedSamples $e['samples'] $oldest $lim.Window
+                    if (-not $e['samples'].Count) { $entries.Remove($e) }
+                }
+                $swept = $now
             }
-            $order = @($model | Sort-Object { $_.used } -Descending)
-            while ($order.Count -gt $lim.MaxEntries) { $model.Remove($order[-1]); $order = @($order | Select-Object -First ($order.Count - 1)) }
-            $text = ConvertTo-NeedJson $model
-            while ([Text.Encoding]::UTF8.GetByteCount($text) -gt $lim.MaxBytes -and $order.Count -gt 1) { $model.Remove($order[-1]); $order = @($order | Select-Object -First ($order.Count - 1)); $text = ConvertTo-NeedJson $model }
-            $tmp = "$path.$PID.tmp"
-            [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding $false))
-            if (Test-Path -LiteralPath $path) { [IO.File]::Replace($tmp, $path, [NullString]::Value) } else { [IO.File]::Move($tmp, $path) }
+            $text = ConvertTo-NeedText (ConvertTo-NeedDict ([ordered]@{ schema = 'job-needs/1'; swept = $swept; entries = $entries }))
+            # over the size after all (the estimate is rough): cut to 80%, then 60% ... of the limit until it fits, so the next writes do not cut again
+            for ($frac = 0.8; $utf8.GetByteCount($text) -gt $lim.MaxBytes -and $entries.Count -gt 1 -and $frac -gt 0.1; $frac -= 0.2) {
+                Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]($lim.MaxBytes * $frac))
+                $text = ConvertTo-NeedText (ConvertTo-NeedDict ([ordered]@{ schema = 'job-needs/1'; swept = $swept; entries = $entries }))
+            }
+            if (-not $entries.Count) { return $false }            [IO.File]::WriteAllText($tmp, $text, $utf8)
+            if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, [NullString]::Value) } else { [IO.File]::Move($tmp, $path) }
             $script:NeedStoreCache.Remove($path)
-        } finally { $lock.Dispose() }
-        return $true
-    } catch { return $false }
+            return ($touched.Count -gt 0)
+        } finally { $lock.Dispose(); if ($tmp) { try { [IO.File]::Delete($tmp) } catch { } } }
+    } catch { $script:NeedLastError = "$($_.Exception.Message) at $($_.InvocationInfo.PositionMessage)"; return $false }
 }
