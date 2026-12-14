@@ -238,8 +238,8 @@ function Test-ClockJump {
         if ($s -like 'job: queued*') { $script:Phase++; if ($script:Phase -eq 3) { $script:Skew = -86400 }; if ($script:Phase -eq 6) { $script:Skew = 7200 } }
         if ($script:LoopTurns -gt 3000) { throw 'queue did not end' } } }
     Check 'F09-expiry' "a flag that ends at +60 min stays while the clock jumps back a day and ends when it jumps forward 2 h: the job waits, then runs once (exit $($r.Code), attempts $script:Attempts, $([int]$r.Secs) s)" ($r.Code -eq 0 -and $script:Attempts -eq 1)
-    # b. a jump forward of a year does not end the wait of a job whose machine is flagged busy with no end, and does not give the job up
-    $script:Skew = 0; $script:Attempts = 0; $script:Phase = 0; $script:BusyText = 'drain'
+    # b. a jump forward of a year does not end the wait of a job whose machine is flagged busy until a date beyond the jump (a flag with no end fails the job at once: F10), and does not give the job up
+    $script:Skew = 0; $script:Attempts = 0; $script:Phase = 0; $script:BusyText = "drain until=$($t0.AddYears(2).ToString('s'))"
     $probe2 = { Get-UpProbe $script:BusyText }
     $r = Invoke-FaultLoop 'clock-b' 'test' @($m, $mDesk) $exr $probe2 $attempt @{ Now = $now; Say = { param($s) $script:LoopTurns++
         if ($s -like 'job: queued*') { $script:Phase++; if ($script:Phase -eq 2) { $script:Skew = 365 * 86400 }; if ($script:Phase -eq 40) { $script:BusyText = 'none' } }
@@ -294,6 +294,11 @@ function Test-NeverPlaceable {
         Check 'F10' "$k`: the line names the machine and the reason" (@($r.Lines | Where-Object { $_ -match 'no machine can ever take class' -and $_ -match $c.Why }).Count -ge 1)
         Check 'F10' "$k`: no ticket and no lease is left" (@(Get-Tickets $r.Dir).Count -eq 0 -and @(Get-HeldLeases $r.Dir 'builder').Count -eq 0)
     }
+    # a busy flag with no `until=` has no end either (the clock-jump test F09-forward gives its flag an end): exit 3 at once with the reason, nothing ran
+    $ex1 = Expand-RankingForMachines $rk @((New-FaultMachine 'builder'), $mDesk)
+    $script:Attempts = 0
+    $r = Invoke-FaultLoop 'noend' 'test' @((New-FaultMachine 'builder'), $mDesk) $ex1 { Get-UpProbe 'drain' } { param($mm) $script:Attempts++; @{ Code = 0 } }
+    Check 'F10-busy' "a busy flag with no end: the job fails at once with exit 3 and the reason, nothing ran (exit $($r.Code), $([math]::Round($r.Secs, 1)) s)" ($r.Code -eq 3 -and $r.Secs -lt 10 -and $script:Attempts -eq 0 -and @($r.Lines | Where-Object { $_ -match 'no machine can ever take class' -and $_ -match 'busy flag' }).Count -ge 1)
     # the same through the CLI: exit 3 within a few seconds of a real process, the reason on its output
     $root = New-QueueRoot 'f10' '1' (Get-FaultRanking "'test' = @{ builder = @{ Run = 60; Sync = 3; Cold = 120 } }") 
     Write-TestFile "$root\machines\builder.psd1" "@{ Transport = 'fake'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 1; Enabled = `$false; DisabledReason = 'retired' }"

@@ -10,15 +10,7 @@ A check that fails today and is not the suite's bug is listed here with one line
 a listed id that passes fails the suite as `XPASS` (the list is stale: delete the line). `-Release` makes the suite exit 5 while the list is not empty. Format of a line:
 `- KNOWN-FAIL <id>: <cause>`.
 
-- KNOWN-FAIL F07b: a job whose lease folder refuses new files waits for ever ("slot taken"): `Enter-AdmitLock` swallows the error, so no failure and no reason ever come (`lib/job-queue.ps1`).
-- KNOWN-FAIL F07b-reason: the same: nothing says that the lease could not be written.
-- KNOWN-FAIL F07w-clean: a start refused by a full disk leaves an empty run folder with no `exit`; `prepare` only drops finished runs, so such folders pile up.
-- KNOWN-FAIL F08-ticket-reason: a truncated, invalid or empty ticket file is skipped by `Get-Tickets` without a word and never removed or set aside.
-- KNOWN-FAIL F08-journal-reason: a corrupt journal entry is skipped without a word and never set aside.
-- KNOWN-FAIL F08-run-exit: an `exit` file that is not a number is relayed by the agent's poll; `Read-PollLine` casts it to int and `mq remote -Attach` dies with exit 1 and no result file.
-- KNOWN-FAIL F08m-line-exit: macOS: the same, `agent.sh poll` relays a non-numeric `exit` file as the exit field.
-- KNOWN-FAIL F09-lease-closed: `Get-ClosedLeases` has no upper bound: a closed lease stamped in the future (the clock stepped back) counts as recently closed until the clock catches up.
-- KNOWN-FAIL F07m-claim: macOS: `start` in an unwritable run folder fails its `mkdir claim`, reads that as "claimed by an earlier start", waits 45 s and gives that wrong reason.
+(none: the list is empty, which a release needs)
 
 ## Running
 
@@ -40,10 +32,10 @@ Through the queue (never by hand on the controller): `mq job -- powershell -NoPr
 | F04 | killed monitor | `queue-faults.ps1` | The queue's code holds no monitor port, HTTP client or socket |
 | F05 | machine reboot | `remote-faults.ps1`, Mac | A run folder whose runner and command died with the machine: the next run works, no stale slot or lock, `-Attach` ends as infrastructure, `-Stop` closes it |
 | F06 F06b F06c | network drop | `remote-faults.ps1`, Mac (no poller) | The link fails: the run goes on, the poller ends as infrastructure after `-Lost`, `-Attach` gets the result; a shorter drop is ridden out; through the queue the attempt follows the same run again (no second run) |
-| F07a F07b F07c F07w | full disk | `queue-faults.ps1`, `remote-faults.ps1`, Mac | A ticket, a lease, a journal write or the worker's run folder refuses a new file (a deny-write ACL, `chmod`): a failure with a reason, nothing half written, the next job runs |
-| F08-* | corrupt or half-written files | `queue-faults.ps1`, `remote-faults.ps1`, Mac | Truncated, invalid and empty ticket, lease, journal, machine, probe-cache and run-folder files: read as bad, the queue goes on |
-| F09-* | clock jump | `queue-faults.ps1` | A fake clock forward and back: a flag's end, a disable's end, the probe cache, closed leases |
-| F10 F10-cli | no machine can take the job | `queue-faults.ps1` | Exit 3 at once with every machine's reason, no ticket left |
+| F07a F07b F07c F07w | full disk | `queue-faults.ps1`, `remote-faults.ps1`, Mac | A ticket, a lease, a journal write or the worker's run folder refuses a new file (a deny-write ACL, `chmod`): a failure with a reason (a lease that cannot be written ends the job with exit 3, "cannot write the lease: ..."; a start that cannot make its run folder ends at once with "cannot write the run folder", the empty folder removed, and `prepare` drops an old one), nothing half written, the next job runs |
+| F08-* | corrupt or half-written files | `queue-faults.ps1`, `remote-faults.ps1`, Mac | Truncated, invalid and empty ticket, lease, journal, machine, probe-cache and run-folder files: read as bad, the queue goes on; a bad ticket or journal file gets one WARNING line and is set aside as `<name>.bad` (deleted after a week); an `exit` file that is no integer ends the run as infrastructure ("runner exit file unreadable") |
+| F09-* | clock jump | `queue-faults.ps1` | A fake clock forward and back: a flag's end, a disable's end, the probe cache, closed leases (a closed stamp more than 60 s in the future counts for nothing) |
+| F10 F10-cli F10-busy | no machine can take the job | `queue-faults.ps1` | Exit 3 at once with every machine's reason, no ticket left; a busy flag with no `until=` is such a reason (F09-forward gives its flag an end, so it tests the clock jump) |
 | F11 | machine disappears mid-job | `remote-faults.ps1` | The job ends as infrastructure within the bound, the lease is released, the next job runs once the machine is back |
 | F-end | nothing left | `remote-faults.ps1` | No command, runner or agent call of the suite is left running |
 

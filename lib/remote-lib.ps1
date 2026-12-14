@@ -390,10 +390,18 @@ function Read-PollLine([string]$line) {
     if ($p.Count -lt 6 -or $p[0] -ne 'RC') { return $null }
     $usage = if ($p.Count -ge 9) { ConvertFrom-UsageText $p[8] } else { @{} }
     $peak = $(if ($p.Count -ge 8 -and $p[7].Trim() -match '^\d{1,12}$') { [long]$p[7].Trim() } else { 0 })
+    # the exit field is the runner's `exit` file as the agent read it: a number, or (a damaged file, an older agent) anything. A value that is no integer is no exit code:
+    # the run ends as infrastructure (exit 3) with that reason, never as a crash of the poller.
+    $exit = $null; $infra = $(if ($p.Count -ge 7) { $p[6].Trim() } else { '' })
+    if ($p[2].Trim() -ne '') {
+        $n = 0
+        if ([int]::TryParse($p[2].Trim(), [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { $exit = $n }
+        else { $exit = 3; $infra = 'runner exit file unreadable' }
+    }
     [pscustomobject]@{
-        State = $p[1]; Exit = $(if ($p[2] -ne '') { [int]$p[2] } else { $null }); Age = [int]$p[3]; Offset = [long]$p[4]
+        State = $p[1]; Exit = $exit; Age = [int]$p[3]; Offset = [long]$p[4]
         Bytes = $(if ($p[5]) { [Convert]::FromBase64String($p[5]) } else { [byte[]]@() })
-        Infra = $(if ($p.Count -ge 7) { $p[6].Trim() } else { '' })
+        Infra = $infra
         PeakMb = $peak
         Usage = $usage
         PeakCores = (Get-UsageFigure $usage 'peak_cores'); AvgCores = (Get-UsageFigure $usage 'avg_cores'); CpuSec = (Get-UsageFigure $usage 'cpu_sec'); RunSec = (Get-UsageFigure $usage 'run_sec')

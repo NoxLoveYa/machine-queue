@@ -117,6 +117,9 @@ never retried.
   runner that lives, or that `ps` cannot tell apart, is left alone. A `child` whose start differs (a reused pid) ends nothing.
 - **Windows.** The runner holds the Job Object with `KILL_ON_JOB_CLOSE`: its death ends the command. `prepare` closes a run folder with no `exit`, a gone runner and a heartbeat older than twice
   its poll limit, the same way.
+- **A run folder no start got going** (no `claim`, no `pid`, no job file, untouched for 2 minutes: a start refused by a full disk leaves one) is dropped by `prepare`. A `start` whose claim cannot be made
+  because the folder refuses new files (not because an earlier start made it) ends at once with `RC-FAIL cannot write the run folder ...` and removes the empty folder.
+- **An `exit` file that is no integer** is never relayed: `poll` answers exit 3 with the infra reason `runner exit file unreadable`, and the controller's `Read-PollLine` does the same for any non-numeric field.
 - **A job file that is missing, torn or corrupt** (Windows `job.json`) ends the run at once: exit 3, `runner error: job.json ...`, before any folder is made.
 - **A full disk.** Writes of the run folder never end the runner: the log and the reason are written in a `try`; when they fail the log is cleared for room and `infra` says
   `disk full on <root>: <why>`; the `exit` file is written whole through a rename, in place when there is no room for the temp file, and always. `JOB_TEST_DISK_FULL` / `testDiskFull` is the test hook.
