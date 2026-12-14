@@ -1,0 +1,102 @@
+{
+  "window": {
+    "finished": 100,
+    "live": 3,
+    "groups": 4,
+    "waiting": 1,
+    "nowhere": {
+      "jobs": 3,
+      "infra": 3
+    }
+  },
+  "machines": {
+    "builder": {
+      "jobs": 44,
+      "busyMs": 4099000,
+      "infraMs": 8000,
+      "fallbacks": 0,
+      "owner": 0,
+      "failures": 7,
+      "infra": 0
+    },
+    "main": {
+      "jobs": 5,
+      "busyMs": 513000,
+      "infraMs": 0,
+      "fallbacks": 4,
+      "owner": 1,
+      "failures": 0,
+      "infra": 0
+    },
+    "mini": {
+      "jobs": 46,
+      "busyMs": 2472000,
+      "infraMs": 16000,
+      "fallbacks": 0,
+      "owner": 0,
+      "failures": 3,
+      "infra": 0
+    }
+  },
+  "classes": {
+    "bash-test": {
+      "preferred": "mini",
+      "total": 4,
+      "ranThere": 3,
+      "elsewhere": {
+        "builder": 1
+      },
+      "fallbacks": 0,
+      "failures": 0,
+      "nowhere": 0,
+      "medianWaitMs": 2000
+    },
+    "compile": {
+      "preferred": "mini",
+      "total": 39,
+      "ranThere": 30,
+      "elsewhere": {
+        "builder": 7,
+        "main": 2
+      },
+      "fallbacks": 2,
+      "failures": 3,
+      "nowhere": 1,
+      "medianWaitMs": 20000
+    },
+    "gate": {
+      "preferred": "builder",
+      "total": 4,
+      "ranThere": 4,
+      "elsewhere": {},
+      "fallbacks": 0,
+      "failures": 1,
+      "nowhere": 0,
+      "medianWaitMs": 3000
+    },
+    "heavy-test": {
+      "preferred": "builder",
+      "total": 31,
+      "ranThere": 28,
+      "elsewhere": {
+        "main": 3
+      },
+      "fallbacks": 2,
+      "failures": 5,
+      "nowhere": 2,
+      "medianWaitMs": 28000
+    },
+    "portable-test": {
+      "preferred": "mini",
+      "total": 17,
+      "ranThere": 13,
+      "elsewhere": {
+        "builder": 4
+      },
+      "fallbacks": 0,
+      "failures": 1,
+      "nowhere": 0,
+      "medianWaitMs": 11000
+    }
+  }
+}

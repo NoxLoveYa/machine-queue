@@ -116,13 +116,15 @@ per-class `Limit` and `Idle`, and `Rules` (`@{ Class; Match; Limit }`, a regular
 
 ## `mq remote`
 
-`mq remote [-Machine m] -- <command>`, `-Probe [-ProbeItems msvc,xwin]`, `-Attach <id>`, `-Stop <id> [-Internal]`, `-DryRun`, and the switches in the
-header of `lib/remote-main.ps1`. Exit codes: the command's, 124, 130, 3 (infrastructure: `-ResultFile` says `infra: true`), 1 (refused locally).
+`mq remote [-Machine m] [--force] -- <command>`, `-Probe [-ProbeItems msvc,xwin]`, `-Attach <id>`, `-Stop <id> [-Internal]`, `-DryRun`, and the switches in the
+header of `lib/remote-main.ps1`. **A run on a disabled machine is refused** (exit 1, with the machine's reason and the end of the disable); `--force` runs it there with a warning line; an invalid machine
+is refused whatever `--force` says; `-Probe`, `-Attach`, `-Stop` and `-DryRun` are not refused ([config.md](config.md#a-machine-a-command-is-pinned-to)). Exit codes: the command's, 124, 130, 3 (infrastructure: `-ResultFile` says `infra: true`), 1 (refused locally).
 The sync commit is HEAD plus every uncommitted and untracked file in a temporary index; an untracked file that matches `*.exe *.dll *.node *.pdb *.run
 *.idx *.dmp *.etl .env*`, the project's `SyncDenyPath`, or is over `SyncMaxMb` (20) stops the run before anything is written (`-AllowUntracked <glob>`
 lets one through). The local copy of a run's log is `<jobs dir>/remote-logs/<machine>-<run id>.log`. `lib/remote-main.ps1` runs by itself when started
 as a script and exposes `Invoke-RemoteMain [string[]]` (it returns the exit code) when dot-sourced. A checkout without the queue's libraries
-(`lib/job-lib.ps1`, `job-queue.ps1`, `job-journal.ps1`) runs without a journal entry.
+(`lib/job-lib.ps1`, `job-queue.ps1`, `job-journal.ps1`) runs without a journal entry. With them, a run nobody gave `-Journal <id>` writes one entry of its own (placement `direct`, the class and
+preferred machine from the project's ranking; [journal.md](journal.md)); a run given `-Journal` (the queue's) writes none.
 
 ## `lib/hidden-run.js`
 

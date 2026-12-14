@@ -300,10 +300,16 @@ function Invoke-JobQueue([hashtable]$c) {
     # The job journal (job-journal.ps1; only with Journal = $true, so the unit tests of the queue write none): one entry with the ticket's id, saved
     # when the job queues, waits (the reasons, at most every 5 s), takes a slot (placement + attempt), ends an attempt and ends. It never fails the job.
     $jr = @{ Entry = $null; Done = $false }
-    if ($c.Journal) { $jr.Entry = New-JournalEntry @{ Id = $ticket.Id; Parent = $c.Parent; Class = $c.Class; Command = $c.Command; Project = $c.Project; Worktree = $(if ($c.WorktreeLabel) { $c.WorktreeLabel } else { $c.Worktree }); Expect = $c.Expect } }
+    # Every journal call of this function is guarded (the library's own functions catch, and a replaced or broken one must not matter either): a journal error prints
+    # one line and the job goes on without it. A journal that cannot make the entry leaves the job with no journal at all.
+    $jWarn = { param($err) try { Write-JournalWarning (Format-JournalError $err) } catch { } }
+    if ($c.Journal) {
+        try { $jr.Entry = New-JournalEntry @{ Id = $ticket.Id; Parent = $c.Parent; Class = $c.Class; Command = $c.Command; Project = $c.Project; Worktree = $(if ($c.WorktreeLabel) { $c.WorktreeLabel } else { $c.Worktree }); Expect = $c.Expect } }
+        catch { $jr.Entry = $null; & $jWarn $_ }
+    }
     $j = $jr.Entry
-    # $outcome '' = from the exit code and the reason (Get-JournalOutcome). Every journal hook of this function is guarded: a journal error prints one line, the job goes on.
-    $jEnd = { param($code, $outcome, $reason = '') try { if ($jr.Entry -and -not $jr.Done) { $jr.Done = $true; if (-not $outcome) { $outcome = Get-JournalOutcome $code $false $reason }; Complete-JournalEntry $jr.Entry $code $outcome $reason } } catch { Write-JournalWarning (Format-JournalError $_) } }
+    # $outcome '' = from the exit code and the reason (Get-JournalOutcome).
+    $jEnd = { param($code, $outcome, $reason = '') try { if ($jr.Entry -and -not $jr.Done) { $jr.Done = $true; if (-not $outcome) { $outcome = Get-JournalOutcome $code $false $reason }; Complete-JournalEntry $jr.Entry $code $outcome $reason } } catch { & $jWarn $_ } }
     $jWaitSig = ''; $jWaitAt = [datetime]::MinValue; $downTicks = @{}
     $freeMap = @{}
     try {
@@ -441,11 +447,21 @@ function Invoke-JobQueue([hashtable]$c) {
                             if ($m.Transport -notin 'self', 'fake') { $rid = New-RunId; $jLog = Get-RemoteLocalLogPath $m.Name $rid; $jLink = @($rid) }
                             elseif ($m.Transport -eq 'self') { $jLink = @($ticket.Id) }
                         } catch { $rid = ''; $jLog = ''; $jLink = @(); Write-JournalWarning (Format-JournalError $_) }
-                        Add-JournalAttempt $j $m.Name $rid $jLog $jLink ([int]$need.Threads)
+                        try { Add-JournalAttempt $j $m.Name $rid $jLog $jLink ([int]$need.Threads) } catch { & $jWarn $_ }
                     }
                     # (an abandoned attempt's runner may still be running: no closed record, which would hide it from the room until the probe sees it)
                     $r = $null
                     try { $r = & $c.Attempt $m $c.Command $ticket $rid $need $plc } finally { if ($r -and $r.Abandoned) { Close-Lease $lease -Discard } else { Close-Lease $lease } }
+                    # A result the loop cannot read (nothing returned, or stray output before it, or no exit code): never an exit 0. Stray output ahead of the result
+                    # is skipped (the last item that has a `Code` is the result); without any, the attempt is infrastructure (exit 3) and the journal says why.
+                    if ($r -is [array]) { $r = @($r | Where-Object { $null -ne $_ -and $null -ne $_.Code })[-1] }
+                    if ($null -eq $r -or ($null -eq $r.Code -and -not $r.Requeue)) {
+                        $noRes = "the attempt on $($m.Name) returned no result"
+                        & $say "job: ${noRes}: infrastructure (exit 3)"
+                        if ($j) { try { Close-JournalAttempt $j 'infra' 3 $noRes } catch { & $jWarn $_ } }
+                        & $jEnd 3 'infra' $noRes
+                        return 3
+                    }
                     # a given-back attempt (Requeue) never ran: attempt outcome `abandoned`, no exit code, reason `requeued: <why>`; not `infra`, which reads like an outage
                     if ($j) { try { if ($r.Requeue) { Close-JournalAttempt $j 'abandoned' $null "requeued: $($r.Reason)" } else { Close-JournalAttempt $j (Get-JournalOutcome $r.Code ([bool]$r.Abandoned) "$($r.Reason)") $r.Code "$($r.Reason)" ([long]$r.PeakMb) } } catch { Write-JournalWarning (Format-JournalError $_) } }
                     if ($r.Requeue) {

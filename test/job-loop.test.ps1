@@ -14,15 +14,15 @@ function Check([string]$what, $cond) { Assert-True ($cond -eq $true) $what }
 function CheckTry([string]$what, [scriptblock]$body) { try { Check $what (& $body) } catch { Assert-True $false "$what (threw: $($_.Exception.Message))" } }
 
 # ---- fakes of the journal library: each call is one line in $script:jlog. The real functions never throw (they warn and go on; New-JournalEntry returns $null when it cannot
-# make the entry): $script:jFail names the one that fails here (new returns $null, the others throw) to show the loop copes with both ----
+# make the entry): $script:jFail names the one that fails here (new returns $null, the others throw; newthrow and attempt are the two the real library never lets throw: the loop must cope with a replaced or broken one all the same) to show the loop copes with both ----
 $script:jlog = New-Object Collections.ArrayList
 $script:jFail = ''
 function Add-JLine([string]$s) { [void]$script:jlog.Add($s) }
 function Test-JFail([string]$what) { if ($script:jFail -eq $what) { throw 'disk full' } }
-function New-JournalEntry([hashtable]$f) { if ($script:jFail -eq 'new') { return $null }; Add-JLine "new class=$($f.Class) project=$($f.Project) worktree=$($f.Worktree) parent=$($f.Parent)"; [pscustomobject]@{ Id = $f.Id } }
+function New-JournalEntry([hashtable]$f) { if ($script:jFail -eq 'new') { return $null }; Test-JFail 'newthrow'; Add-JLine "new class=$($f.Class) project=$($f.Project) worktree=$($f.Worktree) parent=$($f.Parent)"; [pscustomobject]@{ Id = $f.Id } }
 function Set-JournalPlacement($e, $p) { Test-JFail 'placement'; Add-JLine "placement kind=$($p.kind) machine=$($p.machine)" }
 function Set-JournalWait($e, $w) { Add-JLine "wait position=$($w.position)" }
-function Add-JournalAttempt($e, [string]$machine, [string]$runId = '', [string]$log = '', [string[]]$link = @(), [int]$threads = 0) { Add-JLine "attempt machine=$machine threads=$threads runId=$([bool]$runId) link=$($link.Count)" }
+function Add-JournalAttempt($e, [string]$machine, [string]$runId = '', [string]$log = '', [string[]]$link = @(), [int]$threads = 0) { Test-JFail 'attempt'; Add-JLine "attempt machine=$machine threads=$threads runId=$([bool]$runId) link=$($link.Count)" }
 function Close-JournalAttempt($e, [string]$outcome, $exit = $null, [string]$reason = '', [long]$peakMb = 0) { Test-JFail 'close'; Add-JLine "close outcome=$outcome exit=$(if ($null -eq $exit) { 'null' } else { $exit }) reason=$reason peak=$peakMb" }
 function Complete-JournalEntry($e, $exit, [string]$outcome, [string]$reason = '', [long]$peakMb = 0) { Test-JFail 'complete'; Add-JLine "complete exit=$(if ($null -eq $exit) { 'null' } else { $exit }) outcome=$outcome reason=$reason" }
 function Get-JournalOutcome($code, [bool]$infra = $false, [string]$reason = '') { if ($infra) { 'infra' } elseif ($code -eq 0) { 'ok' } else { 'failed' } }
@@ -114,11 +114,13 @@ $code = & $runLoop 'jstop' 'prepared' @($mBuilder, $mDesk) $pUp { throw 'killed'
 CheckTry "journal: a job that is stopped (the attempt throws: Ctrl+C, a crash) completes as stopped with no exit code, closes no attempt, and leaves no lease and no ticket (the loop's result: $code)" {
     $code -eq -99 -and $script:jlog[$script:jlog.Count - 1] -eq 'complete exit=null outcome=stopped reason=' -and @($script:jlog | Where-Object { $_ -like 'close*' }).Count -eq 0 -and @(Get-HeldLeases $script:qDir 'builder').Count -eq 0 -and @(Get-Tickets $script:qDir).Count -eq 0
 }
-foreach ($f in 'new', 'placement', 'close', 'complete') {
+foreach ($f in 'new', 'newthrow', 'placement', 'attempt', 'close', 'complete') {
     $script:jFail = $f
     try { $code = & $runLoop "jfail-$f" 'prepared' @($mBuilder, $mDesk) $pUp (& $giveBack 0) $jx } finally { $script:jFail = '' }
     $ff = $f
-    if ($ff -eq 'new') {
+    if ($ff -eq 'newthrow') {
+        CheckTry "journal: New-JournalEntry that throws leaves the job without a journal: it runs, exit 0, one warning line and no other journal call (exit $code)" { $code -eq 0 -and $script:jlog.Count -eq 1 -and $script:jlog[0] -eq 'warning disk full' }
+    } elseif ($ff -eq 'new') {
         CheckTry "journal: an entry that cannot be made (New-JournalEntry returns `$null) leaves the job without a journal: it runs, exit 0, no journal call (exit $code)" { $code -eq 0 -and $script:jlog.Count -eq 0 }
     } else {
         CheckTry "journal: a journal function that throws ($ff) never fails the job: it runs and exits 0, one warning line says why, and the entry still completes unless that is the one that failed (exit $code)" {
@@ -126,6 +128,22 @@ foreach ($f in 'new', 'placement', 'close', 'complete') {
         }
     }
 }
+
+# ---- an attempt that returns nothing usable: never read as exit 0 ----
+$script:calls = @()
+$code = & $runLoop 'nullres' 'prepared' @($mBuilder, $mDesk) $pUp { param($m) $script:calls += $m.Name; $null } $jx
+$nl = @($script:jlog)
+CheckTry "no result: an attempt that returns `$null is infrastructure, exit 3 (never 0): the line says so, the journal closes the attempt and the job as infra with the reason, and no lease or ticket is left (exit $code)" {
+    $code -eq 3 -and $script:calls.Count -eq 1 -and @($script:qLines | Where-Object { $_ -eq 'job: the attempt on builder returned no result: infrastructure (exit 3)' }).Count -eq 1 -and
+        @($nl | Where-Object { $_ -eq 'close outcome=infra exit=3 reason=the attempt on builder returned no result peak=0' }).Count -eq 1 -and $nl[$nl.Count - 1] -eq 'complete exit=3 outcome=infra reason=the attempt on builder returned no result' -and
+        @($script:qLines | Where-Object { $_ -like 'job: finished on*' }).Count -eq 0 -and @(Get-HeldLeases $script:qDir 'builder').Count -eq 0 -and @(Get-Tickets $script:qDir).Count -eq 0
+}
+$code = & $runLoop 'nullres2' 'prepared' @($mBuilder, $mDesk) $pUp { param($m) }
+CheckTry "no result: the same with no journal in the context, and for an attempt that outputs nothing at all (exit $code)" { $code -eq 3 -and $script:jlog.Count -eq 0 }
+$code = & $runLoop 'nocode' 'prepared' @($mBuilder, $mDesk) $pUp { param($m) @{ Abandoned = $false; Reason = 'no code' } } $jx
+CheckTry "no result: a result table with no exit code is no result either: exit 3, infra (exit $code)" { $code -eq 3 -and $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=the attempt on builder returned no result' }
+$code = & $runLoop 'stray' 'prepared' @($mBuilder, $mDesk) $pUp { param($m) 'a stray line a transport function printed'; 42; @{ Code = 7; Abandoned = $false } } $jx
+CheckTry "no result: stray output ahead of the result is skipped: the last item with an exit code is the result (exit $code)" { $code -eq 7 -and $script:jlog[$script:jlog.Count - 1] -eq 'complete exit=7 outcome=failed reason=' }
 
 # ---- the give-up knob of a job whose every machine is unreachable ----
 $saved = $env:MQ_UNREACHABLE_SECONDS

@@ -451,10 +451,10 @@ foreach ($c in 'add', 'remove', 'disable', 'enable', 'import') {
     $r = Invoke-Mq 'machine', $c, 'x'
     Assert-True ($r.Code -eq 1 -and $r.Text -match "mq machine ${c}: not built yet") "machine $c is not built yet: exit 1"
 }
-foreach ($c in 'job', 'remote') {
-    $r = Invoke-Mq $c, '--', 'x'
-    Assert-True ($r.Code -eq 1 -and $r.Text -match "mq ${c}: not built yet") "mq $c is not built yet: exit 1"
-}
+$r = Invoke-Mq 'job', '--', 'x'
+Assert-True ($r.Code -eq 1 -and $r.Text -match 'job: no class for this command' -and $r.Text -notmatch 'not built yet') 'mq job is wired to lib/job-main.ps1: a command with no class and no ranking is refused with exit 1'
+$r = Invoke-Mq 'remote', '--', 'x'
+Assert-True ($r.Code -eq 1 -and $r.Text -match 'remote: no machine named' -and $r.Text -notmatch 'not built yet') 'mq remote is wired to lib/remote-main.ps1: no machine and no default is refused with exit 1'
 $r = Invoke-Mq @()
 Assert-True ($r.Code -eq 1 -and $r.Text -match 'usage: mq') 'mq alone prints the usage and exits 1'
 $r = Invoke-Mq 'help'

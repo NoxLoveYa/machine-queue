@@ -8,6 +8,10 @@
     # Classes that go first in the queue (something else waits on them). A class the dispatcher alone can run is the usual case.
     First = @('desktop-only')
 
+    # The job journal's kind (the monitor's icon: test, build or run) of a class whose name does not say it; the command's own words (test, build, check) and the names build, release, test, gate,
+    # timing, window, stress, portable, check and lint decide first (docs/journal.md).
+    Kinds = @{ 'prepared' = 'test' }
+
     # The class of a command that no rule and no preset classifies. Empty (the default): such a command needs -Class.
     DefaultClass = 'test'
 
