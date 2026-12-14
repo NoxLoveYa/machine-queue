@@ -7,6 +7,8 @@
     Ranking = 'dev/ranking.psd1'
     Classify = @(
         @{ Match = '(^|\s)bash\s+\S*run\.sh(\s|$)'; Class = 'shell-test'; Reason = 'the shell tests need macOS' }
+        @{ Match = '(^|\s)bash\s+\S*fault-mac\.test\.sh(\s|$)'; Class = 'shell-fault'; Reason = 'the macOS fault-injection suite' }
+        @{ Match = 'fault\.test\.ps1(\s|$)'; Class = 'fault'; Reason = 'the fault-injection suite (a worker to itself)' }
         @{ Match = 'run\.ps1(\s|$)'; Class = 'test'; Reason = 'the PowerShell tests' }
     )
 }
