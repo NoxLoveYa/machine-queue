@@ -83,7 +83,7 @@ no entry for any enabled machine fails at once with exit 3 ([Jobs that can never
   and, with none of our jobs there, the CPU under `Free.CpuIdle`. "Free" is binary.
 - `Get-MachineRoom` + `Test-JobFits`: memory and threads. A job's **need** (`Get-JobNeed`) is `Needs[class]` (or `Jobs.Default`), the class entry of the machine overriding `MemGb`, `Share` or `Threads`;
   `Exclusive` takes the whole machine. The threads are `Threads` (an absolute count, at most the machine's CPUs) or `Share` (`max(1, floor(Share x CPUs))`); `Threads` wins when both are given, and a later layer
-  (Default, `Needs`, the machine's entry) replaces an earlier one. The built-in `Jobs.Default` is `MemGb = 6; Threads = 2`: a class with no `Needs` entry, and an orphan with no usage sample, reserve 6 GB and 2 threads
+  (Default, `Needs`, the machine's entry) replaces an earlier one. A `Threads` or `Share` that is no number is ignored (the layer below it stands) and `mq job -Status` names it. The built-in `Jobs.Default` is `MemGb = 6; Threads = 2`: a class with no `Needs` entry, and an orphan with no usage sample, reserve 6 GB and 2 threads
   (L2's correction raises a heavier one at the first probe that sees it). A ranking that sets `Jobs.Default.Share` keeps its old meaning. A light `DefaultClass` is a class with `Threads = 2` in `Needs`. The room is the smaller of the ledger (capacity less KeepFree less every lease at its reservation) and the probe (what is free now, counting the jobs
   admitted after the probe started). Unknown capacity means one job at a time. `MaxJobs` caps the jobs.
 - **Heavy.** A machine's `Heavy` key (`Match`, `Ignore`, `MemGb`, `Threads`, `StateGlob`) names a long run the queue leaves room for. The probe's `heavy` field says it is there (any value but empty, `0`, `no`,
@@ -102,7 +102,9 @@ The class table is the **first-run guess**. After a command has run on a machine
   the window (10 runs, 30 days). A failed or limit run counts only when it raised the peak (the store keeps it only then). A sample dated more than a day ahead of now (a clock that stepped
   forward) and one with a field that is no number are skipped, here and by the writer.
 - Threads: `ceil(p75(avgCores) x (1 + CoresMarginPct))`, at least 1, over the samples that measured cores. The **grant** (what `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` are set to) is not learned: it
-  stays the class's `Share`. The lease's `threads` is the reservation; `grant` is the grant (a lease without it, an older queue version's, grants its `threads`).
+  stays the class's own setting (`Share` or `Threads`; a class with no `Needs` entry has `Jobs.Default`'s: **2 threads unless the ranking says otherwise, and that count is the grant as well as the
+  reservation**). With the cargo preset `mq job -Status` warns for such a class: `class X has no Needs entry: it reserves and is granted Jobs.Default (2 threads)`; give the class a `Needs` entry to
+  size it. The lease's `threads` is the reservation; `grant` is the grant (a lease without it, an older queue version's, grants its `threads`).
 - A learned value may exceed the class table. A need above what an empty machine has room for is clamped to it and becomes `Whole`, as before. An exclusive class skips all of this: the whole
   machine, and its start floor (`MinMemGb`) stays the table's.
 - The ticket carries the learning key (`NeedKey`, `Get-TicketNeedKeys`), so every dispatcher that reads it looks the same history up; `Get-TicketNeed` is `Get-JobNeed` with the estimate of that key
@@ -161,6 +163,7 @@ drops the commit term and the memory pressure gate. `RampSeconds` and `ThreadOve
 **Rollback to the decisions before the learning briefs** (no code change):
 `Jobs = @{ ...; Learn = @{ Enabled = $false; Live = $false; ProbeTerms = $false; AdmitPerProbe = 0; CpuFullPct = 0 } }`: the class table only, no live correction, no commit term, no pressure gate, no
 per-probe limit, no CPU gate. The room then equals the old formulas whatever the probe carries (`test/job.test.ps1`, "rollback (M1)"). `Enabled = $false` alone keeps the live correction and the gates.
+To get the default of a job of unknown size from before the 2-thread rule (half the machine) add `Default = @{ MemGb = 6; Share = 0.5 }` to `Jobs`: `Jobs = @{ Default = @{ MemGb = 6; Share = 0.5 }; Learn = @{ ... } }`.
 
 `mq job -History -Needs -Seed` imports the journal's peaks as samples (memory only), so history counts on day one, in one locked write. It skips an attempt the runner measured (it has `cpuSec` or
 `avgCores`: its sample was stored when it ended) and one whose exact entry already holds a sample of the same peak within 10 minutes of its end; a second import adds nothing.

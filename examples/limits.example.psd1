@@ -17,7 +17,9 @@
     # give that class a higher CpuSeconds than the default so that its own watch is not mistaken for work.
     Classes = @{
         'check' = @{ Limit = 1800; Idle = @{ CpuSeconds = 10 } }
-        'build' = @{ Limit = 2400 }
+        # DispatcherLimit = a ceiling on the dispatcher's limit (the larger of this row and the ranking's formula); SyncLimit = seconds the run may stay in `syncing` on a machine
+        # whose own SyncLimit is not set (default 600).
+        'build' = @{ Limit = 2400; DispatcherLimit = 3000; SyncLimit = 900 }
     }
     # Rules set a time limit by the command itself: the first rule whose Match (a regular expression on the command, its words joined by one space) and
     # Class (optional) fit wins over the class row. This one gives a `check` command that carries -Full its own limit.

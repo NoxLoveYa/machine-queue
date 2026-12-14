@@ -10,15 +10,17 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $PSScriptRoot 'assert.ps1')
 $remote = Join-Path $repo 'lib\remote-main.ps1'
 $base = if ($env:MQ_TEST_ROOT) { $env:MQ_TEST_ROOT } else { 'C:\mq-test' }
-# $mk .. $mk9 are used, one per case below.
+# $mk .. $mk10 are used, one per case below.
 $runTag = [Guid]::NewGuid().ToString('N').Substring(0, 6)
 $root = Join-Path $base "$PID-$runTag"
-# (a size that a ping of anyone else carries right now is not taken: ten in a row, $mk .. $mk + 9)
+# (a size that a ping of anyone else carries right now is not taken: eleven in a row, $mk .. $mk + 10; at most 50 tries, then the test stops)
+$mkTries = 0
 do {
+    if (++$mkTries -gt 50) { throw 'no free block of 11 ping packet sizes after 50 tries (does something else flood this machine with pings?)' }
     $mk = Get-Random -Minimum 1000 -Maximum 58000
-    $mkTaken = @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match " -l ($(($mk..($mk + 9)) -join '|')) 127\.0\.0\.1" }).Count
+    $mkTaken = @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match " -l ($(($mk..($mk + 10)) -join '|')) 127\.0\.0\.1" }).Count
 } while ($mkTaken -gt 0)
-$mk1 = $mk + 1; $mk2 = $mk + 2; $mk3 = $mk + 3; $mk4 = $mk + 4; $mk5 = $mk + 5; $mk6 = $mk + 6; $mk7 = $mk + 7; $mk8 = $mk + 8; $mk9 = $mk + 9
+$mk1 = $mk + 1; $mk2 = $mk + 2; $mk3 = $mk + 3; $mk4 = $mk + 4; $mk5 = $mk + 5; $mk6 = $mk + 6; $mk7 = $mk + 7; $mk8 = $mk + 8; $mk9 = $mk + 9; $mk10 = $mk + 10
 $work = New-TestRoot
 . (Join-Path $repo 'lib\remote-lib.ps1')
 $wtName = Get-WorktreeKey $repo        # the remote folder of this worktree: leaf name + a short hash of the path
@@ -599,6 +601,21 @@ try {
     Check "sync bound: a run that stays in syncing past the limit is stopped and given up as infrastructure (exit 3, reason names 'syncing') (exit $($r.Code))" ($r.Code -eq 3 -and $j.infra -eq $true -and $j.reason -match 'stayed in syncing' -and $r.Out -match 'syncing on .* for over 4 s')
     Check 'sync bound: the runner was stopped (a stop file, an exit file 3), no lock or slot is left and the command never ran' ($srd -and (Test-Path "$($srd.FullName)\stop") -and (Wait-Until { (Read-File "$($srd.FullName)\exit") -eq '3' } 15) -and (Wait-Until { @(Get-ChildItem "$root\lock", "$root\slot" -ErrorAction SilentlyContinue).Count -eq 0 } 15) -and (Get-Pings $mk9).Count -eq 0)
 
+    # H-A 8, second case: the hook starts a child during the sync (a ping, run like a sync's git call, in the runner's sync job object), as a hung git would. The stop by pid ends the runner and
+    # the job object takes the child with it: before, only the runner went and a hung git stayed (with its `index.lock`). Then the next run of the worktree removes a stale index.lock.
+    $rf = Join-Path $work 'res-sync-child.json'
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('-IdleLimit', '0', '-ResultFile', "`"$rf`"", '--', 'ping.exe', '-n', '5', '-l', "$mk9", '127.0.0.1') $repo @{ MQ_REMOTE_TEST_SYNC_CHILD = $mk10; MQ_REMOTE_SYNC_LIMIT = 8 }
+    $sync1 = Wait-Until { @(Get-Pings $mk10).Count -ge 1 } 30
+    $r = Wait-Remote $poller 90
+    $srd = & $watch
+    Check "sync child: the hook's ping ran during the sync ($sync1) and the poller gave the run up as infrastructure after the sync limit (exit $($r.Code))" ($sync1 -and $r.Code -eq 3 -and $r.Out -match 'syncing on .* for over 8 s')
+    Check 'sync child: the stop took the runner AND its child: no ping of the case is left, the command never ran' ((Wait-Until { (Get-Pings $mk10).Count -eq 0 } 15) -and (Get-Pings $mk9).Count -eq 0 -and $srd -and (Test-Path "$($srd.FullName)\stop"))
+    $stale = "$root\wt\$wtName\.git\index.lock"
+    Set-Content $stale 'left by a killed git'
+    $r = Wait-Remote (Start-Remote @('-IdleLimit', '0', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"'))
+    Check "stale index.lock: the next sync of the worktree removes it and the run goes through (exit $($r.Code))" ($r.Code -eq 0 -and -not (Test-Path $stale))
+
     # The runner's watchdog health: an error inside one pass of the watchdog loop is one WARNING line in the run's log and the thread goes on (the run is fine); a thread that
     # ENDS is not the run's good result: before the command starts the command does not start, and during it the result is given up (exit 3, infrastructure) with a loud line.
     $sleep6 = '"Start-Sleep -Seconds 6"'
@@ -1136,7 +1153,7 @@ Start-Sleep -Seconds 600
     # Detached runners (their command line is exactly what agent.ps1 builds, with this test's own root) and the marked pings the flood
     # command started, both created after the test began. Never matched by a substring anywhere in a command line: that would hit
     # whatever shell runs this test.
-    $sizes = ' -l (' + (($mk..($mk + 9)) -join '|') + ') 127\.0\.0\.1'
+    $sizes = ' -l (' + (($mk..($mk + 10)) -join '|') + ') 127\.0\.0\.1'
     $runnerLine = '^powershell\.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + [regex]::Escape("$root\run\") + '[0-9a-f-]+' + [regex]::Escape('\bin\runner.ps1') + '" -RunDir "'
     foreach ($c in @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='ping.exe'" -ErrorAction SilentlyContinue)) {
         if ($c.CreationDate -lt $testStart) { continue }

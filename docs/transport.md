@@ -94,7 +94,7 @@ Another toolchain does not mend while a job waits, so the queue reports it as a 
 | `interactive`, `test*` / `JOB_TEST_*` | Windows interactive run; test hooks |
 
 The runner takes the worktree lock, a slot, syncs (`git fetch` of the ref from `<root>/repo.git`, `checkout -f --detach`), writes `.<prefix>-owner`
-(`repo`, `path`, `clone`, `name`), then runs the command with `MQ_REMOTE_RUN=<run id>` set. Windows starts the command **inside a Job Object**, macOS in
+(`repo`, `path`, `clone`, `name`), then runs the command with `MQ_REMOTE_RUN=<run id>` set. Windows starts the command **inside a Job Object** (the sync's git calls in another one), macOS in
 its own process group; the run's watchdog samples only that run's processes and ends only those. No tool path is hard-coded: a tool folder is a
 `PathAppend` entry of the machine (for example `%USERPROFILE%\.cargo\bin`).
 
@@ -115,7 +115,10 @@ never retried.
   `runner died (killed or crashed)` plus `; its command was ended` and `; its git sync was ended` for what it really ended, and `exit` 3 (a `stop` file turns it into that stop's end: 130 for `hand`). `prepare` and `stop` do the same for a run folder whose
   runner is gone (`runner_state` says so) and whose heartbeat is older than twice its poll limit (`prepare`, `runner gone (machine restarted or runner killed)`) or at once (`stop`); a
   runner that lives, or that `ps` cannot tell apart, is left alone. A `child` whose start differs (a reused pid) ends nothing.
-- **Windows.** The runner holds the Job Object with `KILL_ON_JOB_CLOSE`: its death ends the command. `prepare` closes a run folder with no `exit`, a gone runner and a heartbeat older than twice
+- **Windows.** The runner holds two Job Objects with `KILL_ON_JOB_CLOSE`: one for the command, one for the sync's calls (`git`, started through `MqJob.RunSync`, the command's
+  counters stay its own). Its death, a `stop` by pid included, ends the command or a git call that hangs, with its children, so no git is left holding `index.lock`. A lock that
+  a git killed some other way left (`<worktree>\.git\index.lock`, also in a submodule) is removed by the next sync of that worktree unless a live `git.exe` names the folder; the
+  worktree's own lock is held then, so no other run of it exists. `prepare` closes a run folder with no `exit`, a gone runner and a heartbeat older than twice
   its poll limit, the same way.
 - **A run folder no start got going** (no `claim`, no `pid`, no job file, untouched for 2 minutes: a start refused by a full disk leaves one) is dropped by `prepare`. A `start` whose claim cannot be made
   because the folder refuses new files (not because an earlier start made it) ends at once with `RC-FAIL cannot write the run folder ...` and removes the empty folder.
@@ -137,18 +140,22 @@ per-class `Limit` and `Idle`, and `Rules` (`@{ Class; Match; Limit }`, a regular
 (`Import-JobLimits <path>`, else `MQ_LIMITS`, else the defaults: 600 s under 2 CPU-seconds). A file that cannot be read or parsed gives the defaults and one
 `job: WARNING: <file> could not be read (<error>); the built-in defaults apply ...` line (once per file and process), never a silent fallback. The queue hands
 each attempt's numbers to `mq remote`. On the dispatcher the class row is raised to the formula for the dispatcher's entry when that is larger (`Get-DispatcherLimit`):
-the row's numbers are the workers', and the dispatcher runs the same class at fewer threads. A matching rule is not raised.
+the row's numbers are the workers', and the dispatcher runs the same class at fewer threads. A matching rule is not raised. A class row's optional `DispatcherLimit` caps that
+larger number. A `Limit` of 0 (or unreadable) in a rule or a class row is skipped on a worker too: the next source (the row, then the formula) gives the limit.
 
 **What the poller bounds that the runner cannot.** A runner whose watchdog is gone bounds nothing, so the poller (`Wait-Run` in `lib/remote-main.ps1`) stops the run (`stop`
-kills the runner by pid, and its Job Object or process group takes the command with it) before it gives it up as infrastructure (exit 3):
-- the heartbeat is older than 30 s (`MQ_REMOTE_STALE_SECONDS` shortens it in the tests): `runner heartbeat lost`;
-- the run has stayed in `syncing` for over 600 s (`MQ_REMOTE_SYNC_LIMIT`; a git fetch or checkout that hangs, a process list that hangs): `stayed in syncing`.
+kills the runner by pid, and its Job Objects or process group take the command, or a sync's git call that hangs, with it) before it gives it up as infrastructure (exit 3):
+- the heartbeat is older than 30 s (`MQ_REMOTE_STALE_SECONDS` shortens it in the tests) **at two polls that are at least that long apart** on the poller's own Stopwatch: `runner heartbeat lost`.
+  The age is the machine's wall clock against the file's stamp, so one reading after a clock step proves nothing; a reading that is not stale (or is negative) starts the count again.
+  `-1` alone means "no heartbeat file yet" (60 s of grace);
+- the run has stayed in `syncing` for over 600 s (a git fetch or checkout that hangs, a process list that hangs): `stayed in syncing`. The limit is the machine file's `SyncLimit`,
+  else the class row's `SyncLimit` in the limits file, else `MQ_REMOTE_SYNC_LIMIT`, else 600. A value below 1 or not a whole number is skipped (0 would stop every run at its first poll).
 
 **The Windows runner's own watchdog health.** An error in one pass of the watchdog loop is one `WARNING: the watchdog failed (it goes on): <error>` line in the run's log
 (then one in 30 passes) and the pass is tried again. A watchdog thread that ENDED anyway fails the run loudly: before the command starts, the command does not start
 (`runner error: the watchdog thread stopped before the command started: <why>`); when it ended during the command, the result is not trusted (exit 3, `the watchdog thread
 stopped: <why>`) and the job runs again where something watches it. Test hooks: `testWatchdogThrow`, `testWatchdogExit` (1 = before the command, 2 = during it),
-`testStopHeartbeat` (the thread returns quietly once the command runs: the poller's bound above), `testDelayInSyncMs`.
+`testStopHeartbeat` (the thread returns quietly once the command runs: the poller's bound above), `testDelayInSyncMs`, `testSyncChild` (a ping of that packet size, run like a sync's git call: a stop by pid must take it down).
 
 ## Usage
 
@@ -234,7 +241,7 @@ the names in `MQ_JOURNALING_SCRIPTS`). Environment: `MQ_JOURNAL_DIR`, `MQ_JOBS_D
 | Variable | Meaning |
 |---|---|
 | `MQ_REMOTE_POLL_LIMIT`, `MQ_REMOTE_SLOT_LIMIT` | shorten the runner's two waits (the tests) |
-| `MQ_REMOTE_STALE_SECONDS` (30), `MQ_REMOTE_SYNC_LIMIT` (600) | the poller's heartbeat age and `syncing` time after which it stops the run (the tests shorten them) |
+| `MQ_REMOTE_STALE_SECONDS` (30), `MQ_REMOTE_SYNC_LIMIT` (600) | the poller's heartbeat age and `syncing` time after which it stops the run (the tests shorten them; a whole number of 1 or more, else the default; `SyncLimit` in a machine or class row comes first) |
 | `MQ_REMOTE_TEST_<NAME>` | a test hook of the agent or runner |
 | `MQ_LIMITS` | the limits file when no path is given |
 | `MQ_TEST_ROOT` | the base folder of `test/remote-local.test.ps1`'s per-run folders (default `C:\mq-test`) |

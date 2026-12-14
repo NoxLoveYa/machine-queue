@@ -5,7 +5,7 @@
 # time unusable): infrastructure, not a test result; then <RunDir>\infra holds the reason.
 # The command is STARTED inside a Windows Job Object (CreateProcess with PROC_THREAD_ATTRIBUTE_JOB_LIST; fallback: suspended, assign,
 # resume), so no child it spawns can escape before an assign. KILL_ON_JOB_CLOSE is intended: when the runner dies, its job handle closes
-# and the whole tree goes with it. `busy now`, -Stop and "nobody polls" end the job and, being sticky (a flag, and the watchdog fires every
+# and the whole tree goes with it. The sync's git calls run in a second job object of the same kind (MqJob.RunSync): a runner ended by pid during the sync takes its hung git with it. `busy now`, -Stop and "nobody polls" end the job and, being sticky (a flag, and the watchdog fires every
 # loop while the reason stands), also a command that has not started yet. The command's output goes through one pipe this runner reads.
 param([Parameter(Mandatory = $true)][string]$RunDir)
 $ErrorActionPreference = 'Continue'
@@ -151,10 +151,23 @@ public static class MqJob {
     static readonly object jobLock = new object();
     static readonly object logLock = new object();
 
-    // One job object for the runner's life; KILL_ON_JOB_CLOSE: when the runner dies, so does everything in it (intended).
+    // Two job objects for the runner's life, both KILL_ON_JOB_CLOSE: when the runner dies, so does everything in them (intended). `job` holds the command's
+    // tree (its CPU, memory and peak are the command's own); `syncJob` holds the sync's git calls, so a git that hangs, or a child of it, ends with the runner.
+    static IntPtr syncJob = IntPtr.Zero;
     static void Create() {
         lock (jobLock) {
             if (job != IntPtr.Zero) return;
+            job = NewJob();
+        }
+    }
+    static void CreateSync() {
+        lock (jobLock) {
+            if (syncJob != IntPtr.Zero) return;
+            syncJob = NewJob();
+        }
+    }
+    static IntPtr NewJob() {
+        {
             if (TestFailCreate) throw new MqJobException("test hook: no job object");
             IntPtr j = CreateJobObject(IntPtr.Zero, null);
             if (j == IntPtr.Zero) throw new MqJobException("CreateJobObject failed: " + Marshal.GetLastWin32Error());
@@ -166,7 +179,7 @@ public static class MqJob {
                 Marshal.StructureToPtr(ext, mem, false);
                 if (!SetInformationJobObject(j, 9, mem, (uint)size)) throw new MqJobException("SetInformationJobObject failed: " + Marshal.GetLastWin32Error());
             } finally { Marshal.FreeHGlobal(mem); }
-            job = j;
+            return j;
         }
     }
     // The most memory the job's processes held together (PeakJobMemoryUsed, committed bytes), in MB; 0 when it cannot be read. The peak
@@ -260,7 +273,7 @@ public static class MqJob {
     }
     // CreateProcess with stdin = NUL, stdout and stderr = the pipe's write end, only those handles inherited; inJob: the job is named in the
     // attribute list (the process is born inside it), else the process is made suspended.
-    static bool Launch(string file, string cmd, string dir, IntPtr nul, IntPtr write, bool inJob, out PROCESS_INFORMATION pi, out int err) {
+    static bool Launch(IntPtr jobH, string file, string cmd, string dir, IntPtr nul, IntPtr write, bool inJob, out PROCESS_INFORMATION pi, out int err) {
         IntPtr size = IntPtr.Zero;
         int count = inJob ? 2 : 1;
         InitializeProcThreadAttributeList(IntPtr.Zero, count, 0, ref size);
@@ -275,7 +288,7 @@ public static class MqJob {
             Marshal.WriteIntPtr(handles, 0, nul); Marshal.WriteIntPtr(handles, IntPtr.Size, write);
             if (!UpdateProcThreadAttribute(list, 0, (IntPtr)0x20002, handles, (IntPtr)(IntPtr.Size * 2), IntPtr.Zero, IntPtr.Zero)) { err = Marshal.GetLastWin32Error(); return false; }   // PROC_THREAD_ATTRIBUTE_HANDLE_LIST
             if (inJob) {
-                Marshal.WriteIntPtr(jobs, job);
+                Marshal.WriteIntPtr(jobs, jobH);
                 if (!UpdateProcThreadAttribute(list, 0, (IntPtr)0x2000D, jobs, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero)) { err = Marshal.GetLastWin32Error(); return false; }   // PROC_THREAD_ATTRIBUTE_JOB_LIST
             }
             STARTUPINFOEX si = new STARTUPINFOEX();
@@ -298,9 +311,14 @@ public static class MqJob {
     // started). After the command ends the job is always ended too, once the pipe has had graceMs to drain: a leftover child that holds the
     // pipe open would hang us, one that does not hold it must not outlive the command either (this end does not set the sticky flag).
     // A command that cannot be started is a Win32Exception; the job object failing (also NUL) is an MqJobException.
-    public static int Run(string file, string[] args, string dir, Stream log, int graceMs) {
-        KilledWhileRunning = false;
-        Create();
+    public static int Run(string file, string[] args, string dir, Stream log, int graceMs) { return Exec(false, file, args, dir, log, graceMs); }
+    // The same for one of the sync's calls (git fetch, checkout, ...), in the runner's other job object: a call that hangs ends with the runner (a -Stop by pid), with its
+    // children, so none is left holding a lock (`index.lock`). It leaves the command's job, its CPU and memory counters, and KilledWhileRunning alone.
+    public static int RunSync(string file, string[] args, string dir, Stream log, int graceMs) { return Exec(true, file, args, dir, log, graceMs); }
+    static int Exec(bool sync, string file, string[] args, string dir, Stream log, int graceMs) {
+        if (!sync) KilledWhileRunning = false;
+        if (sync) CreateSync(); else Create();
+        IntPtr jb = sync ? syncJob : job;
         string[] q = new string[args.Length + 1];
         q[0] = Quote(file);
         for (int i = 0; i < args.Length; i++) q[i + 1] = Quote(args[i]);
@@ -319,14 +337,14 @@ public static class MqJob {
         bool started = false;
         try {
             lock (jobLock) {
-                if (killed) { KilledWhileRunning = true; return 3; }
+                if (killed) { if (!sync) KilledWhileRunning = true; return 3; }
                 int err = 0;
                 bool inJob = !TestForceSuspended;
-                if (inJob) started = Launch(file, cmd, dir, nul, write, true, out pi, out err);
+                if (inJob) started = Launch(jb, file, cmd, dir, nul, write, true, out pi, out err);
                 if (!started && (!inJob || err == 87 || err == 50)) {   // no job list on this Windows (invalid parameter / not supported): suspended, assign, resume
-                    started = Launch(file, cmd, dir, nul, write, false, out pi, out err);
+                    started = Launch(jb, file, cmd, dir, nul, write, false, out pi, out err);
                     if (started) {
-                        if (!AssignProcessToJobObject(job, pi.Process)) {
+                        if (!AssignProcessToJobObject(jb, pi.Process)) {
                             int e2 = Marshal.GetLastWin32Error();
                             TerminateProcess(pi.Process, 1); CloseHandle(pi.Thread); CloseHandle(pi.Process);
                             started = false;                         // the finally block closes the pipe's read end
@@ -334,7 +352,7 @@ public static class MqJob {
                         }
                         if (killed) {                                // a stop came while we started: it never runs
                             TerminateProcess(pi.Process, 3); CloseHandle(pi.Thread); CloseHandle(pi.Process);
-                            started = false; KilledWhileRunning = true;
+                            started = false; if (!sync) KilledWhileRunning = true;
                             return 3;
                         }
                         if (ResumeThread(pi.Thread) == 0xFFFFFFFF) {
@@ -346,7 +364,7 @@ public static class MqJob {
                     }
                 }
                 if (!started) throw new Win32Exception(err);
-                if (killed) TerminateJobObject(job, 3);              // a stop came while we started
+                if (killed) TerminateJobObject(jb, 3);              // a stop came while we started
             }
         } finally {
             CloseHandle(write);                                      // our copy: the pipe ends when the job's processes close theirs
@@ -357,10 +375,11 @@ public static class MqJob {
         if (TestDelayAfterStartMs > 0) Thread.Sleep(TestDelayAfterStartMs);
         Thread t1 = Pump(new FileStream(new SafeFileHandle(read, true), FileAccess.Read, 4096, false), log);
         WaitForSingleObject(pi.Process, 0xFFFFFFFF);
-        KilledWhileRunning = killed;                                 // the state at the end of the command, not after
+        if (!sync) KilledWhileRunning = killed;                      // the state at the end of the command, not after
         uint code = 0; GetExitCodeProcess(pi.Process, out code); CloseHandle(pi.Process);
         bool drained = t1.Join(graceMs);
-        lock (jobLock) { TerminateJobObject(job, 3); }               // also a grandchild that does not hold the pipe
+        // the command: also a grandchild that does not hold the pipe; a sync call: only what holds the pipe (a detached git gc it left may go on)
+        if (!sync || !drained) { lock (jobLock) { TerminateJobObject(jb, 3); } }
         if (!drained) t1.Join(5000);
         return unchecked((int)code);
     }
@@ -607,10 +626,24 @@ function Stop-Leftovers {
         }
     }
 }
+# One of the sync's calls (git, and the test hook's child), run inside the runner's sync job object (MqJob.RunSync): a call that hangs, and every child of it, ends when
+# this runner is ended by pid (the poller's sync bound, `stop`); none is left holding `index.lock`. Output goes to the log; returns the exit code.
 function Invoke-Logged([string]$exe, [string[]]$a) {
     Test-Abort
-    & $exe @a 2>&1 | ForEach-Object { $log.WriteLine("$_") }
-    $LASTEXITCODE
+    $app = Get-Command $exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $app) { throw "cannot run ${exe}: not found" }
+    [MqJob]::RunSync($app.Source, $a, [IO.Directory]::GetCurrentDirectory(), $log.BaseStream, 5000)
+}
+# An `index.lock` that a killed git left behind (the worktree is ours alone: its lock is held, so no other run of it exists) fails every later sync of it. It goes unless a live
+# git names the folder in its command line; when the process list cannot be read it stays (nothing is proved).
+function Remove-StaleIndexLock([string]$dir) {
+    $lock = Join-Path $dir '.git\index.lock'
+    if (-not [IO.File]::Exists($lock)) { return }
+    try {
+        $live = @(Get-CimInstance Win32_Process -Filter "Name='git.exe'" -ErrorAction Stop | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($dir, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+        if ($live.Count) { Log "index.lock in $dir stays: git pid $($live[0].ProcessId) names this folder"; return }
+        [IO.File]::Delete($lock); Log "removed a stale $lock (no live git holds it)"
+    } catch { Log "index.lock in $dir not removed: $($_.Exception.Message)" }
 }
 # Submodules (docs/transport.md, "Submodules"): the controller pushed each initialised submodule's sync commit to this machine's repo.git as
 # refs/heads/wipsub/<worktree key>/<key of the submodule's path>, and the checked-out tree names that commit as the gitlink. Nothing here reads the
@@ -630,6 +663,7 @@ function Sync-Submodules([string]$dir, [string]$relPrefix) {
         if ($have -ne $want) { Log "submodule $full not synced (the controller sent no commit for it); its folder stays empty"; continue }
         $sd = Join-Path $dir $path.Replace('/', '\')
         if (-not (Test-Path "$sd\.git")) { New-Item -ItemType Directory -Force $sd | Out-Null; [void](Invoke-Logged git @('init', '-q', $sd)); [void](Invoke-Logged git @('-C', $sd, 'remote', 'add', 'origin', $repo)) }
+        Remove-StaleIndexLock $sd
         [void](Invoke-Logged git @('-C', $sd, 'config', 'core.autocrlf', $job.autocrlf))
         if ((Invoke-Logged git @('-C', $sd, 'fetch', '-q', '--no-recurse-submodules', 'origin', "+refs/heads/${subRef}:refs/remotes/origin/$subRef")) -ne 0) { throw "git fetch of submodule $full failed" }
         if ((Invoke-Logged git @('-C', $sd, 'checkout', '-q', '-f', '--detach', "refs/remotes/origin/$subRef")) -ne 0) { throw "git checkout of submodule $full failed" }
@@ -664,11 +698,14 @@ try {
     Set-State 'syncing'
     if ($job.testDelayInSyncMs) { Start-Sleep -Milliseconds ([int]$job.testDelayInSyncMs) }      # test hook: a sync that hangs (git fetch, checkout, the process list)
     if ([int]$job.testWatchdogExit -eq 1) { for ($i = 0; $i -lt 300 -and -not (Get-WatchdogDeath); $i++) { Start-Sleep -Milliseconds 100 } }      # test hook: go on once the thread has ended
+    # test hook: a child that hangs during the sync, as a hung git would (a ping of the given packet size, 300 echoes), run like the sync's own calls; a -Stop by pid must take it down
+    if ($job.testSyncChild) { [void](Invoke-Logged ping @('-n', '300', '-l', "$($job.testSyncChild)", '127.0.0.1')) }
     Stop-Leftovers
     $repo = "$root\repo.git"; $ref = $job.ref
     if (-not (Test-Path "$wt\.git")) { New-Item -ItemType Directory -Force $wt | Out-Null; [void](Invoke-Logged git @('init', '-q', $wt)); [void](Invoke-Logged git @('-C', $wt, 'remote', 'add', 'origin', $repo)) }
     # The owner marker: prune deletes a folder only when it carries this repository's marker, this clone of it (the controller's
     # common git dir) and this very folder name (a hand copy keeps another one), and the controller's worktree is gone.
+    Remove-StaleIndexLock $wt
     [void](Invoke-Logged git @('-C', $wt, 'config', 'core.autocrlf', $job.autocrlf))
     if ((Invoke-Logged git @('-C', $wt, 'fetch', '-q', '--no-recurse-submodules', 'origin', "+refs/heads/${ref}:refs/remotes/origin/$ref")) -ne 0) { throw 'git fetch failed' }
     if ((Invoke-Logged git @('-C', $wt, 'checkout', '-q', '-f', '--detach', "refs/remotes/origin/$ref")) -ne 0) { throw 'git checkout failed' }

@@ -84,4 +84,55 @@ Assert-True ($r.Out -match '(?m)^GOT 0\s*$') 'inheritance: an inheritable handle
 Assert-True ($r.Out -match '(?m)^CHILD start\s*$') 'inheritance: the child''s stdout reaches this process''s stdout (the standard handle is inherited)'
 Assert-True ($r.Out -match '(?m)^NONINHERITABLE-STDOUT-ARRIVED\s*$' -and $r.Out -match '(?m)^EXIT2 0\s*$') 'inheritance: a standard handle that is not inheritable is passed on as a duplicate: the child''s output arrives'
 
+# ---- a job that was ended is closed: the next start has a fresh one (a terminated job can refuse an assignment, error 5, for ~100 ms) ----
+$marker = 'MQRENEW' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+$renew = @'
+. '@@REPO@@\lib\job-main.ps1'
+[void](Initialize-JobHold)
+$f = [MqJobHold].GetField('job', [Reflection.BindingFlags]'NonPublic,Static')
+$m = $env:MQ_TEST_MARKER
+$p = Start-HeldProcess 'cmd.exe' "/c echo ${m}A & ping -n 60 127.0.0.1 > nul"
+Write-Output "BEFORE handle $($f.GetValue($null).ToInt64() -ne 0) active $((Get-JobHoldActive) -ge 1)"
+Stop-JobHoldProcesses $p
+[void]$p.WaitForExit(15000)
+Write-Output "AFTER_STOP handle $($f.GetValue($null).ToInt64())"
+$q = $null
+try { $q = Start-HeldProcess 'cmd.exe' "/c echo ${m}B & ping -n 60 127.0.0.1 > nul"; Write-Output 'START2 ok' } catch { Write-Output "START2 REFUSED: $($_.Exception.Message)" }
+Write-Output "AFTER_START handle $($f.GetValue($null).ToInt64() -ne 0) active $((Get-JobHoldActive) -ge 1)"
+if ($q) { Stop-JobHoldProcesses $q }
+'@
+try {
+    $r = Invoke-Scenario 'renew' $renew @{ MQ_TEST_MARKER = $marker }
+    Assert-True ($r.Out -match '(?m)^BEFORE handle True active True\s*$') "fresh job: the first start made a job that holds the process ($($r.Out.Trim() -replace '\s+', ' ') $($r.Err.Trim()))"
+    Assert-True ($r.Out -match '(?m)^AFTER_STOP handle 0\s*$') 'fresh job: Stop-JobHoldProcesses closed the terminated job (no handle is held)'
+    Assert-True ($r.Out -match '(?m)^START2 ok\s*$' -and $r.Out -match '(?m)^AFTER_START handle True active True\s*$') 'fresh job: the next start made a new job and was taken by it'
+} finally { Stop-MarkedProcesses $marker }
+
+# ---- a start after Stop-JobHoldProcesses is never refused (the audit's loop: 2 in about 840 cycles got error 5 for ~100 ms with one job for the whole process) ----
+# 300 cycles of start, wait for the tree, Stop-JobHoldProcesses; every start after a stop counts. A refusal that Start-JobHoldProcess had to retry is counted too (reported, not failed).
+$marker = 'MQSTRESS' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+$psize = Get-Random -Minimum 20000 -Maximum 60000
+$stress = @'
+. '@@REPO@@\lib\job-main.ps1'
+[void](Initialize-JobHold)
+$m = $env:MQ_TEST_MARKER; $sz = $env:MQ_TEST_PSIZE
+$cap = [Diagnostics.Stopwatch]::StartNew(); $refused = 0; $cycles = 0; $msg = ''
+for ($i = 0; $i -lt 300 -and $cap.Elapsed.TotalSeconds -lt 420; $i++) {
+    $p = $null
+    try { $p = Start-HeldProcess 'cmd.exe' "/c echo ${m}>nul & ping -n 300 -l $sz 127.0.0.1 > nul" } catch { $refused++; $msg = $_.Exception.Message }
+    if ($p) {
+        $w = [Diagnostics.Stopwatch]::StartNew()
+        while ((Get-JobHoldActive) -lt 2 -and $w.ElapsedMilliseconds -lt 10000) { [Threading.Thread]::Sleep(10) }
+        Stop-JobHoldProcesses $p
+        [void]$p.WaitForExit(15000)
+    }
+    $cycles++
+}
+Write-Output "STRESS cycles $cycles refused $refused retries $script:JobHoldRetries $msg"
+'@
+try {
+    $r = Invoke-Scenario 'stress' $stress @{ MQ_TEST_MARKER = $marker; MQ_TEST_PSIZE = $psize } 480
+    Assert-True ($r.Out -match '(?m)^STRESS cycles 300 refused 0 retries \d+') "stress: 300 start/stop cycles, no start refused ($($r.Out.Trim() -replace '\s+', ' ') $($r.Err.Trim()))"
+} finally { Stop-MarkedProcesses $marker; Stop-MarkedProcesses "-l $psize 127.0.0.1" }
+
 Complete-Tests

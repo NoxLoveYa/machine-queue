@@ -44,6 +44,22 @@
 
 . (Join-Path $PSScriptRoot 'remote-lib.ps1')
 
+# Seconds a run may stay in `syncing` before the poller stops it: the machine's own `SyncLimit` (machine file), else the class's (the limits file's `Classes` row), else
+# MQ_REMOTE_SYNC_LIMIT, else 600. A value that is not a whole number of at least 1 is skipped (0 would stop every run at its first poll).
+function Get-SyncLimitSeconds($machine, [string]$class = '', $limits = $null) {
+    $cands = @()
+    if ($machine) { $cands += $machine.SyncLimit }
+    if ($class) {
+        try {
+            if (-not $limits -and (Get-Command Import-JobLimits -ErrorAction SilentlyContinue)) { $limits = Import-JobLimits }
+            if ($limits -and $limits.Classes -and $limits.Classes.ContainsKey($class) -and $limits.Classes[$class] -is [hashtable]) { $cands += $limits.Classes[$class].SyncLimit }
+        } catch { }
+    }
+    $cands += $env:MQ_REMOTE_SYNC_LIMIT
+    foreach ($c in $cands) { if ("$c" -match '^[1-9]\d*$') { return [int]"$c" } }
+    600
+}
+
 # Returns the exit code. Every way out goes through Exit-With, which writes the result file and closes the journal entry first.
 function Invoke-RemoteMain([string[]]$ArgList = @()) {
     $ErrorActionPreference = 'Continue'
@@ -175,10 +191,10 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             $followLimit = if ($Limit -gt 0) { $Limit + 60 } else { 0 }      # (the runner has the limit too and ends the command at $Limit: this one is for a runner that is gone)
             $dec = $utf8.GetDecoder()
             # A run whose runner cannot bound itself (a hung git fetch or checkout, a hung process list while it syncs; a dead heartbeat thread, which is also its watchdog) is stopped from
-            # here: `stop` kills the runner by pid, and the Job Object (or process group) it holds takes the command's tree with it. The tests shorten both numbers.
-            $syncLimit = if ($env:MQ_REMOTE_SYNC_LIMIT -match '^\d+$') { [int]$env:MQ_REMOTE_SYNC_LIMIT } else { 600 }
-            $staleSec = if ($env:MQ_REMOTE_STALE_SECONDS -match '^\d+$') { [int]$env:MQ_REMOTE_STALE_SECONDS } else { 30 }
-            $syncSw = $null
+            # here: `stop` kills the runner by pid, and the Job Objects (or process group) it holds take the command's tree, or the sync's git calls, with it. The tests shorten both numbers.
+            $syncLimit = Get-SyncLimitSeconds $m $(if ((Test-Path variable:jClass) -and $jClass) { $jClass } else { '' })
+            $staleSec = if ($env:MQ_REMOTE_STALE_SECONDS -match '^[1-9]\d*$') { [int]$env:MQ_REMOTE_STALE_SECONDS } else { 30 }
+            $syncSw = $null; $staleSw = $null
             $res = { param($c, $i, $why, $peak = 0, $poll = $null) [pscustomobject]@{ Code = $c; Infra = [bool]$i; Reason = "$why"; PeakMb = [long]$peak; Usage = $(if ($poll) { [pscustomobject]@{ PeakCores = $poll.PeakCores; AvgCores = $poll.AvgCores; CpuSec = $poll.CpuSec; RunSec = $poll.RunSec } } else { $null }) } }
             while ($true) {
                 $r = Invoke-Agent $m 'poll' ([ordered]@{ RunId = $runId; Offset = "$offset" }) 30
@@ -220,7 +236,15 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                         Write-Host "remote: exit $($s.Exit)$(if ($s.Infra) { " (infrastructure: $($s.Infra))" })  (log: $local)"
                         return (& $res $s.Exit ([bool]$s.Infra) $s.Infra $s.PeakMb $s)
                     }
-                    $stale = if ($s.Age -ge 0) { $s.Age -gt $staleSec } else { $started.Elapsed.TotalSeconds -gt 60 }
+                    # The heartbeat's age is the machine's wall clock against the file's stamp: a step of that clock (the daylight-saving change, a time sync) makes one reading wrong, and a healthy run
+                    # must never be killed for it. So the run is given up only when two polls at least $staleSec apart (this poller's own Stopwatch) both see a stale heartbeat; a reading that is not
+                    # stale (or a negative one, a clock set back) starts the count again. -1 alone means "no file yet": the run has 60 s to write one.
+                    $stale = $false
+                    if ($s.Age -eq -1) { $staleSw = $null; $stale = $started.Elapsed.TotalSeconds -gt 60 }
+                    elseif ($s.Age -gt $staleSec) {
+                        if (-not $staleSw) { $staleSw = [Diagnostics.Stopwatch]::StartNew() }
+                        elseif ($staleSw.Elapsed.TotalSeconds -ge $staleSec) { $stale = $true }
+                    } else { $staleSw = $null }
                     if ($stale) {
                         # the runner's heartbeat thread is also its watchdog (limit, hang rule, busy flag, no poller): a runner that lost it bounds nothing, and this poller is about to give the
                         # run up for a retry elsewhere. So the run is stopped first (a runner that is really gone: `stop` only closes the run), else two would run.

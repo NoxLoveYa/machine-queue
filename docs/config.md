@@ -40,6 +40,7 @@ machine's file or loses your comments.
 | `KeepFreeGb` | memory left for the OS and the user, 0 or more, below `MemGb` |
 | `BudgetGb`, `MinFreeGb` | disk budget of the build root, and the free disk below which the machine takes no job |
 | `CargoBuildJobs`, `TestThreads` | caps on the thread count handed to a job |
+| `SyncLimit` | seconds a run may stay in `syncing` on this machine before the poller stops it (a whole number, 1 or more; default 600; wins over a class row's `SyncLimit` and `MQ_REMOTE_SYNC_LIMIT`) |
 | `Classes` | optional allow-list of class names, any project; empty means every class the project's ranking gives this machine |
 | `Env`, `PathAppend` | variables the runner sets for every command, and folders it adds to `PATH` |
 | `Heavy` | `Match`, `Ignore` (regular expressions on a process command line), `MemGb`, `Threads`, `StateGlob`: a long analysis the queue leaves room for |

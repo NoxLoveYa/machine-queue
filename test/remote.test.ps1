@@ -337,6 +337,19 @@ Check 'limits (QH): on the dispatcher the larger of the class row and the formul
     (Get-DispatcherLimit 'slow' 'bld' $null $lim) -eq 999 -and (Get-DispatcherLimit 'check' 'bld' $null $lim) -eq 1800 -and (Get-ClassLimit 'slow' 'bld' $null $lim) -eq 100)
 Check 'limits (QH): a matching rule is not raised by the formula (rule 5 under formula 999: 5); a row of 0 gives the formula (999)' (
     (Get-DispatcherLimit 'slow' 'bld' $null $lim @('do', 'special')) -eq 5 -and (Get-DispatcherLimit 'rowed' 'bld' $null $lz @('x')) -eq 999)
+# QH L3: on a worker too a Limit of 0 in a rule or a class row falls through (no "0 = no limit" that ends no run): the next source, the row, then the formula (999)
+Check 'limits (QH L3): a worker skips a rule with Limit 0 (the row 1800 gives it; no row: the formula 999) and a class row of 0 (the formula); a later rule still fires' (
+    (Get-ClassLimit 'rowed' 'bld' $null $lz @('zero')) -eq 999 -and (Get-ClassLimit 'rowed' 'bld' $null $lz @('x')) -eq 999 -and (Get-ClassLimit 'rowed' 'bld' $null $lz @('zero', 'later')) -eq 45 -and
+    (Get-ClassLimit 'check' 'bld' $null (Import-JobLimits $lf) @('x', 'zero')) -eq 1800 -and (Get-ClassLimit 'rowed' 'nowhere' $null $lz @('zero')) -eq 0)
+Write-TestFile (Join-Path $work 'limits-zero-rule.psd1') "@{ Classes = @{ check = @{ Limit = 1800 } }; Rules = @(@{ Class = 'check'; Match = 'zero'; Limit = 0 }) }"
+$lzr = Import-JobLimits (Join-Path $work 'limits-zero-rule.psd1')
+Check 'limits (QH L3): a worker with a 0 rule and a class row of 1800 runs at the row' ((Get-ClassLimit 'check' 'bld' $null $lzr @('zero')) -eq 1800 -and (Get-DispatcherLimit 'check' 'bld' $null $lzr @('zero')) -eq 1800)
+# QH L4: a class row's DispatcherLimit is a ceiling on the dispatcher's larger-of-row-and-formula (a rule is not capped; a worker is not capped)
+Write-TestFile (Join-Path $work 'limits-ceiling.psd1') "@{ Classes = @{ capped = @{ Limit = 5000; DispatcherLimit = 3000 }; loose = @{ Limit = 100; DispatcherLimit = 5000 }; zero = @{ Limit = 5000; DispatcherLimit = 0 } }; Rules = @(@{ Class = 'capped'; Match = 'rule'; Limit = 9000 }) }"
+$lc = Import-JobLimits (Join-Path $work 'limits-ceiling.psd1')
+Check 'limits (QH L4): DispatcherLimit caps the dispatcher''s larger of row and formula (5000 -> 3000), leaves a smaller number alone (999 under 5000), a 0 is no ceiling' (
+    (Get-DispatcherLimit 'capped' 'bld' $null $lc) -eq 3000 -and (Get-DispatcherLimit 'loose' 'bld' $null $lc) -eq 999 -and (Get-DispatcherLimit 'zero' 'bld' $null $lc) -eq 5000)
+Check 'limits (QH L4): the ceiling does not cap a matching rule (9000) nor a worker (the row, 5000)' ((Get-DispatcherLimit 'capped' 'bld' $null $lc @('rule')) -eq 9000 -and (Get-ClassLimit 'capped' 'bld' $null $lc) -eq 5000)
 # a limits file that cannot be read or parsed: the defaults, and ONE WARNING line (per file and process) that names the file and the error
 $badLimits = Join-Path $work 'limits-bad.psd1'
 Write-TestFile $badLimits "@{ Idle = @{ Seconds = 300 "

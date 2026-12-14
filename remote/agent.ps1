@@ -393,7 +393,7 @@ switch ($Action) {
             # within 2 s and the runner writes `exit` 3 itself. Only when it does not answer is it ended by pid.
             for ($i = 0; $i -lt 24 -and -not (Test-Path "$rd\exit"); $i++) { Start-Sleep -Milliseconds 500 }
             if (-not (Test-Path "$rd\exit")) {
-                if ((Get-RunnerState $pt $rd) -eq 'live') { Stop-Process -Id $rid -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }   # its job handle closes with it and takes the command's tree down
+                if ((Get-RunnerState $pt $rd) -eq 'live') { Stop-Process -Id $rid -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }   # its job objects close with it and take the command's tree, or the sync's git calls, down
                 Remove-RunLocks $rd $rid
                 Add-Content "$rd\log" 'remote: the runner did not answer -Stop; ended by pid'
                 if ($hand) { Write-Exit $rd 130 'stopped by hand: -Stop (the runner was ended by pid)' } else { Write-Exit $rd 3 'stopped by -Stop (the runner was ended by pid)' }

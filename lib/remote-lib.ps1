@@ -93,7 +93,7 @@ function Resolve-Machine($cfg, [string]$name) {
         KeepFreeGb = (& $num (& $f 'KeepFreeGb'))
         MemGb = (& $pos (& $f 'MemGb')); Threads = (& $pos (& $f 'Threads'))
         CargoBuildJobs = (& $pos (& $f 'CargoBuildJobs'))
-        TestThreads = (& $pos (& $f 'TestThreads'))
+        TestThreads = (& $pos (& $f 'TestThreads')); SyncLimit = (& $pos (& $f 'SyncLimit'))
         Classes = @(& $f 'Classes' | Where-Object { $_ }); Transport = $(if ($transport) { $transport } else { 'ssh' })
         Autocrlf = $(if ($os -eq 'windows') { 'true' } else { 'input' })
         Env = $envMap; PathAppend = @(@(& $f 'PathAppend') | Where-Object { $_ }); Heavy = $heavy
@@ -146,6 +146,7 @@ $script:RunnerHooks = [ordered]@{
     testDelayBeforePidMs = 'DELAY_BEFORE_PID_MS'; testDiskFull = 'DISK_FULL'
     testDelayInSyncMs = 'DELAY_IN_SYNC_MS'; testStopHeartbeat = 'STOP_HEARTBEAT'; testWatchdogThrow = 'WATCHDOG_THROW'; testWatchdogExit = 'WATCHDOG_EXIT'
     testHoldTick = 'HOLD_TICK'; testHoldFinalUsage = 'HOLD_FINAL_USAGE'; testUsageReplaceFails = 'USAGE_REPLACE_FAILS'
+    testSyncChild = 'SYNC_CHILD'
 }
 function Get-TestHook([string]$suffix) { [Environment]::GetEnvironmentVariable("MQ_REMOTE_TEST_$suffix") }
 function Get-AgentScript($m, [string]$action, [System.Collections.IDictionary]$vars) {

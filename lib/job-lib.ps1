@@ -95,6 +95,28 @@ function Get-RankingWarnings($Ranking, [object[]]$Machines) {
         if ($tbl -isnot [hashtable]) { continue }
         foreach ($k in ($tbl.Keys | Sort-Object)) { if ("$k" -notlike 'os:*' -and $known -notcontains "$k") { $w += "ranking: class $cn names the machine $k, which is not configured: ignored" } }
     }
+    # a Threads or Share that is no number (Jobs.Default, a Needs entry, a class's machine entry) is ignored by the thread setting: named here
+    $places = @()
+    if ($Ranking.Jobs -and $Ranking.Jobs.Default -is [hashtable]) { $places += ,@('Jobs.Default', $Ranking.Jobs.Default) }
+    if ($Ranking.Needs -is [hashtable]) { foreach ($cn in ($Ranking.Needs.Keys | Sort-Object)) { if ($Ranking.Needs[$cn] -is [hashtable]) { $places += ,@("Needs.$cn", $Ranking.Needs[$cn]) } } }
+    foreach ($cn in ($Ranking.Classes.Keys | Sort-Object)) { if ($Ranking.Classes[$cn] -is [hashtable]) { foreach ($k in ($Ranking.Classes[$cn].Keys | Sort-Object)) { if ($Ranking.Classes[$cn][$k] -is [hashtable]) { $places += ,@("Classes.$cn.$k", $Ranking.Classes[$cn][$k]) } } } }
+    foreach ($p in $places) {
+        foreach ($k in 'Threads', 'Share') {
+            if ($p[1].ContainsKey($k) -and $null -ne $p[1][$k] -and $null -eq (ConvertTo-ThreadNumber $p[1][$k])) { $w += "ranking: $($p[0]).$k = '$($p[1][$k])' is not a number: ignored (the thread setting below it, else Jobs.Default, applies)" }
+        }
+    }
+    # With the cargo preset the thread count a job reserves is also the one it is GRANTED (CARGO_BUILD_JOBS, RUST_TEST_THREADS): a class with no Needs entry (and no thread setting of its own
+    # in a machine entry) gets Jobs.Default's, 2 threads unless the ranking says otherwise.
+    if (Test-PresetOn $Ranking 'cargo') {
+        $dt = Get-DefaultThreadSpec $Ranking
+        $what = if ($null -ne $dt.Threads) { "$([int][Math]::Floor([double]$dt.Threads + 1e-9)) threads" } else { "Share $($dt.Share) of the CPUs" }
+        foreach ($cn in ($Ranking.Classes.Keys | Sort-Object)) {
+            if ($Ranking.Needs -is [hashtable] -and $Ranking.Needs.ContainsKey($cn)) { continue }
+            $own = $false
+            if ($Ranking.Classes[$cn] -is [hashtable]) { foreach ($e in $Ranking.Classes[$cn].Values) { if ($e -is [hashtable] -and ($null -ne (ConvertTo-ThreadNumber $e.Threads) -or $null -ne (ConvertTo-ThreadNumber $e.Share))) { $own = $true } } }
+            if (-not $own) { $w += "ranking: class $cn has no Needs entry: it reserves and is granted Jobs.Default ($what)" }
+        }
+    }
     $w
 }
 
@@ -508,9 +530,11 @@ function Get-ThreadShare([double]$share, $cap, $threads = $null) {
 }
 # The thread setting of a table entry layered on $spec (@{ Share; Threads }, one of them $null): the entry's Threads (an absolute count) wins over its Share, either
 # replaces what $spec held, an entry with neither leaves $spec as it was.
+# A Threads or Share that is not a finite number is ignored here (the setting below it stands) and named by Get-RankingWarnings: a typo in the ranking never throws in the queue.
+function ConvertTo-ThreadNumber($v) { $d = ConvertTo-OptionalNumber $v; if ($null -ne $d -and ([double]::IsNaN($d) -or [double]::IsInfinity($d))) { return $null }; $d }
 function Update-ThreadSpec($spec, $entry) {
     if (-not $entry) { return $spec }
-    $t = $entry.Threads; $s = $entry.Share
+    $t = ConvertTo-ThreadNumber $entry.Threads; $s = ConvertTo-ThreadNumber $entry.Share
     if ($null -ne $t) { return @{ Share = $null; Threads = [double]$t } }
     if ($null -ne $s) { return @{ Share = [double]$s; Threads = $null } }
     $spec
