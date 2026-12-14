@@ -305,7 +305,8 @@ poll)
   if [ ! -d "$RD" ]; then echo 'RC|missing||0|0||'; exit 0; fi
   date +%s > "$RD/polled"          # somebody still follows this run: the runner stops a run nobody has polled for 5 minutes
   age=-1
-  [ -f "$RD/heartbeat" ] && age=$(( $(date +%s) - $(stat -f %m "$RD/heartbeat") ))
+  # -1 = no heartbeat file. A clock that stepped back makes the age negative (the poller reads that as "no heartbeat", a live run would look dead): clamped to 0.
+  if [ -f "$RD/heartbeat" ]; then age=$(( $(date +%s) - $(stat -f %m "$RD/heartbeat") )); [ "$age" -ge 0 ] || age=0; fi
   state="$(small "$RD/state")"
   ex="$(small "$RD/exit")"          # read before the log: the runner writes `exit` after the last log byte
   infra=

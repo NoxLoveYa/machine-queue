@@ -244,6 +244,9 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
         if ("$k" -cmatch '^(JOB_|MQ_)') { throw "remote: the variable '$k' cannot be set for a command on a macOS worker: names starting with JOB_ or MQ_ belong to the runner (rename it)" }
         if ("$k" -cmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $lines += "JOB_ENV+=($k=$(QSh "$($envMap[$k])"))" }
     }
+    # The runner starts the command through `env -- ...`: a first word with `=` would be read as a variable (`FOO=1 make` runs make with FOO), not run as a program. Refused with the way out.
+    $firstWord = "$(@($j.Command)[0])"
+    if ($firstWord.Contains('=')) { throw "remote: the command's first word '$firstWord' contains '=': a macOS worker would read it as a variable, not a program (give the variable with -Env NAME=value, or start the command with env or bash -c)" }
     $lines += "JOB_CMD=($(($j.Command | ForEach-Object { QSh "$_" }) -join ' '))"
     ($lines -join "`n") + "`n"
 }

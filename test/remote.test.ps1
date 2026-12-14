@@ -173,7 +173,14 @@ foreach ($bad in 'JOB_LIMIT', 'MQ_REMOTE_RUN', 'JOB_TEST_DISK_FULL') {
     $msg = ''; try { [void](New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ $bad = '0' } })) } catch { $msg = $_.Exception.Message }
     Check "job file (macOS): the Env name $bad (JOB_* / MQ_*, the runner's own) is refused with a clear error" ($msg -match "'$bad' cannot be set.*JOB_ or MQ_")
 }
+# the runner starts the command as `env -- ...`: a first word with `=` would be read as a variable, so macOS refuses it; a first word that starts with `-` is fine (`--`)
+$msgEq = ''; try { [void](New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('FOO=1', 'make') })) } catch { $msgEq = $_.Exception.Message }
+Check 'job file (macOS): a first command word with = is refused with a clear error (env would read it as a variable)' ($msgEq -match "first word 'FOO=1' contains '='.*-Env NAME=value")
+$msgEq2 = ''; try { [void](New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('bash', '-c', 'echo a=b') })) } catch { $msgEq2 = $_.Exception.Message }
+$jdash = New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('-x', 'a=b') })
+Check 'job file (macOS): an = in a later word is fine, and a first word starting with - is written as it is (the runner passes --)' ($msgEq2 -eq '' -and $jdash -match "(?m)^JOB_CMD=\('-x' 'a=b'\)$")
 $jwin = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ JOB_X = '1' } })) | ConvertFrom-Json
+Check 'job file (Windows): a first word with = is fine there' ((New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('FOO=1') })) -match 'FOO=1')
 Check 'job file (Windows): the same name is fine there (the runner sets it in the command''s own environment)' ($jwin.env.JOB_X -eq '1')
 if ($bash) {
     $jf3 = Join-Path $work 'job3.sh'; [IO.File]::WriteAllText($jf3, $jem, (New-Object Text.UTF8Encoding $false))

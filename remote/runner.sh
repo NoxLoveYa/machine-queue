@@ -3,7 +3,7 @@
 # `nohup caffeinate -i bash runner.sh <rundir>`. It sources <rundir>/job.sh and writes
 # <rundir>/{pid,state,heartbeat,polled,log,exit,infra,held,peak,usage}.
 # The job file (shell text the controller writes) sets JOB_* variables, the command as the array JOB_CMD, and the command's variables (the machine's
-# `Env`, the project's thread variables, `mq remote -Env`) as `JOB_ENV+=(NAME=value)` lines. They reach ONLY the command (`env "${JOB_ENV[@]}" ...` below), never
+# `Env`, the project's thread variables, `mq remote -Env`) as `JOB_ENV+=(NAME=value)` lines. They reach ONLY the command (`env -- "${JOB_ENV[@]}" ...` below), never
 # this script: a job's TZ, LC_ALL, JOB_LIMIT, RUNDIR or PATH cannot change what the runner reads or does. JOB_PREFIX is the project's `Prefix` (default `mq`),
 # JOB_PATH_APPEND the machine's `PathAppend` (colon-separated, a leading `~/` is $HOME), appended to PATH.
 # The exit file holds the command's exit code, or 3 when the runner itself ended the run (worktree locked, no slot, sync failed,
@@ -32,11 +32,26 @@ PFX="${JOB_PREFIX:-mq}"
 IFS=: read -r -a PA <<EOF
 ${JOB_PATH_APPEND:-}
 EOF
-for d in "${PA[@]}"; do
-  case "$d" in "~/"*) d="$HOME/${d:2}" ;; esac
-  [ -n "$d" ] && PATH="$PATH:$d"
-done
+# $1 = a PATH: prints it with the machine's PathAppend folders at its end.
+append_path() {
+  local p="$1" d
+  for d in "${PA[@]}"; do
+    case "$d" in "~/"*) d="$HOME/${d:2}" ;; esac
+    [ -n "$d" ] && p="$p:$d"
+  done
+  printf %s "$p"
+}
+PATH="$(append_path "$PATH")"
 export PATH
+# A `PATH=...` in the job's Env is the command's PATH alone (the runner keeps its own), and it is built the way the runner's is: brew in front of it, PathAppend at its end
+# (the last PATH of the Env wins, as for `env`). The value comes last in JOB_ENV, so it also wins over a PATH the Env names after it.
+for e in "${JOB_ENV[@]}"; do
+  case "$e" in PATH=*) ENV_PATH="${e#PATH=}"; ENV_PATH_SET=1 ;; esac
+done
+if [ -n "$ENV_PATH_SET" ]; then
+  [ -n "$HOMEBREW_PREFIX" ] && ENV_PATH="$HOMEBREW_PREFIX/bin:$HOMEBREW_PREFIX/sbin:$ENV_PATH"
+  JOB_ENV+=("PATH=$(append_path "$ENV_PATH")")
+fi
 export MQ_REMOTE_RUN="$JOB_RUN_ID"                         # the command knows it runs under a remote runner (the self test refuses elsewhere)
 WT="$JOB_ROOT/wt/$JOB_WORKTREE"
 POLL_LIMIT="${JOB_POLL_LIMIT:-300}"
@@ -490,7 +505,9 @@ set -m
 # The command writes its own `<pid> <start>` to `child` before it runs (SPAWN_REG): whoever ends a command whose runner died knows it is still this process, with no gap between the fork
 # and the record. The runner's own write below is the fallback (the command's could not be written): the start is read up to 3 times and `child` is never written without one.
 # The command's variables (the machine's `Env`, the thread grant, `-Env`) are applied by `env` here, to the command alone; `env` replaces itself by the command (the pid stays).
-( trap - TERM INT HUP; exec bash -c "$SPAWN_REG" mq-run "$RUNDIR/child" /usr/bin/env "${JOB_ENV[@]}" "${JOB_CMD[@]}" ) </dev/null &
+# `--` ends env's options, so that a command whose first word starts with `-` is the command (macOS's /usr/bin/env takes `--`, checked). A first word with `=` is still read as a
+# variable, `--` or not: the controller refuses it (New-JobFile).
+( trap - TERM INT HUP; exec bash -c "$SPAWN_REG" mq-run "$RUNDIR/child" /usr/bin/env -- "${JOB_ENV[@]}" "${JOB_CMD[@]}" ) </dev/null &
 CHILD=$!
 set +m
 CHILD_START=

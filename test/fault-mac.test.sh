@@ -11,9 +11,45 @@ REMOTE_DIR="$SELF_DIR/../remote"
 DOC="$SELF_DIR/../docs/fault-injection.md"
 if [ "$(uname -s)" != Darwin ]; then echo "SKIP: the macOS fault suite needs macOS (ps lstart, stat -f); this system is $(uname -s)"; exit 0; fi
 ROOT_TMP="$(mktemp -d)"
-track() { local p; for p in "$@"; do [ -n "$p" ] && echo "$p" >> "$ROOT_TMP/pids"; done; return 0; }
-end_tracked() { local p; for p in $(cat "$ROOT_TMP/pids" 2>/dev/null); do pkill -KILL -P "$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done; }
-cleanup() { end_tracked; rm -rf "$ROOT_TMP"; chmod -R u+w "$ROOT_TMP" 2>/dev/null; rm -rf "$ROOT_TMP"; }
+# Every process the suite starts or finds has `<pid> <start>` appended to $ROOT_TMP/pids; the end (the EXIT trap, and before the last check) ends them by pid AND start, never by name
+# and never a pid that now belongs to somebody else: TERM first (a runner's trap ends its own command), a bounded wait, then KILL; a tracked process that leads a group of its own gets
+# the signal for its whole group. (Same functions as test/remote-mac.test.sh.)
+pstart_of() { /usr/bin/env -u TZ LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed -E 's/^ +//; s/ +$//; s/ +/ /g'; }
+pgid_of() { ps -o pgid= -p "$1" 2>/dev/null | tr -d ' '; }
+track() { local p s; for p in "$@"; do [ -n "$p" ] || continue; s="$(pstart_of "$p")"; [ -n "$s" ] && echo "$p $s" >> "$ROOT_TMP/pids"; done; return 0; }
+# 0 when $1 is a process the suite tracked and it is still the one it recorded
+ours() { local s; s="$(awk -v p="$1" '$1 == p { s = $0; sub(/^[0-9]+ /, "", s) } END { print s }' "$ROOT_TMP/pids" 2>/dev/null)"; [ -n "$s" ] && [ "$(pstart_of "$1")" = "$s" ]; }
+kill9() { ours "$1" && kill -9 "$1" 2>/dev/null; return 0; }
+tracked_alive() { local p s; while read -r p s; do [ -n "$p" ] && [ "$(pstart_of "$p")" = "$s" ] && return 0; done < "$ROOT_TMP/pids" 2>/dev/null; return 1; }
+reap_tracked() {
+  local p s sig i
+  [ -f "$ROOT_TMP/pids" ] || return 0
+  for sig in TERM KILL; do
+    while read -r p s; do
+      [ -n "$p" ] && [ "$(pstart_of "$p")" = "$s" ] || continue
+      [ "$(pgid_of "$p")" = "$p" ] && kill "-$sig" -- "-$p" 2>/dev/null
+      kill "-$sig" "$p" 2>/dev/null
+    done < "$ROOT_TMP/pids"
+    [ "$sig" = TERM ] || break
+    i=0; while tracked_alive && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
+    tracked_alive || return 0
+  done
+}
+# The tree below $1 (not $1 itself) as `<pid>` lines, from ONE `ps` snapshot.
+tree_pids() {
+  /usr/bin/env -u TZ LC_ALL=C ps -axo pid=,ppid= 2>/dev/null | awk -v root="$1" '
+    { pid[NR] = $1; pp[NR] = $2; n = NR }
+    END { d[root] = 1; grew = 1; while (grew) { grew = 0; for (i = 1; i <= n; i++) if (!(pid[i] in d) && (pp[i] in d)) { d[pid[i]] = 1; grew = 1; print pid[i] } } }'
+}
+# What a reboot does: every process of the run dies at once, with no trap. The runner's tree is listed and tracked (pid + start) BEFORE anything is killed, so that nothing depends on a
+# child still having its parent; then each member is ended by pid + start. $@ = the pids to end besides the tree of the first one.
+reboot_kill() {
+  local p all
+  all="$(tree_pids "$1") $*"
+  for p in $all; do track "$p"; done
+  for p in $all; do kill9 "$p"; done
+}
+cleanup() { reap_tracked; rm -rf "$ROOT_TMP"; chmod -R u+w "$ROOT_TMP" 2>/dev/null; rm -rf "$ROOT_TMP"; }
 trap cleanup EXIT
 PASS=0; FAIL=0; KNOWN=0
 SELECT="$*"
@@ -86,7 +122,7 @@ if selected F02m; then
   W="$(new_world f02)"; ID=20261214-100001-aa01; RD="$W/root/run/$ID"
   start_sleeper "$W" "$ID" 100
   check F02m 'the run is running: runner and command are alive' bash -c "kill -0 $RP && kill -0 $CP && grep -q '^running\$' '$RD/state'"
-  kill -9 "$RP" 2>/dev/null
+  kill9 "$RP"
   touch -t 202001010000 "$RD/heartbeat"      # the heartbeat stops with the runner: the age the poller's lost rule needs (over 30 s) without waiting for it
   check F02m 'the poll of a run whose runner died: no exit yet, a heartbeat older than 30 s (the controller ends it as infrastructure)' bash -c "[ -z \"\$(cat '$RD/exit' 2>/dev/null)\" ] && [ \"$(poll_field "$W" "$ID" 4)\" -gt 30 ]"
   agent "$W" stop "$ID" > "$W/stop.out" 2>&1
@@ -104,7 +140,7 @@ if selected F03m; then
   agent "$W" start "$ID" > "$W/s1.out" 2>&1 &
   S1=$!; track "$S1"
   wait_for "$RD/pid" '^[0-9]+ ' 300
-  kill -9 "$S1" 2>/dev/null
+  kill9 "$S1"
   RP="$(cut -d' ' -f1 "$RD/pid")"; track "$RP"
   wait_for "$W/cmd-$ID.pid" '^[0-9]+$' 300; CP="$(val "$W/cmd-$ID.pid")"; track "$CP"
   check F03m 'the runner survives the killed start call' alive "$RP"
@@ -117,7 +153,8 @@ if selected F03m; then
   agent "$W" poll "$ID" > "$W/p1.out" 2>&1
   check F03m 'a poll after a killed one answers one RC line and leaves no poll.tmp' bash -c "grep -c '^RC|' '$W/p1.out' | grep -q '^1\$' && [ ! -e '$RD/poll.tmp' ]"
   check F03m 'the command ran once (one pid file, still alive), the poll shows it running' bash -c "kill -0 $CP && [ \"$(poll_field "$W" "$ID" 2)\" = running ]"
-  kill "$RP" 2>/dev/null; pkill -KILL -P "$RP" 2>/dev/null
+  # the runner is ended with TERM (its trap ends its command); its tree was listed first, so anything it leaves is ended by pid + start whatever its parent is now
+  RTREE="$(tree_pids "$RP")"; track $RTREE; kill "$RP" 2>/dev/null; wait_gone "$RP" 50; for p in $RTREE; do kill9 "$p"; done
   # a start killed after its claim and before any runner: a repeated start of that id ends within its bound with a refusal that says why, never a hang
   ID2=20261214-100003-aa03; RD2="$W/root/run/$ID2"
   write_job "$W" "$ID2" t "$(sleeper "$W/cmd-$ID2.pid" 5)"
@@ -134,7 +171,7 @@ if selected F05m; then
   W="$(new_world f05)"; ID=20261214-100004-aa04; RD="$W/root/run/$ID"
   start_sleeper "$W" "$ID" 100
   RP0="$RP"; CP0="$CP"
-  kill -9 "$CP0" "$RP0" 2>/dev/null; pkill -KILL -P "$RP0" 2>/dev/null
+  reboot_kill "$RP0" "$CP0"
   wait_gone "$RP0" 50; wait_gone "$CP0" 50
   check F05m 'after the reboot the run folder names no live pid, and still says running with no exit' bash -c "! kill -0 $RP0 2>/dev/null && ! kill -0 $CP0 2>/dev/null && grep -q '^running\$' '$RD/state' && [ ! -e '$RD/exit' ]"
   check F05m 'the stale lock or slot of the dead runner is on disk (the state a reboot leaves)' bash -c "[ \"$(count_dir "$W/root/slot")\" -gt 0 ] || [ \"$(count_dir "$W/root/lock")\" -gt 0 ]"
@@ -172,7 +209,7 @@ if selected F07m; then
   S="$!"; track "$S"
   check F07m-claim 'a start that cannot make its run folder ends within 30 s (not after the 45 s wait for a claim nobody made)' wait_gone "$S" 150
   check F07m-claim 'it says what is wrong (RC-FAIL naming the folder or the permission), not that the id was claimed' bash -c "grep -q '^RC-FAIL' '$W/s.out' && ! grep -q 'claimed by an earlier start' '$W/s.out'"
-  kill -9 "$S" 2>/dev/null
+  kill9 "$S"
   check F07m 'no half-written run is left (no folder with a claim or a runner)' bash -c "[ -z \"\$(find '$W/root/run' -name claim -o -name pid 2>/dev/null)\" ]"
   chmod u+w "$W/root/run"
   ID2=20261214-100008-aa08; write_job "$W" "$ID2" t "true"
@@ -186,7 +223,7 @@ if selected F08m; then
   W="$(new_world f08)"; ID=20261214-100009-aa09; RD="$W/root/run/$ID"
   start_sleeper "$W" "$ID" 100
   RP0="$RP"; CP0="$CP"
-  kill -9 "$CP0" "$RP0" 2>/dev/null; pkill -KILL -P "$RP0" 2>/dev/null
+  reboot_kill "$RP0" "$CP0"
   wait_gone "$RP0" 50; wait_gone "$CP0" 50
   n=0
   for kind in 'exit:garbage' 'exit:1x' 'state:%%%%' 'state:' 'heartbeat:not a time' 'pid:zzz qqq' 'pid:' 'infra:bad|reason|||'; do
@@ -204,10 +241,9 @@ fi
 
 # ---- the end: nothing of the suite is left running ----
 if [ -z "$SELECT" ]; then
-  end_tracked
-  left=0
-  for p in $(cat "$ROOT_TMP/pids" 2>/dev/null); do wait_gone "$p" 50 || left=$((left + 1)); done
-  check F-end 'every process the suite started or recorded is gone' [ "$left" = 0 ]
+  reap_tracked
+  none_tracked() { ! tracked_alive; }
+  check F-end 'every process the suite started or recorded is gone (by pid and start)' none_tracked
 fi
 
 echo "KNOWN-FAIL count=$KNOWN (docs/fault-injection.md lists them; a release needs 0)"
