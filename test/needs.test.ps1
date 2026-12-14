@@ -638,9 +638,41 @@ Assert-True ($null -eq (Get-NeedEstimate $null 'builder' $ek $null $nowE) -and $
 $e1 = Est (New-Series @(1024))
 Assert-Equal "$($e1.From)/$($e1.Match)/$($e1.Runs)/$(Gb $e1)/$($e1.Cores)" 'history/exact/1/1.7/2' 'estimate n = 1: max peak 1 GB, the margin doubled (40 %) plus 0.25 GB, up to 0.1: 1.7 GB; 1 core x 1.25 up: 2 threads'
 Assert-Equal (Gb (Est (New-Series @(1024, 2048)))) 3.1 'estimate n = 2: the larger of the two peaks (2 GB x 1.4 + 0.25 = 3.05 up to 3.1)'
-Assert-Equal (Gb (Est (New-Series @(1000, 1024, 1100)))) 1.6 'estimate n = 3: max(p90, latest) = 1100 MB, margin 20 % (1100 / 1024 x 1.2 + 0.25 = 1.54 up to 1.6)'
+Assert-Equal (Gb (Est (New-Series @(1000, 1024, 1100)))) 1.6 'estimate n = 3: the heaviest peak = 1100 MB, margin 20 % (1100 / 1024 x 1.2 + 0.25 = 1.54 up to 1.6)'
 Assert-Equal (Gb (Est (New-Series @(100, 200, 300, 400, 500, 600, 700, 800, 900, 1000)))) 1.5 'estimate n = 10: the heaviest run is the latest: 1000 MB (1.42 up to 1.5)'
-Assert-Equal (Gb (Est (New-Series @(200, 300, 400, 500, 600, 700, 800, 900, 1000, 100)))) 1.4 'estimate n = 10: the latest run is the lightest: p90 is the 9th of 10 (900 MB): 1.31 up to 1.4, the light run does not lower it'
+Assert-Equal (Gb (Est (New-Series @(200, 300, 400, 500, 600, 700, 800, 900, 1000, 100)))) 1.5 'estimate n = 10: the latest run is the lightest: the heaviest of the window (1000 MB: 1.42 up to 1.5) counts, the light run does not lower it'
+# H1 (owner, 2026-12-14): the heaviest peak of the window, not p90: a cached and a cold build share a key, one cold run in ten must still be reserved for
+$eCold = Est (New-Series @(300, 300, 3000, 300, 300, 300, 300, 300, 300, 300))
+Assert-True ($eCold.MemGb -ge (3000 / 1024 * 1.2 + 0.25) -and (Gb $eCold) -eq 3.8) 'estimate: nine cached runs (300 MB) and one cold run (3000 MB) that is not the latest: the cold peak counts (3000 / 1024 x 1.2 + 0.25 = 3.77 up to 3.8 GB), not the 0.7 GB the p90 gave'
+Assert-True ((Gb (Est (New-Series @(300, 300, 3000)))) -eq 3.8 -and (Gb (Est (New-Series @(3000, 300, 300, 300)))) -eq 3.8) 'estimate: the heavy run counts at any place of the window'
+# L1: a sample dated more than a day ahead (a clock that stepped forward) is dropped, here and by the writer; it would stay "the latest" for a year
+$serF = @((New-Smp 8000 1.0 ($t0 + 365 * $day))) + @(New-Series @(300, 300, 300, 300, 300, 300, 300, 300, 300))
+Assert-Equal (Gb (Est $serF)) 0.7 'estimate: a sample dated a year ahead is not read (the nine of 300 MB give 0.7 GB, not 9.7)'
+Assert-Equal (Gb (Est @((New-Smp 900 1.0 ($t0 + 5000)), (New-Smp 5000 1.0 ($nowE + 2 * $day))))) 1.5 'estimate: a sample two days ahead of now is dropped, one inside the day is kept'
+$dFut = New-TestRoot
+Write-Fixture $dFut @((New-FixEntry 'cargo test -p core --lib' @((New-FixSample ($t0 + 365 * $day) 8000), (New-FixSample ($t0 - 6000) 400)) ($t0 - 1000)), (New-FixEntry 'cargo build' @((New-FixSample ($t0 + 365 * $day) 9000), (New-FixSample ($t0 - 2000) 700)) ($t0 - 2000)))
+Assert-True (Add-NeedSample $dFut (New-S @{ Now = $t0 })) 'future samples: the write succeeds'
+$fe = @((Get-Store $dFut).entries)
+Assert-True ((@(@($fe | Where-Object { $_.key -eq 'cargo test -p core --lib' -and $_.kind -eq 'exact' }).samples | ForEach-Object { $_.peakMemMb }) -join ',') -eq '400,800' -and (@(@($fe | Where-Object { $_.key -eq 'cargo build' }).samples | ForEach-Object { $_.peakMemMb }) -join ',') -eq '700') 'future samples: the writer drops them from the entry it touched and, in the first sweep, from the one it did not'
+# L4: a sample whose number is junk is skipped alone; the entry still gives an estimate and nothing throws
+$smpJ = New-Smp 5000 1.0 ($t0 + 9000); $smpJ.avgCores = 'abc'
+$smpJ2 = New-Smp 6000 1.0 ($t0 + 9500); $smpJ2.sec = 'x'
+$smpJ3 = New-Smp 7000 1.0 ($t0 + 9700); $smpJ3.t = 'later'
+$eJunk = Est (@(New-Series @(500, 600, 700)) + @($smpJ, $smpJ2, $smpJ3))
+Assert-True ($eJunk -and $eJunk.Runs -eq 3 -and (Gb $eJunk) -eq 1.1) 'estimate: samples with a junk avgCores, sec or t are skipped one by one (the three good ones: 700 MB, 1.07 up to 1.1 GB)'
+# M6: one hash lookup per entry, the index is built once per store object (the audit: 30 misses cost 616 ms on 1,000 entries)
+$bigE = @(1..1000 | ForEach-Object { @{ machine = $(if ($_ % 2) { 'builder' } else { 'mini' }); kind = 'exact'; key = "cargo test -p crate$_ --lib"; class = 'unit'; used = $t0 + $_; samples = @((New-Smp 500 1.0 ($t0 + $_))) } })
+$bigStore = @{ schema = 'job-needs/1'; entries = $bigE } | ConvertTo-Json -Depth 6 -Compress | ConvertFrom-Json
+$builds0 = $script:NeedIndexBuilds
+$swE = [Diagnostics.Stopwatch]::StartNew()
+$hitsE = 0; foreach ($q in 1..90) { $r = Get-NeedEstimate $bigStore 'builder' @{ Exact = "cargo test -p crate$(2 * ($q % 400) + 1) --lib"; Family = "none$q" } $null $nowE; if ($r) { $hitsE++ } }
+$swMs = $swE.ElapsedMilliseconds
+Write-Host "info - 90 estimates on a 1,000-entry store: $swMs ms"
+Assert-True (($script:NeedIndexBuilds - $builds0) -eq 1 -and $hitsE -eq 90) 'estimate lookups: 90 of them on a 1,000-entry store build the index once (no scan per lookup) and find their entries'
+Assert-True ($null -eq (Get-NeedEstimate $bigStore 'builder' @{ Exact = 'cargo test -p crate2 --lib'; Family = '' } $null $nowE) -and ($script:NeedIndexBuilds - $builds0) -eq 1) 'estimate lookups: an entry of another machine is not found (the index is by machine, kind and key)'
+$bigStore2 = @{ schema = 'job-needs/1'; entries = @($bigE | Select-Object -First 4) } | ConvertTo-Json -Depth 6 -Compress | ConvertFrom-Json
+[void](Get-NeedEstimate $bigStore2 'builder' @{ Exact = 'x'; Family = '' } $null $nowE)
+Assert-True (($script:NeedIndexBuilds - $builds0) -eq 2) 'estimate lookups: another store object gets its own index'
 Assert-Equal (Gb (Est (New-Series @(500, 500, 500, 500, 500, 500, 500, 500, 500, 2000)))) 2.6 'a heavier latest run raises it at once: nine runs of 500 MB and one of 2000 MB (p90 alone would say 500 MB) give 2.6 GB'
 Assert-Equal (Gb (Est (New-Series @(1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 100)))) 1.5 'a lighter latest run does not lower it: nine runs of 1000 MB then one of 100 MB stay 1.5 GB (it lowers only as old runs leave the window)'
 Assert-Equal (Gb (Est (New-Series @(10)))) 0.5 'estimate floor: a 10 MB job still reserves MemMinGb (0.5 GB)'
@@ -733,5 +765,37 @@ Assert-True ($sdx.key -ceq 'cargo test -p core --lib' -and @($sdx.samples)[0].pe
 Assert-Equal (Import-NeedSeed $dS $jEntries $seedMachines $seedCfg) 0 'seed: a second import adds nothing'
 $eSeed = Get-NeedEstimate (Read-NeedStore $dS) 'builder' $ek $null ($jt + 120000)
 Assert-True ($eSeed.Runs -eq 1 -and $eSeed.Cores -eq 0 -and (Gb $eSeed) -eq 1.5) 'seed: the estimate counts it on day one (900 MB: 1.5 GB), with no cores (the grant stands)'
+
+# M3: a seed after the runner's live samples counts nothing twice
+$endS = $t0 + 600000
+$jOne = { param($att) @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @($att) }) }
+$attS = { param($peak = 900, $extra = @{}) $o = [ordered]@{ machine = 'builder'; started = ($endS - 60000); ended = $endS; outcome = 'ok'; peakMemMb = $peak }; foreach ($k in $extra.Keys) { $o[$k] = $extra[$k] }; [pscustomobject]$o }
+$dM3 = New-TestRoot
+[void](Add-NeedSample $dM3 (New-S @{ Now = ($endS + 1500); PeakMb = 900; Sec = 58; CpuSec = 58 }))
+Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 900)) $seedMachines $seedCfg) 0 'seed: a live sample 1.5 s after the attempt''s end, the same peak: the attempt is that run, nothing is added'
+Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 900 @{ cpuSec = 58; avgCores = 1 })) $seedMachines $seedCfg) 0 'seed: an attempt that carries cpuSec / avgCores was sampled live by the runner: not imported'
+$dM3b = New-TestRoot
+Assert-Equal (Import-NeedSeed $dM3b (& $jOne (& $attS 900 @{ cpuSec = 58; avgCores = 1 })) $seedMachines $seedCfg) 0 'seed: a measured attempt is skipped even when the store has nothing of it'
+Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 1500)) $seedMachines $seedCfg) 1 'seed: another peak at the same time is another run: it is added'
+$dM3c = New-TestRoot
+[void](Add-NeedSample $dM3c (New-S @{ Now = ($endS + 11 * 60000); PeakMb = 900; Sec = 58 }))
+Assert-Equal (Import-NeedSeed $dM3c (& $jOne (& $attS 900)) $seedMachines $seedCfg) 1 'seed: a sample of the same peak 11 minutes away is another run'
+# N2: all the samples of a seed are written under one lock
+$dN2 = New-TestRoot
+$jMany = @(1..5 | ForEach-Object { [pscustomobject]@{ kind = 'test'; class = 'unit'; command = "cargo test -p crate$_ --lib"; attempts = @([pscustomobject]@{ machine = 'builder'; started = ($endS - 60000); ended = ($endS + $_); outcome = 'ok'; peakMemMb = (500 + $_) }, [pscustomobject]@{ machine = 'builder'; started = ($endS - 60000); ended = ($endS + 3600000 + $_); outcome = 'ok'; peakMemMb = (700 + $_) }) } })
+$script:locks = 0; $script:NeedHook = { param($n, $a) if ($n -eq 'locked') { $script:locks++ } }
+$gotN2 = Import-NeedSeed $dN2 $jMany $seedMachines $seedCfg
+$script:NeedHook = $null
+Assert-True ($gotN2 -eq 10 -and $script:locks -eq 1 -and @((Get-Store $dN2).entries | Where-Object kind -eq 'exact').Count -eq 5) 'seed: ten attempts of five commands are stored in one locked write (one lock, ten samples)'
+Assert-Equal (Import-NeedSeed $dN2 $jMany $seedMachines $seedCfg) 0 'seed: and a second import still adds nothing'
+
+# N1: the estimate cache is keyed by the knobs too
+$dN1 = New-TestRoot
+[void](Add-NeedSample $dN1 (New-S @{ Machine = 'builder'; Os = 'windows'; Command = @('powershell', '-File', 'Test\Q.ps1'); Config = @{}; PeakMb = 1000; AvgCores = 1.0; Now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }))
+$rkK = @{} + $rk; $rkK.NeedStore = Read-NeedStore $dN1
+$gb1 = (Get-TicketEstimate $tkN $mBuilder $rkK).MemGb
+$rkK2 = @{} + $rkK; $rkK2.Jobs = @{} + $rk.Jobs; $rkK2.Jobs.Learn = @{ MemPlusGb = 4 }
+$gb2 = (Get-TicketEstimate $tkN $mBuilder $rkK2).MemGb
+Assert-True ($gb2 -gt $gb1 + 3.5 -and (Get-TicketEstimate $tkN $mBuilder $rkK).MemGb -eq $gb1) 'estimate cache: the same store and key under other Learn knobs (MemPlusGb 4) is a new answer, and the first ranking still gets its own'
 
 Complete-Tests

@@ -254,7 +254,11 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
                         if ([long]$old.DownSince -le [long]$old.Time -and $probeStart -ge [long]$old.Time -and (($probeStart - $oldStart) / 1e7) -lt (Get-ProbeGapSeconds)) { $ds = [long]$old.DownSince }
                     }
                 }
-                $o = [ordered]@{ Time = (& $clock).Ticks; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; Rustc = "$($p.Rustc)"; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)"
+                # PrevCpuPct: the CPU the probe before this one saw (an answer, not older than Get-ProbeTrustSeconds): the CPU gate (Test-JobFits) wants two probes in a row over CpuFullPct,
+                # since one sample is 2 s of a machine that may be at 100 % for a moment only
+                $prevCpu = ''
+                if ($old -and $old.Ok -and "$($old.Time)" -match '^[1-9]\d*$' -and "$($old.CpuPct)" -ne '' -and (($probeStart - [long]$old.Time) / 1e7) -le (Get-ProbeTrustSeconds) -and $probeStart -ge [long]$old.Time) { $prevCpu = "$($old.CpuPct)" }
+                $o = [ordered]@{ Time = (& $clock).Ticks; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; PrevCpuPct = $prevCpu; Rustc = "$($p.Rustc)"; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)"
                     # what the live runs there use (the probe's `run=` lines), the Windows commit headroom and the macOS memory pressure: measured, no decision reads them yet
                     CommitFreeGb = "$($p.CommitFreeGb)"; MemPressure = "$($p.MemPressure)"; Runs = @($p.Runs | Where-Object { $_ } | ForEach-Object { [ordered]@{ Id = "$($_.Id)"; MemMb = [double]$_.MemMb; MemMax60Mb = [double]$_.MemMax60Mb; PeakMb = [double]$_.PeakMb; Cores30 = [double]$_.Cores30; RunSec = [double]$_.RunSec } }) }
                 # a write that keeps failing (a reader holds the file ~2 s) must not end the job: the probe answer is still good, only not shared
@@ -298,7 +302,7 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
         # a sample written since this round began (another dispatcher's job ended) is caught here: the store is read again under the lock (cached by its write time)
         Set-RankingNeedStore $c.Ranking $dir
         $held2 = @(Get-HeldLeases $dir $m.Name)
-        $room2 = Get-MachineRoom $probe $held2 $m $c.Ranking @(Get-ClosedLeases $dir $m.Name)
+        $room2 = Get-MachineRoom $probe $held2 $m $c.Ranking @(Get-ClosedLeases $dir $m.Name) $c.RunDurationsNow
         $out.Room = $room2
         # The dispatcher's slot may be shared with other sessions and projects (the project's Test-DispatcherAdmission hook): a split takes it only while the hook admits.
         # Asked fresh here, under the dispatcher's lock (the caller's answer may be 20 s old); the attempt asks once more just before it runs.
@@ -410,6 +414,10 @@ function Invoke-JobQueue([hashtable]$c) {
                 # a machine with no state counts as alive for ever
                 if (-not "$($t.Only)") { foreach ($n in (Get-CapableMachines $t.Class $usableNames $c.Ranking @() '' $pin)) { if (-not (Test-FallbackEntry $t.Class $n $c.Ranking)) { $want[$n] = $true } } }
             }
+            # the measured run time per class and machine (the job journal's medians; the ranking's `Run` where there is none): the wait estimate of a split reads it, and so does the room
+            # (a first-run job shrinks only after 0.8 x its class's median run)
+            $durs = $null; if ($c.Durations) { try { $durs = & $c.Durations } catch { $durs = $null } }
+            $c.RunDurationsNow = $durs
             $states = @(); $why = @{}; $probes = @{}; $freeMap = @{}
             Set-RankingNeedStore $c.Ranking $dir      # (what each waiting command used before: Get-TicketNeed reads it from the ranking)
             $fb = if ($env:MQ_FALLBACK_SECONDS) { [int]$env:MQ_FALLBACK_SECONDS } elseif ($c.Ranking.ContainsKey('FallbackSeconds')) { [int]$c.Ranking.FallbackSeconds } else { 180 }     # (the env shortens it for the self test)
@@ -427,7 +435,7 @@ function Invoke-JobQueue([hashtable]$c) {
                 $probes[$m.Name] = $probe
                 # the room: capacity less the reservations of the live leases (and of the runs the machine reports that no lease explains: other
                 # sessions', a drained job), corrected by what the probe saw (Get-MachineRoom)
-                $room = Get-MachineRoom $probe $held $m $c.Ranking @(Get-ClosedLeases $dir $m.Name)
+                $room = Get-MachineRoom $probe $held $m $c.Ranking @(Get-ClosedLeases $dir $m.Name) $durs
                 # Reachable (for a class's Fallback machine, the dispatcher): the probe answers, or its failures have lasted less than FallbackSeconds (a
                 # dropped Wi-Fi must not send a worker's tests to the controller). Test-MachineReachable reads the probe file's `DownSince`
                 # (shared by all processes), up to the last probe, and trusts no probe older than 2 minutes; a probe without a DownSince (fake
@@ -459,9 +467,6 @@ function Invoke-JobQueue([hashtable]$c) {
                 if (-not $downSince) { $downSince = Get-Date }
                 if (((Get-Date) - $downSince).TotalSeconds -ge $unreach) { & $say "job: $($core -join ', ') unreachable for $unreach s: giving up (infrastructure, exit 3)"; & $jEnd 3 'infra' "$($core -join ', ') unreachable for $unreach s"; return 3 }
             } else { $downSince = $null }
-            # the measured run time per class and machine (the job journal's medians; the ranking's `Run` where there is none): the wait estimate of a split reads it
-            $durs = $null; if ($c.Durations) { try { $durs = & $c.Durations } catch { $durs = $null } }
-            $c.RunDurationsNow = $durs
             $c.EstCache = @{}
             $res = Get-Assignments $tickets $states $c.Ranking $names $now $durs $c.EstCache
             # The dispatcher's slot may be shared with other sessions and projects (the project's Test-DispatcherAdmission hook, or the caller's DispatcherAdmission). A SPLIT

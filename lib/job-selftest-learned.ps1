@@ -36,7 +36,8 @@ $newLearn = {
 # The builder's probe: CPU %, the runs it counts (`Runners`) and the lines of the runs that have a usage file (`Runs`, text of JSON objects). Written whole, then renamed.
 $setProbe = {
     param([string]$r, $cpu = 0, [int]$runners = 0, [string]$runs = '')
-    $j = '{"Rustc":"FAKE","FreeGb":100,"CpuPct":' + $cpu + ',"Ac":"yes","MemFreeGb":16,"ProbeEvery":1,"Runners":' + $runners + $(if ($runs) { ',"Runs":[' + $runs + ']' } else { '' }) + '}'
+    # (PrevCpuPct: the CPU of the probe before; the CPU gate wants two probes in a row, and the fake probe is a file that stays the same, so both are the same figure)
+    $j = '{"Rustc":"FAKE","FreeGb":100,"CpuPct":' + $cpu + ',"PrevCpuPct":' + $cpu + ',"Ac":"yes","MemFreeGb":16,"ProbeEvery":1,"Runners":' + $runners + $(if ($runs) { ',"Runs":[' + $runs + ']' } else { '' }) + '}'
     [IO.File]::WriteAllText("$r\probe\builder.tmp", $j); Move-Item -LiteralPath "$r\probe\builder.tmp" -Destination "$r\probe\builder.json" -Force
 }
 $runLine = { param($id, $memMb, $peakMb, $cores, $sec = 150) '{"Id":"' + $id + '","MemMb":' + $memMb + ',"PeakMb":' + $peakMb + ',"Cores30":' + $cores + ',"RunSec":' + $sec + '}' }
@@ -84,17 +85,20 @@ $s2 = @(1..6 | ForEach-Object { & $session "L2$_" "L2$_" 'test' (& $gateOf $rL2 
 Remove-Item "$rL2\busy\builder"
 $all6 = & $until { @(& $heldOf $rL2).Count -eq 6 } 60
 $l2 = @(& $heldOf $rL2)
+# a fake probe period is one second of the leases' own `admitted` clock (ProbeEvery = 1: the probe's start is the start of the second): the leases are counted per period from their
+# admitted times, no wall clock is read. Six leases at most two per period take at least three periods; how long that took is not asserted.
 $perProbe = @($l2 | Group-Object { [long][Math]::Floor([long]$_.admitted / 10000000.0) } | ForEach-Object { $_.Count })
-Check "learned 2: six tickets of a learned 0.6 GB, 2-thread command all run at once, at most two admitted per probe, in $($perProbe.Count) probes ($($perProbe -join ','))" ($all6 -and @($l2 | Where-Object { $_.from -eq 'history' -and $_.memGb -le 1 }).Count -eq 6 -and ($perProbe | Measure-Object -Maximum).Maximum -le 2 -and $perProbe.Count -le 4)
+Check "learned 2: six tickets of a learned 0.6 GB, 2-thread command all run at once, at most two admitted per probe, in $($perProbe.Count) probes ($($perProbe -join ','))" ($all6 -and @($l2 | Where-Object { $_.from -eq 'history' -and $_.memGb -le 1 }).Count -eq 6 -and ($perProbe | Measure-Object -Maximum).Maximum -le 2 -and $perProbe.Count -ge 3)
 New-Item "$rL2\g2" -ItemType File | Out-Null
 $c2 = @($s2 | ForEach-Object { & $finish $_ })
 Check 'learned 2: all six end with exit 0' (($c2 | Where-Object { $_ -ne 0 }).Count -eq 0)
 $s2o = @(1..6 | ForEach-Object { & $session "L2O$_" "L2O$_" 'test' (& $gateOf $rL2off 'g2') @() @{} $rL2off })
 Remove-Item "$rL2off\busy\builder"
 [void](& $until { @(& $heldOf $rL2off).Count -ge 1 } 40); if (@(& $heldOf $rL2off).Count -lt 1) { $e = & $jrn 'L2O1' "$rL2off\state"; Write-Host "  no lease in $rL2off : journal state $($e.state), why $(@($e.wait.machines)[0].why)" }
-$maxOff = 0; $tEnd = (Get-Date).AddSeconds(4); while ((Get-Date) -lt $tEnd) { $maxOff = [Math]::Max($maxOff, @(& $heldOf $rL2off).Count); Start-Sleep -Milliseconds 100 }
+# with the class value (6 GB of 10 GB of room) one job fits: the lease says what it reserved and another ticket's journal says why it waits; nothing is sampled on a clock
 $lOff = @(& $heldOf $rL2off)
-Check "learned 2: with Learn.Enabled = `$false the same six reserve the class value (6 GB) and run at most two at a time (here ${maxOff}; 10 GB of room)" ($maxOff -ge 1 -and $maxOff -le 2 -and @($lOff | Where-Object { $_.from -eq 'class' -and $_.memGb -eq 6 }).Count -eq $lOff.Count)
+$whyOff = & $until { @(1..6 | Where-Object { & $waitingNow $rL2off "L2O$_" 'full: 4 GB free, needs 6' }).Count -ge 1 } 60
+Check "learned 2: with Learn.Enabled = `$false the same six reserve the class value (6 GB): one job holds the room and another waits with `"full: 4 GB free, needs 6`" (leases: $($lOff.Count))" ($whyOff -and $lOff.Count -eq 1 -and $lOff[0].from -eq 'class' -and $lOff[0].memGb -eq 6)
 New-Item "$rL2off\g2" -ItemType File | Out-Null
 $c2o = @($s2o | ForEach-Object { & $finish $_ 120 })
 Check 'learned 2: and they all end with exit 0, one after the other' (($c2o | Where-Object { $_ -ne 0 }).Count -eq 0)
@@ -167,14 +171,14 @@ Check 'learned 8: at 20 % it starts' ((& $until { (& $logOf $rL8) -contains 'L8B
 New-Item "$rL8\g8a" -ItemType File | Out-Null
 [void](& $finish $a8)
 
-# 9. two orphan runs the probe has lines for (0.5 GB, 1 core each) leave room for four 2-thread jobs; unsampled they hold Default (6 GB, 16 threads each)
+# 9. two orphan runs (past their ramp) the probe has lines for (0.5 GB, 1 core each) leave room for four 2-thread jobs; unsampled they hold Default (6 GB, 16 threads each)
 $rL9 = & $newLearn 'l9'
 [void](& $learnOnce $rL9 'S9' 'g9' 'test' 500)
 Remove-Item "$rL9\g9" -ErrorAction SilentlyContinue
 & $setProbe $rL9 0 2
 $s9 = @(1..4 | ForEach-Object { & $session "L9$_" "L9$_" 'test' (& $gateOf $rL9 'g9') @() @{} $rL9 })
 Check 'learned 9: two orphan runs with no sample yet hold Default (2 x 6 GB, 2 x 16 threads): the four learned jobs wait with "full: 0 GB free, needs 1"' (& $waitOf $rL9 'L91' 'full: 0 GB free, needs 1')
-& $setProbe $rL9 0 2 ((& $runLine 'orphan-a' 512 512 1 40) + ',' + (& $runLine 'orphan-b' 512 512 1 40))
+& $setProbe $rL9 0 2 ((& $runLine 'orphan-a' 512 512 1 200) + ',' + (& $runLine 'orphan-b' 512 512 1 200))
 $all9 = & $until { @(& $heldOf $rL9).Count -eq 4 } 60
 Check 'learned 9: once the probe has a line for each orphan (peak x 1.15 = 0.6 GB, ceil(1 core x 1.15) = 2 threads) all four 2-thread jobs run beside them' ($all9 -and @(& $heldOf $rL9 | Where-Object { $_.from -eq 'history' -and $_.threads -eq 2 }).Count -eq 4)
 New-Item "$rL9\g9" -ItemType File | Out-Null

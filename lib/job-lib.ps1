@@ -78,10 +78,11 @@ function Expand-RankingForMachines($Ranking, [object[]]$Machines) {
 }
 # The class names a machine's Classes key allows (an empty list: every class). A hand-made machine object may have none.
 function Get-MachineClassList($m) { @(Get-MachineProp $m 'Classes' | Where-Object { $_ } | ForEach-Object { "$_" }) }
-# Warnings about the ranking against the machines that exist (shown by -Status): a class entry that names a machine that is not configured (it is ignored).
+# Warnings about the ranking against the machines that exist (shown by -Status): a class entry that names a machine that is not configured (it is ignored), a Jobs.Learn value that
+# is no valid number or boolean (the default applies).
 function Get-RankingWarnings($Ranking, [object[]]$Machines) {
     $known = @($Machines | Where-Object { $_ } | ForEach-Object { "$($_.Name)" }) + @(Get-DispatcherName $Ranking)
-    $w = @()
+    $w = @((Read-LearnConfig $Ranking).Problems)
     foreach ($cn in ($Ranking.Classes.Keys | Sort-Object)) {
         $tbl = $Ranking.Classes[$cn]
         if ($tbl -isnot [hashtable]) { continue }
@@ -360,13 +361,38 @@ function Get-RampSeconds($Ranking) {
     120.0
 }
 # The learning knobs: the ranking's Jobs.Learn over their defaults (docs/scheduler.md, "Learned reservations"). Enabled = $false: the class table only (a rollback with no code
-# change); Live = $false: no correction of a running job from the probe. Numbers are doubles; read the counts (Window, AdmitPerProbe) with [int].
-function Get-LearnConfig($Ranking) {
-    $c = @{ Enabled = $true; Live = $true; Window = 10.0; MaxAgeDays = 30.0; MemMarginPct = 20.0; MemPlusGb = 0.25; MemMinGb = 0.5; CoresMarginPct = 25.0; FirstRunFloor = 0.5; AdmitPerProbe = 2.0; CpuFullPct = 95.0 }
+# change); Live = $false: no correction of a running job from the probe, and the probe's `run=` lines are not read at all; ProbeTerms = $false: the probe's commit headroom and macOS memory
+# pressure are not read. The full rollback to the decisions before the learning briefs: Enabled, Live and ProbeTerms $false, AdmitPerProbe 0, CpuFullPct 0 (0 = that gate is off).
+# A value that is no number (or no boolean) is ignored: the default applies and Get-RankingWarnings says so. Numbers are doubles; read the counts (Window, AdmitPerProbe) with [int].
+# Returns @{ Config; Problems } (Problems: the texts of the values that were ignored).
+function Read-LearnConfig($Ranking) {
+    $c = @{ Enabled = $true; Live = $true; ProbeTerms = $true; Window = 10.0; MaxAgeDays = 30.0; MemMarginPct = 20.0; MemPlusGb = 0.25; MemMinGb = 0.5; CoresMarginPct = 25.0; FirstRunFloor = 0.5; AdmitPerProbe = 2.0; CpuFullPct = 95.0 }
+    $bad = @()
     $l = $null; if ($Ranking -is [hashtable] -and $Ranking.Jobs -is [hashtable] -and $Ranking.Jobs.Learn -is [hashtable]) { $l = $Ranking.Jobs.Learn }
-    if ($l) { foreach ($k in @($c.Keys)) { if ($l.ContainsKey($k) -and $null -ne $l[$k]) { $c[$k] = if ($c[$k] -is [bool]) { [bool]$l[$k] } else { [double]$l[$k] } } } }
-    $c
+    if ($l) {
+        foreach ($k in @($c.Keys)) {
+            if (-not $l.ContainsKey($k) -or $null -eq $l[$k]) { continue }
+            $v = $l[$k]; $ok = $false
+            if ($c[$k] -is [bool]) {
+                $b = $false
+                if ($v -is [bool]) { $b = $v; $ok = $true }
+                elseif ($v -is [string]) { $ok = [bool]::TryParse($v.Trim(), [ref]$b) }
+                elseif (($v -is [int] -or $v -is [long] -or $v -is [double]) -and ($v -eq 0 -or $v -eq 1)) { $b = ($v -eq 1); $ok = $true }
+                if ($ok) { $c[$k] = $b }
+            } else {
+                $d = 0.0
+                if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) { $d = [double]$v; $ok = $true }
+                elseif ($v -is [string]) { $ok = [double]::TryParse($v.Trim(), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) }
+                $min = if ($k -eq 'Window') { 1.0 } else { 0.0 }
+                if ($ok -and ([double]::IsNaN($d) -or [double]::IsInfinity($d) -or $d -lt $min)) { $ok = $false }
+                if ($ok) { $c[$k] = $d }
+            }
+            if (-not $ok) { $bad += "ranking: Jobs.Learn.$k = '$v' is not a valid value: the default ($($c[$k])) applies" }
+        }
+    }
+    @{ Config = $c; Problems = $bad }
 }
+function Get-LearnConfig($Ranking) { (Read-LearnConfig $Ranking).Config }
 # The capacity of a machine: @{ MemGb; Cpus; KeepFreeGb } (MemGb, Cpus: $null = unknown). The machines file's MemGb / Threads win over what the
 # probe reports (MemTotalGb, Cpus); KeepFreeGb = the file's, else the default of the machine's OS (Free.KeepFreeGb: macos 2,
 # windows 6), else Free.MinFreeMemGb.
@@ -492,12 +518,13 @@ function Get-ProbeRunList($probe) {
 # its run (Get-ProbeRunList), $null = none seen (an old agent, a stale probe, an old lease): R stands. $learned: the lease's reservation came from history.
 #   learned, or a first run still inside RampSeconds:  mem max(R, U.peak x 1.15), threads max(R, ceil(U.cores30))   (grows at the first probe that sees more; a running maximum)
 #   a first run past its ramp:  mem max(U.peak x 1.5, R x FirstRunFloor, MemMinGb), threads max(1, ceil(U.cores30 x 1.25))   (shrinks once; U.peak never falls)
+# "Past its ramp" is max(RampSeconds, $shrinkAfter): the caller gives 0.8 x the class's median run there (Get-RunStats), so a cargo build is past its link before it shrinks.
 # Jobs.Learn.Live = $false: R always. Returns @{ Mem; Thr }.
-function Get-EffectiveReservation([double]$mem, [int]$thr, $U, [bool]$learned, $Ranking) {
+function Get-EffectiveReservation([double]$mem, [int]$thr, $U, [bool]$learned, $Ranking, [double]$shrinkAfter = 0) {
     $learn = Get-LearnConfig $Ranking
     if (-not $U -or -not $learn.Live) { return @{ Mem = $mem; Thr = $thr } }
     $peakGb = [double]$U.PeakMb / 1024.0
-    if ($learned -or [double]$U.RunSec -lt (Get-RampSeconds $Ranking)) { return @{ Mem = [Math]::Max($mem, $peakGb * 1.15); Thr = [Math]::Max($thr, [int][Math]::Ceiling([double]$U.Cores30 - 1e-9)) } }
+    if ($learned -or [double]$U.RunSec -lt [Math]::Max((Get-RampSeconds $Ranking), $shrinkAfter)) { return @{ Mem = [Math]::Max($mem, $peakGb * 1.15); Thr = [Math]::Max($thr, [int][Math]::Ceiling([double]$U.Cores30 - 1e-9)) } }
     @{ Mem = [Math]::Max([Math]::Max($peakGb * 1.5, $mem * $learn.FirstRunFloor), $learn.MemMinGb); Thr = [Math]::Max(1, [int][Math]::Ceiling([double]$U.Cores30 * 1.25 - 1e-9)) }
 }
 # What a machine has room for now. $probe (cached): MemFreeGb, CpuPct, Runners, ProbeStart (UTC ticks; none = the probe is "now"), MemTotalGb, Cpus; from the learning briefs also
@@ -521,7 +548,7 @@ function Get-EffectiveReservation([double]$mem, [int]$thr, $U, [bool]$learned, $
 # probe saw explain the runs it counted, so a hand-off does not wait for the next probe to drop an "orphan".
 # Unknown capacity (no MemGb or no Cpus, neither from the file nor the probe): no ledger term and no thread room, so nothing caps the jobs' threads: the
 # machine then runs one job (Cap = min(MaxJobs, 1)), as a default, until the file or the probe gives the capacity.
-function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$closed = @()) {
+function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$closed = @(), $Durations = $null) {
     $leases = @($leases | Where-Object { $_ })
     $cap = Get-MachineCapacity $probe $m $Ranking
     $max = Get-MachineCap $m
@@ -545,8 +572,11 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
         $memN = $(if ($null -ne $mem) { [double]$mem } else { $def.MemGb })
         $excl = $(if ($old) { [bool]$old.Exclusive } else { [bool](Get-MachineProp $l 'exclusive') })
         $adm = ConvertTo-OptionalTicks (Get-MachineProp $l 'admitted'); $rid = "$(Get-MachineProp $l 'run')"
-        $u = $null; if (-not $excl -and $rid -and $adm -le $probeStart -and $runById.ContainsKey($rid)) { $u = $runById[$rid] }
-        $eff = Get-EffectiveReservation $memN $thrN $u ("$(Get-MachineProp $l 'from')" -eq 'history') $Ranking
+        $u = $null; if ($learn.Live -and -not $excl -and $rid -and $adm -le $probeStart -and $runById.ContainsKey($rid)) { $u = $runById[$rid] }
+        # a first run shrinks only after max(RampSeconds, 0.8 x its class's median run on this machine): the class is the lease's, none = the ramp alone
+        $learnedL = ("$(Get-MachineProp $l 'from')" -eq 'history'); $after = 0.0
+        if ($u -and -not $learnedL -and $cls) { $after = 0.8 * [double](Get-RunStats $cls "$(Get-MachineProp $m 'Name')" $Ranking $Durations).Median }
+        $eff = Get-EffectiveReservation $memN $thrN $u $learnedL $Ranking $after
         [pscustomobject]@{
             Mem = $memN; Thr = $thrN; EffMem = $eff.Mem; EffThr = $eff.Thr; U = $u; RunId = $rid
             Excl = $excl; Adm = $adm; Closed = (ConvertTo-OptionalTicks (Get-MachineProp $l 'closed'))
@@ -555,25 +585,34 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
     $seen = @($rows | Where-Object { $_.Adm -le $probeStart }); $unseen = @($rows | Where-Object { $_.Adm -gt $probeStart })
     $closedRows = @(@($closed | Where-Object { $_ } | ForEach-Object { & $row $_ }))
     $closedSeen = @($closedRows | Where-Object { $_.Adm -le $probeStart -and $_.Closed -gt $probeStart })
+    # the orphans: the runners the probe counts that no seen lease explains; and, with the run lines read, the lines no lease names, less the leases that have no run id (an older
+    # queue version's: their line is theirs). The runner count alone is too low while a lease still syncs (no runner yet) beside an orphan that runs: the line shows the orphan.
+    $named = @{}; foreach ($r in @($rows) + @($closedRows)) { if ($r.RunId) { $named[$r.RunId] = $true } }
+    $unnamed = @(); if ($learn.Live) { $unnamed = @($runList | Where-Object { -not $named.ContainsKey($_.Id) }) }
     $orphans = [Math]::Max(0, $runners - $seen.Count - $closedSeen.Count)
+    if ($learn.Live) { $noId = @(@($seen) + @($closedSeen) | Where-Object { -not $_.RunId }).Count; $orphans = [Math]::Max($orphans, $unnamed.Count - $noId) }
+    # with ProbeTerms = $false the commit headroom and the memory pressure are not read (the rollback to the decisions before the learning briefs)
+    $probeTerms = [bool]$learn.ProbeTerms
     $room = @{ MemGb = $null; Threads = $null; Jobs = ($rows.Count + $orphans); Cap = $max; Exclusive = (@($rows | Where-Object { $_.Excl }).Count -gt 0); Orphans = $orphans; Known = $false
         MemFreeGb = (ConvertTo-OptionalNumber (Get-MachineProp $probe 'MemFreeGb')); Capacity = $cap; ThreadLimit = $null; EmptyMemGb = $null; EmptyThreads = $null; Heavy = $false
         Admitted = $unseen.Count; AdmitLimit = [int]$learn.AdmitPerProbe; CpuPct = (ConvertTo-OptionalNumber (Get-MachineProp $probe 'CpuPct')); CpuFullPct = [double]$learn.CpuFullPct
-        MemPressure = (ConvertTo-OptionalNumber (Get-MachineProp $probe 'MemPressure')) }
+        CpuPrevPct = (ConvertTo-OptionalNumber (Get-MachineProp $probe 'PrevCpuPct'))
+        MemPressure = $(if ($probeTerms) { ConvertTo-OptionalNumber (Get-MachineProp $probe 'MemPressure') } else { $null }) }
     if (Test-NoResourceModel $m) { return $room }
     # a heavy run there (the probe's `heavy` field; the machine's `Heavy` key): its memory and threads are reserved, a job that needs the whole machine waits for it (Test-JobFits), the others fit around it
     $gh = @{ MemGb = 0.0; Threads = 0 }
     if (Test-HeavyProbe $probe) { $gh = Get-HeavyReserve $Ranking $probe $m; $room.Heavy = $true }
     $sum = { param($set, $f) $t = 0.0; foreach ($r in $set) { $t += $r.$f }; $t }
-    # the orphans: the runs the probe lists that no lease (live or just closed) explains, the heaviest first. An orphan with a line reserves what the line shows; an orphan with
-    # none yet (or an old agent that lists no runs) reserves Default. Their count is the one the runners say (a run whose lease has no run id, an older queue version's, is
-    # not an extra orphan).
-    $named = @{}; foreach ($r in @($rows) + @($closedRows)) { if ($r.RunId) { $named[$r.RunId] = $true } }
-    $lines = @($runList | Where-Object { -not $named.ContainsKey($_.Id) } | Sort-Object { -[double]$_.PeakMb } | Select-Object -First $orphans)
+    # the orphans (counted above): the runs the probe lists that no lease (live or just closed) explains, the heaviest first. An orphan with a line reserves what the line shows,
+    # but never less than Default while the run is younger than RampSeconds (it has not reached its peak: the same rule as a first-run lease); an orphan with no line yet (or an
+    # old agent that lists no runs) reserves Default.
+    $ramp = Get-RampSeconds $Ranking
+    $lines = @($unnamed | Sort-Object { -[double]$_.PeakMb } | Select-Object -First $orphans)
     $orphMem = ($orphans - $lines.Count) * $def.MemGb; $orphThr = ($orphans - $lines.Count) * $def.Threads; $orphExplained = ($orphans - $lines.Count) * $def.Threads
     foreach ($ln in $lines) {
-        if ($learn.Live) { $orphMem += [double]$ln.PeakMb / 1024.0 * 1.15; $orphThr += [Math]::Max(1, [int][Math]::Ceiling([double]$ln.Cores30 * 1.15 - 1e-9)); $orphExplained += [double]$ln.Cores30 }
-        else { $orphMem += $def.MemGb; $orphThr += $def.Threads; $orphExplained += $def.Threads }
+        $lm = [double]$ln.PeakMb / 1024.0 * 1.15; $lt = [Math]::Max(1, [int][Math]::Ceiling([double]$ln.Cores30 * 1.15 - 1e-9)); $le = [double]$ln.Cores30
+        if ([double]$ln.RunSec -lt $ramp) { $lm = [Math]::Max($lm, $def.MemGb); $lt = [Math]::Max($lt, $def.Threads); $le = $lt }
+        $orphMem += $lm; $orphThr += $lt; $orphExplained += $le
     }
     # what each seen job may still claim beyond what the probe saw of it
     $headroom = 0.0; foreach ($r in $seen) { $headroom += $(if ($r.U) { [Math]::Max(0.0, $r.EffMem - [double]$r.U.MemMb / 1024.0) } elseif ($r.Adm -gt $rampFrom) { $r.Mem } else { 0.0 }) }
@@ -581,7 +620,7 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
     $terms = @()
     if ($null -ne $cap.MemGb) { $terms += ([double]$cap.MemGb - $cap.KeepFreeGb - (& $sum $rows 'EffMem') - $orphMem - $gh.MemGb) }
     if ($null -ne $room.MemFreeGb) { $terms += ($room.MemFreeGb - $cap.KeepFreeGb - $unseenMem - $headroom) }
-    $commitFree = ConvertTo-OptionalNumber (Get-MachineProp $probe 'CommitFreeGb')
+    $commitFree = $null; if ($probeTerms) { $commitFree = ConvertTo-OptionalNumber (Get-MachineProp $probe 'CommitFreeGb') }
     if ($null -ne $commitFree) { $terms += ($commitFree - $cap.KeepFreeGb - $unseenMem - $headroom) }
     if ($terms.Count) { $room.MemGb = [double]($terms | Measure-Object -Minimum).Minimum }
     # the room the machine would have with none of OUR leases (the orphans stay): what a hold may count on, since a ticket that would not fit
@@ -619,8 +658,7 @@ function Test-JobFits($need, $room) {
     }
     elseif ($room.Exclusive) { return (& $no 'exclusive job there') }
     # macOS memory pressure (the probe's mem_pressure, 2 = warning, 4 = critical): the machine is not free, whatever the ledger says
-    $pressure = Get-Field $room 'MemPressure'
-    if ($null -ne $pressure -and [double]$pressure -ge 2) { return (& $no 'memory pressure') }
+    if (Test-RoomMemPressure $room) { return (& $no 'memory pressure') }
     if ([int]$room.Jobs -ge [int]$room.Cap) { return (& $no ("full: {0} of {1} jobs" -f $room.Jobs, $room.Cap)) }
     if ($whole) {
         $min = [double]$need.MinMemGb
@@ -630,14 +668,24 @@ function Test-JobFits($need, $room) {
     if ($null -ne $room.MemGb -and [double]$need.MemGb -gt 0 -and [double]$room.MemGb + 1e-9 -lt [double]$need.MemGb) { return (& $no ("full: {0} GB free, needs {1}" -f (Format-Gb ([Math]::Max(0.0, [double]$room.MemGb))), (Format-Gb ([double]$need.MemGb)))) }
     if ($null -ne $room.Threads -and [int]$need.Threads -gt 0 -and [int]$room.Threads -lt [int]$need.Threads) { return (& $no ("full: {0} threads free, needs {1}" -f [Math]::Max(0, [int]$room.Threads), [int]$need.Threads)) }
     # The gates come after the room, so a job that does not fit keeps the reason it always had. A wrong estimate shows only when a probe sees the job, so one probe must not
-    # admit a whole burst: at most AdmitPerProbe leases after the probe started (0 = no limit). And a probe at or over CpuFullPct admits no job that shares the machine:
-    # ThreadOvercommit makes up for reservations that overstate use, not for a saturated CPU.
+    # admit a whole burst: at most AdmitPerProbe leases after the probe started (0 = no limit). And two probes in a row at or over CpuFullPct (0 = off) admit no job that shares the
+    # machine: ThreadOvercommit makes up for reservations that overstate use, not for a saturated CPU.
     $limit = Get-Field $room 'AdmitLimit'; $adm = Get-Field $room 'Admitted'
     if ($null -ne $limit -and [int]$limit -gt 0 -and $null -ne $adm -and [int]$adm -ge [int]$limit) { return (& $no ("full: {0} jobs since the last probe" -f [int]$limit)) }
-    $cpuFull = Get-Field $room 'CpuFullPct'; $cpu = Get-Field $room 'CpuPct'
-    if ($null -ne $cpuFull -and $null -ne $cpu -and [double]$cpuFull -gt 0 -and [double]$cpu -ge [double]$cpuFull) { return (& $no ("full: CPU {0} %" -f [int][Math]::Round([double]$cpu, [MidpointRounding]::AwayFromZero))) }
+    if (Test-RoomCpuFull $room) { return (& $no ("full: CPU {0} %" -f [int][Math]::Round([double](Get-Field $room 'CpuPct'), [MidpointRounding]::AwayFromZero))) }
     @{ Fits = $true; Why = '' }
 }
+# The two gates of a room that come from what the machine does, not from our leases (the probe's figures; Get-MachineRoom): macOS memory pressure (2 = warning or worse), and a CPU at
+# or over CpuFullPct in this probe AND the one before it (CpuPrevPct: one sample is 2 s of a machine that may be at 100 % for a moment; no earlier probe = no block). CpuFullPct 0 = off.
+function Test-RoomMemPressure($room) {
+    $p = Get-Field $room 'MemPressure'
+    $null -ne $p -and [double]$p -ge 2
+}
+function Test-RoomCpuFull($room) {
+    $full = Get-Field $room 'CpuFullPct'; $cpu = Get-Field $room 'CpuPct'; $prev = Get-Field $room 'CpuPrevPct'
+    $null -ne $full -and $null -ne $cpu -and $null -ne $prev -and [double]$full -gt 0 -and [double]$cpu -ge [double]$full -and [double]$prev -ge [double]$full
+}
+function Test-RoomForeignGate($room) { (Test-RoomMemPressure $room) -or (Test-RoomCpuFull $room) }
 # The variables that carry an attempt's thread grant, from the presets the project lists (cargo: CARGO_BUILD_JOBS and RUST_TEST_THREADS, at most the machine's own
 # CargoBuildJobs / TestThreads when set). No grant (0: unknown capacity, the dispatcher): the machine's own values; none: no key. Without a ranking there are no presets.
 function Get-JobThreadEnv($need, $m, $Ranking = $null) {
@@ -1010,6 +1058,12 @@ function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durati
         $need = @{ MemGb = $(if ($null -ne $lm) { $lm } else { $ln.MemGb }); Threads = $(if ($null -ne $lt) { [int]$lt } else { $ln.Threads }); Exclusive = $(if ($null -ne $lx) { [bool]$lx } else { [bool]$ln.Exclusive }); Whole = [bool]$ln.Whole }
         [void]$run.Add(@{ End = (Get-RemainingSeconds (& $statsOf $cls) $el); Need = $need })
     }
+    # A gate that comes from what the machine does (a CPU over CpuFullPct in two probes, macOS memory pressure; Test-RoomForeignGate) holds every start while it lasts. With none of
+    # our leases there nothing of ours can end it: the wait is infinite (the dispatcher may take the job). With ours, the CPU or the pressure may be theirs, so the clock starts
+    # when the first of them ends.
+    $gate = [bool]($room -and (Test-RoomForeignGate $room))
+    if ($gate -and $leases.Count -eq 0) { return [double]::PositiveInfinity }
+    $gateUntil = 0.0; if ($gate) { $gateUntil = [double]($run | ForEach-Object { $_.End } | Measure-Object -Minimum).Minimum }
     if ($room) { for ($i = $leases.Count; $i -lt [int]$room.Jobs; $i++) { [void]$run.Add(@{ End = 60.0 + 0.5 * [double](& $statsOf "$($ticket.Class)").Median; Need = (& $needOf '') }) } }
     $cap1 = if ($room) { [int]$room.Cap } else { 1 }
     $roomAt = {
@@ -1023,8 +1077,9 @@ function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durati
     $t = 0.0
     for ($guard = 0; $guard -lt 1000; $guard++) {
         $left = @(); $stop = $false
+        $blocked = $gate -and ($t + 1e-9 -lt $gateUntil)
         foreach ($q in $queue) {
-            if ($stop) { $left += $q; continue }
+            if ($stop -or $blocked) { $left += $q; continue }
             $need = & $needOf "$($q.Class)" $q
             if ((Test-JobFits $need (& $roomAt)).Fits) {
                 if ("$($q.Id)" -eq "$($ticket.Id)") { return $t }
@@ -1148,8 +1203,12 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
                 $ahead = @($waitingAhead | Where-Object { Test-TicketLeansOn $_ $mn $copy $Ranking $fcOf["$($_.Id)"] })
                 $sec = Get-MachineWaitSeconds $t $ms $ahead $Ranking $Durations $now $round
                 # a machine the job cannot fit even empty (a load that is not ours holds the memory) gives no estimate: that load passes, the job waits for it
-                if ([double]::IsInfinity($sec)) { continue }
-                if ($null -eq $bestW -or $sec -lt $bestW.Seconds) { $bestW = @{ Machine = $mn; Seconds = $sec } }
+                # (except a machine a gate of its own load shuts and none of our jobs is on: nothing of ours can end that, so it is an unbounded wait, not "the load will pass")
+                if ([double]::IsInfinity($sec)) {
+                    if ($null -eq $bestW -and $ms.Room -and (Test-RoomForeignGate $ms.Room) -and @($ms.Leases).Count -eq 0) { $bestW = @{ Machine = $mn; Seconds = [double]::PositiveInfinity } }
+                    continue
+                }
+                if ($null -eq $bestW -or [double]::IsInfinity([double]$bestW.Seconds) -or $sec -lt $bestW.Seconds) { $bestW = @{ Machine = $mn; Seconds = $sec } }
             }
             if ($null -ne $EstCache) { $EstCache[$ck] = $bestW }
             $bestW
@@ -1184,6 +1243,8 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
                 if ($fs -and $fs.Room) {
                     $need = Get-TicketNeed $t $fs.Machine $Ranking $fs.Room.Capacity
                     $could = (Test-JobFits $need @{ Jobs = 0; Cap = $fs.Room.Cap; Exclusive = $false; MemGb = $fs.Room.EmptyMemGb; Threads = $fs.Room.EmptyThreads }).Fits
+                    # a gate of the machine's own load (CPU over CpuFullPct in two probes, memory pressure) with none of our leases there: our jobs cannot end it, a hold would only idle the machine
+                    if ($could -and (Test-RoomForeignGate $fs.Room) -and @($fs.Leases).Count -eq 0) { $could = $false }
                 }
                 if ($could) { $holds[$fc] = @{ Id = "$($t.Id)"; Class = "$($t.Class)" } }
             }
