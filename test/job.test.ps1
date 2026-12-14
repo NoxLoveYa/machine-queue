@@ -1143,6 +1143,14 @@ CheckTry 'hooks: Get-ProjectJobClass runs first: a Class decides (Force: -Class 
     $f = Resolve-JobInfo @('force-timing') $hr 'build'; $nf = Resolve-JobInfo @('special-tool') $hr 'build'
     $a.Class -eq 'desktop-only' -and $a.Source -eq 'hook' -and $b.Class -eq 'test' -and $b.Warning -match 'skip off the dispatcher' -and $c.Warning -eq '' -and $f.Class -eq 'timing' -and $nf.Class -eq 'build'
 }
+CheckTry 'hooks: a hook runs in a runspace of its own and still calls the cargo preset, Get-LeafName and Get-JobsDir (the functions docs/scheduler.md names), and its own helpers' {
+    $cf = Join-Path $xRoot 'callcore.ps1'
+    Write-TestFile $cf "function Get-Mine { 'mine' }`nfunction Get-ProjectJobClass(`$Command) { @{ Class = 'c'; Reason = ((Get-LeafName 'a\b') + '|' + (Get-CargoCall @('cargo', 'test')).Sub + '|' + (Test-TrustedProgram 'cargo' 'cargo') + '|' + [bool](Get-JobsDir) + '|' + (Get-Mine)) } }"
+    $cc = [pscustomobject]@{ Dispatcher = @{ Name = 'desktop' }; Classify = @(); Presets = @('cargo'); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'app'; Hooks = $cf }
+    $r = Import-Ranking $rankingFile $cc
+    $x = Invoke-ProjectHook $r 'Get-ProjectJobClass' @(, @('x'))
+    $x.Reason -eq 'b|test|True|True|mine'
+}
 CheckTry 'hooks: a hook that throws names itself in the error' {
     $r = Import-Ranking $rankingFile $hkCfg; $r.Hooks['Get-ProjectJobClass'] = { param($c) throw 'boom' }
     $m = ''; try { Get-JobClass @('x') $r } catch { $m = $_.Exception.Message }

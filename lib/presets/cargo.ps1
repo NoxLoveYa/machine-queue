@@ -9,7 +9,10 @@
 #   Cargo = @{ Portable = @{ 'my-crate' = @('lib', 'unit') }       test binaries that pass on every OS: `cargo test -p my-crate --lib` is `portable`
 #              Cross = @{ Tool = 'xwin'; Target = 'x86_64-pc-windows-msvc'; Classes = @('my-build', 'my-release') } }
 #       Cross: a Windows compile that runs on a macOS worker as `cargo <Tool> ... --target <Target>`; a Windows worker gets the plain command
-# Needs Get-LeafName from job-lib.ps1. Windows PowerShell 5.1 and pwsh 7.
+# Defines Get-LeafName too. Windows PowerShell 5.1 and pwsh 7.
+
+# The last part of a path or program name (Split-Path -Leaf throws on some command words, a whole `cargo test ...` string among them in Windows PowerShell 5.1).
+function Get-LeafName([string]$s) { "$s" -replace '^.*[\\/]', '' }
 
 # ---- trusted programs ----
 # Is the program word $w (already known by its file name to be $kind: 'shell' = powershell/pwsh, 'cargo') the real program? A bare name is (PATH finds

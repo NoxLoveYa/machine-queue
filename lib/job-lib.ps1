@@ -177,7 +177,8 @@ function Invoke-ProjectHook($Ranking, [string]$Name, [object[]]$HookArgs = @()) 
         $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
         if ($file) {
             $init = [powershell]::Create(); $init.Runspace = $rs
-            try { [void]$init.AddScript({ param($__mqHookFile) . $__mqHookFile; Remove-Variable __mqHookFile }).AddArgument($file); [void]$init.Invoke() } finally { $init.Dispose() }
+            # the runspace has none of the core's functions: the ones a hook may call (docs/scheduler.md "Hooks": the cargo preset, Get-LeafName, Get-JobsDir) are loaded before the file
+            try { [void]$init.AddScript({ param($__mqLib, $__mqHookFile) . (Join-Path $__mqLib 'config.ps1'); . (Join-Path $__mqLib 'presets\cargo.ps1'); . $__mqHookFile; Remove-Variable __mqHookFile, __mqLib }).AddArgument($PSScriptRoot).AddArgument($file); [void]$init.Invoke() } finally { $init.Dispose() }
             $script:HookRunspaces[$file] = $rs
         }
     }
@@ -220,8 +221,6 @@ function Test-PresetOn($Ranking, [string]$name) { $Ranking -is [hashtable] -and 
 
 # Arguments as one command-line string for a process started with ProcessStartInfo / Start-Process (Windows PowerShell 5.1 has no ArgumentList list).
 function Join-QuotedArgs([string[]]$a) { ($a | ForEach-Object { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }) -join ' ' }
-# The last part of a path or program name (Split-Path -Leaf throws on some command words, a whole `cargo test ...` string among them in Windows PowerShell 5.1).
-function Get-LeafName([string]$s) { "$s" -replace '^.*[\\/]', '' }
 
 # ---- class of a command ----
 # The class of a command: @{ Class; Reason; Warning; Force; Source }. Order: the hook Get-ProjectJobClass, then the project's Classify rules in order (first match),
