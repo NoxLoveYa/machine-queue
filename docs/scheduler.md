@@ -103,7 +103,7 @@ The class table is the **first-run guess**. After a command has run on a machine
   forward) and one with a field that is no number are skipped, here and by the writer.
 - Threads: `ceil(p75(avgCores) x (1 + CoresMarginPct))`, at least 1, over the samples that measured cores. The **grant** (what `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` are set to) is not learned: it
   stays the class's own setting (`Share` or `Threads`; a class with no `Needs` entry has `Jobs.Default`'s: **2 threads unless the ranking says otherwise, and that count is the grant as well as the
-  reservation**). With the cargo preset `mq job -Status` warns for such a class: `class X has no Needs entry: it reserves and is granted Jobs.Default (2 threads)`; give the class a `Needs` entry to
+  reservation**). With the cargo preset `mq job -Status` warns for such a class: `class X has no Needs entry: it reserves and is granted Jobs.Default (2 threads)`; a class that lists only the dispatcher (no resource model, Grant 0) does not warn; give the class a `Needs` entry to
   size it. The lease's `threads` is the reservation; `grant` is the grant (a lease without it, an older queue version's, grants its `threads`).
 - A learned value may exceed the class table. A need above what an empty machine has room for is clamped to it and becomes `Whole`, as before. An exclusive class skips all of this: the whole
   machine, and its start floor (`MinMemGb`) stays the table's.

@@ -114,8 +114,11 @@ function Get-RankingWarnings($Ranking, [object[]]$Machines) {
     if (Test-PresetOn $Ranking 'cargo') {
         $dt = Get-DefaultThreadSpec $Ranking
         $what = if ($null -ne $dt.Threads) { "$([int][Math]::Floor([double]$dt.Threads + 1e-9)) threads" } else { "Share $($dt.Share) of the CPUs" }
+        # the machines with no resource model (the dispatcher): a job there reserves nothing and is granted nothing (Get-JobNeed gives Grant 0), so a class that lists only those has no thread count to warn about
+        $noModel = @(Get-DispatcherName $Ranking) + @($Machines | Where-Object { $_ -and (Test-NoResourceModel $_) } | ForEach-Object { "$($_.Name)" })
         foreach ($cn in ($Ranking.Classes.Keys | Sort-Object)) {
             if ($Ranking.Needs -is [hashtable] -and $Ranking.Needs.ContainsKey($cn)) { continue }
+            if ($Ranking.Classes[$cn] -is [hashtable] -and $Ranking.Classes[$cn].Count -gt 0 -and @($Ranking.Classes[$cn].Keys | Where-Object { $noModel -notcontains "$_" }).Count -eq 0) { continue }
             $own = $false
             if ($Ranking.Classes[$cn] -is [hashtable]) { foreach ($e in $Ranking.Classes[$cn].Values) { if ($e -is [hashtable] -and ($null -ne (ConvertTo-ThreadNumber $e.Threads) -or $null -ne (ConvertTo-ThreadNumber $e.Share))) { $own = $true } } }
             if (-not $own) { $w += "ranking: class $cn has no Needs entry: it reserves and is granted Jobs.Default ($what)" }

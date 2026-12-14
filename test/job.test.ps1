@@ -1940,6 +1940,13 @@ CheckTry 'threads (QH M2): a class with no Needs entry reserves AND is granted J
         $w.Count -eq 1 -and $w[0] -match 'class bare has no Needs entry: it reserves and is granted Jobs\.Default \(2 threads\)' -and $wNo.Count -eq 0 -and
         $wSh.Count -eq 1 -and $wSh[0] -match 'Jobs\.Default \(Share 0\.5 of the CPUs\)'
 }
+CheckTry 'threads: a class whose entries are all on machines with no resource model (the dispatcher) gets no "no Needs entry" warning (Get-JobNeed gives it Grant 0); a worker class with no Needs still warns, so does a class with a worker entry next to the dispatcher''s, and an empty class' {
+    $disp = Get-DispatcherName $ranking
+    $rk = @{ Presets = @('cargo'); Jobs = @{}; Free = @{ MinFreeMemGb = 8 }; Needs = @{}; Classes = @{ deskonly = @{ $disp = @{ Run = 100 } }; workeronly = @{ builder = @{ Run = 100 } }; mixed = @{ builder = @{ Run = 100 }; $disp = @{ Run = 100 } }; empty = @{} } }
+    $w = @(Get-RankingWarnings $rk @($mBuilder) | Where-Object { $_ -match 'no Needs entry' })
+    $need = Get-JobNeed 'deskonly' (New-DispatcherMachine $rk) $rk
+    $w.Count -eq 3 -and @($w | Where-Object { $_ -match 'class deskonly ' }).Count -eq 0 -and @($w | Where-Object { $_ -match 'class workeronly ' }).Count -eq 1 -and @($w | Where-Object { $_ -match 'class mixed ' }).Count -eq 1 -and @($w | Where-Object { $_ -match 'class empty ' }).Count -eq 1 -and (Get-NeedGrant $need) -eq 0
+}
 CheckTry 'threads (QH): a Threads or Share that is no number is named by Get-RankingWarnings and ignored by Get-JobNeed (it does not throw; the setting below it stands)' {
     $c32 = @{ Cpus = 32; MemGb = 64; KeepFreeGb = 2 }
     $rk = @{ Jobs = @{ Default = @{ MemGb = 6; Threads = 'many' } }; Free = @{ MinFreeMemGb = 8 }

@@ -1782,7 +1782,7 @@ threads:  env:
 capable: builder,desktop
 assign: desktop
 placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 13:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
-attempt: limit=1800 lost=0 interactive=False fallback=True
+attempt: limit=2820 lost=0 interactive=False fallback=True
 threads:  env: 
 == down-long/portable ==
 capable: builder,mini,desktop
@@ -1996,7 +1996,7 @@ threads:  env:
 capable: desktop
 assign: desktop
 placement: {"kind":"owner","machine":"desktop","preferred":"builder","reason":"owner asked (-Local)","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
-attempt: limit=1800 lost=0 interactive=False fallback=True
+attempt: limit=2820 lost=0 interactive=False fallback=True
 threads:  env: 
 == only-desktop/portable ==
 capable: desktop
@@ -2008,7 +2008,7 @@ threads:  env:
 capable: desktop
 assign: desktop
 placement: {"kind":"owner","machine":"desktop","preferred":"builder","reason":"owner asked (-Local)","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
-attempt: limit=0 lost=0 interactive=False fallback=False
+attempt: limit=3600 lost=0 interactive=False fallback=False
 threads:  env: 
 == only-desktop/release ==
 capable: desktop
@@ -2026,7 +2026,7 @@ threads:  env:
 capable: desktop
 assign: desktop
 placement: {"kind":"owner","machine":"desktop","preferred":"mini","reason":"owner asked (-Local)","skipped":[{"machine":"mini","why":"slower"},{"machine":"builder","why":"slower"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
-attempt: limit=0 lost=0 interactive=False fallback=False
+attempt: limit=3600 lost=0 interactive=False fallback=False
 threads:  env: 
 == only-desktop/stress ==
 capable: desktop
@@ -2050,7 +2050,7 @@ threads:  env:
 capable: desktop
 assign: desktop
 placement: {"kind":"owner","machine":"desktop","preferred":"mini","reason":"owner asked (-Local)","skipped":[{"machine":"mini","why":"slower"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
-attempt: limit=0 lost=0 interactive=False fallback=False
+attempt: limit=3600 lost=0 interactive=False fallback=False
 threads:  env: 
 == only-desktop/window ==
 capable: desktop
