@@ -1,0 +1,485 @@
+# agent.ps1 -- the part of `mq remote` that runs ON a Windows build machine (PowerShell 5.1). It is not run from a file:
+# lib/remote-lib.ps1 sends a prelude (`$Action = '...'; $Root = '...'; ...`) plus this text over SSH stdin to a bootstrap that
+# Invoke-Expressions it. Actions: prepare, start, poll, stop, probe, prune. Every answer is one `RC...` line (probe: key=value lines).
+# The prelude's variables (docs/transport.md; the macOS agent takes the same keys as upper-case names):
+#   $Action, $Root                  always. $Root is the worker's folder.
+#   $MQ_PREFIX                      the project's `Prefix` (default mq): the scheduled task `<prefix>-run-<id>`, the marker `.<prefix>-owner`, the `<prefix>-cleanup:` lines.
+#   $PathAppend                     `;`-separated folders appended to PATH (the machine's `PathAppend`); `%VAR%` and a leading `~/` are expanded per entry.
+#   $Channel                        the toolchain to report: `rustc +$Channel -Vv` gives the probe's `rustc=` line; empty = no line, nothing compared.
+#   $ProbeMsvc                      non-empty = the probe also reports `msvc=`.
+#   $HeavyMatch, $HeavyIgnore       the machine's `Heavy` keys: regular expressions (case-insensitive) on a process's command line.
+#   $HeavyStateGlob, $HeavyName     a process that matches $HeavyMatch and not $HeavyIgnore is a heavy job; the probe says `heavy=<$HeavyName, default yes>`.
+#   $RunId, $Offset, $Why, $RunnerB64, $JobB64, ...: the action's own arguments. $Test*: test hooks, never set in production.
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+if (-not $MQ_PREFIX) { $MQ_PREFIX = 'mq' }
+# the prefix becomes part of file and task names: only these characters
+if ($MQ_PREFIX -cnotmatch '^[A-Za-z0-9_-]+$') { [Console]::Out.WriteLine('RC-FAIL bad prefix'); exit 3 }
+foreach ($pa in @("$PathAppend" -split ';')) {
+    if (-not $pa) { continue }
+    if ($pa -match '^~[\\/]') { $pa = $env:USERPROFILE + $pa.Substring(1) }
+    $env:PATH += ';' + [Environment]::ExpandEnvironmentVariables($pa)
+}
+function Out-Line([string]$s) { [Console]::Out.WriteLine($s) }
+function Read-Small([string]$p) { try { ([IO.File]::ReadAllText($p)).Trim() } catch { '' } }
+
+# A run id becomes a folder name: only the generated shape is accepted.
+if ($Action -in 'start', 'poll', 'stop' -and $RunId -cnotmatch '^\d{8}-\d{6}-[0-9a-f]{4}\z') { Out-Line 'RC-FAIL bad run id'; exit 3 }
+
+# A process is named by `<pid> <start>` (start = FILETIME ticks, UTC): a pid alone is reused by Windows. The start comes from the process
+# object (no local-time conversion of our own), else from CIM (exact only to a microsecond: two starts are the same process when they
+# differ by under 50 ticks). 0 = no such process, -1 = cannot be read.
+function Get-StartTicks([int]$id) {
+    $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+    if (-not $p) { return [long]0 }
+    if ($TestCimUnreadable) { return [long]-1 }     # test hook: the process list cannot be read
+    try { return [long]$p.StartTime.ToFileTimeUtc() } catch { }
+    try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction Stop; if ($c) { return [long]$c.CreationDate.ToUniversalTime().ToFileTimeUtc() } else { return [long]0 } } catch { return [long]-1 }
+}
+function Test-SameStart([long]$a, [long]$b) { [Math]::Abs($a - $b) -le 50 }
+function Get-PidInfo([string]$text) {
+    $p = @("$text".Trim() -split '\s+')
+    $id = 0; $st = [long]0
+    try { $id = [int]$p[0] } catch { }
+    if ($p.Count -gt 1) { try { $st = [long]$p[1] } catch { } }
+    [pscustomobject]@{ Id = $id; Start = $st }
+}
+# A lock owner: the pid lives and (when a start is recorded and readable) has that start.
+function Test-Alive([string]$text) {
+    $i = Get-PidInfo $text
+    if (-not $i.Id -or -not (Get-Process -Id $i.Id -ErrorAction SilentlyContinue)) { return $false }
+    if (-not $i.Start) { return $true }
+    $now = Get-StartTicks $i.Id
+    $now -le 0 -or (Test-SameStart $now $i.Start)
+}
+# The runner of a run: same pid AND start, and its command line names the run folder. 'live' = it is the runner; 'gone' = the pid is dead,
+# or belongs to a stranger (another start), or no start was recorded (not proven); 'unknown' = the pid lives and its start or command line
+# cannot be read: nothing may be killed, closed or freed then.
+function Get-RunnerState([string]$text, [string]$rd) {
+    $i = Get-PidInfo $text
+    if (-not $i.Id -or -not (Get-Process -Id $i.Id -ErrorAction SilentlyContinue)) { return 'gone' }
+    if ($i.Start -le 0) { return 'gone' }
+    $now = Get-StartTicks $i.Id
+    if ($now -lt 0) { return 'unknown' }
+    if ($now -eq 0 -or -not (Test-SameStart $now $i.Start)) { return 'gone' }
+    $c = $null
+    try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$($i.Id)" -ErrorAction Stop } catch { return 'unknown' }
+    if (-not $c) { return 'gone' }
+    if ("$($c.CommandLine)".IndexOf($rd, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'live' } else { 'gone' }
+}
+# `exit` appears whole (rename) and only once; `infra` (why the infrastructure, not the command, ended the run) comes first.
+function Write-Exit([string]$rd, [int]$code, [string]$infra) {
+    if (Test-Path "$rd\exit") { return }
+    if ($infra) { [IO.File]::WriteAllText("$rd\infra", $infra) }
+    [IO.File]::WriteAllText("$rd\exit.tmp", "$code"); Move-Item -Force "$rd\exit.tmp" "$rd\exit"
+}
+# Locks a dead or killed runner left (its `held` file): removed only while they still carry that runner's pid.
+function Remove-RunLocks([string]$rd, [int]$runnerId) {
+    foreach ($d in @(try { [IO.File]::ReadAllLines("$rd\held") } catch { @() })) {
+        if ($d -and (Test-Path $d) -and (Get-PidInfo (Read-Small "$d\pid")).Id -eq $runnerId) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }
+    }
+}
+# Bytes under a folder, never following a junction or symlink (Get-ChildItem -Recurse in PowerShell 5.1 may). Compiled once, on first use.
+function Get-TreeBytes([string]$path) {
+    if (-not ('MqSize' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+public static class MqSize {
+    public static long Walk(string root) {
+        long total = 0;
+        Stack<string> stack = new Stack<string>(); stack.Push(root);
+        while (stack.Count > 0) {
+            string d = stack.Pop();
+            try {
+                foreach (FileSystemInfo fi in new DirectoryInfo(d).EnumerateFileSystemInfos()) {
+                    if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    if ((fi.Attributes & FileAttributes.Directory) != 0) stack.Push(fi.FullName);
+                    else total += ((FileInfo)fi).Length;
+                }
+            } catch (Exception) { }
+        }
+        return total;
+    }
+}
+'@
+    }
+    [MqSize]::Walk($path)
+}
+# A lock is a folder made atomically with its owner `<pid> <start>` inside (the same as the runner's). Taken over when its owner is gone.
+$me = "$PID $(Get-StartTicks $PID)"
+function Lock-Dir([string]$dir) {
+    for ($try = 0; $try -lt 3; $try++) {
+        try { New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null; [IO.File]::WriteAllText("$dir\pid", $me); return $true } catch { }
+        $text = Read-Small "$dir\pid"
+        if (-not $text) {
+            $made = (Get-Item $dir -ErrorAction SilentlyContinue)
+            if ($made -and ((Get-Date) - $made.CreationTime).TotalSeconds -lt 10) { return $false }
+        } elseif (Test-Alive $text) { return $false }
+        $tomb = "$dir.stale.$PID." + [Guid]::NewGuid().ToString('N').Substring(0, 6)
+        try { [IO.Directory]::Move($dir, $tomb) } catch { return $false }
+        if ((Read-Small "$tomb\pid") -ne $text) { try { [IO.Directory]::Move($tomb, $dir) } catch { }; return $false }
+        Remove-Item -Recurse -Force $tomb -ErrorAction SilentlyContinue
+    }
+    $false
+}
+# Deletes the worktree folder $name under the worktree's lock: 'deleted', 'locked' (a run holds the lock), 'failed' (not renamed: something
+# inside is open, or this process cannot name itself). The folder is renamed to wt\.trash-* first and the trash deleted after the lock is
+# released, so a run that starts later finds a clean place, and a half-failed delete never leaves a marker-less folder behind.
+function Remove-Worktree([string]$name) {
+    if ((Get-PidInfo $me).Start -le 0) { return 'failed' }
+    $lock = "$Root\lock\$name"
+    if (-not (Lock-Dir $lock)) { return 'locked' }
+    $trash = "$Root\wt\.trash-" + [Guid]::NewGuid().ToString('N')
+    $moved = $false
+    try { [IO.Directory]::Move("$Root\wt\$name", $trash); $moved = $true } catch { }
+    if ((Read-Small "$lock\pid") -eq $me) { Remove-Item -Recurse -Force $lock -ErrorAction SilentlyContinue }
+    if (-not $moved) { return 'failed' }
+    & cmd.exe /c rd /s /q "`"$trash`"" 2>&1 | Out-Null
+    'deleted'
+}
+
+# Leftovers of older agent calls (measured 2026-12-13: a call whose client died waits for stdin or for its child forever, and sshd keeps the
+# session until it ends; 600+ of them). Ours only: a powershell.exe whose command line is EXACTLY one of our bootstraps ($BootShort: the
+# current one and the unbounded one of before; $BootLong: the long-call one; each as base64, `|` apart) and that is older than its limit
+# ($StaleShortSec / $StaleLongSec), with its descendants and the shell that started it (`powershell -c "<the same call>"`, or cmd.exe). The age is
+# wall-clock (CreationDate): a step of this machine's clock forward by more than the limit could make a live call look stale (the bounded call
+# cannot outlive its limit otherwise; remote-lib.ps1 refuses a timeout that does).
+# Never this call or an ancestor of it, never a runner (started through Win32_Process.Create or a scheduled task: not a descendant), never
+# sshd. At most 100 calls per run (a run never lasts long on a machine with thousands of them). One `<prefix>-cleanup:` line per call stopped, also
+# appended to $Root\agent-cleanup.log. A failure here never fails the action.
+function Stop-StaleAgentCalls {
+    try {
+        $limit = @{}
+        if ($TestStaleShortSec) { $StaleShortSec = [int]$TestStaleShortSec }     # test hooks
+        if ($TestStaleLongSec) { $StaleLongSec = [int]$TestStaleLongSec }
+        foreach ($b in @("$BootShort" -split '\|' | Where-Object { $_ })) { $limit[$b] = [int]$StaleShortSec }
+        foreach ($b in @("$BootLong" -split '\|' | Where-Object { $_ })) { $limit[$b] = [int]$StaleLongSec }
+        if ($limit.Count -eq 0) { return }
+        $all = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+        $byId = @{}; foreach ($p in $all) { $byId[[int]$p.ProcessId] = $p }
+        $safe = @{}
+        for ($x = [int]$PID; $x -and $byId.ContainsKey($x) -and -not $safe.ContainsKey($x); $x = [int]$byId[$x].ParentProcessId) { $safe[$x] = $true }
+        $now = Get-Date; $calls = 0
+        foreach ($p in $all) {
+            if ($calls -ge 100) { break }
+            if ($p.Name -ne 'powershell.exe' -or $safe.ContainsKey([int]$p.ProcessId)) { continue }
+            $mt = [regex]::Match("$($p.CommandLine)", '^"?(?:[^"]*\\)?powershell(?:\.exe)?"? -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand (\S+)\s*$')
+            if (-not $mt.Success -or -not $limit.ContainsKey($mt.Groups[1].Value)) { continue }
+            $age = ($now - $p.CreationDate).TotalSeconds
+            if ($age -le $limit[$mt.Groups[1].Value]) { continue }
+            # the call, its descendants (newer than their parent: a reused pid never counts), then the shell that started it
+            $set = New-Object Collections.ArrayList; [void]$set.Add($p); $i = 0
+            while ($i -lt $set.Count) { $par = $set[$i]; $i++; foreach ($c in $all) { if ($c.ParentProcessId -eq $par.ProcessId -and $c.ProcessId -ne $par.ProcessId -and $c.CreationDate -ge $par.CreationDate -and -not $safe.ContainsKey([int]$c.ProcessId) -and -not $set.Contains($c)) { [void]$set.Add($c) } } }
+            $sh = $byId[[int]$p.ParentProcessId]
+            if ($sh -and $sh.Name -in 'powershell.exe', 'cmd.exe' -and -not $safe.ContainsKey([int]$sh.ProcessId) -and $sh.CreationDate -le $p.CreationDate -and "$($sh.CommandLine)".Contains($mt.Groups[1].Value)) { [void]$set.Add($sh) }
+            $n = 0
+            for ($j = $set.Count - 1; $j -ge 0; $j--) {
+                $q = $set[$j]; $gp = Get-Process -Id ([int]$q.ProcessId) -ErrorAction SilentlyContinue
+                if ($gp -and [Math]::Abs(($gp.StartTime - $q.CreationDate).TotalSeconds) -lt 2) { Stop-Process -Id ([int]$q.ProcessId) -Force -ErrorAction SilentlyContinue; $n++ }
+            }
+            $calls++
+            $line = "$MQ_PREFIX-cleanup: stopped leftover agent call pid $($p.ProcessId) (age $([int]($age / 60)) min, $n processes)"
+            Out-Line $line
+            try { Add-Content -Path "$Root\agent-cleanup.log" -Value "$((Get-Date).ToString('s')) $line" } catch { }
+        }
+    } catch { }
+}
+
+switch ($Action) {
+    'prepare' {
+        Stop-StaleAgentCalls
+        foreach ($d in 'wt', 'run', 'bin', 'slot', 'lock') { New-Item -ItemType Directory -Force "$Root\$d" | Out-Null }
+        if (-not (Test-Path "$Root\repo.git\HEAD")) { git init --bare -q "$Root\repo.git" }
+        # Old finished runs go; a run without an exit file may still be running.
+        Get-ChildItem "$Root\run" -Directory | Where-Object { Test-Path "$($_.FullName)\exit" } | Sort-Object LastWriteTime -Descending |
+            Select-Object -Skip 30 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        # tasks of interactive runs whose run folder is gone or finished
+        # (also those whose runner is gone without an `exit`, and those that never got a runner: no pid for 10 minutes after the claim)
+        try {
+            foreach ($tk in @(Get-ScheduledTask -TaskName "$MQ_PREFIX-run-*" -ErrorAction SilentlyContinue)) {
+                $rdir = "$Root\run\" + $tk.TaskName.Substring($MQ_PREFIX.Length + 5)
+                $drop = (-not (Test-Path $rdir)) -or (Test-Path "$rdir\exit")
+                if (-not $drop -and (Test-Path "$rdir\pid")) { $drop = (Get-RunnerState (Read-Small "$rdir\pid") $rdir) -eq 'gone' }
+                elseif (-not $drop -and (Test-Path "$rdir\claim")) { $drop = ((Get-Date) - (Get-Item "$rdir\claim").CreationTime).TotalMinutes -gt 10 }
+                if ($drop) { Unregister-ScheduledTask -TaskName $tk.TaskName -Confirm:$false -ErrorAction SilentlyContinue }
+            }
+        } catch { }
+        # `conhost --headless` (interactive runs) exists from Windows 10 2004 (build 19041): say so here, before anything is pushed
+        if ($Interactive -and [Environment]::OSVersion.Version.Build -lt 19041) { Out-Line "RC-FAIL interactive runs need Windows build 19041 or newer for conhost --headless (this machine: $([Environment]::OSVersion.Version.Build))"; exit 3 }
+        $busy = Read-Small "$Root\busy"
+        Out-Line ("RC-OK busy=" + $(if (Test-Path "$Root\busy") { if ($busy) { $busy -replace '\s+', ' ' } else { 'drain' } } else { 'none' }))
+    }
+    'start' {
+        $rd = "$Root\run\$RunId"
+        # The runner's pid (the first word of its `pid` file) once it has written the whole line; '' when it did not within $sec seconds, or a stop came.
+        function Wait-RunnerPid([int]$sec) {
+            $t0 = Get-Date
+            while (((Get-Date) - $t0).TotalSeconds -lt $sec) {
+                $w = Read-Small "$rd\pid"
+                if ($w -match '^(\d+)\s+\d+') { return $Matches[1] }
+                if ((Test-Path "$rd\stop") -or (Test-Path "$rd\exit")) { return '' }
+                Start-Sleep -Milliseconds 300
+            }
+            ''
+        }
+        # asked again after a stalled call (`mq remote` tries `start` up to three times with one run id): a runner that has written its pid is the answer
+        if ((Test-Path "$rd\job.json") -and (Test-Path "$rd\pid")) { $w = Wait-RunnerPid 5; if ($w) { Out-Line "RC-STARTED $w"; exit 0 } }
+        New-Item -ItemType Directory -Force $rd | Out-Null
+        # The claim: only the call that creates this file starts a runner. A second call with the same run id (the first one's answer was lost and
+        # it is still waiting for the runner's pid) must not start another one: it waits for the pid and answers with it.
+        $claimed = $false
+        try { $cf = [IO.File]::Open("$rd\claim", [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read); $cf.Dispose(); $claimed = $true } catch [IO.IOException] { }
+        if (-not $claimed) {
+            $w = Wait-RunnerPid 45
+            if ($w) { Out-Line "RC-STARTED $w"; exit 0 }
+            Out-Line 'RC-FAIL this run id was claimed by an earlier start that got no runner going (stopped, or no pid within 45 s)'; exit 3
+        }
+        # One runner copy per run: a shared file rewritten by every start collides (a sharing violation) with another runner's powershell.exe reading it.
+        $rp = "$rd\bin\runner.ps1"
+        New-Item -ItemType Directory -Force "$rd\bin" | Out-Null
+        [IO.File]::WriteAllBytes($rp, [Convert]::FromBase64String($RunnerB64))
+        [IO.File]::WriteAllBytes("$rd\job.json", [Convert]::FromBase64String($JobB64))
+        # Win32_Process.Create: the new process belongs to the WMI service, not to this SSH session's job object, so closing the
+        # session does not kill it (a Start-Process child dies with the session).
+        if ($Interactive) {
+            # In the logged-on user's session, as a hidden scheduled task (a command that needs an interactive desktop, such as a window test,
+            # fails in the SSH session, which has none, and passes here). `conhost --headless` gives the runner no console window; the task
+            # runs only while the user is logged on and never shows anything. The poll deletes the task once `exit` is written. Priority 4 =
+            # normal (a task's default, 7, is below normal: timing-sensitive tests fail more under it).
+            $tn = "$MQ_PREFIX-run-$RunId"
+            # `conhost --headless` (no console window at all) is undocumented: it needs the Windows 10 2004 console host (build 19041) or newer.
+            $build = [Environment]::OSVersion.Version.Build
+            if ($build -lt 19041) { Out-Line "RC-FAIL interactive runs need Windows build 19041 or newer for conhost --headless (this machine: $build); refusing, so that no console window can show"; exit 3 }
+            try {
+                $act = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$rp`" -RunDir `"$rd`"" -WorkingDirectory $Root
+                $prin = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+                # IgnoreNew: a second start of the task (a retried call) never makes a second runner; the runner's own runner.lock is the second guard
+                $set = New-ScheduledTaskSettingsSet -Hidden -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -Priority 4
+                Register-ScheduledTask -TaskName $tn -Action $act -Principal $prin -Settings $set -Force | Out-Null
+                [IO.File]::WriteAllText("$rd\task", $tn)
+                Start-ScheduledTask -TaskName $tn
+            } catch { Out-Line "RC-FAIL cannot start the scheduled task: $($_.Exception.Message)"; exit 3 }
+            # the runner writes its own `pid` first thing
+            $w = Wait-RunnerPid 40
+            if (-not $w) {
+                # `stop` first: a runner that starts after this (the task is only late) sees it before it does any work and ends; then the task goes
+                try { [IO.File]::WriteAllText("$rd\stop", 'stop') } catch { }
+                try { Stop-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue } catch { }
+                try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false } catch { }
+                Out-Line 'RC-FAIL the runner did not start in the logged-on session within 40 s (is the user logged on?)'; exit 3
+            }
+            Out-Line "RC-STARTED $w"
+        } else {
+            $si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
+            $cl = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$rp`" -RunDir `"$rd`""
+            $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cl; CurrentDirectory = $Root; ProcessStartupInformation = $si }
+            if ($r.ReturnValue -ne 0) { Out-Line "RC-FAIL create returned $($r.ReturnValue)"; exit 3 }
+            Out-Line "RC-STARTED $($r.ProcessId)"
+        }
+    }
+    'poll' {
+        $rd = "$Root\run\$RunId"
+        if (-not (Test-Path $rd)) { Out-Line 'RC|missing||0|0||'; exit 0 }
+        # Somebody still follows this run: the runner stops a run nobody has polled for 5 minutes.
+        try { [IO.File]::WriteAllText("$rd\polled", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())") } catch { }
+        $hb = "$rd\heartbeat"
+        $age = -1
+        if (Test-Path $hb) { $age = [int]((Get-Date) - [IO.File]::GetLastWriteTime($hb)).TotalSeconds }
+        $state = Read-Small "$rd\state"
+        $exit = Read-Small "$rd\exit"       # read before the log: the runner writes `exit` after the last log byte
+        # an interactive run's scheduled task is deleted once the run is over (it has nothing left to do after `exit`)
+        if ($exit -and (Test-Path "$rd\task")) {
+            try { Unregister-ScheduledTask -TaskName (Read-Small "$rd\task") -Confirm:$false -ErrorAction Stop } catch { }
+            Remove-Item "$rd\task" -Force -ErrorAction SilentlyContinue
+        }
+        $infra = if ($exit) { (Read-Small "$rd\infra") -replace '[|\r\n]', ' ' } else { '' }
+        $peak = if ($exit) { (Read-Small "$rd\peak") -replace '\D', '' } else { '' }     # the command's peak memory in MB (the runner writes it before `exit`)
+        $chunk = ''; $new = [long]$Offset
+        $lp = "$rd\log"
+        if (Test-Path $lp) {
+            $fs = [IO.File]::Open($lp, 'Open', 'Read', 'ReadWrite')
+            try {
+                if ($fs.Length -gt $new) {
+                    $n = [int][Math]::Min($fs.Length - $new, 1048576)
+                    [void]$fs.Seek($new, 'Begin')
+                    $buf = New-Object byte[] $n
+                    $got = $fs.Read($buf, 0, $n)
+                    $chunk = [Convert]::ToBase64String($buf, 0, $got); $new += $got
+                }
+            } finally { $fs.Dispose() }
+        }
+        Out-Line "RC|$state|$exit|$age|$new|$chunk|$infra|$peak"
+    }
+    'stop' {
+        $rd = "$Root\run\$RunId"
+        if (-not (Test-Path $rd)) { Out-Line 'RC-STOPPED no such run'; exit 0 }
+        if (Test-Path "$rd\exit") { Out-Line 'RC-STOPPED already finished'; exit 0 }
+        $pt = Read-Small "$rd\pid"
+        $rid = (Get-PidInfo $pt).Id
+        # `stop` first, whatever the runner turns out to be: a live runner's watchdog reads it (and keeps ending the job while it stands),
+        # and nothing below can undo it.
+        # `Why` = hand: a person ran `mq remote -Stop`. The run then ends with exit 130, not 3: a stop by hand is not infrastructure, the queue does
+        # not retry it. The follower's own limit stop and every internal stop send no Why and stay exit 3.
+        $hand = ("$Why" -eq 'hand')
+        [IO.File]::WriteAllText("$rd\stop", $(if ($hand) { 'hand' } else { 'stop' }))
+        $st = Get-RunnerState $pt $rd
+        if ($st -eq 'unknown') {
+            # The pid lives and the process list does not tell whose it is: it may be the runner. Close nothing, kill nothing, free no lock.
+            Out-Line "RC-FAIL cannot read the start time of pid $rid (CIM): -Stop proves nothing; the run is left alone, 'stop' is written"; exit 3
+        }
+        if ($st -eq 'live') {
+            # A live runner (same pid and start, its command line names this run): its watchdog ends the command's Job Object
+            # within 2 s and the runner writes `exit` 3 itself. Only when it does not answer is it ended by pid.
+            for ($i = 0; $i -lt 24 -and -not (Test-Path "$rd\exit"); $i++) { Start-Sleep -Milliseconds 500 }
+            if (-not (Test-Path "$rd\exit")) {
+                if ((Get-RunnerState $pt $rd) -eq 'live') { Stop-Process -Id $rid -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }   # its job handle closes with it and takes the command's tree down
+                Remove-RunLocks $rd $rid
+                Add-Content "$rd\log" 'remote: the runner did not answer -Stop; ended by pid'
+                if ($hand) { Write-Exit $rd 130 'stopped by hand: -Stop (the runner was ended by pid)' } else { Write-Exit $rd 3 'stopped by -Stop (the runner was ended by pid)' }
+            }
+            Out-Line "RC-STOPPED $rid"
+        } else {
+            # No such runner any more (it died, or its pid now belongs to a stranger): kill nothing, close the run as infrastructure.
+            Remove-RunLocks $rd $rid
+            Add-Content "$rd\log" 'remote: -Stop found no live runner for this run (it died); nothing was killed'
+            Write-Exit $rd 3 'the runner is gone (died without writing an exit)'
+            Out-Line "RC-STOPPED $rid not a live runner"
+        }
+    }
+    'prune' {
+        # Vars: KeepB64 (base64 of the controller's worktree paths, one per line, normalised), Repo (the repository's first commit), Clone (the
+        # controller's common git dir, normalised), Leased (folder names a queue lease holds), BudgetGb, Apply (0/1). One line per worktree
+        # folder: WT|name|MB|last-use unix time|status|deleted. A folder is ours only with a `.<prefix>-owner` marker of this repository AND this
+        # clone AND its own folder name (the runner writes all three at checkout; a hand copy keeps another name, a second clone another
+        # common dir); anything else is `foreign` and never touched nor counted. stale = ours, its controller worktree is gone; lru = over the
+        # disk budget, least recently used first; locked (a live runner holds its lock, or leased, or a run took it meanwhile) is never
+        # touched. A delete takes the worktree's lock first, renames the folder to wt\.trash-* (it fails when anything inside is open: the
+        # folder is skipped whole) and deletes the trash; every -Apply clears leftover trash.
+        $keep = @([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($KeepB64)) -split "`n" | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
+        if ($keep.Count -eq 0 -or -not $Repo -or -not $Clone) { Out-Line 'RC-FAIL no worktree list, repository id or clone: nothing is ours to judge'; exit 3 }
+        $cloneNorm = "$Clone".Trim().ToLowerInvariant()
+        $locked = @($Leased -split ',' | Where-Object { $_ })
+        foreach ($d in Get-ChildItem "$Root\lock" -Directory -ErrorAction SilentlyContinue) {
+            if ($d.Name -notlike '*.stale.*' -and (Test-Alive (Read-Small "$($d.FullName)\pid"))) { $locked += $d.Name }
+        }
+        if ([int]$Apply -eq 1) { foreach ($d in Get-ChildItem "$Root\wt" -Directory -Force -Filter '.trash-*' -ErrorAction SilentlyContinue) { & cmd.exe /c rd /s /q "`"$($d.FullName)`"" 2>&1 | Out-Null } }
+        $rows = @(foreach ($d in Get-ChildItem "$Root\wt" -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.trash-*' }) {
+            $mb = [long]((Get-TreeBytes $d.FullName) / 1MB)
+            $idx = "$($d.FullName)\.git\index"
+            $t = if (Test-Path $idx) { (Get-Item $idx).LastWriteTimeUtc } else { $d.LastWriteTimeUtc }
+            $mRepo = ''; $mPath = ''; $mClone = ''; $mName = ''
+            try {
+                foreach ($l in [IO.File]::ReadAllLines("$($d.FullName)\.$MQ_PREFIX-owner")) {
+                    if ($l -like 'repo=*') { $mRepo = $l.Substring(5).Trim() } elseif ($l -like 'path=*') { $mPath = $l.Substring(5).Trim().ToLowerInvariant() }
+                    elseif ($l -like 'clone=*') { $mClone = $l.Substring(6).Trim().ToLowerInvariant() } elseif ($l -like 'name=*') { $mName = $l.Substring(5).Trim() }
+                }
+            } catch { }
+            $st = if (-not $mRepo -or -not $mPath -or $mRepo -ne $Repo -or $mClone -ne $cloneNorm -or $mName -ne $d.Name) { 'foreign' } elseif ($locked -contains $d.Name) { 'locked' } elseif ($keep -notcontains $mPath) { 'stale' } else { 'keep' }
+            [pscustomobject]@{ Name = $d.Name; Mb = $mb; Time = [DateTimeOffset]::new($t).ToUnixTimeSeconds(); Status = $st; Path = $d.FullName; Deleted = 0 }
+        })
+        $total = ($rows | Where-Object { $_.Status -ne 'foreign' } | Measure-Object Mb -Sum).Sum
+        if ([int]$BudgetGb -gt 0) {
+            foreach ($r in ($rows | Where-Object { $_.Status -eq 'keep' } | Sort-Object Time)) {
+                if ($total -le [int]$BudgetGb * 1024) { break }
+                $r.Status = 'lru'; $total -= $r.Mb
+            }
+        }
+        # test hook: the scan is done; wait for a file before the first delete (a run may start meanwhile)
+        if ($TestPruneWaitFile) {
+            [IO.File]::WriteAllText("$TestPruneWaitFile.waiting", 'waiting')
+            for ($i = 0; $i -lt 600 -and -not (Test-Path $TestPruneWaitFile); $i++) { Start-Sleep -Milliseconds 100 }
+        }
+        foreach ($r in $rows) {
+            if ([int]$Apply -eq 1 -and $r.Status -in 'stale', 'lru') {
+                $res = Remove-Worktree $r.Name
+                if ($res -eq 'deleted') { $r.Deleted = 1 } elseif ($res -eq 'locked') { $r.Status = 'locked' }
+            }
+            Out-Line "WT|$($r.Name)|$($r.Mb)|$($r.Time)|$($r.Status)|$($r.Deleted)"
+        }
+        Out-Line 'RC-OK pruned'
+    }
+    'probe' {
+        Stop-StaleAgentCalls
+        Out-Line "host=$env:COMPUTERNAME"
+        # The toolchain, only when the project names one ($Channel): `rustc=` is the commit hash of `rustc +<toolchain> -Vv`, empty when it does not
+        # resolve here. No toolchain named = no line, and nothing for the controller to compare.
+        if ($Channel) {
+            $rc = ''; try { $rc = (& rustc "+$Channel" -Vv 2>$null | Where-Object { $_ -like 'commit-hash:*' }) -replace 'commit-hash:\s*', '' } catch { }
+            Out-Line "rustc=$rc"
+        }
+        # `msvc=`: the Visual C++ build tools are installed; only when the controller asks ($ProbeMsvc).
+        if ($ProbeMsvc) {
+            $vs = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $msvc = ''
+            if (Test-Path $vs) { $msvc = (& $vs -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1) }
+            Out-Line ("msvc=" + $(if ($msvc) { 'yes' } else { 'no' }))
+        }
+        $d = Get-PSDrive -Name $Root.Substring(0, 1) -ErrorAction SilentlyContinue
+        Out-Line ("free_gb=" + $(if ($d) { [int]($d.Free / 1GB) } else { '' }))
+        # Free physical memory (KB in CIM): a machine can be idle in CPU and still out of memory (a long analysis).
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+        Out-Line ("mem_free_gb=" + $(if ($os) { ([double]$os.FreePhysicalMemory / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { '' }))
+        $b = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue
+        Out-Line ("ac=" + $(if (-not $b) { 'none' } elseif (@($b | Where-Object { $_.BatteryStatus -in 1, 4, 5 }).Count -gt 0) { 'no' } else { 'yes' }))
+        $busy = Read-Small "$Root\busy"
+        Out-Line ("busy=" + $(if (Test-Path "$Root\busy") { if ($busy) { $busy -replace '\s+', ' ' } else { 'drain' } } else { 'none' }))
+        # Our own runs that are alive (a run folder without `exit` whose runner lives): the queue counts them as held slots.
+        $runners = 0
+        foreach ($rd in Get-ChildItem "$Root\run" -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path "$($_.FullName)\exit") }) {
+            if ((Get-RunnerState (Read-Small "$($rd.FullName)\pid") $rd.FullName) -ne 'gone') { $runners++ }   # unreadable counts as alive
+        }
+        Out-Line "runners=$runners"
+        # Capacity: the machine's physical memory and logical CPUs. The queue's room uses them when the machine's config has no MemGb / Threads.
+        $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+        Out-Line ("mem_total_gb=" + $(if ($cs) { ([double]$cs.TotalPhysicalMemory / 1GB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { '' }))
+        Out-Line ("cpus=" + [Environment]::ProcessorCount)
+        # heavy: a long job the machine's config names (`Heavy.Match`: a regular expression on a process's command line, `Heavy.Ignore`: the processes
+        # of it that are not a job, such as a query server) is a busy machine. `heavy=<$HeavyName, default yes>` (any non-empty value means heavy); empty
+        # when none matches or the machine names none. A process list that cannot be read is "in doubt": heavy too (a probe that cannot see must not call
+        # the machine free). ($HeavyMatch, $HeavyIgnore, $HeavyName: the prelude's copies of the machine's keys; $TestHeavyUnreadable: test hook, the
+        # list cannot be read.)
+        $heavy = ''
+        if ($HeavyMatch) {
+            $heavyName = if ($HeavyName) { "$HeavyName" } else { 'yes' }
+            $heavy = try {
+                if ($TestHeavyUnreadable) { throw 'test hook: the process list cannot be read' }
+                $hit = @(Get-CimInstance Win32_Process -Property CommandLine, ProcessId -ErrorAction Stop | Where-Object {
+                    $cl = "$($_.CommandLine)"; [int]$_.ProcessId -ne $PID -and $cl -match $HeavyMatch -and -not ($HeavyIgnore -and $cl -match $HeavyIgnore) })
+                if ($hit.Count) { $heavyName } else { '' }
+            } catch { $heavyName }
+        }
+        Out-Line "heavy=$heavy"
+        # What the job really uses, when the machine's config names a state file glob (`Heavy.StateGlob`, absolute or under the build root; several globs
+        # may be separated by `;`): of every file that matches and holds the line `status=running`, the largest `heap=` (GB) and `cpu=` (threads), as
+        # `heavy_heap=` and `heavy_cpu=`. A line is written only when it has a number above 0: nothing readable means no line, and the queue reserves
+        # the machine's `Heavy.MemGb` / `Heavy.Threads`.
+        if ($heavy -and $HeavyStateGlob) {
+            $hh = 0; $hc = 0
+            try {
+                $files = @(foreach ($g0 in ("$HeavyStateGlob" -split ';' | Where-Object { $_.Trim() })) {
+                    $g = $g0.Trim(); if (-not [IO.Path]::IsPathRooted($g)) { $g = Join-Path $Root $g }
+                    Get-ChildItem -Path $g -File -ErrorAction SilentlyContinue
+                })
+                foreach ($sf in $files) {
+                    $ln = @(try { [IO.File]::ReadAllLines($sf.FullName) } catch { @() })
+                    if ($ln -notcontains 'status=running') { continue }
+                    $h = ($ln | Where-Object { $_ -match '^heap=\d+\s*$' } | Select-Object -Last 1); $c = ($ln | Where-Object { $_ -match '^cpu=\d+\s*$' } | Select-Object -Last 1)
+                    if ($h) { $v = [int]($h.Substring(5).Trim()); if ($v -gt $hh) { $hh = $v } }
+                    if ($c) { $v = [int]($c.Substring(4).Trim()); if ($v -gt $hc) { $hc = $v } }
+                }
+            } catch { }
+            if ($hh -gt 0) { Out-Line "heavy_heap=$hh" }
+            if ($hc -gt 0) { Out-Line "heavy_cpu=$hc" }
+        }
+        # Two raw samples 2 s apart; locale independent. PercentProcessorTime of _Total counts idle time of one logical CPU.
+        $a = Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter "Name='_Total'"
+        Start-Sleep -Seconds 2
+        $c = Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter "Name='_Total'"
+        $dt = [double]($c.Timestamp_Sys100NS - $a.Timestamp_Sys100NS)
+        $cpu = if ($dt -gt 0) { [int][Math]::Round(100 * (1 - ([double]($c.PercentProcessorTime - $a.PercentProcessorTime) / $dt))) } else { -1 }
+        Out-Line "cpu_pct=$cpu"
+    }
+    default { Out-Line "RC-FAIL unknown action $Action"; exit 3 }
+}

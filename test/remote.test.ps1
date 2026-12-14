@@ -1,0 +1,332 @@
+# Test of the pure parts of the transport (lib/remote-lib.ps1, lib/job-limits.ps1): quoting, the machine object, command and job building, the
+# prefix, Env and PathAppend, ssh arguments, the frozen bootstrap, poll line, the toolchain rule, the limits table, the plan, and that every script
+# sent to a machine is ASCII and parses (PowerShell parser for Windows, `bash -n` for macOS when Git's bash is installed). No network, no git
+# repository, no cargo; about 5 s.
+#   powershell -NoProfile -File test\remote.test.ps1
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'assert.ps1')
+. (Join-Path $repo 'lib\remote-lib.ps1')
+$work = New-TestRoot
+function Check([string]$what, $cond) { Add-Result ($cond -eq $true) $what }
+
+# Git's bash, hidden (never WSL's bash.exe; a console-less parent would open a window for a console program).
+$gitCmd = (Get-Command git -ErrorAction SilentlyContinue)
+$bash = if ($gitCmd) { Join-Path (Split-Path (Split-Path $gitCmd.Source)) 'bin\bash.exe' } else { '' }
+if (-not (Test-Path $bash)) { $bash = $null; Write-Host 'note: Git bash not found, the sh checks are skipped' }
+function Invoke-Bash([string[]]$a) {
+    $psi = New-Object Diagnostics.ProcessStartInfo $bash, (($a | ForEach-Object { '"' + $_.Replace('"', '\"') + '"' }) -join ' ')
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($psi); $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync(); $p.WaitForExit()
+    @{ Code = $p.ExitCode; Out = $o.Result; Err = $e.Result }
+}
+function Test-PsSyntax([string]$text) {
+    $errs = $null; [void][Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$errs); $errs.Count -eq 0
+}
+function Test-ShSyntax([string]$text) {
+    $f = Join-Path $work ([Guid]::NewGuid().ToString('N') + '.sh'); [IO.File]::WriteAllText($f, $text, (New-Object Text.UTF8Encoding $false))
+    (Invoke-Bash @('-n', $f.Replace('\', '/'))).Code -eq 0
+}
+function Test-Ascii([string]$text) { -not ($text.ToCharArray() | Where-Object { [int]$_ -gt 126 -or ([int]$_ -lt 32 -and $_ -notin "`r", "`n", "`t") }) }
+
+# ---- quoting ----
+$nasty = "it's a `"quoted`" `$value; & | ``tick"
+Check 'Q: round-trips through the PowerShell parser' ((Invoke-Expression (Q $nasty)) -eq $nasty)
+Check 'Q: doubles a single quote' ((Q "a'b") -eq "'a''b'")
+Check 'QSh: closes, escapes and reopens a single quote' ((QSh "a'b") -eq "'a'\''b'")
+# PowerShell reads U+2018..U+201B as single quotes too: a value holding one must not end the string early.
+$smart = "a" + [char]0x2019 + "; Write-Output injected; " + [char]0x2018 + "b" + [char]0x201A + [char]0x201B
+Check 'Q: typographic single quotes (U+2018..U+201B) stay inside the string' ((Invoke-Expression (Q $smart)) -eq $smart)
+Check 'Test-RunId: only the generated shape passes' ((Test-RunId '20261212-101010-ab12') -and -not (Test-RunId '..\x') -and -not (Test-RunId '20261212-101010-AB12') -and -not (Test-RunId '') -and -not (Test-RunId "20261212-101010-ab12`n"))
+Check 'worktree key: leaf plus a short hash of the full path (same leaf elsewhere is another folder)' (
+    (Get-WorktreeKey 'C:\a\My Tree') -match '^My_Tree-[0-9a-f]{8}$' -and (Get-WorktreeKey 'C:\a\x') -ne (Get-WorktreeKey 'C:\b\x') -and
+    (Get-WorktreeKey 'C:\a\x') -eq (Get-WorktreeKey 'c:/A/x/'))
+Check 'norm path: case, slashes and a trailing slash do not matter' ((Get-NormPath 'D:/Work/App/') -eq (Get-NormPath 'd:\work\app'))
+if ($bash) {
+    $r = Invoke-Bash @('-c', "printf %s $(QSh $nasty)")
+    Check 'QSh: round-trips through bash' ($r.Out -eq $nasty)
+}
+
+# ---- the machines: a machines folder, a legacy file, a hand-made table ----
+$mdir = Join-Path $work 'machines-home'
+Write-TestFile (Join-Path $mdir 'config.psd1') "@{ Default = 'a' }"
+Write-TestFile (Join-Path $mdir 'machines\a.psd1') "@{ Alias = 'bld-a'; Os = 'Windows'; Root = 'C:\mq\'; MaxJobs = 2; CargoBuildJobs = 8; Classes = @('win'); Env = @{ MQ_T = '1' }; PathAppend = @('%USERPROFILE%\.tools\bin') }"
+Write-TestFile (Join-Path $mdir 'machines\b.psd1') "@{ Alias = 'bld-b'; Os = 'macos'; Root = '~/mq' }"
+Write-TestFile (Join-Path $mdir 'machines\c.psd1') "@{ Alias = 'bld-c'; Os = 'beos'; Root = '/x' }"
+$cfg = Import-Machines $mdir
+$a = Resolve-Machine $cfg ''
+$b = Resolve-Machine $cfg 'b'
+Check 'machines: default machine, lowercased OS, trailing slash trimmed' ($a.Name -eq 'a' -and $a.Os -eq 'windows' -and $a.Root -eq 'C:\mq')
+Check 'machines: slots, jobs, classes, autocrlf per OS, Env and PathAppend carried' ($a.Slots -eq 2 -and $a.CargoBuildJobs -eq '8' -and $a.Classes -contains 'win' -and $a.Autocrlf -eq 'true' -and $b.Slots -eq 1 -and $b.Autocrlf -eq 'input' -and $a.Env['MQ_T'] -eq '1' -and $a.PathAppend.Count -eq 1 -and $b.Classes.Count -eq 0)
+function Refused($c, $name) { try { [void](Resolve-Machine $c $name); $false } catch { $true } }
+Check 'machines: an unknown machine and an invalid one (bad OS) are refused' ((Refused $cfg 'zz') -and (Refused $cfg 'c'))
+Check 'paths: Windows joins with backslash, macOS keeps ~/' ((Join-RemotePath $a 'wt', 'x') -eq 'C:\mq\wt\x' -and (Join-RemotePath $b 'wt', 'x') -eq '~/mq/wt/x')
+Check 'push urls: Windows host:C:/path (ssh:// sends a leading slash git refuses), macOS the scp form relative to home' ((Get-PushUrls $a) -join ' ' -eq 'bld-a:C:/mq/repo.git' -and (Get-PushUrls $b) -join ' ' -eq 'bld-b:mq/repo.git')
+# the machine objects of the load itself work in the transport too (no Resolve-Machine in between)
+$direct = $cfg.Machines['a']
+$jd = (New-JobFile $direct ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') })) | ConvertFrom-Json
+Check 'machines: the load''s own machine object builds a job file (MaxJobs, autocrlf from the OS)' ($jd.slots -eq 2 -and $jd.autocrlf -eq 'true' -and $jd.root -eq 'C:\mq')
+# a legacy single file: Slots is read as MaxJobs
+$legacyFile = Join-Path $work 'legacy.psd1'
+Write-TestFile $legacyFile "@{ Default = 'old'; Machines = @{ old = @{ Alias = 'bld-o'; Os = 'windows'; Root = 'C:\mq'; Slots = 3 } } }"
+$lc = Import-Machines $legacyFile
+Check 'machines: a legacy single file is read, its Slots count as MaxJobs' ((Resolve-Machine $lc '').MaxJobs -eq 3)
+$threw = ''; try { [void](Import-Machines (Join-Path $work 'no-such')) } catch { $threw = "$_" }
+Check 'machines: a missing machines path is refused with its name' ($threw -match 'not found')
+
+# Transport 'local' runs the "remote" scripts on this machine: only with a test machines path (MQ_MACHINES), never the default one
+$envBefore = $env:MQ_MACHINES
+$lcfg = @{ Default = 'l'; Machines = @{ l = @{ Alias = 'l'; Os = 'windows'; Root = (Join-Path $work 'mq-test'); Transport = 'local' } } }
+try {
+    $env:MQ_MACHINES = ''
+    $r1 = Refused $lcfg 'l'
+    $env:MQ_MACHINES = (Join-Path $HOME '.machine-queue')
+    $r2 = Refused $lcfg 'l'
+    $env:MQ_MACHINES = $mdir
+    $r3 = Refused $lcfg 'l'
+} finally { if ($null -eq $envBefore) { Remove-Item Env:MQ_MACHINES -ErrorAction SilentlyContinue } else { $env:MQ_MACHINES = $envBefore } }
+Check 'machines: Transport local is refused with the default machines folder (unset, or MQ_MACHINES naming it)' ($r1 -and $r2)
+Check 'machines: Transport local is allowed when MQ_MACHINES names a test folder' (-not $r3)
+$env:MQ_MACHINES = $mdir     # (this test process only: the local transport below needs a test path)
+
+# the time limit reports 124 only when the infrastructure's stop (the limit's own) ended the run
+Check 'limit: 124 only when the run was stopped by the limit (infra says stopped by -Stop), never for a command that ended itself' (
+    (Test-StoppedByLimit $true 'stopped by -Stop') -and (Test-StoppedByLimit $true 'stopped by -Stop (the runner was ended by pid)') -and
+    -not (Test-StoppedByLimit $true '') -and -not (Test-StoppedByLimit $true 'preempted: the busy flag says ''now''') -and -not (Test-StoppedByLimit $false 'stopped by -Stop'))
+# the runner's own endings are results of their own, never infrastructure (the queue retries only infrastructure)
+$e1 = Get-RunnerEnd 124 'hung: no CPU for 300 s (tree: cl.exe 4120 12.0 s, cargo.exe 5000 0.4 s)'; $e2 = Get-RunnerEnd 124 'time limit 3600 s'; $e3 = Get-RunnerEnd 130 'stopped by hand: -Stop'
+Check 'runner end: hung (124), the runner''s time limit (124) and a stop by hand (130) are results, with their reason' ($e1.Code -eq 124 -and $e1.Reason -like 'hung: no CPU for 300 s (tree: cl.exe*' -and $e2.Code -eq 124 -and $e2.Reason -eq 'time limit 3600 s' -and $e3.Code -eq 130 -and $e3.Reason -eq 'stopped by hand: -Stop')
+Check 'runner end: anything else keeps the old reading (a command''s own 124 or 130, exit 3 with an infrastructure reason, no exit yet)' (
+    $null -eq (Get-RunnerEnd 124 '') -and $null -eq (Get-RunnerEnd 124 'stopped by -Stop') -and $null -eq (Get-RunnerEnd 130 '') -and $null -eq (Get-RunnerEnd 3 'stopped by -Stop') -and $null -eq (Get-RunnerEnd 3 'stopped by hand: -Stop') -and $null -eq (Get-RunnerEnd $null 'hung: no CPU for 5 s'))
+
+# ---- prelude and job file ----
+$pw = New-Prelude 'windows' ([ordered]@{ Action = 'poll'; Root = 'C:\r c'; Offset = 12; Note = "it's" })
+Invoke-Expression $pw
+Check 'prelude (Windows): sets the variables, quotes survive, ints stay ints' ($Action -eq 'poll' -and $Root -eq 'C:\r c' -and $Offset -eq 12 -and $Note -eq "it's")
+$pu = New-Prelude 'macos' ([ordered]@{ Action = 'poll'; Root = '~/mq'; RunId = 'r1'; JobB64 = 'QQ=='; Offset = 12; MQ_PREFIX = 'zz'; PathAppend = '/a:~/b'; HeavyStateGlob = 'x/*.state' })
+Check 'prelude (macOS): upper-case names, "$HOME" for ~/, bare ints' ($pu -match "(?m)^ACTION='poll'$" -and $pu -match '(?m)^ROOT="\$HOME"''/mq''$' -and $pu -match '(?m)^RUN_ID=''r1''$' -and $pu -match '(?m)^JOB_B64=' -and $pu -match '(?m)^OFFSET=12$')
+Check 'prelude (macOS): MQ_PREFIX keeps its name, PathAppend and HeavyStateGlob become PATH_APPEND and HEAVY_STATE_GLOB' ($pu -match "(?m)^MQ_PREFIX='zz'$" -and $pu -match "(?m)^PATH_APPEND='/a:~/b'$" -and $pu -match "(?m)^HEAVY_STATE_GLOB='x/\*\.state'$")
+$cmd = @('cargo', 'test', '-p', 'x y', "it's", 'a"b', '$HOME', '--lib')
+$jw = New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = $cmd })
+$o = $jw | ConvertFrom-Json
+Check 'job file (Windows): JSON keeps every argument exactly, slots and autocrlf' (((@($o.command)) -join '|') -eq ($cmd -join '|') -and $o.slots -eq 2 -and $o.autocrlf -eq 'true' -and $o.root -eq 'C:\mq')
+$jo = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = @('x'); RepoId = 'abc123'; OwnerPath = 'e:\p\w' })) | ConvertFrom-Json
+Check 'job file (Windows): owner marker data and the default limits (300 s no poller, 600 s slot wait)' ($jo.repoId -eq 'abc123' -and $jo.ownerPath -eq 'e:\p\w' -and $jo.pollLimit -eq 300 -and $jo.slotLimit -eq 600)
+$env:MQ_REMOTE_POLL_LIMIT = '7'; $env:MQ_REMOTE_SLOT_LIMIT = '9'
+$jo = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = @('x') })) | ConvertFrom-Json
+$jm = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = @('x'); RepoId = 'abc123'; OwnerPath = 'e:\p\w' })
+Remove-Item Env:MQ_REMOTE_POLL_LIMIT, Env:MQ_REMOTE_SLOT_LIMIT
+Check 'job file: the limits can be shortened by environment (the tests do), on both OS' ($jo.pollLimit -eq 7 -and $jo.slotLimit -eq 9 -and $jm -match "(?m)^JOB_POLL_LIMIT=7$" -and $jm -match "(?m)^JOB_SLOT_LIMIT=9$" -and $jm -match "(?m)^JOB_REPO_ID='abc123'$" -and $jm -match "(?m)^JOB_OWNER_PATH=")
+# the runner's own watch: limit, hang window and CPU threshold (none given = no limit, no window, 2 CPU-seconds), on both OS
+$jl = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = @('x'); Limit = 3600; IdleSeconds = 600; IdleCpu = 1.5 })) | ConvertFrom-Json
+$jlm = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = @('x'); Limit = 3600; IdleSeconds = 600; IdleCpu = 1.5 })
+$jl0 = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = @('x') })) | ConvertFrom-Json
+$jl0m = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = @('x') })
+Check 'job file: limit, idleSeconds and idleCpuSeconds reach the runner (JSON on Windows, JOB_LIMIT, JOB_IDLE_SECONDS, JOB_IDLE_CPU on macOS); without them 0, 0 and 2' (
+    $jl.limit -eq 3600 -and $jl.idleSeconds -eq 600 -and $jl.idleCpuSeconds -eq 1.5 -and $jlm -match '(?m)^JOB_LIMIT=3600$' -and $jlm -match '(?m)^JOB_IDLE_SECONDS=600$' -and $jlm -match '(?m)^JOB_IDLE_CPU=1\.5$' -and
+    $jl0.limit -eq 0 -and $jl0.idleSeconds -eq 0 -and $jl0.idleCpuSeconds -eq 2 -and $jl0m -match '(?m)^JOB_LIMIT=0$' -and $jl0m -match '(?m)^JOB_IDLE_SECONDS=0$' -and $jl0m -match '(?m)^JOB_IDLE_CPU=2$')
+$jc = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = @('x'); Clone = 'e:\p\.git' })) | ConvertFrom-Json
+$jcm = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = @('x'); Clone = 'e:\p\.git' })
+Check 'job file: the clone (common git dir) goes into the marker data, on both OS' ($jc.clonePath -eq 'e:\p\.git' -and $jcm -match "(?m)^JOB_CLONE_PATH='e:\\p\\\.git'$")
+$env:MQ_REMOTE_TEST_DELAY_BEFORE_RUN_MS = '3000'; $env:MQ_REMOTE_TEST_START_UNREADABLE = '1'
+$jh = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') })) | ConvertFrom-Json
+$jhm = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') })
+Remove-Item Env:MQ_REMOTE_TEST_DELAY_BEFORE_RUN_MS, Env:MQ_REMOTE_TEST_START_UNREADABLE
+$jn = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') })) | ConvertFrom-Json
+Check 'job file: test hooks (MQ_REMOTE_TEST_*) become job fields only when set' ($jh.testDelayBeforeRunMs -eq 3000 -and $jh.testStartUnreadable -eq 1 -and $jhm -match '(?m)^JOB_TEST_DELAY_BEFORE_RUN_MS=3000$' -and $jhm -match '(?m)^JOB_TEST_START_UNREADABLE=1$' -and $null -eq $jn.testDelayBeforeRunMs -and $null -eq $jn.testStartUnreadable)
+$one = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('hostname') })) | ConvertFrom-Json
+Check 'job file (Windows): a one-word command stays an array' (@($one.command).Count -eq 1 -and $one.command[0] -eq 'hostname')
+$ju = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = $cmd })
+Check 'job file (macOS): LF only, one JOB_CMD array' ($ju -notmatch "`r" -and $ju -match "(?m)^JOB_CMD=\('cargo' ")
+if ($bash) {
+    $jf = Join-Path $work 'job.sh'; [IO.File]::WriteAllText($jf, $ju, (New-Object Text.UTF8Encoding $false))
+    $r = Invoke-Bash @('-c', ". '$($jf.Replace('\', '/'))'; HOME=/h; printf '%s|' `"`$JOB_RUN_ID`" `"`${JOB_CMD[@]}`"; printf '%s' `"`$JOB_AUTOCRLF`"")
+    Check 'job file (macOS): sourced by bash it gives back every argument' ($r.Out -eq (@('r1') + $cmd -join '|') + '|input')
+}
+
+# ---- the prefix (docs/transport.md "The prefix"): default mq, the project's Prefix once Set-RemotePrefix has it ----
+$jp0 = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') })) | ConvertFrom-Json
+$jp0m = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') })
+$ag0 = Get-AgentScript $a 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })
+Check 'prefix: without Set-RemotePrefix the default is mq, in the job file (prefix / JOB_PREFIX) and in the agent prelude (MQ_PREFIX)' ((Get-RemotePrefix) -eq 'mq' -and $jp0.prefix -eq 'mq' -and $jp0m -match "(?m)^JOB_PREFIX='mq'$" -and $ag0 -match "(?m)^\`$MQ_PREFIX = 'mq'\r?$")
+Set-RemotePrefix 'zz'
+try {
+    $jp1 = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') })) | ConvertFrom-Json
+    $jp1m = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') })
+    $ag1 = Get-AgentScript $a 'prepare' ([ordered]@{ Interactive = 0 }); $ag1m = Get-AgentScript $b 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })
+    Check 'prefix: Set-RemotePrefix reaches the job file on both OS and the agent prelude on both OS' ($jp1.prefix -eq 'zz' -and $jp1m -match "(?m)^JOB_PREFIX='zz'$" -and $ag1 -match "(?m)^\`$MQ_PREFIX = 'zz'\r?$" -and $ag1m -match "(?m)^MQ_PREFIX='zz'$")
+} finally { Set-RemotePrefix 'mq' }
+$bad = 0; foreach ($p in 'A', '1x', 'a b', 'a/b', '', 'toolongtoolongtoolong') { try { Set-RemotePrefix $p } catch { $bad++ } }
+Check 'prefix: a prefix that is not 1-16 lowercase letters, digits or - (starting with a letter) is refused, and the old value stays' ($bad -eq 6 -and (Get-RemotePrefix) -eq 'mq')
+Check 'prefix: the agent and the runner name the task, the marker and the cleanup line with it (no hard-coded name)' (
+    ([IO.File]::ReadAllText((Join-Path $repo 'remote\agent.ps1')) -match '\$MQ_PREFIX-run-' -and [IO.File]::ReadAllText((Join-Path $repo 'remote\agent.ps1')) -match '\$MQ_PREFIX-cleanup:' -and [IO.File]::ReadAllText((Join-Path $repo 'remote\runner.ps1')) -match '\.\$prefix-owner'))
+
+# ---- Env and PathAppend ----
+$jv = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ MQ_T = '2'; EXTRA = 'e' } })) | ConvertFrom-Json
+$jvm = New-JobFile ($cfg.Machines['b']) ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ EXTRA = "it's" } })
+Check 'job file (Windows): the machine''s Env first, the job''s own pairs after it and winning; PathAppend as a list' ($jv.env.MQ_T -eq '2' -and $jv.env.EXTRA -eq 'e' -and @($jv.pathAppend).Count -eq 1 -and $jv.pathAppend[0] -eq '%USERPROFILE%\.tools\bin' -and $jhm -notmatch 'JOB_PATH_APPEND')
+$mEnv = [pscustomobject]@{ Name = 'e'; Alias = 'x'; Os = 'macos'; Root = '~/mq'; MaxJobs = 1; Transport = 'ssh'; Env = [ordered]@{ A = '1'; B = 'two words' }; PathAppend = @('~/tools/bin', '/opt/x/bin'); Heavy = @{} }
+$jem = New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ A = '9' } })
+Check 'job file (macOS): export lines for the machine Env and the job pairs (one line per name, the job''s value wins), JOB_PATH_APPEND colon-separated' (
+    $jem -match "(?m)^export A='9'$" -and $jem -match "(?m)^export B='two words'$" -and $jem -notmatch "(?m)^export A='1'$" -and $jem -match "(?m)^JOB_PATH_APPEND='~/tools/bin:/opt/x/bin'$" -and $jvm -match "(?m)^export EXTRA='it'\\''s'$")
+if ($bash) {
+    $jf3 = Join-Path $work 'job3.sh'; [IO.File]::WriteAllText($jf3, $jem, (New-Object Text.UTF8Encoding $false))
+    $r = Invoke-Bash @('-c', ". '$($jf3.Replace('\', '/'))'; printf '%s|%s|%s' `"`$A`" `"`$B`" `"`$JOB_PATH_APPEND`"")
+    Check 'job file (macOS): sourced by bash it exports the variables and gives the PathAppend string' ($r.Out -eq '9|two words|~/tools/bin:/opt/x/bin')
+}
+$pa = Get-AgentScript $a 'prepare' ([ordered]@{ Interactive = 0 }); $pam = Get-AgentScript $mEnv 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })
+Check 'agent prelude: PathAppend joined by ; (Windows) and : (macOS), absent when the machine has none' ($pa -match "(?m)^\`$PathAppend = '%USERPROFILE%\\\.tools\\bin'\r?$" -and $pam -match "(?m)^PATH_APPEND=`"\`$HOME`"'/tools/bin:/opt/x/bin'$" -and (Get-AgentScript $b 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })) -notmatch '(?m)^PATH_APPEND=')
+
+# ---- the heavy keys reach the probe, only the probe ----
+$mHeavy = [pscustomobject]@{ Name = 'h'; Alias = 'x'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 1; Transport = 'ssh'; Env = @{}; PathAppend = @(); Heavy = @{ Match = 'analysis'; Ignore = '--serve'; StateGlob = 'projects\*.state' } }
+$hp = Get-AgentScript $mHeavy 'probe' ([ordered]@{})
+$hpm = Get-AgentScript ([pscustomobject]@{ Name = 'h'; Alias = 'x'; Os = 'macos'; Root = '~/mq'; MaxJobs = 1; Transport = 'ssh'; Env = @{}; PathAppend = @(); Heavy = $mHeavy.Heavy }) 'probe' ([ordered]@{})
+Check 'probe: the machine''s Heavy.Match, Ignore and StateGlob are sent as HeavyMatch, HeavyIgnore, HeavyStateGlob (HEAVY_* on macOS), and not with another action' (
+    $hp -match "(?m)^\`$HeavyMatch = 'analysis'\r?$" -and $hp -match "(?m)^\`$HeavyIgnore = '--serve'\r?$" -and $hp -match "(?m)^\`$HeavyStateGlob = 'projects\\\*\.state'\r?$" -and $hpm -match "(?m)^HEAVY_MATCH='analysis'$" -and $hpm -match "(?m)^HEAVY_IGNORE='--serve'$" -and
+    (Get-AgentScript $mHeavy 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })) -notmatch '(?m)^\$Heavy(Match|Ignore|StateGlob) =' -and (Get-AgentScript $mHeavy 'prepare' ([ordered]@{})) -notmatch '(?m)^\$PathAppend =' -and (Get-AgentScript $a 'probe' ([ordered]@{})) -notmatch '(?m)^\$HeavyMatch =')
+
+# ---- dynamic jobs: MaxJobs and the capacity keys, the thread grant in the job file ----
+$c2 = @{ Default = 'both'; Machines = @{
+    both = @{ Alias = 'x'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; Slots = 1; KeepFreeGb = 6; MemGb = 32; Threads = 32; TestThreads = 16 }
+    old = @{ Alias = 'x'; Os = 'windows'; Root = 'C:\mq'; Slots = 3 }
+    none = @{ Alias = 'x'; Os = 'macos'; Root = '~/mq' }
+    t8 = @{ Alias = 'x'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 2; TestThreads = 8; CargoBuildJobs = 12 }
+    mac = @{ Alias = 'x'; Os = 'macos'; Root = '~/mq'; MaxJobs = 3; CargoBuildJobs = 4 } } }
+$mBoth = Resolve-Machine $c2 'both'; $mOld = Resolve-Machine $c2 'old'; $mNone = Resolve-Machine $c2 'none'; $mT8 = Resolve-Machine $c2 't8'; $mMac = Resolve-Machine $c2 'mac'
+Check 'config: MaxJobs wins over Slots; Slots alone is the cap and is flagged as the old key; neither gives 1' ($mBoth.MaxJobs -eq 4 -and -not $mBoth.SlotsLegacy -and $mOld.MaxJobs -eq 3 -and $mOld.SlotsLegacy -and $mOld.Slots -eq 3 -and $mNone.MaxJobs -eq 1 -and -not $mNone.SlotsLegacy)
+Check 'config: KeepFreeGb, MemGb and Threads are read ("" when absent)' ($mBoth.KeepFreeGb -eq '6' -and $mBoth.MemGb -eq '32' -and $mBoth.Threads -eq '32' -and $mOld.KeepFreeGb -eq '' -and $mOld.MemGb -eq '' -and $mOld.Threads -eq '')
+$jbase = { param($g) $j = [ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') }; if ($g) { $j['Threads'] = $g }; $j }
+$jg16 = (New-JobFile $mBoth (& $jbase 16)) | ConvertFrom-Json; $jg32 = (New-JobFile $mBoth (& $jbase 32)) | ConvertFrom-Json; $jg0 = (New-JobFile $mBoth (& $jbase 0)) | ConvertFrom-Json
+$jt8 = (New-JobFile $mT8 (& $jbase 16)) | ConvertFrom-Json; $jt8n = (New-JobFile $mT8 (& $jbase 0)) | ConvertFrom-Json
+Check 'job file (Windows): the thread grant goes into env CARGO_BUILD_JOBS and RUST_TEST_THREADS, capped by the machine''s TestThreads 16 / 8 and CargoBuildJobs 12; slots = MaxJobs' ($jg16.env.CARGO_BUILD_JOBS -eq '16' -and $jg16.env.RUST_TEST_THREADS -eq '16' -and $jg16.slots -eq 4 -and $jg32.env.CARGO_BUILD_JOBS -eq '32' -and $jg32.env.RUST_TEST_THREADS -eq '16' -and $jt8.env.CARGO_BUILD_JOBS -eq '12' -and $jt8.env.RUST_TEST_THREADS -eq '8' -and $jt8.slots -eq 2)
+Check 'job file (Windows): without a grant (a direct run) the machine''s own caps stay, and no value is invented' ($null -eq $jg0.env.CARGO_BUILD_JOBS -and $jg0.env.RUST_TEST_THREADS -eq '16' -and $jt8n.env.CARGO_BUILD_JOBS -eq '12' -and $jt8n.env.RUST_TEST_THREADS -eq '8' -and $null -eq $jg0.cargoBuildJobs -and $null -eq $jg0.testThreads)
+$jsg = New-JobFile $mMac (& $jbase 6); $jsn = New-JobFile $mMac (& $jbase 0); $jsw = New-JobFile $mNone (& $jbase 0)
+Check 'job file (macOS): export CARGO_BUILD_JOBS and RUST_TEST_THREADS carry the grant (6, CargoBuildJobs 4 caps the build threads), JOB_SLOTS = MaxJobs; without a grant the machine''s caps, no line when none; no JOB_CARGO_BUILD_JOBS any more' (
+    $jsg -match "(?m)^JOB_SLOTS=3$" -and $jsg -match "(?m)^export CARGO_BUILD_JOBS='4'$" -and $jsg -match "(?m)^export RUST_TEST_THREADS='6'$" -and $jsn -match "(?m)^export CARGO_BUILD_JOBS='4'$" -and $jsn -notmatch 'RUST_TEST_THREADS' -and $jsw -match "(?m)^JOB_SLOTS=1$" -and $jsw -notmatch 'CARGO_BUILD_JOBS' -and $jsg -notmatch 'JOB_CARGO_BUILD_JOBS|JOB_TEST_THREADS')
+$jte = (New-JobFile $mBoth ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Threads = 8; ThreadEnv = @{ Build = 'BUILD_JOBS'; Test = 'TEST_THREADS' } })) | ConvertFrom-Json
+Check 'job file: ThreadEnv names the variables of the thread grant (the preset''s own)' ($jte.env.BUILD_JOBS -eq '8' -and $jte.env.TEST_THREADS -eq '8' -and $null -eq $jte.env.CARGO_BUILD_JOBS)
+if ($bash) {
+    $jf2 = Join-Path $work 'job2.sh'; [IO.File]::WriteAllText($jf2, $jsg, (New-Object Text.UTF8Encoding $false))
+    $r = Invoke-Bash @('-c', ". '$($jf2.Replace('\', '/'))'; printf '%s|%s|%s' `"`$JOB_SLOTS`" `"`$CARGO_BUILD_JOBS`" `"`$RUST_TEST_THREADS`"")
+    Check 'job file (macOS): sourced by bash it gives the slots and the two exported caps' ($r.Out -eq '3|4|6')
+}
+$runnerPs = [IO.File]::ReadAllText((Join-Path $repo 'remote\runner.ps1'))
+Check 'runner (Windows): the thread variables are not special any more (no cargoBuildJobs / testThreads field read); MQ_REMOTE_RUN is set; no tool path is hard-coded' (
+    $runnerPs -notmatch 'job\.cargoBuildJobs|job\.testThreads|\.cargo' -and $runnerPs -match '\$env:MQ_REMOTE_RUN')
+
+# ---- ssh ----
+$rc = Get-RemoteCommand $a
+$enc = $rc.Substring($rc.IndexOf('-EncodedCommand ') + 16)
+$boot = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($enc))
+Check 'remote command (Windows): short, reads the script from stdin' ($rc.Length -lt 3000 -and $boot -match 'OpenStandardInput' -and (Test-PsSyntax $boot))
+Check 'remote command (Windows): the stdin read is bounded (30 s), then the call exits 255' ($boot -match '=30000-' -and $boot -match 'Exit\(255\)' -and $boot -match '-eq 0\)\{break\}' -and $boot -notmatch 'ReadToEnd')
+$bootLong = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String((Get-RemoteCommand $a $true).Substring((Get-RemoteCommand $a $true).IndexOf('-EncodedCommand ') + 16)))
+Check 'remote command (Windows): the long bootstrap differs from the short one only by a comment; the legacy one is the unbounded read' ($bootLong -eq "$boot;#long" -and (Get-BootText $false 30000 $true) -match 'Console\]::In\.ReadToEnd' -and (Get-BootB64 $false) -ne (Get-BootB64 $false 30000 $true))
+# The bootstrap is FROZEN byte for byte: a leftover call of an older controller on a shared worker is recognised by its exact command line, and an
+# older controller recognises ours the same way. These are the base64 texts of the extraction base (the release this transport was moved from): the short one, the
+# long one, the unbounded legacy one and the 3 s read the tests use. A change to the text needs the old text added to the legacy list
+# (docs/transport.md "The bootstrap"), never an edit of these.
+$frozen = @{
+    Short  = 'JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwADAALQBbAGkAbgB0AF0AJAByAGMAVAAuAEUAbABhAHAAcwBlAGQATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAOwBpAGYAKAAkAHIAYwBXACAALQBsAHQAIAAxACAALQBvAHIAIAAtAG4AbwB0ACAAJAByAGMAUgAuAFcAYQBpAHQAKAAkAHIAYwBXACkAKQB7AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBFAHIAcgBvAHIALgBXAHIAaQB0AGUATABpAG4AZQAoACcAcgBjADoAIABuAG8AIABzAGMAcgBpAHAAdAAgAG8AbgAgAHMAdABkAGkAbgAgAHcAaQB0AGgAaQBuACAAMwAwACAAcwAnACkAOwBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBFAHgAaQB0ACgAMgA1ADUAKQB9ADsAJAByAGMATgA9ACQAcgBjAFIALgBSAGUAcwB1AGwAdAA7AGkAZgAoACQAcgBjAE4AIAAtAGwAdAAgADEAKQB7AGIAcgBlAGEAawB9ADsAJAByAGMATQAuAFcAcgBpAHQAZQAoACQAcgBjAEIALAAwACwAJAByAGMATgApADsAaQBmACgAJAByAGMAQgBbACQAcgBjAE4ALQAxAF0AIAAtAGUAcQAgADAAKQB7AGIAcgBlAGEAawB9AH0AOwAkAHIAYwBBAD0AJAByAGMATQAuAFQAbwBBAHIAcgBhAHkAKAApADsAJAByAGMATAA9ACQAcgBjAEEALgBMAGUAbgBnAHQAaAA7AGkAZgAoACQAcgBjAEwAIAAtAGcAdAAgADAAIAAtAGEAbgBkACAAJAByAGMAQQBbACQAcgBjAEwALQAxAF0AIAAtAGUAcQAgADAAKQB7ACQAcgBjAEwALQAtAH0AOwBJAG4AdgBvAGsAZQAtAEUAeABwAHIAZQBzAHMAaQBvAG4AIAAoAFsAVABlAHgAdAAuAEUAbgBjAG8AZABpAG4AZwBdADoAOgBVAFQARgA4AC4ARwBlAHQAUwB0AHIAaQBuAGcAKAAkAHIAYwBBACwAMAAsACQAcgBjAEwAKQApAA=='
+    Long   = 'JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwADAALQBbAGkAbgB0AF0AJAByAGMAVAAuAEUAbABhAHAAcwBlAGQATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAOwBpAGYAKAAkAHIAYwBXACAALQBsAHQAIAAxACAALQBvAHIAIAAtAG4AbwB0ACAAJAByAGMAUgAuAFcAYQBpAHQAKAAkAHIAYwBXACkAKQB7AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBFAHIAcgBvAHIALgBXAHIAaQB0AGUATABpAG4AZQAoACcAcgBjADoAIABuAG8AIABzAGMAcgBpAHAAdAAgAG8AbgAgAHMAdABkAGkAbgAgAHcAaQB0AGgAaQBuACAAMwAwACAAcwAnACkAOwBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBFAHgAaQB0ACgAMgA1ADUAKQB9ADsAJAByAGMATgA9ACQAcgBjAFIALgBSAGUAcwB1AGwAdAA7AGkAZgAoACQAcgBjAE4AIAAtAGwAdAAgADEAKQB7AGIAcgBlAGEAawB9ADsAJAByAGMATQAuAFcAcgBpAHQAZQAoACQAcgBjAEIALAAwACwAJAByAGMATgApADsAaQBmACgAJAByAGMAQgBbACQAcgBjAE4ALQAxAF0AIAAtAGUAcQAgADAAKQB7AGIAcgBlAGEAawB9AH0AOwAkAHIAYwBBAD0AJAByAGMATQAuAFQAbwBBAHIAcgBhAHkAKAApADsAJAByAGMATAA9ACQAcgBjAEEALgBMAGUAbgBnAHQAaAA7AGkAZgAoACQAcgBjAEwAIAAtAGcAdAAgADAAIAAtAGEAbgBkACAAJAByAGMAQQBbACQAcgBjAEwALQAxAF0AIAAtAGUAcQAgADAAKQB7ACQAcgBjAEwALQAtAH0AOwBJAG4AdgBvAGsAZQAtAEUAeABwAHIAZQBzAHMAaQBvAG4AIAAoAFsAVABlAHgAdAAuAEUAbgBjAG8AZABpAG4AZwBdADoAOgBVAFQARgA4AC4ARwBlAHQAUwB0AHIAaQBuAGcAKAAkAHIAYwBBACwAMAAsACQAcgBjAEwAKQApADsAIwBsAG8AbgBnAA=='
+    Legacy = 'JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsASQBuAHYAbwBrAGUALQBFAHgAcAByAGUAcwBzAGkAbwBuACAAKABbAEMAbwBuAHMAbwBsAGUAXQA6ADoASQBuAC4AUgBlAGEAZABUAG8ARQBuAGQAKAApACkA'
+    Read3  = 'JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwAC0AWwBpAG4AdABdACQAcgBjAFQALgBFAGwAYQBwAHMAZQBkAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzADsAaQBmACgAJAByAGMAVwAgAC0AbAB0ACAAMQAgAC0AbwByACAALQBuAG8AdAAgACQAcgBjAFIALgBXAGEAaQB0ACgAJAByAGMAVwApACkAewBbAEMAbwBuAHMAbwBsAGUAXQA6ADoARQByAHIAbwByAC4AVwByAGkAdABlAEwAaQBuAGUAKAAnAHIAYwA6ACAAbgBvACAAcwBjAHIAaQBwAHQAIABvAG4AIABzAHQAZABpAG4AIAB3AGkAdABoAGkAbgAgADMAIABzACcAKQA7AFsARQBuAHYAaQByAG8AbgBtAGUAbgB0AF0AOgA6AEUAeABpAHQAKAAyADUANQApAH0AOwAkAHIAYwBOAD0AJAByAGMAUgAuAFIAZQBzAHUAbAB0ADsAaQBmACgAJAByAGMATgAgAC0AbAB0ACAAMQApAHsAYgByAGUAYQBrAH0AOwAkAHIAYwBNAC4AVwByAGkAdABlACgAJAByAGMAQgAsADAALAAkAHIAYwBOACkAOwBpAGYAKAAkAHIAYwBCAFsAJAByAGMATgAtADEAXQAgAC0AZQBxACAAMAApAHsAYgByAGUAYQBrAH0AfQA7ACQAcgBjAEEAPQAkAHIAYwBNAC4AVABvAEEAcgByAGEAeQAoACkAOwAkAHIAYwBMAD0AJAByAGMAQQAuAEwAZQBuAGcAdABoADsAaQBmACgAJAByAGMATAAgAC0AZwB0ACAAMAAgAC0AYQBuAGQAIAAkAHIAYwBBAFsAJAByAGMATAAtADEAXQAgAC0AZQBxACAAMAApAHsAJAByAGMATAAtAC0AfQA7AEkAbgB2AG8AawBlAC0ARQB4AHAAcgBlAHMAcwBpAG8AbgAgACgAWwBUAGUAeAB0AC4ARQBuAGMAbwBkAGkAbgBnAF0AOgA6AFUAVABGADgALgBHAGUAdABTAHQAcgBpAG4AZwAoACQAcgBjAEEALAAwACwAJAByAGMATAApACkA'
+}
+Check 'bootstrap: the base64 of the short, the long, the legacy and the 3 s bootstrap are the extraction base''s, byte for byte (frozen)' (
+    (Get-BootB64 $false) -ceq $frozen.Short -and (Get-BootB64 $true) -ceq $frozen.Long -and (Get-BootB64 $false 30000 $true) -ceq $frozen.Legacy -and (Get-BootB64 $false 3000) -ceq $frozen.Read3)
+Check 'bootstrap: the text names no prefix and no project (it is the same for every project, so a leftover is found by it)' ($boot -notmatch 'mq|MQ_')
+Check 'ssh call: a call with a timeout over 480 s uses the long bootstrap' ((Get-CallArgs $a $true).Args -ne (Get-CallArgs $a).Args -and (Get-CallArgs $a $true).Args -like '*-EncodedCommand*')
+foreach ($os in $a, $b) {
+    $w = Get-WatchdogText $os 80
+    $ok = (Test-Ascii $w) -and ($w -match '\b80\b') -and ($os.Os -ne 'windows' -or ((Test-PsSyntax $w) -and $w -match 'Exit\(124\)')) -and ($os.Os -ne 'macos' -or ($w -notmatch "`r" -and ((-not $bash) -or (Test-ShSyntax $w)) -and $w -match 'runner\\\.sh'))
+    Check "watchdog ($($os.Os)): ASCII, parses, names its limit$(if ($os.Os -eq 'windows') { ', exits 124' } else { ', skips a runner' })" $ok
+}
+$pre = Get-AgentScript $a 'prepare' ([ordered]@{ Interactive = 0 })
+$legacyB = [regex]::Escape((Get-BootB64 $false 30000 $true)); $curB = [regex]::Escape((Get-BootB64 $false)); $longB = [regex]::Escape((Get-BootB64 $true))
+Check 'agent prepare (Windows): BootShort is the current bootstrap; the long one and the unbounded one of before (healthy calls of old code last long) are judged by the long limit; poll carries none' ($pre -match "(?m)^\`$BootShort = '$curB'\r?$" -and $pre -match "(?m)^\`$BootLong = '$longB\|$legacyB'\r?$" -and $pre -match 'StaleShortSec = 600' -and $pre -match 'StaleLongSec = 2400' -and (Get-AgentScript $a 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })) -notmatch '\$BootShort = ')
+$preMac = Get-AgentScript $b 'prepare' ([ordered]@{})
+Check 'agent prepare (macOS): the command to recognise (bash -s) and the long limit; poll carries none' ($preMac -match "(?m)^BOOT_CMD='bash -s'$" -and $preMac -match '(?m)^STALE_LONG_SEC=2400$' -and (Get-AgentScript $b 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })) -notmatch 'BOOT_CMD=')
+$threw = ''; try { [void](Invoke-RemoteText $a "Write-Output 'a$([char]0)b'" 5) } catch { $threw = "$_" }
+Check 'Invoke-RemoteText: a script with a NUL character is refused (the bootstrap would end at it)' ($threw -match 'NUL')
+$threw = ''; try { [void](Invoke-RemoteText $a 'x' 2400) } catch { $threw = "$_" }
+Check 'Invoke-RemoteText: a timeout that outlives the stale limit (2400 s with the margins) is refused' ($threw -match 'stale limit')
+Check 'remote command (macOS): bash -s' ((Get-RemoteCommand $b) -eq 'bash -s')
+$ca = Get-CallArgs $a
+Check 'ssh call: BatchMode, the alias, the command in quotes' ($ca.File -eq 'ssh' -and $ca.Args -like '-o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 bld-a "powershell *"')
+$la = Get-CallArgs (Resolve-Machine @{ Machines = @{ l = @{ Alias = 'l'; Os = 'windows'; Root = (Join-Path $work 'mq-test'); Transport = 'local' } } } 'l')
+Check 'local transport: runs the bootstrap on this machine, no ssh' ($la.File -eq 'powershell' -and $la.Args -like '-NoProfile *-EncodedCommand *')
+
+# ---- poll line ----
+$pl = Read-PollLine ('RC|running||3|11|' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('hello world')))
+Check 'poll line: running, no exit yet, offset, bytes' ($pl.State -eq 'running' -and $null -eq $pl.Exit -and $pl.Age -eq 3 -and $pl.Offset -eq 11 -and [Text.Encoding]::UTF8.GetString($pl.Bytes) -eq 'hello world')
+$pl = Read-PollLine "RC|done|101|0|11|`r"
+Check 'poll line: the exit code and an empty chunk (CR from the pipe is ignored)' ($pl.Exit -eq 101 -and $pl.Bytes.Length -eq 0)
+$pl = Read-PollLine 'RC|done|3|0|11||no poller for 300 s'
+Check 'poll line: the 7th field says why the runner set exit 3 (infrastructure); without it exit 3 is the command''s own' ($pl.Exit -eq 3 -and $pl.Infra -eq 'no poller for 300 s' -and (Read-PollLine 'RC|done|3|0|11|').Infra -eq '')
+$pl = Read-PollLine 'RC|done|0|0|11||x|412'
+Check 'poll line: the 8th field is the peak memory in MB; missing, empty or not a number is 0' ($pl.PeakMb -eq 412 -and (Read-PollLine 'RC|done|0|0|11||').PeakMb -eq 0 -and (Read-PollLine 'RC|done|0|0|11|||').PeakMb -eq 0 -and (Read-PollLine 'RC|done|0|0|11|||junk').PeakMb -eq 0 -and (Read-PollLine 'RC|done|0|0|11|||99999999999999999999999').PeakMb -eq 0)
+Check 'poll line: noise and a short line are refused' ($null -eq (Read-PollLine 'garbage') -and $null -eq (Read-PollLine 'RC|x|1'))
+Check 'run id: date, time and 4 hex digits' ((New-RunId) -match '^\d{8}-\d{6}-[0-9a-f]{4}$')
+
+# ---- the probe answer and the toolchain rule ----
+$kv = Read-ProbeOutput "host=bld`r`nrustc=abc123`nfree_gb=40`nheavy=`nnoise line`nruntimes=2"
+Check 'probe output: key=value lines become a table of trimmed strings, noise is skipped, an empty value stays empty' ($kv.host -eq 'bld' -and $kv.rustc -eq 'abc123' -and $kv.free_gb -eq '40' -and $kv.ContainsKey('heavy') -and $kv.heavy -eq '' -and $kv.Count -eq 5)
+$pvw = Get-ProbeVars $a '' ''; $pvw2 = Get-ProbeVars $a 'nightly-1' 'msvc,xwin'; $pvm = Get-ProbeVars $b 'nightly-1' 'msvc,xwin'
+Check 'probe vars: no Channel without a Toolchain (the agent then sends no rustc line); msvc is Windows'' item, xwin macOS''s' (
+    $pvw.Count -eq 0 -and $pvw2.Channel -eq 'nightly-1' -and $pvw2.ProbeMsvc -eq 1 -and -not $pvw2.Contains('ProbeXwin') -and $pvm.Channel -eq 'nightly-1' -and $pvm.ProbeXwin -eq 1 -and -not $pvm.Contains('ProbeMsvc'))
+$rNone = Get-ToolchainRefusal '' 'aaa' $null; $rNone2 = Get-ToolchainRefusal '' '' 'zzz'
+Check 'toolchain: a project that names none is never compared (no refusal whatever the worker or the controller says), so no job waits on it' ($null -eq $rNone -and $null -eq $rNone2)
+$rSame = Get-ToolchainRefusal 'nightly-1' 'aaa' 'aaa'; $rDiff = Get-ToolchainRefusal 'nightly-1' 'aaa' 'bbb'; $rMiss = Get-ToolchainRefusal 'nightly-1' 'aaa' ''; $rMiss2 = Get-ToolchainRefusal 'nightly-1' 'aaa' $null
+Check 'toolchain: the same id passes' ($null -eq $rSame)
+Check 'toolchain: another id is refused, and the refusal is permanent (the queue reports it and does not wait)' ($rDiff.Permanent -eq $true -and $rDiff.Reason -like "*nightly-1*differs*")
+Check 'toolchain: a worker that has none (empty or no rustc line) is refused, permanent' ($rMiss.Permanent -eq $true -and $rMiss.Reason -like '*missing*' -and $rMiss2.Permanent -eq $true)
+Check 'toolchain: a controller that cannot resolve it compares nothing but still refuses a worker without it' ($null -eq (Get-ToolchainRefusal 'nightly-1' '' 'bbb') -and (Get-ToolchainRefusal 'nightly-1' '' '').Permanent)
+Check 'toolchain: the controller''s id of no toolchain is empty and runs nothing' ((Get-ControllerToolchainId '') -eq '')
+
+# ---- the limits table (lib/job-limits.ps1): the table, the class rows, the command rules, the hang rule ----
+function Get-AttemptLimit([string]$class, [string]$machine, $Ranking) { if ($machine -eq 'nowhere') { 0 } else { 999 } }     # the queue's formula, stubbed
+. (Join-Path $repo 'lib\job-limits.ps1')
+$lf = Join-Path $work 'limits.psd1'
+Write-TestFile $lf "@{ Idle = @{ Seconds = 300; CpuSeconds = 1.5 }; Classes = @{ check = @{ Limit = 1800; Idle = @{ CpuSeconds = 10 } }; slow = @{ Limit = 100; Idle = @{ Seconds = 0 } } }; Rules = @( @{ Class = 'check'; Match = '(?i)(^|\s)-Full(\s|`$)'; Limit = 2700 }, @{ Match = 'special'; Limit = 5 }, 'junk' ) }"
+$lim = Import-JobLimits $lf
+Check 'limits: the project''s file is read (Idle, Classes, Rules; a rule that is not a table is dropped)' ($lim.Idle.Seconds -eq 300 -and $lim.Classes.check.Limit -eq 1800 -and $lim.Rules.Count -eq 2)
+$d0 = Import-JobLimits (Join-Path $work 'no-such.psd1'); $d1 = Import-JobLimits
+Check 'limits: no file, or one that cannot be read, gives the defaults (hang rule 600 s under 2 CPU-seconds, no rows, no rules)' ($d0.Idle.Seconds -eq 600 -and $d0.Idle.CpuSeconds -eq 2 -and $d0.Classes.Count -eq 0 -and $d0.Rules.Count -eq 0 -and $d1.Idle.Seconds -eq 600)
+$env:MQ_LIMITS = $lf; try { $de = Import-JobLimits } finally { Remove-Item Env:MQ_LIMITS }
+Check 'limits: MQ_LIMITS names the file when no path is given' ($de.Idle.Seconds -eq 300)
+Check 'limits: a class row sets the time limit; a class without a row keeps the queue''s formula; a machine the class does not run on has none (0)' (
+    (Get-ClassLimit 'check' 'bld' $null $lim) -eq 1800 -and (Get-ClassLimit 'other' 'bld' $null $lim) -eq 999 -and (Get-ClassLimit 'check' 'nowhere' $null $lim) -eq 0)
+Check 'limits: the first rule that matches the command (and its class) wins over the class row; a rule with no Class fits any class' (
+    (Get-ClassLimit 'check' 'bld' $null $lim @('powershell', '-File', 'run.ps1', '-Full')) -eq 2700 -and (Get-ClassLimit 'check' 'bld' $null $lim @('run.ps1', '-FullX')) -eq 1800 -and
+    (Get-ClassLimit 'other' 'bld' $null $lim @('run.ps1', '-Full')) -eq 999 -and (Get-ClassLimit 'other' 'bld' $null $lim @('do', 'special', 'thing')) -eq 5)
+$i1 = Get-ClassIdle 'check' $lim; $i2 = Get-ClassIdle 'slow' $lim; $i3 = Get-ClassIdle 'other' $lim
+Check 'limits: the hang rule is the table''s, a class row may change either number (Seconds 0 turns it off for that class)' (
+    $i1.Seconds -eq 300 -and $i1.CpuSeconds -eq 10 -and $i2.Seconds -eq 0 -and $i2.CpuSeconds -eq 1.5 -and $i3.Seconds -eq 300 -and $i3.CpuSeconds -eq 1.5)
+$ex = Import-JobLimits (Join-Path $repo 'examples\limits.example.psd1')
+Check 'limits: the example file loads and its -Full rule fires' ($ex.Idle.Seconds -eq 600 -and (Get-ClassLimit 'check' 'bld' $null $ex @('x', '-Full')) -eq 2700 -and (Get-ClassLimit 'check' 'bld' $null $ex @('x')) -eq 1800)
+
+# ---- scripts that travel: ASCII and parse ----
+foreach ($m in $a, $b) {
+    foreach ($act in 'prepare', 'start', 'poll', 'stop', 'probe', 'prune') {
+        $s = Get-AgentScript $m $act ([ordered]@{ RunId = 'r1'; Offset = '0'; Channel = 'nightly-2026-11-25'; JobB64 = 'QQ=='; RunnerB64 = 'QQ=='; Keep = 'a,b'; KeepB64 = 'QQ=='; Repo = 'abc'; Leased = ''; BudgetGb = 120; Apply = 0 })
+        $syntax = if ($m.Os -eq 'windows') { Test-PsSyntax $s } elseif ($bash) { Test-ShSyntax $s } else { $true }
+        Check "agent $act ($($m.Os)): ASCII, parses$(if ($m.Os -ne 'windows') { ', LF only' })" ((Test-Ascii $s) -and $syntax -and ($m.Os -eq 'windows' -or $s -notmatch "`r"))
+    }
+    $rt = Get-RunnerText $m
+    $syntax = if ($m.Os -eq 'windows') { Test-PsSyntax $rt } elseif ($bash) { Test-ShSyntax $rt } else { $true }
+    Check "runner ($($m.Os)): ASCII, parses" ((Test-Ascii $rt) -and $syntax -and ($m.Os -eq 'windows' -or $rt -notmatch "`r"))
+}
+$big = Get-AgentScript $a 'start' ([ordered]@{ RunId = 'r1'; JobB64 = ([Convert]::ToBase64String((New-Object byte[] 3000))); RunnerB64 = ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-RunnerText $a)))) })
+Check 'the start script (runner included) is far over cmd.exe 8191, so stdin, not the command line, carries it' ($big.Length -gt 8191 -and $rc.Length -lt 3000)
+foreach ($f in 'lib\remote-main.ps1', 'lib\remote-lib.ps1', 'lib\job-limits.ps1', 'test\remote.test.ps1', 'test\remote-local.test.ps1', 'test\compat.test.ps1') {
+    Check "parses: $f" (Test-PsSyntax ([IO.File]::ReadAllText((Join-Path $repo $f))))
+}
+if ($bash) { foreach ($f in 'remote\agent.sh', 'remote\runner.sh', 'remote\watchdog.sh') { Check "parses (bash -n): $f" ((Invoke-Bash @('-n', ((Join-Path $repo $f).Replace('\', '/')))).Code -eq 0) } }
+
+# ---- plan ----
+$pwin = (Format-Plan $a 'wt1' ('a' * 40) 'r1' @('cargo', 'test')) -join "`n"
+$pmac = (Format-Plan $b 'wt1' ('a' * 40) 'r1' @('cargo', 'xwin', 'check')) -join "`n"
+Check 'plan (Windows): prepare, push forms, Win32_Process.Create, slots, leftover folder, poll' ($pwin -match 'C:\\mq\\repo\.git \(bare\)' -and $pwin -match 'bld-a:C:/mq/repo\.git' -and $pwin -match 'Win32_Process\.Create' -and $pwin -match 'C:\\mq\\wt\\wt1' -and $pwin -match 'every 5 s' -and $pwin -match '"cargo"')
+Check 'plan (macOS): scp push, nohup caffeinate, LF job file, the command' ($pmac -match 'bld-b:mq/repo\.git' -and $pmac -match 'nohup caffeinate -i' -and $pmac -match "JOB_CMD=\('cargo' 'xwin' 'check'\)" -and $pmac -match '~/mq/wt/wt1')
+
+Complete-Tests

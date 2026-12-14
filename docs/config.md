@@ -135,7 +135,8 @@ rename; a failure is a warning). The monitor reads it.
 | `mq machine list [--json]` | one line per machine: name (`*` marks the default), transport and alias, OS, capacity, classes, probe, state. `--json` prints one JSON document, warnings included |
 | `mq machine probe [<name>...] [--json]` | checks the config of each machine (works on disabled machines); exit 1 when one is invalid or a name is unknown. The agent probe arrives with the transport |
 | `add`, `remove`, `disable`, `enable`, `import` | not built yet: they print that and exit 1 |
-| `mq job`, `mq remote` | not built yet |
+| `mq job` | not built yet |
+| `mq remote` | `Invoke-RemoteMain` in `lib/remote-main.ps1` ([transport.md](transport.md)); wired into `bin/mq.ps1` with the job CLI |
 
 Exit codes: 0 done, 1 bad use or failed validation, or a failure message of `mq`.
 
@@ -146,6 +147,10 @@ Exit codes: 0 done, 1 bad use or failed validation, or a failure message of `mq`
 | `MQ_MACHINES` | machines folder or legacy file |
 | `MQ_PROJECT_CONFIG` | project config file |
 | `MQ_JOBS_DIR` | jobs dir |
+| `MQ_LIMITS` | the limits file, when no project config names one |
+| `MQ_REMOTE_POLL_LIMIT`, `MQ_REMOTE_SLOT_LIMIT`, `MQ_REMOTE_TEST_<NAME>` | transport waits and test hooks ([transport.md](transport.md)) |
+| `MQ_TEST_ROOT` | base folder of the local-transport test's per-run folders |
+| `MQ_PROJECT`, `MQ_DISPATCHER`, `MQ_JOURNALING_SCRIPTS` | read by `lib/hidden-run.js`: project name, the dispatcher's name, extra wrapper script names |
 
 Platforms in this version: a Windows controller (Windows PowerShell 5.1 or PowerShell 7, git). Workers: Windows and macOS.
 Linux workers and a macOS controller are not supported.

@@ -1,0 +1,421 @@
+# The transport without a command line: quoting, the machine object, command and job building, the calls to a machine (ssh, the bootstrap, the
+# watchdog), the plan, the parse of a poll line, the owner of a remote worktree folder (Get-RepoId and Get-DesktopWorktrees read git;
+# everything else is pure). The protocol, the run folder and the agent actions are in docs/transport.md.
+# Dot-sourced by remote-main.ps1, the queue and the tests. Windows PowerShell 5.1 and pwsh 7.
+# Everything that travels to a remote machine is ASCII (the test checks it).
+
+. (Join-Path $PSScriptRoot 'machines.ps1')
+$script:RemoteDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'remote'
+
+# The project's name prefix (project config `Prefix`, default mq): the agent and the runner name the scheduled task `<prefix>-run-<id>`, the
+# owner marker `.<prefix>-owner` and the `<prefix>-cleanup:` lines with it. It reaches the agent as the variable MQ_PREFIX and the runner as
+# the job file's `prefix` (JOB_PREFIX on macOS). Set once by the command that has read the project config; mq when never set.
+$script:MqPrefix = 'mq'
+function Set-RemotePrefix([string]$prefix) {
+    if ($prefix -cnotmatch '^[a-z][a-z0-9-]{0,15}$') { throw "Prefix '$prefix' must be 1-16 lowercase letters, digits or -, starting with a letter" }
+    $script:MqPrefix = $prefix
+}
+function Get-RemotePrefix { $script:MqPrefix }
+# The controller's copy of every followed run's log: <jobs dir>\remote-logs\<machine>-<run id>.log.
+function Get-RemoteLogDir { Join-Path (Get-JobsDir) 'remote-logs' }
+
+# One-quoted string for PowerShell, and for sh/bash. PowerShell reads U+2018..U+201B as single quotes too: they are doubled like '.
+function Q([string]$s) { "'" + [regex]::Replace($s.Replace("'", "''"), '[\u2018-\u201B]', '$0$0') + "'" }
+function QSh([string]$s) { "'" + $s.Replace("'", "'\''") + "'" }
+
+function New-RunId { (Get-Date).ToString('yyyyMMdd-HHmmss') + '-' + (-join ((1..4) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })) }
+function Test-RunId([string]$id) { $id -cmatch '^\d{8}-\d{6}-[0-9a-f]{4}\z' }
+
+# ---- who owns a remote worktree folder ----
+# Folder of a worktree on a machine: <leaf>-<8 hex of sha1 of the full path>, so two clones that share a leaf name never share a folder.
+function Get-NormPath([string]$p) { [IO.Path]::GetFullPath($p.Replace('/', '\')).TrimEnd('\').ToLowerInvariant() }
+function Get-WorktreeKey([string]$path) {
+    $leaf = (Split-Path $path.TrimEnd('\', '/') -Leaf) -replace '[^A-Za-z0-9._-]', '_'
+    $sha = [Security.Cryptography.SHA1]::Create()
+    $hash = ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes((Get-NormPath $path))) | Select-Object -First 4 | ForEach-Object { '{0:x2}' -f $_ }) -join ''
+    "$leaf-$hash"
+}
+# The repository's identity: its first commit (git, so not pure). Empty when git cannot say: then nothing counts as ours.
+function Get-RepoId([string]$dir = '.') { "$(@(git -C $dir rev-list --max-parents=0 HEAD 2>$null | Sort-Object) | Select-Object -First 1)".Trim() }
+# The clone a worktree belongs to: its common git dir, normalised (every worktree of one clone has the same; a second clone of the
+# same repository has another). Empty when git cannot say: then nothing counts as ours.
+function Get-CloneDir([string]$dir = '.') {
+    $c = "$(git -C $dir rev-parse --git-common-dir 2>$null)".Trim()
+    if (-not $c) { return '' }
+    $c = $c.Replace('/', '\')
+    if (-not [IO.Path]::IsPathRooted($c)) { $c = Join-Path (Resolve-Path $dir).Path $c }
+    Get-NormPath $c
+}
+# The controller's (the dispatcher machine's) worktrees (git worktree list), normalised; $null when git failed.
+function Get-DesktopWorktrees([string]$dir = '.') {
+    $l = @(git -C $dir worktree list --porcelain 2>$null)
+    if ($LASTEXITCODE -ne 0) { return $null }
+    @($l | Where-Object { $_ -like 'worktree *' } | ForEach-Object { Get-NormPath $_.Substring(9) })
+}
+
+# ---- machines ----
+# The machines come from lib/machines.ps1 (Get-MachinesConfig: a folder of machine files, or a legacy single file). Import-Machines is that load;
+# Resolve-Machine turns one entry into the object the transport uses. It takes the load's result, or a hand-made
+#   @{ Default = 'a'; Machines = @{ a = @{ Alias; Os; Root; MaxJobs (older: Slots); KeepFreeGb; MemGb; Threads; CargoBuildJobs; TestThreads; Transport; Env; PathAppend; Heavy } } }
+# (the tests and the self test). A machine whose file failed validation is refused here: it has no usable Os or Root.
+function Import-Machines([string]$path = '') {
+    if ($path -and -not (Test-Path -LiteralPath $path)) { throw "machines file $path not found" }
+    Get-MachinesConfig $path
+}
+# Transport 'local' runs the "remote" scripts on THIS machine (the tests). The real machines folder never may name it: a typo there would
+# run builds on the controller outside its wrapper. Allowed only when MQ_MACHINES points at another place (the tests, the self test).
+function Test-LocalTransportAllowed {
+    $real = Join-Path $HOME '.machine-queue'
+    [bool]$env:MQ_MACHINES -and ([IO.Path]::GetFullPath($env:MQ_MACHINES).TrimEnd('\', '/') -ne [IO.Path]::GetFullPath($real).TrimEnd('\', '/'))
+}
+function Get-MachineField($m, [string]$key) { if ($m -is [System.Collections.IDictionary]) { $m[$key] } else { $m.$key } }
+function Resolve-Machine($cfg, [string]$name) {
+    if (-not $name) { $name = $cfg.Default }
+    $m = $cfg.Machines[$name]
+    if (-not $m) { throw "no machine '$name' in the machines config (have: $(@($cfg.Machines.Keys) -join ', '))" }
+    $f = { param($k) Get-MachineField $m $k }
+    if (-not ($m -is [System.Collections.IDictionary]) -and $m.PSObject.Properties['Errors'] -and @($m.Errors).Count) { throw "machine '$name' is invalid: $(@($m.Errors) -join '; ')" }
+    if ("$(& $f 'Transport')" -eq 'local' -and -not (Test-LocalTransportAllowed)) { throw "machine '$name': Transport 'local' is for the tests only (MQ_MACHINES must name a test folder or file)" }
+    $os = "$(& $f 'Os')".ToLowerInvariant()
+    if ($os -notin 'windows', 'macos') { throw "machine '$name': Os must be windows or macos" }
+    # MaxJobs (the most jobs at once; the room decides below it), else the older name Slots, else 1. `Slots` stays on the object as the same number,
+    # `SlotsLegacy` says the file still uses the old key (the queue's status prints a line).
+    $maxJobs = 1; $legacy = $false
+    if (& $f 'MaxJobs') { $maxJobs = [int](& $f 'MaxJobs') } elseif (& $f 'Slots') { $maxJobs = [int](& $f 'Slots'); $legacy = $true }
+    $num = { param($v) if ($null -ne $v -and "$v" -ne '') { "$v" } else { '' } }
+    $pos = { param($v) if ($v) { "$v" } else { '' } }
+    $envMap = [ordered]@{}; $e = & $f 'Env'; if ($e -is [System.Collections.IDictionary]) { foreach ($k in ($e.Keys | Sort-Object)) { $envMap["$k"] = "$($e[$k])" } }
+    $heavy = & $f 'Heavy'; if ($heavy -isnot [System.Collections.IDictionary]) { $heavy = @{} }
+    $transport = "$(& $f 'Transport')"
+    $r = [pscustomobject]@{
+        Name = $name; Alias = "$(& $f 'Alias')"; Os = $os; Root = "$(& $f 'Root')".TrimEnd('\', '/')
+        MaxJobs = $maxJobs; Slots = $maxJobs; SlotsLegacy = $legacy
+        KeepFreeGb = (& $num (& $f 'KeepFreeGb'))
+        MemGb = (& $pos (& $f 'MemGb')); Threads = (& $pos (& $f 'Threads'))
+        CargoBuildJobs = (& $pos (& $f 'CargoBuildJobs'))
+        TestThreads = (& $pos (& $f 'TestThreads'))
+        Classes = @(& $f 'Classes' | Where-Object { $_ }); Transport = $(if ($transport) { $transport } else { 'ssh' })
+        Autocrlf = $(if ($os -eq 'windows') { 'true' } else { 'input' })
+        Env = $envMap; PathAppend = @(@(& $f 'PathAppend') | Where-Object { $_ }); Heavy = $heavy
+        State = $(if ($m -is [System.Collections.IDictionary]) { 'enabled' } else { "$($m.State)" })
+    }
+    $r
+}
+# Path on the machine (display and Windows scripts). A Unix root keeps its `~/`.
+function Join-RemotePath($m, [string[]]$parts) {
+    $sep = if ($m.Os -eq 'windows') { '\' } else { '/' }
+    $m.Root + $sep + ($parts -join $sep)
+}
+# git push candidates for the bare repo, in the order to try.
+function Get-PushUrls($m) {
+    $repo = Join-RemotePath $m 'repo.git'
+    if ($m.Transport -eq 'local') { return @($repo) }
+    # `host:C:/mq/repo.git` reaches git on a Windows machine (OpenSSH, cmd.exe shell); `ssh://host/C:/mq/repo.git` sends `/C:/mq/repo.git`,
+    # which git refuses (measured 2026-12-12 with ls-remote).
+    if ($m.Os -eq 'windows') { return @("$($m.Alias):$($repo.Replace('\', '/'))") }
+    $rel = if ($repo.StartsWith('~/')) { $repo.Substring(2) } else { $repo }
+    @("$($m.Alias):$rel")
+}
+
+# ---- what goes to the machine ----
+# `NAME = 'value'` (PowerShell) or `NAME='value'` (sh) lines in front of an agent script. A Unix value starting with `~/` expands
+# to "$HOME" on the machine. Int and bool values are written bare.
+function New-Prelude([string]$os, [System.Collections.IDictionary]$vars) {
+    $lines = foreach ($k in $vars.Keys) {
+        $v = $vars[$k]
+        if ($os -eq 'windows') {
+            $lit = if ($v -is [int] -or $v -is [long]) { "$v" } else { Q "$v" }
+            "`$$k = $lit"
+        } else {
+            $name = ($k -creplace '([a-z])([A-Z])', '$1_$2').ToUpperInvariant()
+            $lit = if ($v -is [int] -or $v -is [long]) { "$v" } elseif ("$v".StartsWith('~/')) { '"$HOME"' + (QSh "$v".Substring(1)) } else { QSh "$v" }
+            "$name=$lit"
+        }
+    }
+    ($lines -join "`n") + "`n"
+}
+# Test hooks: MQ_REMOTE_TEST_<SUFFIX> in the environment of `mq remote` / the queue reaches the agent (a variable) or the runner (a
+# field of the job file). Never set outside the tests.
+$script:AgentHooks = [ordered]@{
+    TestCimUnreadable = 'CIM_UNREADABLE'; TestPruneWaitFile = 'PRUNE_WAIT_FILE'; TestStaleShortSec = 'STALE_SHORT_SEC'; TestStaleLongSec = 'STALE_LONG_SEC'; TestBootCmd = 'BOOT_CMD'
+    TestHeavyUnreadable = 'HEAVY_UNREADABLE'
+}
+$script:RunnerHooks = [ordered]@{
+    testDelayBeforeRunMs = 'DELAY_BEFORE_RUN_MS'; testDelayAfterStartMs = 'DELAY_AFTER_START_MS'; testStartUnreadable = 'START_UNREADABLE'
+    testDelayAfterRunMs = 'DELAY_AFTER_RUN_MS'; testTypeLoadFail = 'TYPE_LOAD_FAIL'; testJobCreateFail = 'JOB_CREATE_FAIL'; testForceSuspended = 'FORCE_SUSPENDED'
+    testDelayBeforePidMs = 'DELAY_BEFORE_PID_MS'
+}
+function Get-TestHook([string]$suffix) { [Environment]::GetEnvironmentVariable("MQ_REMOTE_TEST_$suffix") }
+function Get-AgentScript($m, [string]$action, [System.Collections.IDictionary]$vars) {
+    $v = [ordered]@{ Action = $action; Root = $m.Root; MQ_PREFIX = (Get-RemotePrefix) }
+    foreach ($k in $vars.Keys) { $v[$k] = $vars[$k] }
+    # The machine's own keys the agent reads (docs/transport.md): PathAppend (the folders joined by the OS's path separator), and for a probe the
+    # machine's Heavy keys (Match and Ignore are regular expressions on a process's command line; StateGlob is a path glob of state files).
+    $pa = @(@($m.PathAppend) | Where-Object { $_ })
+    if ($pa.Count) { $v['PathAppend'] = $pa -join $(if ($m.Os -eq 'windows') { ';' } else { ':' }) }
+    if ($action -eq 'probe' -and $m.Heavy -is [System.Collections.IDictionary]) {
+        foreach ($k in 'Match', 'Ignore', 'StateGlob') { if ($m.Heavy[$k]) { $v["Heavy$k"] = "$($m.Heavy[$k])" } }
+    }
+    # prepare and probe (the first calls of a run) stop the leftovers of older calls: the bootstrap command lines to recognise, and when each is stale.
+    # The unbounded bootstrap of before 2026-12-13 is judged by the LONG limit: a session still on the old code runs a long call (a prune of
+    # 1800 s) with it, and a healthy call of that code must not be stopped by a new session.
+    if ($m.Os -eq 'windows' -and $action -in 'prepare', 'probe') {
+        $v['BootShort'] = Get-BootB64 $false
+        $v['BootLong'] = (Get-BootB64 $true), (Get-BootB64 $false $script:BootReadMs $true) -join '|'
+        $v['StaleShortSec'] = $script:StaleShortSec; $v['StaleLongSec'] = $script:StaleLongSec
+        # test hooks: bootstraps of the test's own (a production call never matches them), so that a test never stops another session's call
+        $tb = Get-TestHook 'BOOT_B64'; if ($tb) { $v['BootShort'] = $tb; $v['BootLong'] = '' }
+        $tl = Get-TestHook 'BOOT_LONG_B64'; if ($tl) { $v['BootLong'] = $tl }
+    }
+    # macOS: every call is `bash -s` (nothing tells a short call from a long one), so all are judged by the long limit
+    if ($m.Os -eq 'macos' -and $action -in 'prepare', 'probe') { $v['BootCmd'] = 'bash -s'; $v['StaleLongSec'] = $script:StaleLongSec }
+    foreach ($k in $script:AgentHooks.Keys) { $h = Get-TestHook $script:AgentHooks[$k]; if ($h) { $v[$k] = $h } }
+    $file = Join-Path $script:RemoteDir $(if ($m.Os -eq 'windows') { 'agent.ps1' } else { 'agent.sh' })
+    $text = (New-Prelude $m.Os $v) + [IO.File]::ReadAllText($file)
+    if ($m.Os -eq 'windows') { $text } else { $text.Replace("`r`n", "`n") + "`n# end`n" }
+}
+function Get-RunnerText($m) {
+    $file = Join-Path $script:RemoteDir $(if ($m.Os -eq 'windows') { 'runner.ps1' } else { 'runner.sh' })
+    $t = [IO.File]::ReadAllText($file)
+    if ($m.Os -eq 'windows') { $t } else { $t.Replace("`r`n", "`n") }
+}
+# The CARGO_BUILD_JOBS and RUST_TEST_THREADS of a run: the threads the queue granted the job ($grant, 0 = none: a direct run), at most the machine's own
+# CargoBuildJobs / TestThreads when set (a cap that keeps timing-sensitive tests from starting too many hosts at once). Strings, '' = leave the variable alone.
+function Get-ThreadCaps($m, [int]$grant) {
+    $cap = { param($own) $o = "$own"; $n = 0; $set = [int]::TryParse($o, [ref]$n) -and $n -gt 0
+        if ($grant -gt 0 -and $set) { "$([Math]::Min($grant, $n))" } elseif ($grant -gt 0) { "$grant" } elseif ($set) { "$n" } else { '' } }
+    @{ CargoBuildJobs = (& $cap $m.CargoBuildJobs); TestThreads = (& $cap $m.TestThreads) }
+}
+# Job file the runner reads: JSON on Windows, a sourced sh file on Unix (bash has no JSON parser). $j.Threads (optional): the queue's thread grant
+# (`mq remote -Threads`): cargoBuildJobs and testThreads carry it, capped by the machine's own values (Get-ThreadCaps); `slots` is MaxJobs.
+# Every variable of the command travels as `env` (Windows JSON) or `export NAME=value` lines (macOS), later winning: the machine's `Env`, then the
+# thread grant (CARGO_BUILD_JOBS and RUST_TEST_THREADS, or the names of $j.ThreadEnv = @{ Build = '...'; Test = '...' }), then the job's own `-Env` pairs.
+# The machine's `PathAppend` goes into `pathAppend` / JOB_PATH_APPEND; the project's prefix into `prefix` / JOB_PREFIX (docs/transport.md).
+function New-JobFile($m, [System.Collections.IDictionary]$j) {
+    # RepoId and OwnerPath go into the folder's `.<prefix>-owner` marker (prune deletes only folders that carry one). The limits are the
+    # runner's: no poll for PollLimit s and the run stops (exit 3, infra); no free slot for SlotLimit s and it gives up (exit 3, infra).
+    # The environment shortens them for the tests.
+    $pollLimit = if ($env:MQ_REMOTE_POLL_LIMIT) { [int]$env:MQ_REMOTE_POLL_LIMIT } elseif ($j.PollLimit) { [int]$j.PollLimit } else { 300 }
+    $slotLimit = if ($env:MQ_REMOTE_SLOT_LIMIT) { [int]$env:MQ_REMOTE_SLOT_LIMIT } else { 600 }
+    $caps = Get-ThreadCaps $m $(if ($j.Contains('Threads') -and $j.Threads) { [int]$j.Threads } else { 0 })
+    # The runner's own watch of the running command (docs/transport.md "The hang rule"): Limit = seconds the command may run
+    # (0 = none), IdleSeconds and IdleCpu = the hang rule (the command's tree used under IdleCpu CPU-seconds in IdleSeconds in a row; 0 = off).
+    $limit = if ($j.Contains('Limit') -and $j.Limit) { [int]$j.Limit } else { 0 }
+    $idleSec = if ($j.Contains('IdleSeconds') -and $j.IdleSeconds) { [int]$j.IdleSeconds } else { 0 }
+    $idleCpu = if ($j.Contains('IdleCpu') -and $j.IdleCpu) { [double]$j.IdleCpu } else { 2.0 }
+    $idleCpuText = $idleCpu.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture)
+    $maxJobs = if ($m.MaxJobs) { [int]$m.MaxJobs } else { 1 }
+    $autocrlf = if ($m.PSObject.Properties['Autocrlf']) { "$($m.Autocrlf)" } elseif ($m.Os -eq 'windows') { 'true' } else { 'input' }
+    # the command's environment: the machine's `Env`, then the thread grant, then the job's own pairs (they win)
+    $envMap = [ordered]@{}
+    if ($m.Env -is [System.Collections.IDictionary]) { foreach ($k in $m.Env.Keys) { $envMap["$k"] = "$($m.Env[$k])" } }
+    $te = if ($j.Contains('ThreadEnv') -and $j.ThreadEnv) { $j.ThreadEnv } else { @{ Build = 'CARGO_BUILD_JOBS'; Test = 'RUST_TEST_THREADS' } }
+    if ($caps.CargoBuildJobs) { $envMap["$($te.Build)"] = "$($caps.CargoBuildJobs)" }
+    if ($caps.TestThreads) { $envMap["$($te.Test)"] = "$($caps.TestThreads)" }
+    if ($j.Contains('Env') -and $j.Env) { foreach ($k in $j.Env.Keys) { $envMap["$k"] = "$($j.Env[$k])" } }
+    $pathAppend = @(@($m.PathAppend) | Where-Object { $_ } | ForEach-Object { "$_" })
+    if ($m.Os -eq 'windows') {
+        $o = [ordered]@{
+            runId = $j.RunId; root = $m.Root; worktree = $j.Worktree; ref = $j.Ref; slots = $maxJobs
+            interactive = [bool]$j.Interactive; autocrlf = $autocrlf; repoId = "$($j.RepoId)"; ownerPath = "$($j.OwnerPath)"
+            clonePath = "$($j.Clone)"; pollLimit = $pollLimit; slotLimit = $slotLimit; limit = $limit; idleSeconds = $idleSec; idleCpuSeconds = $idleCpu
+            command = @($j.Command | ForEach-Object { "$_" })
+        }
+        # the command's own environment: the runner sets each variable before it starts the command
+        if ($envMap.Count) { $o['env'] = $envMap }
+        if ($pathAppend.Count) { $o['pathAppend'] = $pathAppend }
+        $o['prefix'] = Get-RemotePrefix
+        foreach ($k in $script:RunnerHooks.Keys) { $h = Get-TestHook $script:RunnerHooks[$k]; if ($h) { $o[$k] = [int]$h } }
+        return (ConvertTo-Json $o -Depth 4)
+    }
+    $root = if ($m.Root.StartsWith('~/')) { '"$HOME"' + (QSh $m.Root.Substring(1)) } else { QSh $m.Root }
+    $lines = @(
+        "JOB_RUN_ID=$(QSh $j.RunId)", "JOB_ROOT=$root", "JOB_WORKTREE=$(QSh $j.Worktree)", "JOB_REF=$(QSh $j.Ref)",
+        "JOB_SLOTS=$maxJobs", "JOB_AUTOCRLF=$(QSh $autocrlf)",
+        "JOB_REPO_ID=$(QSh "$($j.RepoId)")", "JOB_OWNER_PATH=$(QSh "$($j.OwnerPath)")", "JOB_CLONE_PATH=$(QSh "$($j.Clone)")",
+        "JOB_POLL_LIMIT=$pollLimit", "JOB_SLOT_LIMIT=$slotLimit", "JOB_LIMIT=$limit", "JOB_IDLE_SECONDS=$idleSec", "JOB_IDLE_CPU=$idleCpuText", "JOB_PREFIX=$(QSh (Get-RemotePrefix))"
+    )
+    if ($pathAppend.Count) { $lines += "JOB_PATH_APPEND=$(QSh ($pathAppend -join ':'))" }
+    foreach ($k in $script:RunnerHooks.Keys) { $h = Get-TestHook $script:RunnerHooks[$k]; if ($h) { $lines += ('JOB_' + ($k -creplace '([a-z])([A-Z])', '$1_$2').ToUpperInvariant() + '=' + [int]$h) } }
+    foreach ($k in $envMap.Keys) { if ("$k" -cmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $lines += "export $k=$(QSh "$($envMap[$k])")" } }
+    $lines += "JOB_CMD=($(($j.Command | ForEach-Object { QSh "$_" }) -join ' '))"
+    ($lines -join "`n") + "`n"
+}
+
+# ---- ssh ----
+# Every call ends itself on the machine (measured 2026-12-13, on a Windows worker: a call whose client died, killed by our own timeout or by the keep-alive,
+# was never ended there: sshd keeps a session until its child exits, and the child waited for stdin or for its own child forever; 1,024 sshd and
+# 609 powershell processes in 11 h, then MaxStartups reset every new connection). So: (1) the bootstrap reads stdin for at most BootReadMs, (2)
+# a watchdog sent in front of every script ends the call's own process tree after the caller's timeout plus a margin (Get-WatchdogText), (3)
+# prepare and probe stop leftovers of older calls (Stop-StaleAgentCalls in agent.ps1, matched by the exact bootstrap command line).
+$script:BootReadMs = 30000       # the script (at most a few hundred KB) must have arrived by then; the client gives up after 12 s of silence anyway
+$script:WatchdogMarginSec = 20   # the watchdog fires this long after the caller's own timeout, so the caller's answer wins
+$script:LongCallSec = 480        # a call with a longer timeout uses the long bootstrap: its leftovers are judged by StaleLongSec
+$script:StaleShortSec = 600      # a leftover of a call of up to LongCallSec s: stale after 10 minutes
+$script:StaleLongSec = 2400      # a leftover of a long call (prune: 1800 s + margin): stale after 40 minutes
+# The Windows bootstrap: reads the real script from stdin (no length limit: cmd.exe stops at 8191 characters; no quoting). The text is a
+# constant per kind (the cleanup recognises a leftover by it); `long` only differs by a trailing comment. Legacy = the unbounded read of
+# before 2026-12-13: old leftovers carry it, and sessions that still run the old code make more.
+function Get-BootText([bool]$long = $false, [int]$readMs = $script:BootReadMs, [bool]$legacy = $false) {
+    if ($legacy) { return '$ProgressPreference=''SilentlyContinue'';$ErrorActionPreference=''Stop'';Invoke-Expression ([Console]::In.ReadToEnd())' }
+    # The script ends with a NUL byte (Invoke-RemoteText): the read stops there and does not wait for the end of stdin, which a stalled sshd
+    # session has been seen not to deliver (2026-12-13: a call 33 s in the read although the client had written everything and closed).
+    '$ProgressPreference=''SilentlyContinue'';$ErrorActionPreference=''Stop'';$rcS=[Console]::OpenStandardInput();$rcM=New-Object IO.MemoryStream;$rcB=New-Object byte[] 65536;$rcT=[Diagnostics.Stopwatch]::StartNew();' +
+    "while(`$true){`$rcR=`$rcS.ReadAsync(`$rcB,0,65536);`$rcW=$readMs-[int]`$rcT.ElapsedMilliseconds;if(`$rcW -lt 1 -or -not `$rcR.Wait(`$rcW)){[Console]::Error.WriteLine('rc: no script on stdin within $($readMs / 1000) s');[Environment]::Exit(255)};`$rcN=`$rcR.Result;if(`$rcN -lt 1){break};`$rcM.Write(`$rcB,0,`$rcN);if(`$rcB[`$rcN-1] -eq 0){break}};" +
+    '$rcA=$rcM.ToArray();$rcL=$rcA.Length;if($rcL -gt 0 -and $rcA[$rcL-1] -eq 0){$rcL--};' +
+    'Invoke-Expression ([Text.Encoding]::UTF8.GetString($rcA,0,$rcL))' + $(if ($long) { ';#long' } else { '' })
+}
+function Get-BootB64([bool]$long = $false, [int]$readMs = $script:BootReadMs, [bool]$legacy = $false) { [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-BootText $long $readMs $legacy))) }
+function Get-RemoteCommand($m, [bool]$long = $false) {
+    if ($m.Os -ne 'windows') { return 'bash -s' }
+    'powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ' + (Get-BootB64 $long)
+}
+# Program and argument string of one call to a machine. Transport 'local' runs the Windows bootstrap on this machine (tests).
+function Get-CallArgs($m, [bool]$long = $false) {
+    $rc = Get-RemoteCommand $m $long
+    if ($m.Transport -eq 'local') { $i = $rc.IndexOf(' '); return @{ File = $rc.Substring(0, $i); Args = $rc.Substring($i + 1) } }
+    # SSH to a machine on Wi-Fi stalls now and then (a call in four or five, measured 2026-12-13: no answer for 30 s or more): a stalled call
+    # is found in 12 s (keep-alive every 4 s, three missed) instead of the config's 30 s, and the caller tries again.
+    @{ File = 'ssh'; Args = "-o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 $($m.Alias) `"$rc`"" }
+}
+# The watchdog that goes in front of every script: ends the call's OWN process tree $sec seconds after it started, however the script blocks
+# (a child it waits for, a read, a lock), and exits with 124 (Windows; nothing is written to stderr: see remote/watchdog.ps1). Only
+# descendants of the call that are newer than it (a reused pid never counts); a runner is never one: it starts through Win32_Process.Create / a
+# scheduled task (parent: the WMI service / the scheduler) or, on macOS, is skipped by name. Windows: a second runspace (no Add-Type, no helper
+# process) whose exit is bounded (the walk of the tree is waited for 25 s at most); macOS: a background subshell, first line of the script,
+# so it also covers a script that never finished arriving; it kills only a process with the start time it saw at the beginning (pid reuse).
+function Get-WatchdogText($m, [int]$sec) {
+    $file = Join-Path $script:RemoteDir $(if ($m.Os -eq 'windows') { 'watchdog.ps1' } else { 'watchdog.sh' })
+    [IO.File]::ReadAllText($file).Replace('@@SEC@@', "$sec").Replace("`r`n", "`n")
+}
+# One call to a machine: the agent script on stdin, the answer on stdout. Code 255 = SSH failed or timed out. Lines the agent starts with
+# `<prefix>-cleanup:` (the leftovers it stopped) are shown.
+function Invoke-Agent($m, [string]$action, [System.Collections.IDictionary]$vars = @{}, [int]$timeoutSec = 60) {
+    $r = Invoke-RemoteText $m (Get-AgentScript $m $action $vars) $timeoutSec
+    foreach ($l in ($r.Out -split "`r?`n" | Where-Object { $_ -like "$(Get-RemotePrefix)-cleanup:*" })) { Write-Host "remote: $($m.Name): $l" }
+    $r
+}
+# An idempotent action (prepare) again when the SSH call itself failed (exit 255: a timeout or a dropped Wi-Fi): up to $tries
+# calls, $pauseSec apart. Any other answer is final.
+function Invoke-AgentRetry($m, [string]$action, [System.Collections.IDictionary]$vars = @{}, [int]$timeoutSec = 60, [int]$tries = 5, [int]$pauseSec = 3) {
+    for ($i = 1; ; $i++) {
+        $r = Invoke-Agent $m $action $vars $timeoutSec
+        if ($r.Code -ne 255 -or $i -ge $tries) { return $r }
+        Write-Host "remote: $($m.Name): $action ($($r.Bytes) bytes sent) did not get through after $($r.Secs) s ($($r.Err.Trim())); again in $pauseSec s ($i of $tries)"
+        Start-Sleep -Seconds $pauseSec
+    }
+}
+# The same for any script text (ASCII; a prelude of variables in front, see New-Prelude): a project script that runs its own code on a machine uses it.
+# Secs = how long the call lasted (says whether the keep-alive, 12 s, or the timeout ended it).
+function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60) {
+    $utf8 = New-Object Text.UTF8Encoding $false
+    if ($text.Contains([string][char]0)) { throw 'Invoke-RemoteText: the script holds a NUL character (it is the end mark of the bootstrap: the call would end before the script does)' }
+    $long = $timeoutSec -gt $script:LongCallSec
+    # The call must be over (its timeout, the watchdog's margin and the bootstrap's read) before the cleanup of a new session counts it a leftover.
+    # (Age is wall-clock: a forward step of the machine's clock of more than the limit could make a live call look stale.)
+    $limit = if ($long -or $m.Os -ne 'windows') { $script:StaleLongSec } else { $script:StaleShortSec }
+    if ($timeoutSec + $script:WatchdogMarginSec + $script:BootReadMs / 1000 -ge $limit) { throw "Invoke-RemoteText: a timeout of $timeoutSec s outlives the stale limit of $limit s (the leftover cleanup would stop a live call)" }
+    $call = Get-CallArgs $m $long
+    $text = (Get-WatchdogText $m ($timeoutSec + $script:WatchdogMarginSec)) + $text
+    $psi = New-Object Diagnostics.ProcessStartInfo $call.File, $call.Args
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = $utf8; $psi.StandardErrorEncoding = $utf8
+    $p = New-Object Diagnostics.Process; $p.StartInfo = $psi
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $bytes = $utf8.GetBytes($text)
+    if ($m.Os -eq 'windows') { $bytes += [byte]0 }     # the bootstrap's end mark (see Get-BootText)
+    try { [void]$p.Start() } catch { return [pscustomobject]@{ Code = 255; Out = ''; Err = $_.Exception.Message; Secs = 0; Bytes = $bytes.Length } }
+    $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
+    try { $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length); $p.StandardInput.Close() } catch { }
+    if (-not $p.WaitForExit($timeoutSec * 1000)) { try { $p.Kill() } catch { }; return [pscustomobject]@{ Code = 255; Out = ''; Err = "timed out after $timeoutSec s"; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length } }
+    $p.WaitForExit()
+    $err = $errTask.Result
+    # the watchdog writes nothing (a stderr write could block its exit): its exit code says it
+    if ($p.ExitCode -eq 124 -and -not $err.Trim()) { $err = 'rc: this call was ended by its watchdog (exit 124)' }
+    [pscustomobject]@{ Code = $p.ExitCode; Out = $outTask.Result; Err = $err; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length }
+}
+
+# ---- poll line: RC|state|exit|age|offset|base64|infra|peak ----
+# infra (7th field, may be missing): the reason when the RUNNER set exit 3 itself (runner error, stopped, preempted, no poller);
+# empty = the exit code is the command's own. peak (8th, may be missing or empty): the command's peak memory in MB, once it has ended.
+function Read-PollLine([string]$line) {
+    $p = $line.TrimEnd().Split('|')
+    if ($p.Count -lt 6 -or $p[0] -ne 'RC') { return $null }
+    [pscustomobject]@{
+        State = $p[1]; Exit = $(if ($p[2] -ne '') { [int]$p[2] } else { $null }); Age = [int]$p[3]; Offset = [long]$p[4]
+        Bytes = $(if ($p[5]) { [Convert]::FromBase64String($p[5]) } else { [byte[]]@() })
+        Infra = $(if ($p.Count -ge 7) { $p[6].Trim() } else { '' })
+        PeakMb = $(if ($p.Count -ge 8 -and $p[7].Trim() -match '^\d{1,12}$') { [long]$p[7].Trim() } else { 0 })
+    }
+}
+
+# The run was ended by this poller's own limit (time or no progress) only when it asked for the stop AND the runner says it was stopped
+# by -Stop. A command that ended on its own meanwhile keeps its exit code; a preempted or otherwise infrastructure-ended run keeps its infra.
+function Test-StoppedByLimit([bool]$limited, [string]$infra) { $limited -and "$infra" -like 'stopped by -Stop*' }
+
+# How a finished run ends for its follower, from the poll's exit code and infra field. Returns $null (keep the old reading: the exit code is the
+# command's, or exit 3 with an infra reason is the infrastructure's) or @{ Code; Reason }, a result that is NOT infrastructure, so the queue never retries it:
+#  - 124 with `time limit N s` or `hung: no CPU for N s (tree: ...)`: the runner's own watchdog ended the command (journal outcome `limit`);
+#  - 130 with `stopped by hand`: a person ran `mq remote -Stop` (journal outcome `stopped`).
+function Get-RunnerEnd($exit, [string]$infra) {
+    if ($null -eq $exit) { return $null }
+    if ([int]$exit -eq 124 -and "$infra" -match '^(time limit|hung: no CPU for) \d+ s') { return @{ Code = 124; Reason = "$infra" } }
+    if ([int]$exit -eq 130 -and "$infra" -like 'stopped by hand*') { return @{ Code = 130; Reason = "$infra" } }
+    $null
+}
+
+# ---- plan (-DryRun) ----
+function Format-Plan($m, [string]$worktree, [string]$commit, [string]$runId, [string[]]$command, [string]$repoId = '', [string]$owner = '', [string]$clone = '') {
+    $ref = "wip/$worktree"
+    $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $worktree; Ref = $ref; Command = $command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone })
+    $start = Get-AgentScript $m 'start' ([ordered]@{ RunId = $runId; JobB64 = '<job file>'; RunnerB64 = '<runner script>' })
+    $lines = @(
+        "plan for machine '$($m.Name)' ($($m.Os), transport $($m.Transport), alias $($m.Alias), max jobs $($m.MaxJobs)):",
+        "  1. prepare   : $(Join-RemotePath $m 'repo.git') (bare), wt, run, bin, slot, lock; reads the busy flag $(Join-RemotePath $m 'busy')",
+        "  2. push      : $($commit.Substring(0, 10)) -> refs/heads/$ref via $((Get-PushUrls $m) -join '  or  ')",
+        "  3. start     : run id $runId, runner detached ($(if ($m.Os -eq 'windows') { 'Win32_Process.Create' } else { 'nohup caffeinate -i bash' })), $(($start -split "`n").Count) script lines",
+        "     the runner: waits for slot 1..$($m.MaxJobs), stops leftover processes under $(Join-RemotePath $m 'wt', $worktree), fetch + checkout -f ($($m.Autocrlf) autocrlf), runs the command",
+        "  4. poll      : every 5 s, $(Join-RemotePath $m 'run', $runId, 'log|exit|heartbeat'); exit 3 = infrastructure",
+        "  ssh call     : $((Get-CallArgs $m).File) $((Get-CallArgs $m).Args)",
+        "  job file:"
+    )
+    $lines + ($job -split "`r?`n" | ForEach-Object { "    $_" })
+}
+
+# ---- the probe and the toolchain rule ----
+# The probe's answer (`key=value` lines, docs/transport.md) as a hashtable of trimmed strings.
+function Read-ProbeOutput([string]$out) {
+    $kv = @{}
+    foreach ($l in ($out -split "`r?`n")) { if ($l -match '^(\w+)=(.*)$') { $kv[$Matches[1]] = $Matches[2].Trim() } }
+    $kv
+}
+# The variables of a probe call: Channel = the project's `Toolchain` (no `Channel` at all when it names none: the agent then reports no `rustc=` line and
+# the controller compares nothing), and the extra items the caller asks for (`-ProbeItems msvc,xwin`: msvc is Windows', xwin macOS's; the other OS's is skipped).
+function Get-ProbeVars($m, [string]$toolchain = '', [string]$items = '') {
+    $v = [ordered]@{}
+    if ($toolchain) { $v['Channel'] = $toolchain }
+    $want = @($items -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
+    if ($m.Os -eq 'windows' -and $want -contains 'msvc') { $v['ProbeMsvc'] = 1 }
+    if ($m.Os -eq 'macos' -and $want -contains 'xwin') { $v['ProbeXwin'] = 1 }
+    $v
+}
+# The toolchain a worker must match is the project config's `Toolchain` (the cargo preset defaults it from rust-toolchain.toml). A project that
+# names none is never compared: no probe line is asked for, no machine is refused for it, and no job waits on it (a job once waited for ever
+# because the controller read a toolchain file a non-Rust project did not have). The id of a toolchain is the commit hash of
+# `rustc +<toolchain> -Vv`: the probe's `rustc=` line on a worker, this function on the controller. '' = none named, or it does not resolve here.
+function Get-ControllerToolchainId([string]$Toolchain) {
+    if (-not $Toolchain) { return '' }
+    try { "$((& rustc "+$Toolchain" -Vv 2>$null | Where-Object { $_ -like 'commit-hash:*' }) -replace 'commit-hash:\s*', '')".Trim() } catch { '' }
+}
+# Why a probed machine may not take a job of this project, or $null when it may. $Toolchain is the project's `Toolchain` ('' = none named: $null
+# always), $ControllerId the controller's id of it, $WorkerId the probe's `rustc=` value ($null or '' = the worker has none).
+# A refusal is @{ Reason; Permanent = $true }: another toolchain or none does not mend while a job waits, so the queue reports it and never waits
+# for it (the queue's permanent reasons). A controller that cannot resolve the toolchain has nothing to compare: the missing one on the worker
+# is still refused, a difference is not judged.
+function Get-ToolchainRefusal([string]$Toolchain, [string]$ControllerId, $WorkerId) {
+    if (-not $Toolchain) { return $null }
+    if (-not "$WorkerId") { return @{ Reason = "toolchain '$Toolchain' missing"; Permanent = $true } }
+    if ($ControllerId -and "$WorkerId" -ne $ControllerId) { return @{ Reason = "toolchain '$Toolchain' differs from the controller's"; Permanent = $true } }
+    $null
+}
