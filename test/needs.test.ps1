@@ -36,7 +36,13 @@ Check-Key 'the script arguments stay in the exact key only' @('powershell.exe', 
 Check-Key 'bash' @('bash', 'test/run.sh') 'bash test/run.sh' 'bash test/run.sh'
 Check-Key '/bin/bash' @('/bin/bash', 'test/run.sh') 'bash test/run.sh' 'bash test/run.sh'
 Check-Key "Git's bash.exe" @('C:\Program Files\Git\bin\bash.exe', 'test\run.sh') 'bash test/run.sh' 'bash test/run.sh'
-Check-Key 'bash -c has no script: the family is bash' @('bash', '-c', 'make all') 'bash -c make all' 'bash'
+function Hash12([string]$text) { $sha = [Security.Cryptography.SHA256]::Create(); -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)) | Select-Object -First 6 | ForEach-Object { '{0:x2}' -f $_ }) }
+Check-Key 'bash -c: its text is a hash, there is no family (the key keeps no command text)' @('bash', '-c', 'make all') "bash -c #$(Hash12 'make all')" ''
+Check-Key 'bash -lc is the same kind of command line' @('bash', '-lc', 'make all') "bash -lc #$(Hash12 'make all')" ''
+Check-Key 'bash -c: another text is another key' @('bash', '-c', 'make test') "bash -c #$(Hash12 'make test')" ''
+Check-Key 'bash -o pipefail -c ...: the option name is not a script' @('bash', '-o', 'pipefail', '-c', 'make all') "bash -o pipefail -c #$(Hash12 'make all')" ''
+Check-Key 'powershell -Command: its text is a hash, there is no family' @('powershell', '-NoProfile', '-Command', 'Get-Date', '-Format', 'o') "powershell -Command #$(Hash12 'Get-Date -Format o')" ''
+Check-Key 'powershell -c is -Command' @('pwsh', '-c', 'Get-Date') "powershell -Command #$(Hash12 'Get-Date')" ''
 Check-Key 'a script through node: the family is the interpreter and the script' @('node', 'dev\leakcheck.mjs', '--history') 'node dev/leakcheck.mjs --history' 'node dev/leakcheck.mjs'
 Check-Key 'a script run directly: the family is the script' @('scripts\Run.ps1', '-x') 'scripts/run.ps1 -x' 'scripts/run.ps1'
 Check-Key 'a bare executable: the family is the executable' @('ping.exe', '-n', '3', 'host') 'ping.exe -n 3 host' 'ping'
@@ -99,6 +105,38 @@ Assert-True ($f1.Exact -ne $f2.Exact -and $f1.Family -eq $f2.Family) 'cargo: a t
 $r1 = (Key @('cargo', 'build', '-p', 'core')); $r2 = (Key @('cargo', 'build', '-p', 'core', '--release'))
 Assert-True ($r1.Exact -ne $r2.Exact -and $r1.Family -ne $r2.Family) 'cargo: --release changes both keys'
 Assert-Equal (Key @()).Exact '' 'key: no command, no key'
+
+# M2: families of commands with very different needs stay apart
+Check-Key 'cargo: -r is --release' @('cargo', 'build', '-p', 'core', '-r') 'cargo build -p core --release' 'cargo build -p core --release'
+Check-Key 'cargo: --manifest-path stays in both keys' @('cargo', 'test', '--manifest-path', 'crates\a\Cargo.toml', '--lib') 'cargo test --manifest-path crates/a/Cargo.toml --lib' 'cargo test --lib --manifest-path crates/a/Cargo.toml'
+Check-Key 'cargo: --manifest-path=<p> is the same' @('cargo', 'test', '--manifest-path=crates/a/Cargo.toml', '--lib') 'cargo test --manifest-path=crates/a/Cargo.toml --lib' 'cargo test --lib --manifest-path crates/a/Cargo.toml'
+Check-Key 'cargo: --target stays in the family' @('cargo', 'build', '-p', 'core', '--target', 'aarch64-apple-darwin') 'cargo build -p core --target aarch64-apple-darwin' 'cargo build -p core --target aarch64-apple-darwin'
+Check-Key 'cargo: --target=<t> is the same, --target-dir is still dropped' @('cargo', 'build', '-p', 'core', '--target=aarch64-apple-darwin', '--target-dir', 'x') 'cargo build -p core --target=aarch64-apple-darwin' 'cargo build -p core --target aarch64-apple-darwin'
+Check-Key 'cargo: --exclude names are sorted in the family' @('cargo', 'test', '--workspace', '--exclude', 'zed', '--exclude=alpha') 'cargo test --workspace --exclude zed --exclude=alpha' 'cargo test --workspace --exclude alpha --exclude zed'
+Check-Key 'cargo: nextest run' @('cargo', 'nextest', 'run', '-p', 'core') 'cargo nextest run -p core' 'cargo nextest run -p core'
+Check-Key 'cargo: nextest list is another family' @('cargo', 'nextest', 'list', '-p', 'core') 'cargo nextest list -p core' 'cargo nextest list -p core'
+Check-Key 'cargo: xtask keeps its first word' @('cargo', 'xtask', 'dist', '--release') 'cargo xtask dist --release' 'cargo xtask dist --release'
+Check-Key 'cargo: a built-in subcommand takes no second word' @('cargo', 'test', 'probe::', '-p', 'core') 'cargo test probe:: -p core' 'cargo test -p core'
+Check-Key 'cargo: package names are compared as they are written (-p Foo is not -p foo)' @('cargo', 'test', '-p', 'foo', '-p', 'Foo') 'cargo test -p foo -p Foo' 'cargo test -p Foo -p foo'
+Check-Key 'cargo: test names sort by ordinal comparison too' @('cargo', 'test', '--test', 'b', '--test', 'A') 'cargo test --test b --test A' 'cargo test --test A --test b'
+# a relative path is not the worktree's name: only an absolute path gets {wt}
+$cfgCore = @{ Os = 'windows'; Presets = @('cargo'); Worktree = 'E:\proj\core' }
+Assert-Equal (Key @('bash', 'crates/core/run.sh') $cfgCore).Exact 'bash crates/core/run.sh' 'key: a relative path keeps the name of a folder that is also the worktree''s name'
+Assert-Equal (Key @('node', 'tools\core\x.mjs', '--out', 'E:\o\core\r') $cfgCore).Exact 'node tools/core/x.mjs --out E:/o/{wt}/r' 'key: ... while an absolute path outside the worktree gets {wt}'
+Assert-Equal (Key @('node', 'x.mjs', '--out=E:\o\core\r') $cfgCore).Exact 'node x.mjs --out=E:/o/{wt}/r' 'key: an absolute path after --opt= gets {wt} too'
+# L4: abbreviated -ExecutionPolicy
+foreach ($ep in @(@('-ExecutionPolicy', 'Bypass'), @('-ep', 'Bypass'), @('-exe', 'Bypass'), @('-ex', 'Bypass'), @('-executionpolic', 'Bypass'), @('-ExecutionPolicy:Bypass'), @('-ex:Bypass'))) {
+    Assert-Equal (Key (@('powershell', '-NoProfile') + $ep + @('-File', 'test\a.ps1'))).Exact 'powershell -File test/a.ps1' "key: $($ep -join ' ') is dropped"
+}
+Assert-Equal (Key @('powershell', '-e', 'AAAA')).Exact (Key @('powershell', '-EncodedCommand', 'AAAA')).Exact 'key: -e is still -EncodedCommand, not an execution policy'
+# L8: privacy
+$cfgHome = @{ Os = 'windows'; Presets = @('cargo'); Worktree = 'E:\proj\app'; Home = 'D:\homes\someone' }
+Assert-Equal (Key @('node', 'D:\homes\someone\tools\t.js') $cfgHome).Exact 'node ~/tools/t.js' 'key: the home folder is ~'
+Assert-Equal (Key @('node', '%USERPROFILE%\tools\t.js', '--cfg=d:\HOMES\SOMEONE\x') $cfgHome).Exact 'node ~/tools/t.js --cfg=~/x' 'key: %USERPROFILE% is ~, and the home folder is found without case on a Windows worker'
+Assert-Equal (Key @('node', 'D:\homes\someone2\t.js') $cfgHome).Exact 'node d:/homes/someone2/t.js' 'key: a folder that only starts like the home folder stays (a script path is lowercased on a Windows worker)'
+Assert-Equal (Key @('bash', '-c', 'cat D:\homes\someone\.ssh\id') $cfgHome).Exact "bash -c #$(Hash12 'cat ~/.ssh/id')" 'key: a command text is hashed after the home folder became ~'
+Assert-True ((Key @('bash', '-c', 'echo secret-token-123')).Exact -notmatch 'secret') 'key: a bash -c text is not in the key'
+Assert-True ((Key @('powershell', '-Command', 'echo secret-token-123')).Exact -notmatch 'secret') 'key: a -Command text is not in the key'
 
 # ---- the store ----
 $dir = New-TestRoot
@@ -169,11 +207,12 @@ Assert-Equal $script:NeedDefaults.MaxEntries 1000 'store: the default limit is 1
 $d5 = New-TestRoot
 $entries = foreach ($i in 1..1000) { [ordered]@{ machine = 'builder'; kind = 'exact'; key = "job $i"; class = 'unit'; used = ($t0 + $i * 1000); samples = @([ordered]@{ t = ($t0 + $i * 1000); outcome = 'ok'; sec = 10; peakMemMb = 100; avgCores = 1; peakCores = 1; cpuSec = 10 }) } }
 [IO.File]::WriteAllText((Join-Path $d5 'needs.json'), (ConvertTo-Json ([ordered]@{ schema = 'job-needs/1'; entries = @($entries) }) -Depth 6 -Compress))
-[void](Add-NeedSample $d5 (New-S @{ Now = ($t0 + 5000 * 1000); Command = @('powershell', '-EncodedCommand', 'ZZZZ') }))
+[void](Add-NeedSample $d5 (New-S @{ Now = ($t0 + 5000 * 1000); Command = @('powershell', '-EncodedCommand', 'ZZZZ'); Config = @{ MaxBytes = 1048576 } }))      # (these 1000 entries are 300 KB: the size limit is raised so that this test is about the count)
 $keys = @((Get-Store $d5).entries | ForEach-Object { $_.key })
 Assert-Equal $keys.Count 1000 'store: 1000 entries stay 1000 when one is added'
 Assert-True ($keys -notcontains 'job 1' -and $keys -contains 'job 2' -and $keys -contains 'job 1000') 'store: the least recently used entry (the oldest `used`) is the one dropped'
-Assert-True ((Get-Item (Join-Path $d5 'needs.json')).Length -lt 1048576) 'store: the file is under 1 MB'
+Assert-True ((Get-Item (Join-Path $d5 'needs.json')).Length -lt 1048576) 'store: the file is under its limit (MaxBytes, here raised to 1 MB)'
+Assert-Equal $script:NeedDefaults.MaxBytes 262144 'store: the default size limit is 256 KB'
 # a read of an entry's use is not needed here: `used` is the last write to the entry
 $d5b = New-TestRoot
 foreach ($i in 1..6) { [void](Add-NeedSample $d5b (New-S @{ Now = ($t0 + $i * 1000); Command = @('powershell', '-EncodedCommand', "K$i"); Config = @{ MaxEntries = 4 } })) }
@@ -191,7 +230,7 @@ Assert-True ($waited -ge 0.35 -and $waited -lt 5) "lock: it waited for the lock 
 Assert-True (Add-NeedSample $d6 (New-S)) 'lock: free again, the next sample is stored'
 Assert-True (-not (Add-NeedSample (Join-Path $d6 'needs.json') (New-S @{ LockSeconds = 0.2 }))) 'a store folder that is a file: the sample is dropped, nothing throws'
 
-# a corrupt store
+# a corrupt store (not JSON): a read leaves it alone, the next write (it holds the lock) keeps it as .bad and starts afresh
 $d7 = New-TestRoot
 $p7 = Join-Path $d7 'needs.json'
 [IO.File]::WriteAllText($p7, '{ this is not json')
@@ -199,18 +238,197 @@ $script:NeedWarned = $false
 $w1 = Read-NeedStore $d7 3>&1
 Assert-True ($null -eq (@($w1) | Where-Object { $_ -isnot [Management.Automation.WarningRecord] })) 'corrupt: the read answers nothing (the class table applies)'
 Assert-True ((@($w1) | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 1) 'corrupt: one warning'
-Assert-True (-not (Test-Path $p7) -and (Test-Path "$p7.bad")) 'corrupt: the file was renamed to needs.json.bad'
+Assert-True ((Test-Path $p7) -and -not (Test-Path "$p7.bad")) 'corrupt: a read never renames the file'
 [IO.File]::WriteAllText($p7, '{ broken again')
 $w2 = Read-NeedStore $d7 3>&1
 Assert-True ((@($w2) | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 0) 'corrupt: a second one in the same process warns no more'
-Assert-True (Add-NeedSample $d7 (New-S)) 'corrupt: the next write starts afresh'
-Assert-Equal (Get-Store $d7).schema 'job-needs/1' 'corrupt: ... with a good file'
-Remove-Item "$p7.bad" -Force -ErrorAction SilentlyContinue
-[IO.File]::WriteAllText($p7, '{"schema":"job-needs/9","entries":[]}')
-$script:NeedWarned = $false
-[void](Read-NeedStore $d7 3>$null)
-Assert-True ((Test-Path "$p7.bad") -and -not (Test-Path $p7)) 'corrupt: another schema is moved aside too'
+Assert-True (Add-NeedSample $d7 (New-S)) 'corrupt: the next write goes through'
+Assert-True ((Test-Path "$p7.bad") -and [IO.File]::ReadAllText("$p7.bad") -ceq '{ broken again') 'corrupt: ... the file it found is kept as needs.json.bad'
+Assert-Equal (Get-Store $d7).schema 'job-needs/1' 'corrupt: ... and the store starts afresh with a good file'
 Assert-True ($null -eq (Read-NeedStore (New-TestRoot))) 'a folder with no store reads as none'
+# a store with entries that are no list, and a JSON value that is no object, are not stores either
+foreach ($junk in '{"schema":"job-needs/1","entries":{"a":1}}', '{"schema":"job-needs/1"}', '[1,2]', 'null', '') {
+    $dj = New-TestRoot; [IO.File]::WriteAllText((Join-Path $dj 'needs.json'), $junk)
+    Assert-True ((Add-NeedSample $dj (New-S)) -and (Test-Path (Join-Path $dj 'needs.json.bad')) -and (Get-Store $dj).schema -eq 'job-needs/1') "corrupt: '$junk' is kept as .bad and the store starts afresh"
+}
+$dj = New-TestRoot; [IO.File]::WriteAllText((Join-Path $dj 'needs.json'), '{"schema":"job-needs/1","entries":[]}')
+Assert-True ((Add-NeedSample $dj (New-S)) -and -not (Test-Path (Join-Path $dj 'needs.json.bad'))) 'store: an empty list of entries is a good store'
+
+# M1: a schema of another version is read-only: never renamed, never written
+$d7b = New-TestRoot
+$p7b = Join-Path $d7b 'needs.json'
+$other = '{"schema":"job-needs/2","entries":[{"machine":"builder","kind":"exact","key":"x","samples":[]}]}'
+[IO.File]::WriteAllText($p7b, $other)
+$script:NeedWarned = $false
+$w3 = Read-NeedStore $d7b 3>&1
+Assert-True ($null -eq (@($w3) | Where-Object { $_ -isnot [Management.Automation.WarningRecord] }) -and (@($w3) | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 1) 'schema 2: the read answers nothing, with one warning'
+Assert-True ((Test-Path $p7b) -and -not (Test-Path "$p7b.bad") -and [IO.File]::ReadAllText($p7b) -ceq $other) 'schema 2: the read leaves the file exactly as it is, no .bad'
+Assert-True (-not (Add-NeedSample $d7b (New-S))) 'schema 2: Add-NeedSample drops the sample'
+Assert-True ((Test-Path $p7b) -and -not (Test-Path "$p7b.bad") -and [IO.File]::ReadAllText($p7b) -ceq $other) 'schema 2: ... and leaves the file exactly as it is (the other controller''s store survives)'
+# a lock-less reader never renames, even when the file changes between its read and its verdict (the test hook replaces the file in that gap)
+$d7c = New-TestRoot; $p7c = Join-Path $d7c 'needs.json'
+[IO.File]::WriteAllText($p7c, '{ broken')
+$script:NeedHook = { param($n, $a) if ($n -eq 'read') { [IO.File]::WriteAllText($a, '{"schema":"job-needs/1","entries":[]}') } }
+$script:NeedWarned = $false
+[void](Read-NeedStore $d7c 3>$null)
+$script:NeedHook = $null
+Assert-True ((Test-Path $p7c) -and -not (Test-Path "$p7c.bad") -and (Get-Store $d7c).schema -eq 'job-needs/1') 'read: a reader without the lock never moves a file, even one replaced by a writer just after it was read'
+
+# H2: a file that exists but cannot be read (held open by a writer) is never overwritten
+$d9 = New-TestRoot
+foreach ($i in 1..3) { [void](Add-NeedSample $d9 (New-S @{ Now = ($t0 + $i * 1000); Command = @('cargo', 'build', '-p', "c$i") })) }
+$p9 = Join-Path $d9 'needs.json'
+$before = [IO.File]::ReadAllBytes($p9); $nBefore = @((Get-Store $d9).entries).Count
+$held9 = New-Object IO.FileStream $p9, 'Open', 'Write', 'Read, Delete'
+try {
+    $got9 = Add-NeedSample $d9 (New-S @{ Now = ($t0 + 9000); Command = @('cargo', 'build', '-p', 'late') })
+    $rd9 = Read-NeedStore $d9
+} finally { $held9.Dispose() }
+Assert-True ($nBefore -eq 6) 'busy: three commands with a family each are six entries (the setup)'
+Assert-True ($got9 -eq $false) 'busy: Add-NeedSample on a store it cannot read returns $false'
+Assert-True ($null -eq $rd9) 'busy: Read-NeedStore answers nothing for it (and caches nothing)'
+Assert-True (([Convert]::ToBase64String([IO.File]::ReadAllBytes($p9))) -ceq ([Convert]::ToBase64String($before)) -and -not (Test-Path "$p9.bad")) 'busy: the file is byte for byte what it was (the six entries remain), no .bad'
+Assert-True (Add-NeedSample $d9 (New-S @{ Now = ($t0 + 9000); Command = @('cargo', 'build', '-p', 'late') })) 'busy: free again, the next sample is stored'
+Assert-Equal @((Get-Store $d9).entries).Count 8 'busy: ... next to the six it had'
+
+# L1: a poisoned sample (a field that is no number) is dropped, it does not stop every later write, and no .bad is made
+function New-FixSample([long]$t, $peak = 500) { [ordered]@{ t = $t; outcome = 'ok'; sec = 10; peakMemMb = $peak; avgCores = 1; peakCores = 1; cpuSec = 10 } }
+function New-FixEntry([string]$key, [object[]]$samples, $used = 0, [string]$kind = 'exact') { [ordered]@{ machine = 'builder'; kind = $kind; key = $key; class = 'unit'; used = $used; samples = @($samples) } }
+function Write-Fixture([string]$d, [object[]]$entries, $swept = $null) {
+    $o = [ordered]@{ schema = 'job-needs/1' }; if ($null -ne $swept) { $o.swept = $swept }; $o.entries = @($entries)
+    [IO.File]::WriteAllText((Join-Path $d 'needs.json'), (ConvertTo-Json -InputObject $o -Depth 6 -Compress))
+}
+$dP = New-TestRoot
+$bad1 = New-FixSample ($t0 - 5000) 'abc'; $bad2 = New-FixSample ($t0 - 4000); $bad2.cpuSec = 'x1'; $bad3 = New-FixSample ($t0 - 3000); $bad3.t = 'soon'
+Write-Fixture $dP @(
+    (New-FixEntry 'cargo test -p core --lib' @($bad1, (New-FixSample ($t0 - 6000) 400), $bad2, $bad3) ($t0 - 1000)),                  # the entry the new sample goes to
+    (New-FixEntry 'cargo build' @((New-FixSample ($t0 - 2000) 'abc'), (New-FixSample ($t0 - 2500) 700)) ($t0 - 2000)))                # an entry it does not touch
+Assert-True (Add-NeedSample $dP (New-S @{ Now = $t0 })) 'poisoned: a write succeeds on a store with samples whose fields are not numbers'
+$pe = @((Get-Store $dP).entries)
+Assert-Equal @(@($pe | Where-Object { $_.kind -eq 'exact' -and $_.key -eq 'cargo test -p core --lib' }).samples | ForEach-Object { $_.peakMemMb }) @(400, 800) 'poisoned: the bad samples of the entry it touched are dropped, the good one and the new one stay'
+Assert-Equal @(@($pe | Where-Object { $_.key -eq 'cargo build' }).samples | ForEach-Object { $_.peakMemMb }) @(700) 'poisoned: the first sweep drops the bad sample of an entry it did not touch'
+Assert-True (-not (Test-Path (Join-Path $dP 'needs.json.bad'))) 'poisoned: no .bad is made'
+$dP2 = New-TestRoot
+Write-Fixture $dP2 @((New-FixEntry '' @((New-FixSample $t0)) 0), (New-FixEntry 'k' @((New-FixSample $t0)) 0 'weird'), $null, 5, (New-FixEntry 'ok key' @((New-FixSample $t0)) 'later')) $t0
+Assert-True (Add-NeedSample $dP2 (New-S @{ Now = ($t0 + 1000) })) 'poisoned: entries with no key, another kind, no object or a `used` that is no number do not stop a write'
+Assert-Equal @((Get-Store $dP2).entries | ForEach-Object { $_.key } | Sort-Object) @('cargo test -p core --lib', 'cargo test -p core --lib', 'ok key') 'poisoned: only the usable entries are kept'
+
+# the age of the other entries is checked once an hour (the `swept` stamp in the file), the entries of the sample at every write
+$dS = New-TestRoot
+Write-Fixture $dS @((New-FixEntry 'old job' @((New-FixSample ($t0 - 40 * $day))) ($t0 - 40 * $day))) $t0
+[void](Add-NeedSample $dS (New-S @{ Now = ($t0 + 60000) }))
+Assert-True (@((Get-Store $dS).entries | Where-Object key -eq 'old job').Count -eq 1) 'sweep: within the hour an untouched entry with only old samples is not looked at'
+Assert-Equal (Get-Store $dS).swept $t0 'sweep: ... and the stamp stays'
+[void](Add-NeedSample $dS (New-S @{ Now = ($t0 + 2 * 3600000) }))
+Assert-True (@((Get-Store $dS).entries | Where-Object key -eq 'old job').Count -eq 0) 'sweep: after an hour the whole store is aged out'
+Assert-Equal (Get-Store $dS).swept ($t0 + 2 * 3600000) 'sweep: ... and the stamp is the time of the sweep'
+$dS2 = New-TestRoot
+Write-Fixture $dS2 @((New-FixEntry 'cargo test -p core --lib' @((New-FixSample ($t0 - 40 * $day)), (New-FixSample ($t0 - 1000))) $t0)) $t0
+[void](Add-NeedSample $dS2 (New-S @{ Now = ($t0 + 60000) }))
+Assert-Equal @(@((Get-Store $dS2).entries | Where-Object kind -eq 'exact')[0].samples).Count 2 'sweep: the entry of the sample is aged out at once, whatever the stamp (the 40-day-old sample went, the new one came)'
+
+# stale temp files of dead writers are removed (under the lock); a live lock holder's file is not ours to touch (the lock excludes it)
+$dT = New-TestRoot
+[IO.File]::WriteAllText((Join-Path $dT 'needs.json.4242.tmp'), 'half a write')
+[IO.File]::WriteAllText((Join-Path $dT 'needs.json.bad'), 'keep me')
+[void](Add-NeedSample $dT (New-S))
+Assert-True (-not (Test-Path (Join-Path $dT 'needs.json.4242.tmp')) -and (Test-Path (Join-Path $dT 'needs.json.bad'))) 'tmp: a stale needs.json.<pid>.tmp is deleted by the next write, the .bad stays'
+
+# without the fast serializer (pwsh 7, or no System.Web.Extensions) the store is the same
+$dF = New-TestRoot
+$script:NeedFastJson = $false
+try {
+    Assert-True ((Add-NeedSample $dF (New-S)) -and (Add-NeedSample $dF (New-S @{ Now = ($t0 + 1000); PeakMb = 900 }))) 'json fallback: two samples are stored with ConvertFrom-Json / ConvertTo-Json'
+    Write-Fixture $dF @((New-FixEntry 'p' @((New-FixSample ($t0 - 5000) 'abc'), (New-FixSample ($t0 - 4000) 600)) $t0)) $null
+    [void](Add-NeedSample $dF (New-S @{ Now = ($t0 + 2000) }))
+} finally { $script:NeedFastJson = $null }
+Assert-Equal @(@((Get-Store $dF).entries | Where-Object key -eq 'p').samples | ForEach-Object { $_.peakMemMb }) @(600) 'json fallback: ... and a poisoned sample is dropped there too'
+Assert-Equal @(@((Get-Store $dF).entries | Where-Object kind -eq 'family')[0].samples).Count 1 'json fallback: a store written by one path is read by the other, the family entry takes the sample'
+
+# H1: the cost of a write. A store of about 1 MB (700 entries of 10 samples) is cut to the size limit by one write, in well under a second; at the limit a write costs
+# about the same. The figures are printed. Two processes writing at the same time both store their sample.
+function New-BigFixture([string]$d, $swept, [int]$bytes) {
+    $sb = New-Object Text.StringBuilder; [void]$sb.Append('{"schema":"job-needs/1"'); if ($null -ne $swept) { [void]$sb.Append(',"swept":' + $swept) }; [void]$sb.Append(',"entries":[')
+    $i = 0
+    while ($sb.Length -lt $bytes) {
+        $i++; if ($i -gt 1) { [void]$sb.Append(',') }
+        $ss = (1..10 | ForEach-Object { '{"t":' + ($t0 + $i * 1000 + $_) + ',"outcome":"ok","sec":120,"peakMemMb":1500,"avgCores":1.25,"peakCores":3.5,"cpuSec":150.5}' }) -join ','
+        [void]$sb.Append('{"machine":"builder","kind":"exact","key":"cargo test -p crate' + $i + ' --lib probe::filters","class":"unit","used":' + ($t0 + $i * 1000) + ',"samples":[' + $ss + ']}')
+    }
+    [void]$sb.Append(']}'); [IO.File]::WriteAllText((Join-Path $d 'needs.json'), $sb.ToString())
+    $i
+}
+$costs = @()
+foreach ($run in 1..3) {
+    $dB = New-TestRoot; $nBig = New-BigFixture $dB ($t0 + 700000) 1048576
+    $sizeBig = (Get-Item (Join-Path $dB 'needs.json')).Length
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $okBig = Add-NeedSample $dB (New-S @{ Now = ($t0 + 800000) }); $ms = $sw.ElapsedMilliseconds
+    $costs += $ms
+    if ($run -eq 1) {
+        $sizeAfter = (Get-Item (Join-Path $dB 'needs.json')).Length
+        $stBig = Get-Store $dB; $keys = @($stBig.entries | ForEach-Object { $_.key })
+        Assert-True ($sizeBig -ge 1048576 -and $nBig -ge 600) "cost: the fixture is a store of $([int]($sizeBig / 1024)) KB, $nBig entries"
+        Assert-True ($okBig -and $sizeAfter -le 262144) "cost: one write cuts it to the size limit ($([int]($sizeAfter / 1024)) KB of 256 KB)"
+        Assert-True ($keys -contains 'cargo test -p core --lib' -and $keys -contains "cargo test -p crate$nBig --lib probe::filters" -and $keys -notcontains 'cargo test -p crate1 --lib probe::filters') 'cost: the new entry and the most recently used ones stay, the least recently used go'
+        Assert-True (@($stBig.entries).Count -lt $nBig -and @($stBig.entries).Count -gt 100) "cost: and about 150 entries are kept (80% of the limit) ($(@($stBig.entries).Count))"
+    }
+}
+Write-Host "info - Add-NeedSample on a 1 MB store: $($costs -join ', ') ms"
+Assert-True (($costs | Measure-Object -Minimum).Minimum -lt 300) "cost: a write to a 1 MB store takes under 300 ms (best of 3: $(($costs | Measure-Object -Minimum).Minimum) ms)"
+$dB = New-TestRoot; [void](New-BigFixture $dB ($t0 + 700000) 262000)
+$costs2 = @(1..3 | ForEach-Object { $sw = [Diagnostics.Stopwatch]::StartNew(); [void](Add-NeedSample $dB (New-S @{ Now = ($t0 + 800000 + $_ * 1000) })); $sw.ElapsedMilliseconds })
+Write-Host "info - Add-NeedSample on a store at its limit: $($costs2 -join ', ') ms"
+Assert-True (($costs2 | Measure-Object -Minimum).Minimum -lt 300 -and (Get-Item (Join-Path $dB 'needs.json')).Length -le 262144) "cost: a write to a store at its size limit takes under 300 ms (best of 3: $(($costs2 | Measure-Object -Minimum).Minimum) ms) and keeps it under 256 KB"
+$dB = New-TestRoot; [void](New-BigFixture $dB $null 1048576)
+$sw = [Diagnostics.Stopwatch]::StartNew(); $okOld = Add-NeedSample $dB (New-S @{ Now = ($t0 + 800000) }); $msOld = $sw.ElapsedMilliseconds
+Write-Host "info - Add-NeedSample on a 1 MB store with no sweep stamp (the first write after an older version): $msOld ms"
+Assert-True ($okOld -and $msOld -lt 1500 -and (Get-Item (Join-Path $dB 'needs.json')).Length -le 262144) "cost: the first write of an older, stamp-less 1 MB store (it checks every sample once) takes under 1.5 s ($msOld ms)"
+
+# two writer processes at once: both store their sample. Each holds the lock until the other is waiting for it, so the lock is contended for sure (no sleeps to guess the timing)
+$dC = New-TestRoot
+$child = Join-Path $dC 'child.ps1'
+Write-TestFile $child @'
+param([string]$Lib, [string]$Dir, [string]$Me, [string]$Other)
+. $Lib
+$flag = @{ waited = $false }
+$script:NeedHook = {
+    param($n, $a)
+    if ($n -eq 'lock-wait') { $flag.waited = $true; [IO.File]::WriteAllText("$Dir\$Me.waiting", 'x') }
+    if ($n -eq 'locked' -and -not $flag.waited) {
+        $until = [DateTime]::UtcNow.AddSeconds(90)
+        while (-not [IO.File]::Exists("$Dir\$Other.waiting") -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 20 }
+    }
+}.GetNewClosure()
+$ok = Add-NeedSample $Dir @{ Machine = 'builder'; Os = 'windows'; Class = 'unit'; Key = @{ Exact = "job $Me"; Family = "family $Me" }; Outcome = 'ok'; Sec = 30; PeakMb = 800; AvgCores = 1; PeakCores = 1; CpuSec = 30; Now = 1797000000000; LockSeconds = 90 }
+Write-Output "stored=$ok waited=$($flag.waited)"
+'@
+function Start-NeedChild([string]$me, [string]$other) {
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', ('-NoProfile -ExecutionPolicy Bypass -File "' + $child + '" "' + (Join-Path $root 'lib\job-needs.ps1') + '" "' + $dC + '" ' + $me + ' ' + $other)
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    @{ P = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
+}
+$ca = Start-NeedChild 'a' 'b'; $cb = Start-NeedChild 'b' 'a'
+$exited = @($ca, $cb | ForEach-Object { $_.P.WaitForExit(180000) })
+foreach ($c in @($ca, $cb)) { if (-not $c.P.HasExited) { $c.P.Kill() } }
+$outA = if ($exited[0]) { $ca.Out.Result } else { 'timeout' }; $outB = if ($exited[1]) { $cb.Out.Result } else { 'timeout' }
+Assert-True ($outA -match 'stored=True' -and $outB -match 'stored=True') "writers: two processes writing at once both store their sample (a: $($outA.Trim()); b: $($outB.Trim()))"
+Assert-True ((($outA + $outB) -split 'waited=True').Count -eq 2) 'writers: exactly one of them had to wait for the lock (it was contended)'
+$stC = Get-Store $dC
+Assert-Equal @($stC.entries | ForEach-Object { $_.key } | Sort-Object) @('family a', 'family b', 'job a', 'job b') 'writers: the store holds both samples'
+Assert-True (-not (Test-Path (Join-Path $dC 'needs.json.bad')) -and @(Get-ChildItem $dC -Filter 'needs.json.*.tmp').Count -eq 0) 'writers: no .bad, no temp file left'
+
+# the sample of a direct run (mq remote: lib/remote-main.ps1 builds $st.Need, Exit-With adds the outcome and the runner's figures)
+$dD = New-TestRoot
+$project = @{ Name = 'tp'; Presets = @('cargo'); NeedKey = @{ Wrappers = @('run-in-session.ps1') } }
+$need = @{ Machine = 'builder'; Os = 'windows'; Class = 'unit'; Command = @('cargo', 'test', '-p', 'core', '--lib', '--no-fail-fast'); Worktree = 'E:\proj\app-wt-a'; Config = (Get-NeedKeyConfig $project) }
+$res = @{ Outcome = 'ok'; Sec = 12.4; PeakMb = 640; PeakCores = 2.0; AvgCores = 1.2; CpuSec = 14.8 }
+Assert-True (Add-NeedSample $dD ($need + $res)) 'direct run: the sample mq remote builds from its run is stored'
+$ds = @((Get-Store $dD).entries | Where-Object kind -eq 'exact')[0]
+Assert-Equal "$($ds.machine)/$($ds.class)/$($ds.key)/$(@($ds.samples)[0].sec)/$(@($ds.samples)[0].peakMemMb)/$(@($ds.samples)[0].cpuSec)" 'builder/unit/cargo test -p core --lib/12/640/14.8' 'direct run: ... on the machine it ran on, under the key of its command, with the runner''s figures'
+$res0 = @{} + $res; $res0.Sec = 0.0; $res1 = @{} + $res; $res1.PeakMb = 0
+Assert-True (-not (Add-NeedSample $dD ($need + $res0))) 'direct run: a run with no seconds of its own (an older worker) leaves no sample'
+Assert-True (-not (Add-NeedSample $dD ($need + $res1))) 'direct run: ... nor one with no measured peak'
 
 # the read is cached by the file's write time
 $d8 = New-TestRoot
@@ -248,6 +466,8 @@ $qs = @($sx.samples)[0]
 Assert-Equal "$($qs.outcome)/$($qs.sec)/$($qs.peakMemMb)/$($qs.avgCores)/$($qs.peakCores)/$($qs.cpuSec)" 'ok/184/1250/1/1.4/171.2' 'queue: the runner''s figures are the sample''s'
 $nm = Invoke-Loop 'nomeasure' @{ Code = 0; Abandoned = $false }
 Assert-True ($nm.Code -eq 0 -and $null -eq (Get-Store $nm.Dir)) 'queue: an attempt with no measured peak leaves no sample'
+$old = Invoke-Loop 'oldworker' @{ Code = 0; Abandoned = $false; PeakMb = 1250 }
+Assert-True ($old.Code -eq 0 -and $null -eq (Get-Store $old.Dir)) 'queue: a result with no RunSec (an older worker) leaves no sample: the attempt''s stopwatch includes the sync and the wait for a slot'
 $fl = Invoke-Loop 'failed' @{ Code = 1; Abandoned = $false; PeakMb = 900; RunSec = 30 }
 $fe = if (Get-Store $fl.Dir) { @((Get-Store $fl.Dir).entries | Where-Object kind -eq 'exact')[0] } else { $null }
 Assert-True ($fl.Code -eq 1 -and $fe -and @($fe.samples)[0].outcome -eq 'failed') 'queue: a failed attempt (exit 1) is a sample with outcome failed'

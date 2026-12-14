@@ -525,11 +525,12 @@ function Invoke-JobQueue([hashtable]$c) {
                             }
                         } catch { Write-JournalWarning (Format-JournalError $_) }
                     }
-                    # the learning key's sample (job-needs.ps1): what this attempt used, under the key of its command, on this machine. Never fails or delays the job.
-                    if (-not $r.Requeue -and (Get-Command Add-NeedSample -CommandType Function -ErrorAction SilentlyContinue)) {
+                    # the learning key's sample (job-needs.ps1): what this attempt used, under the key of its command, on this machine. Never fails or delays the job. Only with
+                    # the runner's own seconds (RunSec): an older worker has none, and the attempt's stopwatch includes the sync and the wait for a slot.
+                    if (-not $r.Requeue -and [double]$r.RunSec -gt 0 -and (Get-Command Add-NeedSample -CommandType Function -ErrorAction SilentlyContinue)) {
                         try {
                             [void](Add-NeedSample $dir @{ Machine = $m.Name; Os = "$(Get-MachineProp $m 'Os')"; Class = $ticket.Class; Command = $c.Command; Worktree = "$($c.WorktreePath)"; Config = (Get-NeedKeyConfig $c.Ranking)
-                                Outcome = (Get-JournalOutcome $r.Code ([bool]$r.Abandoned) "$($r.Reason)"); Sec = $(if ([double]$r.RunSec -gt 0) { [double]$r.RunSec } else { $sw.Elapsed.TotalSeconds }); PeakMb = [long]$r.PeakMb
+                                Outcome = (Get-JournalOutcome $r.Code ([bool]$r.Abandoned) "$($r.Reason)"); Sec = [double]$r.RunSec; PeakMb = [long]$r.PeakMb
                                 PeakCores = [double]$r.PeakCores; AvgCores = [double]$r.AvgCores; CpuSec = [double]$r.CpuSec })
                         } catch { & $jWarn $_ }
                     }
