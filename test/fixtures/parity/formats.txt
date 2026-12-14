@@ -1,0 +1,76 @@
+== ticket ==
+queue\<id>.json, keys in file order, volatile values replaced:
+  first : {"Id":"<id>","Time":"<ticks>","Pid":"<pid>","Start":"<ticks>","Worktree":"wtA","Class":"test","Group":"","Only":"","Pinned":["builder"],"Exclude":[],"Running":false,"Command":"cargo test -p app-core","Turn":0}
+  second: {"Id":"<id>","Time":"<ticks>","Pid":"<pid>","Start":"<ticks>","Worktree":"wtA","Class":"gate","Group":"gate-1","Only":"desktop","Pinned":[],"Exclude":[],"Running":false,"Command":"powershell -File scripts\\check-all.ps1","Turn":1}
+== lease ==
+lease\<machine>-<slot>.lease while held: {"pid":"<pid>","start":"<ticks>","ticket":"<id>","worktree":"wtA","class":"test","command":"cargo test -p app-core","since":"<time>","slot":1,"memGb":6,"threads":16,"exclusive":false,"admitted":"<ticks>"}
+after Close-Lease (adds closed): {"pid":"<pid>","start":"<ticks>","ticket":"<id>","worktree":"wtA","class":"test","command":"cargo test -p app-core","since":"<time>","slot":1,"memGb":6,"threads":16,"exclusive":false,"admitted":"<ticks>","closed":"<ticks>"}
+files in lease\: builder-1.lease
+== probe-cache ==
+probe-<machine>.json with a fixed clock (2026-06-01T12:00:00Z), verbatim:
+  reachable: {"Time":639159120000000000,"ProbeStart":639159120000000000,"DownSince":0,"Ok":true,"Rustc":"R","FreeGb":"100","MemFreeGb":"26","CpuPct":"5","Busy":"none","Ac":"yes","Runners":"1","Heavy":"","HeavyHeap":"","HeavyCpu":"","Host":"builder","MemTotalGb":"32","Cpus":"32","Error":"","CommitFreeGb":"","MemPressure":"","Runs":[]}
+  failed   : {"Time":639159120000000000,"ProbeStart":639159120000000000,"DownSince":639159120000000000,"Ok":false,"Rustc":"","FreeGb":"","MemFreeGb":"","CpuPct":"","Busy":"","Ac":"","Runners":"","Heavy":"","HeavyHeap":"","HeavyCpu":"","Host":"","MemTotalGb":"","Cpus":"","Error":"exit 255 timed out","CommitFreeGb":"","MemPressure":"","Runs":[]}
+== journal-entry ==
+queued (New-JournalEntry, Expect fail):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "cargo test"
+  command: "cargo test"
+  class: "test"
+  project: "app"
+  worktree: "app"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "queued"
+  wait: null
+  placement: null
+  times: {"requested":"<ms>","started":null,"ended":null}
+  attempts: []
+  exit: null
+  outcome: null
+  updated: "<ms>"
+  expect: "fail"
+waiting (Set-JournalWait):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "cargo test"
+  command: "cargo test"
+  class: "test"
+  project: "app"
+  worktree: "app"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "waiting"
+  wait: {"since":"<time>","position":1,"of":2,"machines":[{"machine":"builder","why":"busy flag"}]}
+  placement: null
+  times: {"requested":"<ms>","started":null,"ended":null}
+  attempts: []
+  exit: null
+  outcome: null
+  updated: "<ms>"
+  expect: "fail"
+finished (placement, attempt with run id and threads, exit 1, peak 512 MB):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "cargo test"
+  command: "cargo test"
+  class: "test"
+  project: "app"
+  worktree: "app"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "failed"
+  wait: null
+  placement: {"kind":"fastest","machine":"builder","preferred":"builder","reason":"fastest free","skipped":[]}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"builder","started":"<ms>","ended":"<ms>","outcome":"failed","runId":"20260101-000000-0000","log":"C:\\t\\builder-20260101-000000-0000.log","link":["20260101-000000-0000"],"threads":16,"exit":1,"peakMemMb":"<mb>"}]
+  exit: 1
+  outcome: "failed"
+  updated: "<ms>"
+  expect: "fail"

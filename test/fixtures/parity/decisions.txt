@@ -1,0 +1,342 @@
+== build-pkg ==
+args: -- cargo build -p app-core
+class: build (compile only (build, check, clippy, test --no-run)) source=preset force=False
+capable: builder,mini,desktop
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=2400 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
+command on mini: cargo xwin build -p app-core --target x86_64-pc-windows-msvc
+== build-b-alias ==
+args: -- cargo b -p app-cli
+class: build (compile only (build, check, clippy, test --no-run)) source=preset force=False
+capable: builder,mini,desktop
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=2400 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
+command on mini: cargo xwin b -p app-cli --target x86_64-pc-windows-msvc
+== check-workspace ==
+args: -- cargo check --workspace
+class: build (compile only (build, check, clippy, test --no-run)) source=preset force=False
+capable: builder,mini,desktop
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=2400 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
+command on mini: cargo xwin check --workspace --target x86_64-pc-windows-msvc
+== clippy-deny ==
+args: -- cargo clippy --workspace --all-targets -- -D warnings
+class: build (compile only (build, check, clippy, test --no-run)) source=preset force=False
+capable: builder,mini,desktop
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=2400 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
+command on mini: cargo xwin clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+== test-no-run ==
+args: -- cargo test -p app-core --no-run
+class: build (compile only (build, check, clippy, test --no-run)) source=preset force=False
+capable: builder,mini,desktop
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=2400 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
+command on mini: cargo xwin test -p app-core --no-run --target x86_64-pc-windows-msvc
+== check-toolchain ==
+args: -- cargo +nightly-2026-01-01 check -p app-cli
+class: build (compile only (build, check, clippy, test --no-run)) source=preset force=False
+capable: builder,mini,desktop
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=2400 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
+command on mini: cargo +nightly-2026-01-01 xwin check -p app-cli --target x86_64-pc-windows-msvc
+== xwin-check ==
+args: -- cargo xwin check -p app-core --target x86_64-pc-windows-msvc
+class: build (compile only (build, check, clippy, test --no-run)) source=preset force=False
+capable: builder,mini,desktop
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=2400 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
+command on mini: cargo xwin check -p app-core --target x86_64-pc-windows-msvc
+== build-target-eq ==
+args: -- cargo.exe build --target=x86_64-pc-windows-msvc
+class: build (compile only (build, check, clippy, test --no-run)) source=preset force=False
+capable: builder,mini,desktop
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=2400 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
+command on mini: cargo.exe xwin build --target=x86_64-pc-windows-msvc
+== doc-no-deps ==
+args: -- cargo doc --no-deps
+class: build (compile only (build, check, clippy, test --no-run)) source=preset force=False
+capable: builder,mini,desktop
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=2400 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
+command on mini: cargo xwin doc --no-deps --target x86_64-pc-windows-msvc
+== release-build ==
+args: -- cargo build --release -p app-cli
+class: release (a release-profile build whose artifacts something may read) source=preset force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class release has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=560 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+command on builder: cargo build --release -p app-cli
+== release-profile-eq ==
+args: -- cargo b --profile=release -p app-core
+class: release (a release-profile build whose artifacts something may read) source=preset force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class release has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=560 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+command on builder: cargo b --profile=release -p app-core
+== release-test-norun ==
+args: -- cargo test --release --no-run
+class: release (a release-profile build whose artifacts something may read) source=preset force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class release has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=560 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+command on builder: cargo test --release --no-run
+== test-filter ==
+args: -- cargo test -p app-core state::
+class: test (a test run) source=preset force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+command on builder: cargo test -p app-core state::
+== test-workspace ==
+args: -- cargo test --workspace
+class: test (a test run) source=preset force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+command on builder: cargo test --workspace
+== test-bare ==
+args: -- cargo test
+class: test (a test run) source=preset force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+command on builder: cargo test
+== test-integration ==
+args: -- cargo test -p app-cli --test smoke
+class: test (a test run) source=preset force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+command on builder: cargo test -p app-cli --test smoke
+== portable-lib ==
+args: -- cargo test -p app-core --lib
+class: portable (only portable test binaries of app-core) source=preset force=False
+capable: builder,mini,desktop
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":2,"threads":3,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=240 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env: 
+command on mini: cargo test -p app-core --lib
+== portable-unit ==
+args: -- cargo test -p app-core --lib unit::
+class: portable (only portable test binaries of app-core) source=preset force=False
+capable: builder,mini,desktop
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":2,"threads":3,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=240 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env: 
+command on mini: cargo test -p app-core --lib unit::
+== portable-mixed ==
+args: -- cargo test -p app-core --lib --test smoke
+class: test (a test run) source=preset force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+command on builder: cargo test -p app-core --lib --test smoke
+== test-after-dashes ==
+args: -- cargo test -p app-core -- --lib
+class: test (a test run) source=preset force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+command on builder: cargo test -p app-core -- --lib
+== test-explicit-path ==
+args: -- C:\tools\cargo.exe test -p app-core
+class: test (a test run) source=preset force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+command on builder: C:\tools\cargo.exe test -p app-core
+== shell-test ==
+args: -- bash test/run.sh
+class: shell-test (a shell test script) source=rule force=False
+capable: builder,mini
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":1,"threads":3,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=1200 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env: 
+command on mini: bash test/run.sh
+== script-test ==
+args: -- powershell -NoProfile -File scripts\tests\config.test.ps1
+class: script-test (a PowerShell test script) source=rule force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class script-test has one machine: builder","skipped":[],"need":{"memGb":1.5,"threads":2,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 env: 
+command on builder: powershell -NoProfile -File scripts\tests\config.test.ps1
+== gate-check-all ==
+args: -- powershell -NoProfile -File scripts\check-all.ps1
+class: gate (the full check) source=rule force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class gate has one machine: builder","skipped":[],"need":{"memGb":32,"threads":32,"exclusive":true},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=1800 lost=600 interactive=True fallback=False
+threads: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16 env: 
+command on builder: powershell -NoProfile -File scripts\check-all.ps1
+== gate-check-all-full ==
+args: -- powershell -NoProfile -File scripts\check-all.ps1 -Full
+class: gate (the full check) source=rule force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class gate has one machine: builder","skipped":[],"need":{"memGb":32,"threads":32,"exclusive":true},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=2700 lost=600 interactive=True fallback=False
+threads: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16 env: 
+command on builder: powershell -NoProfile -File scripts\check-all.ps1 -Full
+== window-position ==
+args: -- app-window --audit
+class: window (a window test) source=rule force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class window has one machine: builder","skipped":[],"need":{"memGb":32,"threads":32,"exclusive":true},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=720 lost=300 interactive=True fallback=False
+threads: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16 env: 
+command on builder: app-window --audit
+== timing-position ==
+args: -- app-timing --run 3
+class: timing (a timing run) source=rule force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class timing has one machine: builder","skipped":[],"need":{"memGb":32,"threads":32,"exclusive":true},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=2820 lost=600 interactive=True fallback=False
+threads: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16 env: 
+command on builder: app-timing --run 3
+== stress-match ==
+args: -- python tools/stress.py --rounds 10
+class: stress (a stress run) source=rule force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class stress has one machine: builder","skipped":[],"need":{"memGb":4,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=1020 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+command on builder: python tools/stress.py --rounds 10
+== position-in-arg ==
+args: -- echo app-window --audit
+class: test (no rule matched: the default class) source=default force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+command on builder: echo app-window --audit
+== unknown-default ==
+args: -- make all
+class: test (no rule matched: the default class) source=default force=False
+capable: builder,desktop
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+command on builder: make all
+== class-given ==
+args: -Class build -- make all
+class: build (given with -Class) source=arg force=False
+capable: builder,mini,desktop
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=2400 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
+command on mini: make all
+== class-unknown ==
+args: -Class no-such-class -- make all
+class: no-such-class (unknown: mq job stops here)
+== class-prepared ==
+args: -Class prepared -- powershell -NoProfile -File scripts\prepared.ps1
+class: prepared (given with -Class) source=arg force=False
+capable: builder
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class prepared has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: APP_DATA=C:\mq\data APP_DATA_REQUIRED=1
+command on builder: powershell -NoProfile -File scripts\prepared.ps1
+== class-unix-only ==
+args: -Class unix-only -- bash test/unix.sh
+class: unix-only (given with -Class) source=arg force=False
+capable: mini
+assign: mini
+placement: {"kind":"only","machine":"mini","preferred":"mini","reason":"class unix-only has one machine: mini","skipped":[],"need":{"memGb":6,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=180 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
+command on mini: bash test/unix.sh
+== class-desktop-only ==
+args: -Class desktop-only -- app-tool --local
+class: desktop-only (given with -Class) source=arg force=False
+capable: desktop
+assign: desktop
+placement: {"kind":"fixed","machine":"desktop","preferred":"desktop","reason":"class desktop-only runs on the dispatcher (desktop) only","skipped":[],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
+attempt: limit=300 lost=0 interactive=False fallback=False
+threads:  env: 
+command on desktop: app-tool --local
+== local-test ==
+args: -Local -- cargo test -p app-core
+class: test (a test run) source=preset force=False
+capable: desktop
+assign: desktop
+placement: {"kind":"owner","machine":"desktop","preferred":"builder","reason":"owner asked (-Local)","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
+attempt: limit=420 lost=0 interactive=False fallback=True
+threads:  env: 
+command on desktop: cargo test -p app-core
+== machine-mini ==
+args: -Machine mini -- cargo build -p app-core
+class: build (compile only (build, check, clippy, test --no-run)) source=preset force=False
+capable: mini
+assign: mini
+placement: {"kind":"pinned","machine":"mini","preferred":"mini","reason":"-Machine mini given","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=2400 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
+command on mini: cargo xwin build -p app-core --target x86_64-pc-windows-msvc
+== machine-builder-mini ==
+args: -Machine builder,mini -- cargo test -p app-core --lib
+class: portable (only portable test binaries of app-core) source=preset force=False
+capable: builder,mini
+assign: mini
+placement: {"kind":"pinned","machine":"mini","preferred":"mini","reason":"-Machine builder,mini given","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":2,"threads":3,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+attempt: limit=240 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env: 
+command on mini: cargo test -p app-core --lib
+== machine-mini-gate ==
+args: -Machine mini -- powershell -NoProfile -File scripts\check-all.ps1
+class: gate (the full check) source=rule force=False
+capable: 
+assign: none (waits)
+why: 

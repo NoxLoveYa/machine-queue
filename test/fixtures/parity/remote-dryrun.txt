@@ -1,0 +1,497 @@
+== cargo-test ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine builder,mini -- cargo test -p app-core
+remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
+plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
+  1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
+     the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
+  4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 builder "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwADAALQBbAGkAbgB0AF0AJAByAGMAVAAuAEUAbABhAHAAcwBlAGQATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAOwBpAGYAKAAkAHIAYwBXACAALQBsAHQAIAAxACAALQBvAHIAIAAtAG4AbwB0ACAAJAByAGMAUgAuAFcAYQBpAHQAKAAkAHIAYwBXACkAKQB7AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBFAHIAcgBvAHIALgBXAHIAaQB0AGUATABpAG4AZQAoACcAcgBjADoAIABuAG8AIABzAGMAcgBpAHAAdAAgAG8AbgAgAHMAdABkAGkAbgAgAHcAaQB0AGgAaQBuACAAMwAwACAAcwAnACkAOwBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBFAHgAaQB0ACgAMgA1ADUAKQB9ADsAJAByAGMATgA9ACQAcgBjAFIALgBSAGUAcwB1AGwAdAA7AGkAZgAoACQAcgBjAE4AIAAtAGwAdAAgADEAKQB7AGIAcgBlAGEAawB9ADsAJAByAGMATQAuAFcAcgBpAHQAZQAoACQAcgBjAEIALAAwACwAJAByAGMATgApADsAaQBmACgAJAByAGMAQgBbACQAcgBjAE4ALQAxAF0AIAAtAGUAcQAgADAAKQB7AGIAcgBlAGEAawB9AH0AOwAkAHIAYwBBAD0AJAByAGMATQAuAFQAbwBBAHIAcgBhAHkAKAApADsAJAByAGMATAA9ACQAcgBjAEEALgBMAGUAbgBnAHQAaAA7AGkAZgAoACQAcgBjAEwAIAAtAGcAdAAgADAAIAAtAGEAbgBkACAAJAByAGMAQQBbACQAcgBjAEwALQAxAF0AIAAtAGUAcQAgADAAKQB7ACQAcgBjAEwALQAtAH0AOwBJAG4AdgBvAGsAZQAtAEUAeABwAHIAZQBzAHMAaQBvAG4AIAAoAFsAVABlAHgAdAAuAEUAbgBjAG8AZABpAG4AZwBdADoAOgBVAFQARgA4AC4ARwBlAHQAUwB0AHIAaQBuAGcAKAAkAHIAYwBBACwAMAAsACQAcgBjAEwAKQApAA=="
+  job file:
+    {
+        "runId":  "20260101-000000-0000",
+        "root":  "C:\\mq",
+        "worktree":  "app-<key>",
+        "ref":  "wip/app-<key>",
+        "slots":  4,
+        "interactive":  false,
+        "autocrlf":  "true",
+        "repoId":  "<sha40>",
+        "ownerPath":  "<app>",
+        "clonePath":  "<app>\\.git",
+        "pollLimit":  300,
+        "slotLimit":  600,
+        "limit":  0,
+        "idleSeconds":  0,
+        "idleCpuSeconds":  2,
+        "command":  [
+                        "cargo",
+                        "test",
+                        "-p",
+                        "app-core"
+                    ],
+        "env":  {
+                    "RUST_TEST_THREADS":  "16"
+                },
+        "prefix":  "app"
+    }
+plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
+  1. prepare   : ~/mq/repo.git (bare), wt, run, bin, slot, lock; reads the busy flag ~/mq/busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via mini:mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
+     the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
+  4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s"
+  job file:
+    JOB_RUN_ID='20260101-000000-0000'
+    JOB_ROOT="$HOME"'/mq'
+    JOB_WORKTREE='app-<key>'
+    JOB_REF='wip/app-<key>'
+    JOB_SLOTS=3
+    JOB_AUTOCRLF='input'
+    JOB_REPO_ID='<sha40>'
+    JOB_OWNER_PATH='<app>'
+    JOB_CLONE_PATH='<app>\.git'
+    JOB_POLL_LIMIT=300
+    JOB_SLOT_LIMIT=600
+    JOB_LIMIT=0
+    JOB_IDLE_SECONDS=0
+    JOB_IDLE_CPU=2
+    JOB_PREFIX='app'
+    JOB_CMD=('cargo' 'test' '-p' 'app-core')
+exit: 0
+== builder-only ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine builder -- cargo test -p app-core
+remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
+plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
+  1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
+     the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
+  4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 builder "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwADAALQBbAGkAbgB0AF0AJAByAGMAVAAuAEUAbABhAHAAcwBlAGQATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAOwBpAGYAKAAkAHIAYwBXACAALQBsAHQAIAAxACAALQBvAHIAIAAtAG4AbwB0ACAAJAByAGMAUgAuAFcAYQBpAHQAKAAkAHIAYwBXACkAKQB7AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBFAHIAcgBvAHIALgBXAHIAaQB0AGUATABpAG4AZQAoACcAcgBjADoAIABuAG8AIABzAGMAcgBpAHAAdAAgAG8AbgAgAHMAdABkAGkAbgAgAHcAaQB0AGgAaQBuACAAMwAwACAAcwAnACkAOwBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBFAHgAaQB0ACgAMgA1ADUAKQB9ADsAJAByAGMATgA9ACQAcgBjAFIALgBSAGUAcwB1AGwAdAA7AGkAZgAoACQAcgBjAE4AIAAtAGwAdAAgADEAKQB7AGIAcgBlAGEAawB9ADsAJAByAGMATQAuAFcAcgBpAHQAZQAoACQAcgBjAEIALAAwACwAJAByAGMATgApADsAaQBmACgAJAByAGMAQgBbACQAcgBjAE4ALQAxAF0AIAAtAGUAcQAgADAAKQB7AGIAcgBlAGEAawB9AH0AOwAkAHIAYwBBAD0AJAByAGMATQAuAFQAbwBBAHIAcgBhAHkAKAApADsAJAByAGMATAA9ACQAcgBjAEEALgBMAGUAbgBnAHQAaAA7AGkAZgAoACQAcgBjAEwAIAAtAGcAdAAgADAAIAAtAGEAbgBkACAAJAByAGMAQQBbACQAcgBjAEwALQAxAF0AIAAtAGUAcQAgADAAKQB7ACQAcgBjAEwALQAtAH0AOwBJAG4AdgBvAGsAZQAtAEUAeABwAHIAZQBzAHMAaQBvAG4AIAAoAFsAVABlAHgAdAAuAEUAbgBjAG8AZABpAG4AZwBdADoAOgBVAFQARgA4AC4ARwBlAHQAUwB0AHIAaQBuAGcAKAAkAHIAYwBBACwAMAAsACQAcgBjAEwAKQApAA=="
+  job file:
+    {
+        "runId":  "20260101-000000-0000",
+        "root":  "C:\\mq",
+        "worktree":  "app-<key>",
+        "ref":  "wip/app-<key>",
+        "slots":  4,
+        "interactive":  false,
+        "autocrlf":  "true",
+        "repoId":  "<sha40>",
+        "ownerPath":  "<app>",
+        "clonePath":  "<app>\\.git",
+        "pollLimit":  300,
+        "slotLimit":  600,
+        "limit":  0,
+        "idleSeconds":  0,
+        "idleCpuSeconds":  2,
+        "command":  [
+                        "cargo",
+                        "test",
+                        "-p",
+                        "app-core"
+                    ],
+        "env":  {
+                    "RUST_TEST_THREADS":  "16"
+                },
+        "prefix":  "app"
+    }
+exit: 0
+== mini-only ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine mini -- cargo xwin check -p app-core --target x86_64-pc-windows-msvc
+remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
+plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
+  1. prepare   : ~/mq/repo.git (bare), wt, run, bin, slot, lock; reads the busy flag ~/mq/busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via mini:mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
+     the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
+  4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s"
+  job file:
+    JOB_RUN_ID='20260101-000000-0000'
+    JOB_ROOT="$HOME"'/mq'
+    JOB_WORKTREE='app-<key>'
+    JOB_REF='wip/app-<key>'
+    JOB_SLOTS=3
+    JOB_AUTOCRLF='input'
+    JOB_REPO_ID='<sha40>'
+    JOB_OWNER_PATH='<app>'
+    JOB_CLONE_PATH='<app>\.git'
+    JOB_POLL_LIMIT=300
+    JOB_SLOT_LIMIT=600
+    JOB_LIMIT=0
+    JOB_IDLE_SECONDS=0
+    JOB_IDLE_CPU=2
+    JOB_PREFIX='app'
+    JOB_CMD=('cargo' 'xwin' 'check' '-p' 'app-core' '--target' 'x86_64-pc-windows-msvc')
+exit: 0
+== default-machine ==
+args: -DryRun -RunId 20260101-000000-0000 -- cargo build
+remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
+plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
+  1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
+     the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
+  4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 builder "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwADAALQBbAGkAbgB0AF0AJAByAGMAVAAuAEUAbABhAHAAcwBlAGQATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAOwBpAGYAKAAkAHIAYwBXACAALQBsAHQAIAAxACAALQBvAHIAIAAtAG4AbwB0ACAAJAByAGMAUgAuAFcAYQBpAHQAKAAkAHIAYwBXACkAKQB7AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBFAHIAcgBvAHIALgBXAHIAaQB0AGUATABpAG4AZQAoACcAcgBjADoAIABuAG8AIABzAGMAcgBpAHAAdAAgAG8AbgAgAHMAdABkAGkAbgAgAHcAaQB0AGgAaQBuACAAMwAwACAAcwAnACkAOwBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBFAHgAaQB0ACgAMgA1ADUAKQB9ADsAJAByAGMATgA9ACQAcgBjAFIALgBSAGUAcwB1AGwAdAA7AGkAZgAoACQAcgBjAE4AIAAtAGwAdAAgADEAKQB7AGIAcgBlAGEAawB9ADsAJAByAGMATQAuAFcAcgBpAHQAZQAoACQAcgBjAEIALAAwACwAJAByAGMATgApADsAaQBmACgAJAByAGMAQgBbACQAcgBjAE4ALQAxAF0AIAAtAGUAcQAgADAAKQB7AGIAcgBlAGEAawB9AH0AOwAkAHIAYwBBAD0AJAByAGMATQAuAFQAbwBBAHIAcgBhAHkAKAApADsAJAByAGMATAA9ACQAcgBjAEEALgBMAGUAbgBnAHQAaAA7AGkAZgAoACQAcgBjAEwAIAAtAGcAdAAgADAAIAAtAGEAbgBkACAAJAByAGMAQQBbACQAcgBjAEwALQAxAF0AIAAtAGUAcQAgADAAKQB7ACQAcgBjAEwALQAtAH0AOwBJAG4AdgBvAGsAZQAtAEUAeABwAHIAZQBzAHMAaQBvAG4AIAAoAFsAVABlAHgAdAAuAEUAbgBjAG8AZABpAG4AZwBdADoAOgBVAFQARgA4AC4ARwBlAHQAUwB0AHIAaQBuAGcAKAAkAHIAYwBBACwAMAAsACQAcgBjAEwAKQApAA=="
+  job file:
+    {
+        "runId":  "20260101-000000-0000",
+        "root":  "C:\\mq",
+        "worktree":  "app-<key>",
+        "ref":  "wip/app-<key>",
+        "slots":  4,
+        "interactive":  false,
+        "autocrlf":  "true",
+        "repoId":  "<sha40>",
+        "ownerPath":  "<app>",
+        "clonePath":  "<app>\\.git",
+        "pollLimit":  300,
+        "slotLimit":  600,
+        "limit":  0,
+        "idleSeconds":  0,
+        "idleCpuSeconds":  2,
+        "command":  [
+                        "cargo",
+                        "build"
+                    ],
+        "env":  {
+                    "RUST_TEST_THREADS":  "16"
+                },
+        "prefix":  "app"
+    }
+exit: 0
+== script-test ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine builder,mini -- powershell -NoProfile -File scripts\tests\config.test.ps1
+remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
+plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
+  1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
+     the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
+  4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 builder "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwADAALQBbAGkAbgB0AF0AJAByAGMAVAAuAEUAbABhAHAAcwBlAGQATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAOwBpAGYAKAAkAHIAYwBXACAALQBsAHQAIAAxACAALQBvAHIAIAAtAG4AbwB0ACAAJAByAGMAUgAuAFcAYQBpAHQAKAAkAHIAYwBXACkAKQB7AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBFAHIAcgBvAHIALgBXAHIAaQB0AGUATABpAG4AZQAoACcAcgBjADoAIABuAG8AIABzAGMAcgBpAHAAdAAgAG8AbgAgAHMAdABkAGkAbgAgAHcAaQB0AGgAaQBuACAAMwAwACAAcwAnACkAOwBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBFAHgAaQB0ACgAMgA1ADUAKQB9ADsAJAByAGMATgA9ACQAcgBjAFIALgBSAGUAcwB1AGwAdAA7AGkAZgAoACQAcgBjAE4AIAAtAGwAdAAgADEAKQB7AGIAcgBlAGEAawB9ADsAJAByAGMATQAuAFcAcgBpAHQAZQAoACQAcgBjAEIALAAwACwAJAByAGMATgApADsAaQBmACgAJAByAGMAQgBbACQAcgBjAE4ALQAxAF0AIAAtAGUAcQAgADAAKQB7AGIAcgBlAGEAawB9AH0AOwAkAHIAYwBBAD0AJAByAGMATQAuAFQAbwBBAHIAcgBhAHkAKAApADsAJAByAGMATAA9ACQAcgBjAEEALgBMAGUAbgBnAHQAaAA7AGkAZgAoACQAcgBjAEwAIAAtAGcAdAAgADAAIAAtAGEAbgBkACAAJAByAGMAQQBbACQAcgBjAEwALQAxAF0AIAAtAGUAcQAgADAAKQB7ACQAcgBjAEwALQAtAH0AOwBJAG4AdgBvAGsAZQAtAEUAeABwAHIAZQBzAHMAaQBvAG4AIAAoAFsAVABlAHgAdAAuAEUAbgBjAG8AZABpAG4AZwBdADoAOgBVAFQARgA4AC4ARwBlAHQAUwB0AHIAaQBuAGcAKAAkAHIAYwBBACwAMAAsACQAcgBjAEwAKQApAA=="
+  job file:
+    {
+        "runId":  "20260101-000000-0000",
+        "root":  "C:\\mq",
+        "worktree":  "app-<key>",
+        "ref":  "wip/app-<key>",
+        "slots":  4,
+        "interactive":  false,
+        "autocrlf":  "true",
+        "repoId":  "<sha40>",
+        "ownerPath":  "<app>",
+        "clonePath":  "<app>\\.git",
+        "pollLimit":  300,
+        "slotLimit":  600,
+        "limit":  0,
+        "idleSeconds":  0,
+        "idleCpuSeconds":  2,
+        "command":  [
+                        "powershell",
+                        "-NoProfile",
+                        "-File",
+                        "scripts\\tests\\config.test.ps1"
+                    ],
+        "env":  {
+                    "RUST_TEST_THREADS":  "16"
+                },
+        "prefix":  "app"
+    }
+plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
+  1. prepare   : ~/mq/repo.git (bare), wt, run, bin, slot, lock; reads the busy flag ~/mq/busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via mini:mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
+     the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
+  4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s"
+  job file:
+    JOB_RUN_ID='20260101-000000-0000'
+    JOB_ROOT="$HOME"'/mq'
+    JOB_WORKTREE='app-<key>'
+    JOB_REF='wip/app-<key>'
+    JOB_SLOTS=3
+    JOB_AUTOCRLF='input'
+    JOB_REPO_ID='<sha40>'
+    JOB_OWNER_PATH='<app>'
+    JOB_CLONE_PATH='<app>\.git'
+    JOB_POLL_LIMIT=300
+    JOB_SLOT_LIMIT=600
+    JOB_LIMIT=0
+    JOB_IDLE_SECONDS=0
+    JOB_IDLE_CPU=2
+    JOB_PREFIX='app'
+    JOB_CMD=('powershell' '-NoProfile' '-File' 'scripts\tests\config.test.ps1')
+exit: 0
+== shell-test ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine builder,mini -- bash test/run.sh
+remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
+plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
+  1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
+     the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
+  4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 builder "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwADAALQBbAGkAbgB0AF0AJAByAGMAVAAuAEUAbABhAHAAcwBlAGQATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAOwBpAGYAKAAkAHIAYwBXACAALQBsAHQAIAAxACAALQBvAHIAIAAtAG4AbwB0ACAAJAByAGMAUgAuAFcAYQBpAHQAKAAkAHIAYwBXACkAKQB7AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBFAHIAcgBvAHIALgBXAHIAaQB0AGUATABpAG4AZQAoACcAcgBjADoAIABuAG8AIABzAGMAcgBpAHAAdAAgAG8AbgAgAHMAdABkAGkAbgAgAHcAaQB0AGgAaQBuACAAMwAwACAAcwAnACkAOwBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBFAHgAaQB0ACgAMgA1ADUAKQB9ADsAJAByAGMATgA9ACQAcgBjAFIALgBSAGUAcwB1AGwAdAA7AGkAZgAoACQAcgBjAE4AIAAtAGwAdAAgADEAKQB7AGIAcgBlAGEAawB9ADsAJAByAGMATQAuAFcAcgBpAHQAZQAoACQAcgBjAEIALAAwACwAJAByAGMATgApADsAaQBmACgAJAByAGMAQgBbACQAcgBjAE4ALQAxAF0AIAAtAGUAcQAgADAAKQB7AGIAcgBlAGEAawB9AH0AOwAkAHIAYwBBAD0AJAByAGMATQAuAFQAbwBBAHIAcgBhAHkAKAApADsAJAByAGMATAA9ACQAcgBjAEEALgBMAGUAbgBnAHQAaAA7AGkAZgAoACQAcgBjAEwAIAAtAGcAdAAgADAAIAAtAGEAbgBkACAAJAByAGMAQQBbACQAcgBjAEwALQAxAF0AIAAtAGUAcQAgADAAKQB7ACQAcgBjAEwALQAtAH0AOwBJAG4AdgBvAGsAZQAtAEUAeABwAHIAZQBzAHMAaQBvAG4AIAAoAFsAVABlAHgAdAAuAEUAbgBjAG8AZABpAG4AZwBdADoAOgBVAFQARgA4AC4ARwBlAHQAUwB0AHIAaQBuAGcAKAAkAHIAYwBBACwAMAAsACQAcgBjAEwAKQApAA=="
+  job file:
+    {
+        "runId":  "20260101-000000-0000",
+        "root":  "C:\\mq",
+        "worktree":  "app-<key>",
+        "ref":  "wip/app-<key>",
+        "slots":  4,
+        "interactive":  false,
+        "autocrlf":  "true",
+        "repoId":  "<sha40>",
+        "ownerPath":  "<app>",
+        "clonePath":  "<app>\\.git",
+        "pollLimit":  300,
+        "slotLimit":  600,
+        "limit":  0,
+        "idleSeconds":  0,
+        "idleCpuSeconds":  2,
+        "command":  [
+                        "bash",
+                        "test/run.sh"
+                    ],
+        "env":  {
+                    "RUST_TEST_THREADS":  "16"
+                },
+        "prefix":  "app"
+    }
+plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
+  1. prepare   : ~/mq/repo.git (bare), wt, run, bin, slot, lock; reads the busy flag ~/mq/busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via mini:mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
+     the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
+  4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s"
+  job file:
+    JOB_RUN_ID='20260101-000000-0000'
+    JOB_ROOT="$HOME"'/mq'
+    JOB_WORKTREE='app-<key>'
+    JOB_REF='wip/app-<key>'
+    JOB_SLOTS=3
+    JOB_AUTOCRLF='input'
+    JOB_REPO_ID='<sha40>'
+    JOB_OWNER_PATH='<app>'
+    JOB_CLONE_PATH='<app>\.git'
+    JOB_POLL_LIMIT=300
+    JOB_SLOT_LIMIT=600
+    JOB_LIMIT=0
+    JOB_IDLE_SECONDS=0
+    JOB_IDLE_CPU=2
+    JOB_PREFIX='app'
+    JOB_CMD=('bash' 'test/run.sh')
+exit: 0
+== quoting ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine builder,mini -- powershell -NoProfile -Command Write-Host 'it''s a "test"'; exit 0
+remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
+plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
+  1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
+     the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
+  4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 builder "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwADAALQBbAGkAbgB0AF0AJAByAGMAVAAuAEUAbABhAHAAcwBlAGQATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAOwBpAGYAKAAkAHIAYwBXACAALQBsAHQAIAAxACAALQBvAHIAIAAtAG4AbwB0ACAAJAByAGMAUgAuAFcAYQBpAHQAKAAkAHIAYwBXACkAKQB7AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBFAHIAcgBvAHIALgBXAHIAaQB0AGUATABpAG4AZQAoACcAcgBjADoAIABuAG8AIABzAGMAcgBpAHAAdAAgAG8AbgAgAHMAdABkAGkAbgAgAHcAaQB0AGgAaQBuACAAMwAwACAAcwAnACkAOwBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBFAHgAaQB0ACgAMgA1ADUAKQB9ADsAJAByAGMATgA9ACQAcgBjAFIALgBSAGUAcwB1AGwAdAA7AGkAZgAoACQAcgBjAE4AIAAtAGwAdAAgADEAKQB7AGIAcgBlAGEAawB9ADsAJAByAGMATQAuAFcAcgBpAHQAZQAoACQAcgBjAEIALAAwACwAJAByAGMATgApADsAaQBmACgAJAByAGMAQgBbACQAcgBjAE4ALQAxAF0AIAAtAGUAcQAgADAAKQB7AGIAcgBlAGEAawB9AH0AOwAkAHIAYwBBAD0AJAByAGMATQAuAFQAbwBBAHIAcgBhAHkAKAApADsAJAByAGMATAA9ACQAcgBjAEEALgBMAGUAbgBnAHQAaAA7AGkAZgAoACQAcgBjAEwAIAAtAGcAdAAgADAAIAAtAGEAbgBkACAAJAByAGMAQQBbACQAcgBjAEwALQAxAF0AIAAtAGUAcQAgADAAKQB7ACQAcgBjAEwALQAtAH0AOwBJAG4AdgBvAGsAZQAtAEUAeABwAHIAZQBzAHMAaQBvAG4AIAAoAFsAVABlAHgAdAAuAEUAbgBjAG8AZABpAG4AZwBdADoAOgBVAFQARgA4AC4ARwBlAHQAUwB0AHIAaQBuAGcAKAAkAHIAYwBBACwAMAAsACQAcgBjAEwAKQApAA=="
+  job file:
+    {
+        "runId":  "20260101-000000-0000",
+        "root":  "C:\\mq",
+        "worktree":  "app-<key>",
+        "ref":  "wip/app-<key>",
+        "slots":  4,
+        "interactive":  false,
+        "autocrlf":  "true",
+        "repoId":  "<sha40>",
+        "ownerPath":  "<app>",
+        "clonePath":  "<app>\\.git",
+        "pollLimit":  300,
+        "slotLimit":  600,
+        "limit":  0,
+        "idleSeconds":  0,
+        "idleCpuSeconds":  2,
+        "command":  [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        "Write-Host \u0027it\u0027\u0027s a \"test\"\u0027; exit 0"
+                    ],
+        "env":  {
+                    "RUST_TEST_THREADS":  "16"
+                },
+        "prefix":  "app"
+    }
+plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
+  1. prepare   : ~/mq/repo.git (bare), wt, run, bin, slot, lock; reads the busy flag ~/mq/busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via mini:mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
+     the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
+  4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s"
+  job file:
+    JOB_RUN_ID='20260101-000000-0000'
+    JOB_ROOT="$HOME"'/mq'
+    JOB_WORKTREE='app-<key>'
+    JOB_REF='wip/app-<key>'
+    JOB_SLOTS=3
+    JOB_AUTOCRLF='input'
+    JOB_REPO_ID='<sha40>'
+    JOB_OWNER_PATH='<app>'
+    JOB_CLONE_PATH='<app>\.git'
+    JOB_POLL_LIMIT=300
+    JOB_SLOT_LIMIT=600
+    JOB_LIMIT=0
+    JOB_IDLE_SECONDS=0
+    JOB_IDLE_CPU=2
+    JOB_PREFIX='app'
+    JOB_CMD=('powershell' '-NoProfile' '-Command' 'Write-Host '\''it'\'''\''s a "test"'\''; exit 0')
+exit: 0
+== switches-before-dash ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine builder -Interactive -Limit 60 -Threads 8 -Env A=1 -Env B=two words -- cargo test
+remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
+plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
+  1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
+     the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
+  4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 builder "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwADAALQBbAGkAbgB0AF0AJAByAGMAVAAuAEUAbABhAHAAcwBlAGQATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAOwBpAGYAKAAkAHIAYwBXACAALQBsAHQAIAAxACAALQBvAHIAIAAtAG4AbwB0ACAAJAByAGMAUgAuAFcAYQBpAHQAKAAkAHIAYwBXACkAKQB7AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBFAHIAcgBvAHIALgBXAHIAaQB0AGUATABpAG4AZQAoACcAcgBjADoAIABuAG8AIABzAGMAcgBpAHAAdAAgAG8AbgAgAHMAdABkAGkAbgAgAHcAaQB0AGgAaQBuACAAMwAwACAAcwAnACkAOwBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBFAHgAaQB0ACgAMgA1ADUAKQB9ADsAJAByAGMATgA9ACQAcgBjAFIALgBSAGUAcwB1AGwAdAA7AGkAZgAoACQAcgBjAE4AIAAtAGwAdAAgADEAKQB7AGIAcgBlAGEAawB9ADsAJAByAGMATQAuAFcAcgBpAHQAZQAoACQAcgBjAEIALAAwACwAJAByAGMATgApADsAaQBmACgAJAByAGMAQgBbACQAcgBjAE4ALQAxAF0AIAAtAGUAcQAgADAAKQB7AGIAcgBlAGEAawB9AH0AOwAkAHIAYwBBAD0AJAByAGMATQAuAFQAbwBBAHIAcgBhAHkAKAApADsAJAByAGMATAA9ACQAcgBjAEEALgBMAGUAbgBnAHQAaAA7AGkAZgAoACQAcgBjAEwAIAAtAGcAdAAgADAAIAAtAGEAbgBkACAAJAByAGMAQQBbACQAcgBjAEwALQAxAF0AIAAtAGUAcQAgADAAKQB7ACQAcgBjAEwALQAtAH0AOwBJAG4AdgBvAGsAZQAtAEUAeABwAHIAZQBzAHMAaQBvAG4AIAAoAFsAVABlAHgAdAAuAEUAbgBjAG8AZABpAG4AZwBdADoAOgBVAFQARgA4AC4ARwBlAHQAUwB0AHIAaQBuAGcAKAAkAHIAYwBBACwAMAAsACQAcgBjAEwAKQApAA=="
+  job file:
+    {
+        "runId":  "20260101-000000-0000",
+        "root":  "C:\\mq",
+        "worktree":  "app-<key>",
+        "ref":  "wip/app-<key>",
+        "slots":  4,
+        "interactive":  false,
+        "autocrlf":  "true",
+        "repoId":  "<sha40>",
+        "ownerPath":  "<app>",
+        "clonePath":  "<app>\\.git",
+        "pollLimit":  300,
+        "slotLimit":  600,
+        "limit":  0,
+        "idleSeconds":  0,
+        "idleCpuSeconds":  2,
+        "command":  [
+                        "cargo",
+                        "test"
+                    ],
+        "env":  {
+                    "RUST_TEST_THREADS":  "16"
+                },
+        "prefix":  "app"
+    }
+exit: 0
+== no-command ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine builder
+remote: nothing to run: mq remote -- <command>, -Probe, -Attach or -Stop
+exit: 1
+== unknown-machine ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine nope -- cargo test
+remote: no machine 'nope' in the machines config (have: builder, mini)
+exit: 1
+== bad-run-id ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine builder -RunId not-a-run-id -- cargo test
+remote: 'not-a-run-id' is not a run id
+exit: 1
+== untracked-ok ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine builder -- cargo test
+remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
+plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
+  1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
+     the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
+  4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 builder "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwADAALQBbAGkAbgB0AF0AJAByAGMAVAAuAEUAbABhAHAAcwBlAGQATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAOwBpAGYAKAAkAHIAYwBXACAALQBsAHQAIAAxACAALQBvAHIAIAAtAG4AbwB0ACAAJAByAGMAUgAuAFcAYQBpAHQAKAAkAHIAYwBXACkAKQB7AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBFAHIAcgBvAHIALgBXAHIAaQB0AGUATABpAG4AZQAoACcAcgBjADoAIABuAG8AIABzAGMAcgBpAHAAdAAgAG8AbgAgAHMAdABkAGkAbgAgAHcAaQB0AGgAaQBuACAAMwAwACAAcwAnACkAOwBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBFAHgAaQB0ACgAMgA1ADUAKQB9ADsAJAByAGMATgA9ACQAcgBjAFIALgBSAGUAcwB1AGwAdAA7AGkAZgAoACQAcgBjAE4AIAAtAGwAdAAgADEAKQB7AGIAcgBlAGEAawB9ADsAJAByAGMATQAuAFcAcgBpAHQAZQAoACQAcgBjAEIALAAwACwAJAByAGMATgApADsAaQBmACgAJAByAGMAQgBbACQAcgBjAE4ALQAxAF0AIAAtAGUAcQAgADAAKQB7AGIAcgBlAGEAawB9AH0AOwAkAHIAYwBBAD0AJAByAGMATQAuAFQAbwBBAHIAcgBhAHkAKAApADsAJAByAGMATAA9ACQAcgBjAEEALgBMAGUAbgBnAHQAaAA7AGkAZgAoACQAcgBjAEwAIAAtAGcAdAAgADAAIAAtAGEAbgBkACAAJAByAGMAQQBbACQAcgBjAEwALQAxAF0AIAAtAGUAcQAgADAAKQB7ACQAcgBjAEwALQAtAH0AOwBJAG4AdgBvAGsAZQAtAEUAeABwAHIAZQBzAHMAaQBvAG4AIAAoAFsAVABlAHgAdAAuAEUAbgBjAG8AZABpAG4AZwBdADoAOgBVAFQARgA4AC4ARwBlAHQAUwB0AHIAaQBuAGcAKAAkAHIAYwBBACwAMAAsACQAcgBjAEwAKQApAA=="
+  job file:
+    {
+        "runId":  "20260101-000000-0000",
+        "root":  "C:\\mq",
+        "worktree":  "app-<key>",
+        "ref":  "wip/app-<key>",
+        "slots":  4,
+        "interactive":  false,
+        "autocrlf":  "true",
+        "repoId":  "<sha40>",
+        "ownerPath":  "<app>",
+        "clonePath":  "<app>\\.git",
+        "pollLimit":  300,
+        "slotLimit":  600,
+        "limit":  0,
+        "idleSeconds":  0,
+        "idleCpuSeconds":  2,
+        "command":  [
+                        "cargo",
+                        "test"
+                    ],
+        "env":  {
+                    "RUST_TEST_THREADS":  "16"
+                },
+        "prefix":  "app"
+    }
+exit: 0
+== untracked-deny-folder ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine builder -- cargo test
+remote: not syncing: untracked files that must not travel to another machine:
+  secrets/key.txt (matches secrets/*)
+  delete or ignore them (.gitignore), or pass -AllowUntracked <glob>
+exit: 1
+== untracked-exe ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine builder -- cargo test
+remote: not syncing: untracked files that must not travel to another machine:
+  .env.local (matches .env*)
+  a.node (matches *.node)
+  b.pdb (matches *.pdb)
+  c.run (matches *.run)
+  d.idx (matches *.idx)
+  e.dmp (matches *.dmp)
+  f.etl (matches *.etl)
+  lib.dll (matches *.dll)
+  tool.exe (matches *.exe)
+  delete or ignore them (.gitignore), or pass -AllowUntracked <glob>
+exit: 1
+== untracked-allowed ==
+args: -DryRun -RunId 20260101-000000-0000 -Machine builder -AllowUntracked *.exe -- cargo test
+remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
+plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
+  1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
+  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
+     the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
+  4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 builder "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwADAALQBbAGkAbgB0AF0AJAByAGMAVAAuAEUAbABhAHAAcwBlAGQATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAOwBpAGYAKAAkAHIAYwBXACAALQBsAHQAIAAxACAALQBvAHIAIAAtAG4AbwB0ACAAJAByAGMAUgAuAFcAYQBpAHQAKAAkAHIAYwBXACkAKQB7AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBFAHIAcgBvAHIALgBXAHIAaQB0AGUATABpAG4AZQAoACcAcgBjADoAIABuAG8AIABzAGMAcgBpAHAAdAAgAG8AbgAgAHMAdABkAGkAbgAgAHcAaQB0AGgAaQBuACAAMwAwACAAcwAnACkAOwBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBFAHgAaQB0ACgAMgA1ADUAKQB9ADsAJAByAGMATgA9ACQAcgBjAFIALgBSAGUAcwB1AGwAdAA7AGkAZgAoACQAcgBjAE4AIAAtAGwAdAAgADEAKQB7AGIAcgBlAGEAawB9ADsAJAByAGMATQAuAFcAcgBpAHQAZQAoACQAcgBjAEIALAAwACwAJAByAGMATgApADsAaQBmACgAJAByAGMAQgBbACQAcgBjAE4ALQAxAF0AIAAtAGUAcQAgADAAKQB7AGIAcgBlAGEAawB9AH0AOwAkAHIAYwBBAD0AJAByAGMATQAuAFQAbwBBAHIAcgBhAHkAKAApADsAJAByAGMATAA9ACQAcgBjAEEALgBMAGUAbgBnAHQAaAA7AGkAZgAoACQAcgBjAEwAIAAtAGcAdAAgADAAIAAtAGEAbgBkACAAJAByAGMAQQBbACQAcgBjAEwALQAxAF0AIAAtAGUAcQAgADAAKQB7ACQAcgBjAEwALQAtAH0AOwBJAG4AdgBvAGsAZQAtAEUAeABwAHIAZQBzAHMAaQBvAG4AIAAoAFsAVABlAHgAdAAuAEUAbgBjAG8AZABpAG4AZwBdADoAOgBVAFQARgA4AC4ARwBlAHQAUwB0AHIAaQBuAGcAKAAkAHIAYwBBACwAMAAsACQAcgBjAEwAKQApAA=="
+  job file:
+    {
+        "runId":  "20260101-000000-0000",
+        "root":  "C:\\mq",
+        "worktree":  "app-<key>",
+        "ref":  "wip/app-<key>",
+        "slots":  4,
+        "interactive":  false,
+        "autocrlf":  "true",
+        "repoId":  "<sha40>",
+        "ownerPath":  "<app>",
+        "clonePath":  "<app>\\.git",
+        "pollLimit":  300,
+        "slotLimit":  600,
+        "limit":  0,
+        "idleSeconds":  0,
+        "idleCpuSeconds":  2,
+        "command":  [
+                        "cargo",
+                        "test"
+                    ],
+        "env":  {
+                    "RUST_TEST_THREADS":  "16"
+                },
+        "prefix":  "app"
+    }
+exit: 0
