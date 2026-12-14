@@ -33,7 +33,14 @@ function Invoke-FakeAttempt([string]$fake, $m, [string[]]$cmd, [string]$name, [i
     if ($threadEnv) { foreach ($k in $threadEnv.Keys) { $psi.EnvironmentVariables[$k] = "$($threadEnv[$k])" } }
     $p = [Diagnostics.Process]::Start($psi)
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    $startedAt = [DateTime]::UtcNow.Ticks
     while (-not $p.WaitForExit(100)) {
+        # `mq machine disable --now` (the marker in the fake root's jobs dir): what `mq remote -Stop -Internal` does to a real run, the process tree ends and the attempt is abandoned
+        if (Get-StopNowAfter "$fake\state" $m.Name $startedAt) {
+            & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null
+            Write-FakeLog $fake "$name|$($m.Name)|stopped"
+            return @{ Code = 3; Abandoned = $true; Reason = 'fake: stopped' }
+        }
         # the time limit: a failure (124), completed, never retried
         if ($limit -gt 0 -and $sw.Elapsed.TotalSeconds -ge $limit) {
             & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null
@@ -406,6 +413,79 @@ function Invoke-JobSelfTest {
         # a class whose only worker is disabled falls back to the dispatcher at once (its Split entry): `test` runs on builder only, and builder is disabled here
         $sg = & $session 'FBK' 'FBK' 'test' $quick @() @{} "$root-off"
         Check 'disabled: the only worker of a class is disabled: the job goes to the dispatcher (its Split entry) at once, exit 0' ((& $finish $sg) -eq 0 -and (@(Get-Content "$root-off\runs.log" -ErrorAction SilentlyContinue)) -contains 'FBK|desktop|exit 0')
+
+        # ---- machines as configuration: `mq machine disable|enable` against a queue that is running (docs/machines.md) ----
+        $rm = "$root-mach"
+        New-SelfTestRoot $rm @{ mini = $wk; builder = $wb }
+        [void]$dynRoots.Add($rm)
+        $rlog = { param($d) if (Test-Path "$d\runs.log") { @(Get-Content "$d\runs.log") } else { @() } }
+        $waitAt = { param($d, $g) @('powershell.exe', '-NoProfile', '-File', $gate, "$d\$g") }
+        # one `mq machine ...` process against a fake root (its machines folder, its jobs dir, its project config), as a session; output kept
+        $mqm = {
+            param([string]$fake, [string[]]$a)
+            $psi = New-Object Diagnostics.ProcessStartInfo $hostExe, (Join-QuotedArgs (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $mq, 'machine') + $a))
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.WorkingDirectory = $repo
+            foreach ($k in 'MQ_JOURNAL_DIR', 'MQ_REMOTE_RUN') { [void]$psi.EnvironmentVariables.Remove($k) }
+            $psi.EnvironmentVariables['MQ_MACHINES'] = $fake; $psi.EnvironmentVariables['MQ_JOBS_DIR'] = "$fake\state"; $psi.EnvironmentVariables['MQ_PROJECT_CONFIG'] = "$fake\project.psd1"
+            $p = [Diagnostics.Process]::Start($psi); [void]$started.Add($p)
+            [pscustomobject]@{ P = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
+        }
+        $mqmDone = { param($fake, [string[]]$a) $x = & $mqm $fake $a; $c = & $finish $x 60; @{ Code = $c; Text = ($x.Out.Result + $x.Err.Result) } }
+
+        # 1. a running job on a machine disabled meanwhile finishes; nothing new is admitted there
+        $m1 = & $session 'MD1' 'MD1' 'build' (& $waitAt $rm 'go-md1') @() @{} $rm
+        Check 'machine disable: the job runs on mini first' (& $until { (& $rlog $rm) -contains 'MD1|mini|start' })
+        $dis = & $mqmDone $rm @('disable', 'mini', '--reason', 'selftest drain')
+        Check 'machine disable: exit 0, the reason named, the running job counted ("1 job(s) run on mini now")' ($dis.Code -eq 0 -and $dis.Text -match 'disabled mini: selftest drain \(until it is enabled\)' -and $dis.Text -match '1 job\(s\) run on mini now')
+        Check 'machine disable: only the three state lines of the file changed (the other keys stay)' ((Get-Content "$rm\machines\mini.psd1" -Raw) -match "Transport = 'fake'; Os = 'macos'; Root = '~/mq'; MaxJobs = 1" -and (Get-Content "$rm\machines\mini.psd1" -Raw) -match "DisabledReason = 'selftest drain'" -and (Test-Path "$rm\machines\mini.psd1.bak"))
+        $m2 = & $session 'MD2' 'MD2' 'build' $quick @() @{} $rm
+        Check 'machine disable: a new job goes to builder, nothing is admitted on the disabled mini, and the running job is not touched' ((& $finish $m2) -eq 0 -and (& $rlog $rm) -contains 'MD2|builder|exit 0' -and (& $rlog $rm) -notcontains 'MD2|mini|start' -and -not $m1.P.HasExited -and (& $rlog $rm) -notcontains 'MD1|mini|stopped')
+        $lst = & $mqmDone $rm @('list')
+        Check 'machine list: mini is `disabled: selftest drain`, builder `enabled`' ($lst.Code -eq 0 -and $lst.Text -match 'mini\s.*disabled: selftest drain' -and $lst.Text -match 'builder\s.*\senabled')
+        New-Item "$rm\go-md1" -ItemType File | Out-Null
+        Check 'machine disable: the running job finishes on mini (exit 0, one ok attempt)' ((& $finish $m1) -eq 0 -and (& $rlog $rm) -contains 'MD1|mini|exit 0' -and (@((& $jrn 'MD1' "$rm\state").attempts) | ForEach-Object { "$($_.machine):$($_.outcome)" }) -join ',' -eq 'mini:ok')
+        $ena = & $mqmDone $rm @('enable', 'mini')
+        $m3 = & $session 'MD3' 'MD3' 'build' $quick @() @{} $rm
+        Check 'machine enable: mini takes jobs again (a build job lands on it); the file has Enabled = $true and no reason' ($ena.Code -eq 0 -and (& $finish $m3) -eq 0 -and (& $rlog $rm) -contains 'MD3|mini|exit 0' -and (Get-Content "$rm\machines\mini.psd1" -Raw) -match 'Enabled = \$true' -and (Get-Content "$rm\machines\mini.psd1" -Raw) -match "DisabledReason = ''")
+
+        # 2. --now: the run is stopped, abandoned (not exit 130), and the job lands on the other machine as a new round
+        $n1 = & $session 'MN1' 'MN1' 'build' (& $waitAt $rm 'go-mn1') @() @{} $rm
+        Check 'machine disable --now: the job runs on mini first' (& $until { (& $rlog $rm) -contains 'MN1|mini|start' })
+        $now1 = & $mqmDone $rm @('disable', 'mini', '--reason', 'selftest now', '--now')
+        Check 'machine disable --now: exit 0, it says it stops the job' ($now1.Code -eq 0 -and $now1.Text -match '1 job\(s\) run on mini now: stopping them')
+        Check 'machine disable --now: the run on mini is stopped, the same job starts again on builder' ((& $until { (& $rlog $rm) -contains 'MN1|mini|stopped' }) -and (& $until { (& $rlog $rm) -contains 'MN1|builder|start' }))
+        New-Item "$rm\go-mn1" -ItemType File | Out-Null
+        $mnCode = & $finish $n1
+        $jn = & $jrn 'MN1' "$rm\state"
+        $an = @($jn.attempts)
+        Check 'machine disable --now: the job ends 0 on builder; the first attempt is `abandoned` ("machine disabled: selftest now", no exit code), the second `ok`; one job, outcome ok' ($mnCode -eq 0 -and $an.Count -eq 2 -and $an[0].machine -eq 'mini' -and $an[0].outcome -eq 'abandoned' -and $an[0].reason -eq 'machine disabled: selftest now' -and $null -eq $an[0].exit -and $an[1].machine -eq 'builder' -and $an[1].outcome -eq 'ok' -and $jn.outcome -eq 'ok')
+        Check 'machine disable --now: a new round, not a retry: mini was not excluded for a retry and builder ran it once' (((& $rlog $rm) | Where-Object { $_ -like 'MN1|*|start' }).Count -eq 2 -and (@(Get-HeldLeases "$rm\state" 'mini')).Count -eq 0)
+
+        # 3. a class whose only worker is disabled goes to the dispatcher at once (`test` runs on builder only)
+        $dsb = & $mqmDone $rm @('disable', 'builder', '--reason', 'selftest fallback')
+        $fb = & $session 'MF1' 'MF1' 'test' $quick @() @{} $rm
+        Check 'machine disable: the only worker of the class is disabled by the command: the job goes to the dispatcher (its Split entry), exit 0' ($dsb.Code -eq 0 -and (& $finish $fb) -eq 0 -and (& $rlog $rm) -contains 'MF1|desktop|exit 0' -and (& $jrn 'MF1' "$rm\state").placement.machine -eq 'desktop')
+        $wt = & $mqmDone $rm @('disable', 'mini', '--reason', 'selftest wait', '--wait', '--timeout', '30')
+        Check 'machine disable --wait: nothing runs there, so it returns at once with exit 0 ("drained")' ($wt.Code -eq 0 -and $wt.Text -match 'mini is drained')
+        foreach ($en in 'mini', 'builder') { [void](& $mqmDone $rm @('enable', $en)) }
+
+        # 4. --wait returns when the drain ends
+        $w1 = & $session 'MW1' 'MW1' 'build' (& $waitAt $rm 'go-mw1') @() @{} $rm
+        [void](& $until { (& $rlog $rm) -contains 'MW1|mini|start' })
+        $ww = & $mqm $rm @('disable', 'mini', '--reason', 'selftest wait', '--wait', '--timeout', '60')
+        Check 'machine disable --wait: it does not return while the job holds mini' ((& $until { (& $mqmDone $rm @('list')).Text -match 'mini\s.*disabled: selftest wait' }) -and -not $ww.P.HasExited)
+        New-Item "$rm\go-mw1" -ItemType File | Out-Null
+        Check 'machine disable --wait: the job ends, then the command returns 0 saying the machine is drained' ((& $finish $w1) -eq 0 -and (& $finish $ww 90) -eq 0 -and $ww.Out.Result -match 'mini is drained')
+        [void](& $mqmDone $rm @('enable', 'mini'))
+
+        # 5. an invalid file reads as disabled; the rest of the queue works
+        Set-Content "$rm\machines\broken.psd1" "@{ Transport = 'fake'; Os = 'beos'; Root = 'C:\mq' }"
+        $lb = & $mqmDone $rm @('list')
+        $ib = & $session 'MI1' 'MI1' 'build' $quick @() @{} $rm
+        Check 'invalid: `mq machine list` still exits 0 and shows broken as invalid; a job of the rest of the queue runs on mini (exit 0)' ($lb.Code -eq 0 -and $lb.Text -match 'broken\s.*invalid: .*Os must be' -and (& $finish $ib) -eq 0 -and (& $rlog $rm) -contains 'MI1|mini|exit 0')
+        $sb2 = & $session 'MI2' 'MI2' '' @() @('-Status') @{} $rm
+        $sbc = & $finish $sb2
+        Check 'invalid: -Status lists broken as ABSENT (invalid config) and builder and mini as machines of the queue' ($sbc -eq 0 -and $sb2.Out.Result -match 'broken\s.*ABSENT invalid config:' -and $sb2.Out.Result -match 'mini\s+macos\s+jobs' -and $sb2.Out.Result -match 'builder\s+windows\s+jobs')
 
         # ---- the dispatcher through its real transport: the wrapper (Dispatcher.Wrapper) and hidden-run.js's marks ----
         # a fake wrapper records its arguments and runs nothing; the dispatcher machine is real (the file dispatcher-real)

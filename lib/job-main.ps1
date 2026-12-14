@@ -523,9 +523,9 @@ function Invoke-JobMainCore($o) {
     [void](Invoke-JournalSweep)      # finishes the entries of dispatchers that died (the journal's `stopped`)
     $reload = @{ At = [datetime]::MinValue; List = $machines }
     $machinesNow = {
-        param($now)
-        # the machines again, at most every 5 s: a `mq machine disable` while the job waits is seen
-        if ((([datetime]$now) - $reload.At).TotalSeconds -ge 5) {
+        param($now, $force = $false)
+        # the machines again, at most every 5 s (at once when the queue asks: a run was just stopped by `mq machine disable --now`): a disable while the job waits is seen
+        if ($force -or (([datetime]$now) - $reload.At).TotalSeconds -ge 5) {
             try {
                 $c2 = Get-MachinesConfig -Now ([datetime]$now) -DispatcherName $dn -Defaults $project.MachineDefaults
                 $reload.List = @(Get-JobMachines $c2 $dispatcher $only ([bool]$o.Force))
@@ -535,7 +535,7 @@ function Invoke-JobMainCore($o) {
         $reload.List
     }.GetNewClosure()
     $ctx = @{
-        Dir = $dir; Worktree = $worktreeName; WorktreePath = "$top"; Class = $info.Class; Command = $o.Command; Machines = $machines; Ranking = $ranking
+        Dir = $dir; Top = $top; Worktree = $worktreeName; WorktreePath = "$top"; Class = $info.Class; Command = $o.Command; Machines = $machines; Ranking = $ranking
         Toolchain = $toolchainId; Now = { Get-Date }; Probe = { param($m) Get-JobProbe $S $m }.GetNewClosure()
         Attempt = { param($m, $cmd, $ticket, $runId, $need, $placement) Invoke-JobAttempt $S $m $cmd $ticket $runId $need $placement }.GetNewClosure()
         Say = { param($t) Write-JobLine $t }; PollMs = $o.PollMs; Group = $o.Group; Only = $(if ($Local) { $dn } else { '' }); IdleMs = 30000
