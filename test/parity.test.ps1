@@ -275,7 +275,9 @@ try {
         $lines += 'placement: ' + (ConvertTo-MqJson $p)
         $te = Get-JobThreadEnv $need $row.Machine $ranking
         $env2 = Get-AttemptEnv $class $mine $row.Machine $ranking
-        $lines += "attempt: limit=$(Get-ClassLimit $class $mine $ranking $limits $cmd) lost=$(Get-AttemptLost $class $mine $ranking) interactive=$(Get-AttemptInteractive $class $mine $ranking) fallback=$(Test-FallbackEntry $class $mine $ranking)"
+        # a run on the dispatcher gets Get-DispatcherLimit (the larger of the class row and the ranking's formula), a worker's run Get-ClassLimit (Invoke-JobAttempt of lib\job-main.ps1)
+$lim = if ([bool](Get-MachineProp $row.Machine 'IsDispatcher')) { Get-DispatcherLimit $class $mine $ranking $limits $cmd } else { Get-ClassLimit $class $mine $ranking $limits $cmd }
+$lines += "attempt: limit=$lim lost=$(Get-AttemptLost $class $mine $ranking) interactive=$(Get-AttemptInteractive $class $mine $ranking) fallback=$(Test-FallbackEntry $class $mine $ranking)"
         $lines += "threads: $(@($te.Keys | ForEach-Object { "$_=$($te[$_])" }) -join ' ') env: $(@($env2.Keys | ForEach-Object { "$_=$($env2[$_])" }) -join ' ')"
         $lines
     }
