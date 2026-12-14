@@ -1,0 +1,23 @@
+# Example SSH hosts of two worker machines. Append the two Host blocks to ~/.ssh/config (Windows: %USERPROFILE%\.ssh\config) on the controller.
+# A machine file's `Alias` is the Host name: address, user and key live here, never in machine-queue's config.
+# Replace every <...> placeholder with your own value. The real file holds your addresses, user names and key files:
+# never commit it. A user name with a space needs the quotes, as in the first block.
+# Check: ssh -G builder (the settings ssh resolves), then ssh -o ConnectTimeout=8 builder "echo ok" (a probe).
+
+Host builder
+    HostName <builder address>
+    User "<builder user>"
+    IdentityFile ~/.ssh/<builder key>
+    IdentitiesOnly yes
+    ServerAliveInterval 10
+    ServerAliveCountMax 3
+    ConnectTimeout 5
+
+Host mini
+    HostName <mini address>
+    User <mini user>
+    IdentityFile ~/.ssh/<mini key>
+    IdentitiesOnly yes
+    ServerAliveInterval 10
+    ServerAliveCountMax 3
+    ConnectTimeout 5

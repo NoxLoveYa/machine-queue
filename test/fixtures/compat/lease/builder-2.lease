@@ -1,0 +1,1 @@
+{"pid":4243,"start":133500000100000000,"ticket":"20261213140000123-4243-b4e","worktree":"app-1a2b3c4d","class":"check","command":"cargo test","since":"2026-12-13T14:00:00","slot":2,"memGb":4,"threads":2,"exclusive":true,"admitted":639009900000000000,"closed":639009950000000000}

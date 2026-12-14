@@ -1,0 +1,804 @@
+# Test of `mq remote` (lib/remote-main.ps1) and the Windows runner against THIS machine as its own "remote" (Transport 'local', a root of this run's
+# own under C:\mq-test; no network, no cargo): detach, heartbeat, exit file and code, leftover cleanup, the busy flag, the hang rule, and a simulated drop
+# (the poller is killed mid-run, `-Attach` follows the same run). The runner starts through Win32_Process.Create (session 0, no
+# window). Takes about 1 minute. Windows only; the macOS branch is covered by test/remote.test.ps1 (plan, syntax) and test/remote-mac.test.sh.
+#   powershell -NoProfile -File test\remote-local.test.ps1
+# Every run has a folder of its own (C:\mq-test\<pid>-<random>, or under MQ_TEST_ROOT) and its own packet sizes (-l) for the pings it starts: two runs at
+# once never share a folder, and only this run's processes are ever found by their command line. Nothing here is a fixed shared root.
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'assert.ps1')
+$remote = Join-Path $repo 'lib\remote-main.ps1'
+$base = if ($env:MQ_TEST_ROOT) { $env:MQ_TEST_ROOT } else { 'C:\mq-test' }
+# $mk .. $mk7 are used, one per case below.
+$root = Join-Path $base "$PID-$([Guid]::NewGuid().ToString('N').Substring(0, 6))"
+$mk = Get-Random -Minimum 1000 -Maximum 58000
+$mk1 = $mk + 1; $mk2 = $mk + 2; $mk3 = $mk + 3; $mk4 = $mk + 4; $mk5 = $mk + 5; $mk6 = $mk + 6; $mk7 = $mk + 7
+$work = New-TestRoot
+. (Join-Path $repo 'lib\remote-lib.ps1')
+$wtName = Get-WorktreeKey $repo        # the remote folder of this worktree: leaf name + a short hash of the path
+$testStart = (Get-Date).AddSeconds(-2)
+function Check([string]$what, $cond) { Add-Result ($cond -eq $true) $what }
+$started = New-Object Collections.ArrayList     # Process objects this test started (a held handle keeps the pid ours): ended in the finally block
+$cimStarted = New-Object Collections.ArrayList  # @{ Id; Created } of processes started through CIM: killed only when the start time still matches
+$marker = "-l $mk"                           # the test's own ping processes carry this argument: only those (born after the test began) are ever killed by marker
+
+# The folder of a run that did not clean up (older than 24 h, its owner pid gone) goes; another run's folder, alive or young, is never touched.
+New-Item -ItemType Directory -Force $base | Out-Null
+foreach ($d in @(Get-ChildItem $base -Directory -ErrorAction SilentlyContinue)) {
+    $own = Join-Path $d.FullName '.mq-test'
+    if (-not (Test-Path $own) -or ((Get-Date) - $d.CreationTime).TotalHours -lt 24) { continue }
+    $ownerPid = if ((Get-Content $own -Raw -ErrorAction SilentlyContinue) -match 'pid=(\d+)') { [int]$Matches[1] } else { 0 }
+    if ($ownerPid -gt 0 -and (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue)) { continue }
+    Remove-Item -Recurse -Force $d.FullName -ErrorAction SilentlyContinue
+}
+New-Item -ItemType Directory $root | Out-Null
+Set-Content "$root\.mq-test" "owned by test\remote-local.test.ps1`npid=$PID"
+# the machines folder of this run: one machine, `local`, on this machine
+$mhome = Join-Path $work 'machines-home'
+Write-TestFile (Join-Path $mhome 'config.psd1') "@{ Default = 'local' }"
+Write-TestFile (Join-Path $mhome 'machines\local.psd1') "@{ Alias = 'local'; Os = 'windows'; Root = '$root'; MaxJobs = 1; Transport = 'local' }"
+$env:MQ_MACHINES = $mhome
+$env:MQ_JOBS_DIR = Join-Path $work 'jobs'
+$env:MQ_JOURNAL_DIR = Join-Path $work 'journal'      # where a run's journal entry would go (the job journal), this test's own folder
+# remote.ps1 as a child with no window; output collected for the end.
+function Start-Ps([string]$script, [string]$argText, [string]$cwd, [hashtable]$vars = @{}) {
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', ("-NoProfile -ExecutionPolicy Bypass -File `"$script`" $argText")
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.WorkingDirectory = $cwd
+    foreach ($k in $vars.Keys) { $psi.EnvironmentVariables[$k] = "$($vars[$k])" }
+    $p = New-Object Diagnostics.Process; $p.StartInfo = $psi; [void]$p.Start(); [void]$started.Add($p)
+    [pscustomobject]@{ P = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
+}
+# (cwd = this worktree unless given: remote.ps1 names the remote folder after the worktree it runs in)
+function Start-Remote([string[]]$a, [string]$cwd = $repo, [hashtable]$vars = @{}) { Start-Ps $remote ('-Poll 1 ' + ($a -join ' ')) $cwd $vars }
+# A process this test starts and owns (the Process object keeps its pid ours); its start in the runner's format.
+function Start-Ping([int]$count = 300, [string]$extra = $marker) {
+    $psi = New-Object Diagnostics.ProcessStartInfo 'ping.exe', "-n $count $extra 127.0.0.1"
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
+    $p = [Diagnostics.Process]::Start($psi); [void]$started.Add($p); $p
+}
+# A process start as the runner and the agent write it: the FILETIME of its creation (UTC, no local conversion of our own).
+function Get-StartTicks([int]$id) { [Diagnostics.Process]::GetProcessById($id).StartTime.ToFileTimeUtc() }
+function Get-MarkedPings { @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object { $_.CommandLine -like "*$marker*" -and $_.CreationDate -ge $testStart }) }
+# (shared open: the runner keeps its log open for writing)
+function Read-File([string]$p) { try { $f = New-Object IO.FileStream($p, 'Open', 'Read', 'ReadWrite,Delete'); try { (New-Object IO.StreamReader($f)).ReadToEnd().Trim() } finally { $f.Dispose() } } catch { '' } }
+function Wait-Remote($r, [int]$sec = 90) {
+    if (-not $r.P.WaitForExit($sec * 1000)) { try { $r.P.Kill() } catch { }; return @{ Code = -1; Out = 'TIMEOUT' } }
+    $r.P.WaitForExit(); @{ Code = $r.P.ExitCode; Out = $r.Out.Result + $r.Err.Result }
+}
+function New-RunDirWatcher { $before = @(Get-ChildItem "$root\run" -Directory -ErrorAction SilentlyContinue | ForEach-Object Name); { Get-ChildItem "$root\run" -Directory | Where-Object { $before -notcontains $_.Name } | Select-Object -First 1 }.GetNewClosure() }
+function Wait-Until([scriptblock]$cond, [int]$sec = 60) { $t = Get-Date; while (((Get-Date) - $t).TotalSeconds -lt $sec) { if (& $cond) { return $true }; Start-Sleep -Milliseconds 300 }; $false }
+function Start-CimProcess([string]$cmdLine) {
+    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine }
+    [void]$cimStarted.Add(@{ Id = [int]$r.ProcessId; Created = (Get-StartTicks ([int]$r.ProcessId)) }); [int]$r.ProcessId
+}
+function Alive([int]$id) { [bool](Get-Process -Id $id -ErrorAction SilentlyContinue) }
+
+try {
+    # 1. a plain run: the command's exit code, its stdout and stderr in the log, the files of the run
+    $r = Wait-Remote (Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"Write-Output out-line; Write-Output (''RRUN='' + $env:MQ_REMOTE_RUN); [Console]::Error.WriteLine(''err-line''); exit 7"'))
+    Check 'a plain run: exit code 7 comes back' ($r.Code -eq 7)
+    Check 'a plain run: stdout and stderr reach the poller' ($r.Out -match 'out-line' -and $r.Out -match 'err-line')
+    $run = Get-ChildItem "$root\run" -Directory | Sort-Object CreationTime | Select-Object -Last 1
+    Check "a plain run: the command sees MQ_REMOTE_RUN = its own run id, the run folder's name $($run.Name) (the self test refuses to run elsewhere without -Local)" ($r.Out -match "(?m)^RRUN=$([regex]::Escape($run.Name))\s*$")
+    Check 'a plain run: log, exit, heartbeat, state, pid files' ((@('log', 'exit', 'heartbeat', 'state', 'pid') | Where-Object { -not (Test-Path "$($run.FullName)\$_") }).Count -eq 0)
+    Check 'a plain run: exit file holds 7, state done' ((Get-Content "$($run.FullName)\exit").Trim() -eq '7' -and (Get-Content "$($run.FullName)\state").Trim() -eq 'done')
+    Check 'a plain run: the sync commit was checked out (lib\remote-main.ps1 is there)' (Test-Path "$root\wt\$wtName\lib\remote-main.ps1")
+    Check 'a plain run: no lock left behind' ((@(Get-ChildItem "$root\lock", "$root\slot" -ErrorAction SilentlyContinue)).Count -eq 0)
+
+    # The runner reads PeakJobMemoryUsed of its job object into <run>\peak (MB) before it writes `exit`; the poll carries it (the queue puts it in the journal).
+    # The command is a small powershell that exits at once (a normal process, a few tens of MB), not a memory hog.
+    $peakFile = "$($run.FullName)\peak"
+    Check "peak: the run folder has a peak file with a positive whole number of MB, and it is not absurd for a small command ($(Read-File $peakFile) MB)" ((Read-File $peakFile) -match '^\d+$' -and [long](Read-File $peakFile) -gt 0 -and [long](Read-File $peakFile) -lt 2048)
+
+    $r = Wait-Remote (Start-Remote @('-Journal', '20261213140211123-4242-a3f', '-RunId', '20261213-120000-abcd', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"'))
+    Check 'run id: -Journal <id> -RunId <id> (the queue''s way in) uses that run id' ($r.Code -eq 0 -and (Test-Path "$root\run\20261213-120000-abcd"))
+    $r = Wait-Remote (Start-Remote @('-RunId', 'not-a-run-id', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"'))
+    Check 'run id: a -RunId that is not a run id is refused (exit 1)' ($r.Code -eq 1 -and $r.Out -match 'not a run id')
+
+    # 2. infrastructure: a command that cannot start is 127, a missing worktree commit never happens; busy flag refuses, -IgnoreBusy overrides
+    Set-Content "$root\busy" 'drain'
+    $r = Wait-Remote (Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"exit 0"'))
+    Check 'busy flag: exit 3 and the reason is printed' ($r.Code -eq 3 -and $r.Out -match 'flagged busy')
+    $r = Wait-Remote (Start-Remote @('-IgnoreBusy', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"'))
+    Check 'busy flag: -IgnoreBusy runs' ($r.Code -eq 0)
+    Remove-Item "$root\busy"
+    $r = Wait-Remote (Start-Remote @('--', 'no-such-program-rc'))
+    Check 'a command that cannot start: exit 127 (not 3: not infrastructure)' ($r.Code -eq 127)
+
+    # 3. leftover cleanup: an image under the worktree folder goes, one outside stays
+    # The decoy sits under target\<run id>\ (the id of the run this test is in, set by both runners; `no-run` when run without a runner): the owner's machine
+    # monitor links a process to a job by the job's run id as a whole token in its command line, so the decoy shows with its job, not as a stray one.
+    $decoyRun = if ("$env:MQ_REMOTE_RUN") { "$env:MQ_REMOTE_RUN" } else { 'no-run' }
+    $decoyDir = "$root\wt\$wtName\target\$decoyRun"
+    New-Item -ItemType Directory -Force $decoyDir, "$root\other" | Out-Null
+    Copy-Item "$env:SystemRoot\System32\PING.EXE" "$decoyDir\leftover.exe"
+    Copy-Item "$env:SystemRoot\System32\PING.EXE" "$root\other\keep.exe"
+    $left = Start-CimProcess "`"$decoyDir\leftover.exe`" -n 300 127.0.0.1"
+    $keep = Start-CimProcess "`"$root\other\keep.exe`" -n 300 127.0.0.1"
+    Check 'leftover: both test processes run before the job' ((Alive $left) -and (Alive $keep))
+    if ("$env:MQ_REMOTE_RUN") {
+        $leftCmd = "$((Get-CimInstance Win32_Process -Filter "ProcessId = $left" -ErrorAction SilentlyContinue).CommandLine)"
+        Check 'leftover: the decoy''s command line carries the run id as a whole token (the monitor links it to this job)' ($leftCmd -match "(?<![\w-])$([regex]::Escape($env:MQ_REMOTE_RUN))(?![\w-])")
+    }
+    $r = Wait-Remote (Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"exit 0"'))
+    Check 'leftover: the job ran' ($r.Code -eq 0)
+    Check 'leftover: the image under the worktree was stopped, by pid, and logged' (-not (Alive $left) -and $r.Out -match "stopping leftover pid $left ")
+    Check 'leftover: the image outside the worktree was left alone' (Alive $keep)
+
+    # 4. detach, heartbeat, simulated drop: kill the poller mid-run, the run goes on, -Attach gets the same result
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"Write-Output begin; Start-Sleep -Seconds 12; Write-Output finish; exit 5"')
+    Check 'drop: the run directory and a running state appear' (Wait-Until { $d = & $watch; $d -and (Test-Path "$($d.FullName)\state") -and ((Get-Content "$($d.FullName)\state" -ErrorAction SilentlyContinue) -eq 'running') })
+    $dir = (& $watch).FullName; $id = Split-Path $dir -Leaf
+    $hb1 = (Get-Content "$dir\heartbeat" -ErrorAction SilentlyContinue)
+    Check 'drop: the first log line is there' (Wait-Until { (Get-Content "$dir\log" -Raw -ErrorAction SilentlyContinue) -match 'begin' })
+    $poller.P.Kill(); [void]$poller.P.WaitForExit(5000)
+    Check 'drop: the poller is dead' $poller.P.HasExited
+    Check 'drop: the heartbeat keeps moving without a poller' (Wait-Until { (Get-Content "$dir\heartbeat" -ErrorAction SilentlyContinue) -ne $hb1 } 10)
+    Check 'drop: no exit file yet (the run is still going)' (-not (Test-Path "$dir\exit"))
+    $r = Wait-Remote (Start-Remote @('-Attach', $id))
+    Check 'drop: -Attach returns the same exit code (5)' ($r.Code -eq 5)
+    Check 'drop: -Attach shows the whole log, start and end' ($r.Out -match 'begin' -and $r.Out -match 'finish')
+    Check 'drop: the exit file says 5, written after the log' ((Get-Content "$dir\exit").Trim() -eq '5' -and (Get-Content "$dir\log" -Raw) -match 'finish')
+
+    # 5. -Stop by hand ends a run with 130 (it was 3, infrastructure, which the queue retried: it is a result now)
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"Start-Sleep -Seconds 60"')
+    Check 'stop: the run is running' (Wait-Until { $d = & $watch; $d -and ((Get-Content "$($d.FullName)\state" -ErrorAction SilentlyContinue) -eq 'running') })
+    $id = Split-Path (& $watch).FullName -Leaf
+    $s = Wait-Remote (Start-Remote @('-Stop', $id))
+    $r = Wait-Remote $poller 30
+    Check 'stop: the poller sees exit 130 (a stop by hand is not infrastructure)' ($r.Code -eq 130)
+
+    # 6. busy `now` (written while the job runs) stops the command's process tree within 10 s: exit 3, a log line, a child gone
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"Start-Sleep -Seconds 90"')
+    Check 'busy now: the run is running' (Wait-Until { $d = & $watch; $d -and ((Get-Content "$($d.FullName)\state" -ErrorAction SilentlyContinue) -eq 'running') })
+    $dir = (& $watch).FullName
+    $runner = [int]((Get-Content "$dir\pid") -split ' ')[0]      # the pid file holds "<pid> <start>"
+    $child = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$runner" | Where-Object { $_.Name -eq 'powershell.exe' } | ForEach-Object ProcessId)
+    Check 'busy now: the command is a child of the runner' ($child.Count -eq 1)
+    $pidText = (Get-Content "$dir\pid") -split ' '
+    Check 'start time: the pid file holds the runner''s FILETIME start (UTC, as GetProcessTimes gives it)' ([Math]::Abs([long]$pidText[1] - (Get-StartTicks $runner)) -lt 50)
+    $t0 = Get-Date
+    Set-Content "$root\busy" 'now'
+    $r = Wait-Remote $poller 30
+    $secs = ((Get-Date) - $t0).TotalSeconds
+    Remove-Item "$root\busy" -ErrorAction SilentlyContinue
+    Check ("busy now: the poller sees exit 3 within 10 s ({0:N1} s)" -f $secs) ($r.Code -eq 3 -and $secs -lt 10)
+    Check 'busy now: the log says why, the command process is gone, the runner finished' ($r.Out -match 'busy flag' -and -not (Alive $child[0]) -and (Test-Path "$dir\exit"))
+    Check 'busy now: the runner says it is infrastructure (infra file)' ((Read-File "$dir\infra") -match 'busy')
+
+    # 7. a command that keeps starting children (each holds the stdout pipe): `busy now` ends every one of them, also those born after
+    #    the flag (a Job Object, not a snapshot of the process tree), and the run ends with 3 instead of hanging on the open pipe
+    $flood = '"$i = New-Object Diagnostics.ProcessStartInfo ''ping.exe'', ''-n 300 -l ' + $mk + ' 127.0.0.1''; $i.UseShellExecute = $false; $i.CreateNoWindow = $true; while ($true) { [void][Diagnostics.Process]::Start($i); Start-Sleep -Milliseconds 200 }"'
+    $poller = Start-Remote @('--', 'powershell', '-NoProfile', '-Command', $flood)
+    $floodOk = Wait-Until { (Get-MarkedPings).Count -ge 3 } 60
+    Check 'flood: the command keeps starting children' $floodOk
+    $t0 = Get-Date
+    Set-Content "$root\busy" 'now'
+    $r = Wait-Remote $poller 40
+    $secs = ((Get-Date) - $t0).TotalSeconds
+    Remove-Item "$root\busy" -ErrorAction SilentlyContinue
+    if (-not $floodOk) { Write-Host '     --- the flood run''s output:'; ($r.Out -split "`r?`n" | Select-Object -Last 12) | ForEach-Object { Write-Host "     $_" } }
+    Check ("flood: busy now ends the run with exit 3 within 10 s ({0:N1} s)" -f $secs) ($r.Code -eq 3 -and $secs -lt 10)
+    Check 'flood: no child of the command is left, also none born after the flag' (Wait-Until { (Get-MarkedPings).Count -eq 0 } 10)
+
+    # 8. -Stop of a run whose runner is dead: the pid in the file now belongs to a stranger (a ping this test owns): nothing is killed
+    $victim = Start-Ping 60 "-l $mk1"
+    $fake = '20260101-000000-abcd'
+    New-Item -ItemType Directory -Force "$root\run\$fake" | Out-Null
+    Set-Content "$root\run\$fake\pid" "$($victim.Id) $(Get-StartTicks $victim.Id)"
+    Set-Content "$root\run\$fake\state" 'running'
+    $s = Wait-Remote (Start-Remote @('-Stop', $fake))
+    Check 'dead runner: -Stop kills nothing (the process with that pid is not the runner)' (-not $victim.HasExited)
+    Check 'dead runner: exit 3 and an infrastructure reason are written' ((Read-File "$root\run\$fake\exit") -eq '3' -and (Read-File "$root\run\$fake\infra") -ne '')
+    Check 'dead runner: the message gives no kill advice' ($s.Out -notmatch '(?i)try -Stop')
+    # the same with a pid file in the old format (the pid alone): no start recorded means it is not proven to be the runner
+    $fake2 = '20260101-000001-abcd'
+    New-Item -ItemType Directory -Force "$root\run\$fake2" | Out-Null
+    Set-Content "$root\run\$fake2\pid" "$($victim.Id)"
+    $s = Wait-Remote (Start-Remote @('-Stop', $fake2))
+    Check 'dead runner: a bare pid (no start time) is not killed either, exit 3 written' (-not $victim.HasExited -and (Read-File "$root\run\$fake2\exit") -eq '3')
+    $victim.Kill()
+
+    # 9. exit 3 of the command against exit 3 of the infrastructure: -ResultFile says which
+    $rf = Join-Path $work 'res-cmd.json'
+    $r = Wait-Remote (Start-Remote @('-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', '"exit 3"'))
+    $j = Get-Content $rf -Raw | ConvertFrom-Json
+    Check 'result file: the command exits 3 itself: code 3, infra false' ($r.Code -eq 3 -and $j.code -eq 3 -and $j.infra -eq $false -and $j.machine -eq 'local' -and $j.runId -match '^\d{8}-\d{6}-[0-9a-f]{4}$')
+    $rf = Join-Path $work 'res-busy.json'
+    Set-Content "$root\busy" 'drain'
+    $r = Wait-Remote (Start-Remote @('-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', '"exit 0"'))
+    Remove-Item "$root\busy"
+    $j = Get-Content $rf -Raw | ConvertFrom-Json
+    Check 'result file: a busy machine is infrastructure (infra true, a reason), no command ran: peakMemMb 0' ($r.Code -eq 3 -and $j.infra -eq $true -and $j.reason -and $j.peakMemMb -eq 0)
+    $rf = Join-Path $work 'res-7.json'
+    $r = Wait-Remote (Start-Remote @('-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', '"exit 7"'))
+    $j = Get-Content $rf -Raw | ConvertFrom-Json
+    Check 'result file: exit 7 is code 7, infra false' ($r.Code -eq 7 -and $j.code -eq 7 -and $j.infra -eq $false)
+    Check "result file: peakMemMb is the command's peak in MB, above 0 and under 2048 for a small command (got $($j.peakMemMb))" ([long]$j.peakMemMb -gt 0 -and [long]$j.peakMemMb -lt 2048)
+    $rf = Join-Path $work 'res-attach.json'
+    $r = Wait-Remote (Start-Remote @('-ResultFile', "`"$rf`"", '-Attach', '20260101-000000-ffff'))
+    $j = Get-Content $rf -Raw | ConvertFrom-Json
+    Check 'result file: a run that is not there is infrastructure' ($r.Code -eq 3 -and $j.infra -eq $true)
+
+    # 10. nobody polls: the runner stops its own run (limit shortened to 6 s through the job file); the probe sees the runner and the memory
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"Start-Sleep -Seconds 120"') $repo @{ MQ_REMOTE_POLL_LIMIT = 6 }
+    Check 'no poller: the run is running' (Wait-Until { $d = & $watch; $d -and ((Get-Content "$($d.FullName)\state" -ErrorAction SilentlyContinue) -eq 'running') })
+    $dir = (& $watch).FullName
+    $runner = [int]((Get-Content "$dir\pid") -split ' ')[0]
+    $child = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$runner" | Where-Object { $_.Name -eq 'powershell.exe' } | ForEach-Object ProcessId)
+    $m = Resolve-Machine (Import-Machines $mhome) 'local'
+    $pr = Invoke-Agent $m 'probe' @{ Channel = 'stable' } 90
+    $kv = @{}; foreach ($l in ($pr.Out -split "`r?`n")) { if ($l -match '^(\w+)=(.*)$') { $kv[$Matches[1]] = $Matches[2].Trim() } }
+    Check "probe: memory and runners are reported (mem_free_gb $($kv.mem_free_gb), runners $($kv.runners))" ([double]$kv.mem_free_gb -gt 0 -and $kv.runners -eq '1' -and $kv.ContainsKey('heavy'))
+    Check "probe: the capacity is reported (mem_total_gb $($kv.mem_total_gb), cpus $($kv.cpus)): the memory above what is free, the CPUs the logical ones" ([double]$kv.mem_total_gb -gt 0 -and [double]$kv.mem_total_gb -ge [double]$kv.mem_free_gb -and [int]$kv.cpus -gt 0 -and [int]$kv.cpus -eq [Environment]::ProcessorCount)
+    # The machine's Heavy section: a process whose command line matches Heavy.Match and not Heavy.Ignore is a long job and a busy machine: `heavy=yes`
+    # (the machine's own name for it is HeavyName). The stubs are copies of cmd.exe under a name of this test's own, each a pid we hold, ended by pid below.
+    $stubExe = Join-Path $work 'mq-test-heavy.exe'; Copy-Item "$env:SystemRoot\System32\cmd.exe" $stubExe
+    $hv = @{ Match = 'mq-test-heavy-job'; Ignore = '--serve'; StateGlob = 'projects\*.state' }
+    $mh = Resolve-Machine @{ Default = 'local'; Machines = @{ local = @{ Alias = 'local'; Os = 'windows'; Root = $root; Transport = 'local'; Heavy = $hv } } } 'local'
+    function Start-Stub([string]$tail) {
+        $psi = New-Object Diagnostics.ProcessStartInfo $stubExe, "/c `"ping -n 30 -l $mk 127.0.0.1 >nul & rem mq-test-heavy-job $tail`""
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $sp = [Diagnostics.Process]::Start($psi); [void]$started.Add($sp); $sp
+    }
+    function Stop-Stub($sp) { & taskkill.exe /F /T /PID $sp.Id *> $null; [void]$sp.WaitForExit(5000) }      # the stub and its ping child, by pid
+    function Get-HeavyProbe($machine, $vars = @{}) { Read-ProbeOutput (Invoke-Agent $machine 'probe' $vars 90).Out }
+    $stubServe = Start-Stub '-process x --serve'
+    $heavyServe = (Get-HeavyProbe $mh).heavy
+    Check "probe: a job that matches Heavy.Match and Heavy.Ignore (a query server) is not heavy: heavy= (empty), got '$heavyServe'" ($null -ne $heavyServe -and $heavyServe -eq '')
+    Stop-Stub $stubServe
+    $stubImport = Start-Stub '-import x.bin'
+    $hk = Get-HeavyProbe $mh
+    Check "probe: a job that matches Heavy.Match only is heavy: heavy=yes, got '$($hk.heavy)'" ($hk.heavy -eq 'yes')
+    Check "probe: HeavyName is the value of heavy= (any non-empty value means heavy)" ((Get-HeavyProbe $mh @{ HeavyName = 'lab' }).heavy -eq 'lab')
+    # What the job really uses: the largest heap= and cpu= of the state files that say status=running (a relative glob is read from the build root)
+    New-Item -ItemType Directory -Force "$root\projects" | Out-Null
+    Set-Content "$root\projects\run.state" "status=running`nheap=12`ncpu=6"; Set-Content "$root\projects\old.state" "status=failed`nheap=30`ncpu=9"
+    $hs = Get-HeavyProbe $mh
+    Check "probe: heavy_heap and heavy_cpu come from the running state file (12, 6), a failed one's are ignored (got $($hs.heavy_heap), $($hs.heavy_cpu))" ($hs.heavy_heap -eq '12' -and $hs.heavy_cpu -eq '6')
+    Remove-Item "$root\projects\run.state"
+    $hn = Get-HeavyProbe $mh
+    Check 'probe: a heavy job with no running state file gives heavy=yes and no heavy_heap or heavy_cpu line (the machine''s Heavy.MemGb is used)' ($hn.heavy -eq 'yes' -and -not $hn.ContainsKey('heavy_heap') -and -not $hn.ContainsKey('heavy_cpu'))
+    $env:MQ_REMOTE_TEST_HEAVY_UNREADABLE = '1'
+    try { $unreadable = Get-HeavyProbe $mh; $unreadableNone = Get-HeavyProbe $m } finally { Remove-Item Env:MQ_REMOTE_TEST_HEAVY_UNREADABLE -ErrorAction SilentlyContinue }
+    Check 'probe: a process list that cannot be read is in doubt and says heavy (the safe side) when the machine names a Heavy.Match, and says nothing when it names none' ($unreadable.heavy -eq 'yes' -and $unreadableNone.heavy -eq '')
+    Stop-Stub $stubImport
+    Remove-Item -Recurse -Force "$root\projects" -ErrorAction SilentlyContinue
+    Check 'probe: with the stub gone it gives heavy= again; a machine with no Heavy section never looks' ((Get-HeavyProbe $mh).heavy -eq '' -and (Get-HeavyProbe $m).heavy -eq '')
+    $poller.P.Kill(); [void]$poller.P.WaitForExit(5000)
+    Check 'no poller: the run ends by itself with exit 3' (Wait-Until { Test-Path "$dir\exit" } 40)
+    Check 'no poller: the reason is written (infra file, log), the command is gone' ((Read-File "$dir\exit") -eq '3' -and (Read-File "$dir\infra") -match 'no poller' -and (Get-Content "$dir\log" -Raw) -match 'no poller' -and $child.Count -eq 1 -and -not (Alive $child[0]))
+
+    # 11. locks: a slot held by a live owner past the limit is infrastructure (exit 3); a slot whose pid lives with ANOTHER start is stale
+    $holder = Start-Ping 120 "-l $mk3"
+    New-Item -ItemType Directory -Force "$root\slot\1" | Out-Null
+    Set-Content "$root\slot\1\pid" "$($holder.Id) $(Get-StartTicks $holder.Id)"
+    $r = Wait-Remote (Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo @{ MQ_REMOTE_SLOT_LIMIT = 6 }) 60
+    Check 'slot wait: a live owner for longer than the limit: exit 3 (infrastructure), the owner untouched' ($r.Code -eq 3 -and $r.Out -match 'slot' -and -not $holder.HasExited -and (Test-Path "$root\slot\1"))
+    New-Item -ItemType Directory -Force "$root\slot\1" | Out-Null; Set-Content "$root\slot\1\pid" "$($holder.Id) $((Get-StartTicks $holder.Id) + 12345)"
+    $r = Wait-Remote (Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo @{ MQ_REMOTE_SLOT_LIMIT = 6 }) 60
+    Check 'lock: a slot whose pid lives with another start time is a stranger: taken at once, no waiting' ($r.Code -eq 0 -and $r.Out -notmatch 'waiting for a free slot')
+    Check 'lock: the stranger process was not touched, and no lock or tombstone is left' (-not $holder.HasExited -and (@(Get-ChildItem "$root\lock", "$root\slot" -ErrorAction SilentlyContinue)).Count -eq 0)
+    $holder.Kill()
+
+    # 12. run ids: an agent action never builds a path from a bad id
+    $bad = Invoke-Agent $m 'poll' ([ordered]@{ RunId = '..\..\x'; Offset = '0' })
+    Check 'run id: an id that is not of the generated shape is refused' ($bad.Out -match 'RC-FAIL' -and $bad.Code -ne 0)
+
+    # 13. prune only what we made: a folder without our marker (bench), one of another repository, and the current worktree stay
+    $repoId = Get-RepoId $repo
+    $cloneDir = Get-CloneDir $repo
+    foreach ($n in 'bench', 'gone', 'other-repo', 'other-clone', 'copied', 'old-marker') { New-Item -ItemType Directory -Force "$root\wt\$n" | Out-Null; Set-Content "$root\wt\$n\file.txt" 'x' }
+    [IO.File]::WriteAllText("$root\wt\gone\.mq-owner", "repo=$repoId`npath=c:\no\such\worktree`nclone=$cloneDir`nname=gone`n")
+    [IO.File]::WriteAllText("$root\wt\other-repo\.mq-owner", "repo=0000000000000000000000000000000000000000`npath=c:\no\such\other`nclone=$cloneDir`nname=other-repo`n")
+    # a second clone of the same repository (same first commit, another common git dir), a hand-copied folder (its marker names another
+    # folder), and a marker of the old format (no clone, no name): none of them is ours to delete
+    [IO.File]::WriteAllText("$root\wt\other-clone\.mq-owner", "repo=$repoId`npath=c:\no\such\worktree`nclone=c:\other\clone\.git`nname=other-clone`n")
+    [IO.File]::WriteAllText("$root\wt\copied\.mq-owner", "repo=$repoId`npath=c:\no\such\worktree`nclone=$cloneDir`nname=gone`n")
+    [IO.File]::WriteAllText("$root\wt\old-marker\.mq-owner", "repo=$repoId`npath=c:\no\such\worktree`n")
+    # a junction inside a folder points at a big file elsewhere: the size walk must not follow it
+    $bigDir = Join-Path $work 'big'; New-Item -ItemType Directory $bigDir | Out-Null
+    $fsb = [IO.File]::Create("$bigDir\big.bin"); $fsb.SetLength(60MB); $fsb.Dispose()
+    cmd /c mklink /J "$root\wt\gone\link" "$bigDir" | Out-Null
+    $keepB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(((Get-DesktopWorktrees $repo) -join "`n")))
+    $sz = Invoke-Agent $m 'prune' ([ordered]@{ KeepB64 = $keepB64; Repo = $repoId; Clone = $cloneDir; Leased = ''; BudgetGb = 0; Apply = 0 }) 120
+    $goneMb = if ($sz.Out -match '(?m)^WT\|gone\|(\d+)\|') { [int]$Matches[1] } else { -1 }
+    Check "prune: the size walk does not follow a junction (gone is $goneMb MB, not 60)" ($goneMb -ge 0 -and $goneMb -lt 5)
+    Check 'prune: the current worktree has its owner marker (the runner wrote it)' ((Read-File "$root\wt\$wtName\.mq-owner") -match "repo=$repoId")
+    function Get-PruneVars([int]$apply) { [ordered]@{ KeepB64 = $keepB64; Repo = $repoId; Clone = $cloneDir; Leased = ''; BudgetGb = 0; Apply = $apply } }
+    function Get-WtLine([string]$text, [string]$name) { @($text -split "`r?`n" | Where-Object { $_ -like "WT|$name|*" })[0] }
+    $r = Invoke-Agent $m 'prune' (Get-PruneVars 0) 120
+    Check 'prune (list): gone is stale, bench and other-repo are foreign, nothing deleted' ($r.Code -eq 0 -and (Get-WtLine $r.Out 'gone') -match '\|stale\|0$' -and (Get-WtLine $r.Out 'bench') -match '\|foreign\|0$' -and (Get-WtLine $r.Out 'other-repo') -match '\|foreign\|0$' -and (Test-Path "$root\wt\gone") -and $r.Out -match 'RC-OK pruned')
+    $r = Invoke-Agent $m 'prune' (Get-PruneVars 1) 120
+    Check 'prune -Apply: deletes only the folder with our marker whose worktree is gone' ($r.Code -eq 0 -and -not (Test-Path "$root\wt\gone") -and (Get-WtLine $r.Out 'gone') -match '\|stale\|1$' -and (Test-Path "$root\wt\bench\file.txt") -and (Test-Path "$root\wt\other-repo\file.txt") -and (Test-Path "$root\wt\$wtName\.mq-owner"))
+    Check 'prune: the junction target survived (the delete never followed the junction)' (Test-Path "$bigDir\big.bin")
+    Check 'prune: a second clone of the same repository, a hand-copied folder and an old-format marker are foreign and stay' ((Test-Path "$root\wt\other-clone\file.txt") -and (Test-Path "$root\wt\copied\file.txt") -and (Test-Path "$root\wt\old-marker\file.txt") -and (Get-WtLine $r.Out 'other-clone') -match '\|foreign\|0$' -and (Get-WtLine $r.Out 'copied') -match '\|foreign\|0$' -and (Get-WtLine $r.Out 'old-marker') -match '\|foreign\|0$')
+    $ownerText = Read-File "$root\wt\$wtName\.mq-owner"
+    $markerOk = ($ownerText -match "(?m)^clone=$([regex]::Escape($cloneDir))$" -and $ownerText -match "(?m)^name=$([regex]::Escape($wtName))$")
+    Check 'prune: the clone and the folder name are in the marker the runner writes' $markerOk
+    if (-not $markerOk) { Write-Host "  marker text of $root\wt\${wtName}: [$($ownerText -replace "`r", '\r' -replace "`n", '\n')]"; Write-Host "  expected clone=[$cloneDir] name=[$wtName]" }
+    Remove-Item -Recurse -Force "$root\wt\other-clone", "$root\wt\copied", "$root\wt\old-marker" -ErrorAction SilentlyContinue
+
+    # 14. the sync commit refuses files that must not travel (a scratch repository; objects counted before and after)
+    $scratch = Join-Path $work 'scratch'; New-Item -ItemType Directory $scratch | Out-Null
+    git -C $scratch init -q; Set-Content "$scratch\a.txt" 'a'; git -C $scratch add -A | Out-Null; git -C $scratch -c user.name=t -c user.email=t@t commit -q -m init
+    Set-Content "$scratch\tool.exe" 'MZ'
+    $objs = { @(Get-ChildItem "$scratch\.git\objects" -Recurse -File).Count }
+    $n0 = & $objs
+    $dry = @('-DryRun', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"')
+    $r = Wait-Remote (Start-Remote $dry $scratch)
+    Check 'untracked guard: an untracked tool.exe stops the sync (exit 1, named), no new git object' ($r.Code -eq 1 -and $r.Out -match 'tool\.exe' -and (& $objs) -eq $n0)
+    $r = Wait-Remote (Start-Remote (@('-AllowUntracked', 'tool.exe') + $dry) $scratch)
+    Check 'untracked guard: -AllowUntracked <glob> lets it through' ($r.Code -eq 0 -and $r.Out -match 'sync commit')
+    Remove-Item "$scratch\tool.exe"
+    Set-Content "$scratch\.env.local" 'k=v'
+    $r = Wait-Remote (Start-Remote $dry $scratch)
+    Check 'untracked guard: .env* is refused' ($r.Code -eq 1 -and $r.Out -match '\.env\.local')
+    Remove-Item "$scratch\.env.local"
+    $fs = [IO.File]::Create("$scratch\big.bin"); $fs.SetLength(21MB); $fs.Dispose()
+    $r = Wait-Remote (Start-Remote $dry $scratch)
+    Check 'untracked guard: a file over 20 MB is refused' ($r.Code -eq 1 -and $r.Out -match 'big\.bin')
+    Remove-Item "$scratch\big.bin"; Set-Content "$scratch\notes.txt" 'fine'
+    $r = Wait-Remote (Start-Remote $dry $scratch)
+    Check 'untracked guard: an ordinary untracked file goes through' ($r.Code -eq 0)
+
+    $running = { $d = & $watch; $d -and ((Get-Content "$($d.FullName)\state" -ErrorAction SilentlyContinue) -eq 'running') }
+
+
+    # 15. H-A: `busy now` written after the runner said "running" but before the command entered the Job Object (a pause is made right
+    #     before the start): the kill is sticky, the command never runs on, and the watchdog keeps firing while the flag stands
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('--', 'ping', '-n', '30', $marker, '127.0.0.1') $repo @{ MQ_REMOTE_TEST_DELAY_BEFORE_RUN_MS = 4000 }
+    Check 'busy before the start: the run says running (the command has not started yet)' (Wait-Until $running)
+    $t0 = Get-Date
+    Set-Content "$root\busy" 'now'
+    $r = Wait-Remote $poller 45
+    $secs = ((Get-Date) - $t0).TotalSeconds
+    Remove-Item "$root\busy" -ErrorAction SilentlyContinue
+    Check ("busy before the start: exit 3 within 10 s ({0:N1} s), not after the 30 s command" -f $secs) ($r.Code -eq 3 -and $secs -lt 10)
+    Check 'busy before the start: the command never ran on' (Wait-Until { (Get-MarkedPings).Count -eq 0 } 10)
+
+    # 16. M1: a runner that cannot read its own start time ends the run (exit 3, infrastructure) before it takes any lock; -Stop with
+    #     the process list unreadable proves nothing: it writes `stop`, answers RC-FAIL and leaves locks and exit alone
+    $rf = Join-Path $work 'res-unreadable.json'
+    $r = Wait-Remote (Start-Remote @('-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo @{ MQ_REMOTE_TEST_START_UNREADABLE = 1 })
+    $j = Get-Content $rf -Raw | ConvertFrom-Json
+    Check 'start unreadable: exit 3, infrastructure, the reason names the start time' ($r.Code -eq 3 -and $j.infra -eq $true -and $j.reason -match 'start time')
+    Check 'start unreadable: no lock was taken, nothing left behind' ((@(Get-ChildItem "$root\lock", "$root\slot" -ErrorAction SilentlyContinue)).Count -eq 0)
+    $victim = Start-Ping 60 "-l $mk6"
+    $fake3 = '20260101-000003-abcd'
+    New-Item -ItemType Directory -Force "$root\run\$fake3", "$root\slot\9" | Out-Null
+    Set-Content "$root\run\$fake3\pid" "$($victim.Id) $(Get-StartTicks $victim.Id)"
+    Set-Content "$root\slot\9\pid" "$($victim.Id) $(Get-StartTicks $victim.Id)"
+    Set-Content "$root\run\$fake3\held" "$root\slot\9"
+    $s = Wait-Remote (Start-Remote @('-Stop', $fake3) $repo @{ MQ_REMOTE_TEST_CIM_UNREADABLE = 1 })
+    Check 'stop with the process list unreadable: RC-FAIL (infrastructure, exit 3), no exit file, the lock stays' ($s.Code -eq 3 -and $s.Out -match 'RC-FAIL' -and -not (Test-Path "$root\run\$fake3\exit") -and (Test-Path "$root\slot\9\pid") -and -not $victim.HasExited)
+    Check 'stop with the process list unreadable: `stop` is written first (a live runner would stop itself)' (Test-Path "$root\run\$fake3\stop")
+    $victim.Kill(); Remove-Item -Recurse -Force "$root\slot\9", "$root\run\$fake3" -ErrorAction SilentlyContinue
+
+    # 17. M2: prune takes the worktree's lock before it deletes (a run that starts after the scan keeps its folder), renames the folder to
+    #     .trash-* first (a folder with an open file is not touched), and clears leftover .trash-* every time
+    $agentCall = Join-Path $work 'agent-call.ps1'
+    Set-Content $agentCall (@(
+        'param([string]$Action, [string]$VarsFile, [string]$OutFile, [int]$Timeout = 90)',
+        '$ErrorActionPreference = ''Stop''',
+        '. (Join-Path $env:MQ_TEST_REPO ''lib\remote-lib.ps1'')',
+        '$m = Resolve-Machine (Import-Machines $env:MQ_MACHINES) ''local''',
+        '$r = Invoke-Agent $m $Action (Import-Clixml $VarsFile) $Timeout',
+        '[IO.File]::WriteAllText($OutFile, "CODE=$($r.Code)`n$($r.Out)")') -join "`n")
+    function Get-PruneVars([int]$apply) { [ordered]@{ KeepB64 = $keepB64; Repo = $repoId; Clone = $cloneDir; Leased = ''; BudgetGb = 0; Apply = $apply } }
+    function Get-WtLine([string]$text, [string]$name) { @($text -split "`r?`n" | Where-Object { $_ -like "WT|$name|*" })[0] }
+    $stale = "repo=$repoId`npath=c:\no\such\worktree`nclone=$cloneDir`nname=$wtName`n"
+    [IO.File]::WriteAllText("$root\wt\$wtName\.mq-owner", $stale)
+    $wf = Join-Path $work 'prune-go'; $pvars = Join-Path $work 'prune-vars.xml'; $pout = Join-Path $work 'prune-out.txt'
+    Export-Clixml -Path $pvars -InputObject (Get-PruneVars 1)
+    $pr = Start-Ps $agentCall "prune `"$pvars`" `"$pout`" 120" $repo @{ MQ_TEST_REPO = $repo; MQ_REMOTE_TEST_PRUNE_WAIT_FILE = $wf }
+    Check 'prune lock: the scan is done and the delete waits (hook)' (Wait-Until { Test-Path "$wf.waiting" } 60)
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"Start-Sleep -Seconds 90"')
+    Check 'prune lock: a run starts on that folder meanwhile' (Wait-Until $running)
+    Set-Content $wf 'go'
+    $pres = Wait-Remote $pr 60
+    $pText = Read-File $pout
+    Check 'prune lock: the folder of the run is untouched, its status is locked, nothing deleted' ($pres.Code -eq 0 -and (Test-Path "$root\wt\$wtName\.git") -and (Get-WtLine $pText $wtName) -match '\|locked\|0$')
+    $id = Split-Path (& $watch).FullName -Leaf
+    [void](Wait-Remote (Start-Remote @('-Stop', $id)))
+    [void](Wait-Remote $poller 30)
+    New-Item -ItemType Directory -Force "$root\wt\half", "$root\wt\.trash-left" | Out-Null
+    Set-Content "$root\wt\half\a.txt" 'a'; Set-Content "$root\wt\half\b.txt" 'b'; Set-Content "$root\wt\.trash-left\c.txt" 'c'
+    [IO.File]::WriteAllText("$root\wt\half\.mq-owner", "repo=$repoId`npath=c:\no\such\worktree`nclone=$cloneDir`nname=half`n")
+    $openFile = [IO.File]::Open("$root\wt\half\a.txt", 'Open', 'Read', 'Read')
+    $pr1 = (Invoke-Agent $m 'prune' (Get-PruneVars 1) 120).Out
+    Check 'prune rename: a folder with an open file inside is skipped whole (no half-deleted folder: both files stay)' ((Test-Path "$root\wt\half\a.txt") -and (Test-Path "$root\wt\half\b.txt") -and (Get-WtLine $pr1 'half') -match '\|stale\|0$')
+    Check 'prune trash: a leftover .trash-* folder is removed and never listed as a worktree' (-not (Test-Path "$root\wt\.trash-left") -and $pr1 -notmatch 'trash')
+    $openFile.Dispose()
+    $pr2 = (Invoke-Agent $m 'prune' (Get-PruneVars 1) 120).Out
+    Check 'prune rename: once nothing is open the folder goes, and no trash is left' (-not (Test-Path "$root\wt\half") -and (Get-WtLine $pr2 'half') -match '\|stale\|1$' -and @(Get-ChildItem "$root\wt" -Force -Filter '.trash-*' -ErrorAction SilentlyContinue).Count -eq 0)
+
+    # 18. M4: the command starts INSIDE the Job Object: a child it spawns before the runner could have assigned it (a pause after the
+    #     start makes the gap two seconds) is still in the job; -Stop ends both pings
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('--', 'cmd', '/c', "`"start /b ping -n 60 $marker 127.0.0.1 & ping -n 60 $marker 127.0.0.1`"") $repo @{ MQ_REMOTE_TEST_DELAY_AFTER_START_MS = 2000 }
+    Check 'start gap: the run says running' (Wait-Until $running)
+    Check 'start gap: both pings run (the command spawned a child at once)' (Wait-Until { (Get-MarkedPings).Count -ge 2 } 60)
+    $id = Split-Path (& $watch).FullName -Leaf
+    [void](Wait-Remote (Start-Remote @('-Stop', $id)))
+    $r = Wait-Remote $poller 40
+    Check 'start gap: after -Stop exit 130 and both pings are gone, also the one started before the runner could assign it' ($r.Code -eq 130 -and (Wait-Until { (Get-MarkedPings).Count -eq 0 } 10))
+    # the fallback (suspended start, assign, resume) keeps the same promise
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('--', 'cmd', '/c', "`"start /b ping -n 60 $marker 127.0.0.1 & ping -n 60 $marker 127.0.0.1`"") $repo @{ MQ_REMOTE_TEST_FORCE_SUSPENDED = 1 }
+    Check 'suspended start: the run says running' (Wait-Until $running)
+    Check 'suspended start: both pings run' (Wait-Until { (Get-MarkedPings).Count -ge 2 } 60)
+    $id = Split-Path (& $watch).FullName -Leaf
+    [void](Wait-Remote (Start-Remote @('-Stop', $id)))
+    $r = Wait-Remote $poller 40
+    Check 'suspended start: after -Stop exit 130 and both pings are gone' ($r.Code -eq 130 -and (Wait-Until { (Get-MarkedPings).Count -eq 0 } 10))
+
+    # 19. M5: the job object helper that cannot load or a job object that cannot be made is infrastructure (exit 3), not 127
+    foreach ($hook in @(@('TYPE_LOAD_FAIL', 'job object helper'), @('JOB_CREATE_FAIL', 'job object'))) {
+        $rf = Join-Path $work "res-$($hook[0]).json"
+        $r = Wait-Remote (Start-Remote @('-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo @{ "MQ_REMOTE_TEST_$($hook[0])" = 1 })
+        $j = Get-Content $rf -Raw | ConvertFrom-Json
+        Check "job object ($($hook[0])): exit 3, infrastructure, the reason says what failed" ($r.Code -eq 3 -and $j.infra -eq $true -and $j.reason -match $hook[1])
+    }
+
+    # 20. M6: the time limit starts when the command runs, not while the run waits for a slot; a run with no output for -NoProgress s stops
+    $holder = Start-Ping 120 "-l $mk5"
+    New-Item -ItemType Directory -Force "$root\slot\1" | Out-Null
+    Set-Content "$root\slot\1\pid" "$($holder.Id)"      # a bare pid: alive as long as the process lives
+    $rf = Join-Path $work 'res-wait.json'
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('-Limit', '5', '-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', '"Start-Sleep -Seconds 2; exit 0"')
+    Check 'limit: the run waits for the slot' (Wait-Until { $d = & $watch; $d -and ((Get-Content "$($d.FullName)\state" -ErrorAction SilentlyContinue) -eq 'waiting-slot') })
+    $tw = Get-Date
+    Check 'limit: it has waited longer than the limit' (Wait-Until { ((Get-Date) - $tw).TotalSeconds -gt 7 } 30)
+    Remove-Item -Recurse -Force "$root\slot\1" -ErrorAction SilentlyContinue; $holder.Kill()
+    $r = Wait-Remote $poller 60
+    Check 'limit: a 2 s command with -Limit 5 after 7+ s of slot wait: exit 0, not 124' ($r.Code -eq 0)
+    $rf = Join-Path $work 'res-silent.json'
+    $r = Wait-Remote (Start-Remote @('-NoProgress', '4', '-IdleLimit', '0', '-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', '"Write-Output hi; Start-Sleep -Seconds 60"')) 60
+    $j = Get-Content $rf -Raw | ConvertFrom-Json
+    Check 'no progress: with the hang rule off (-IdleLimit 0), a log that does not grow for -NoProgress s stops the run with 124 and says why' ($r.Code -eq 124 -and $j.code -eq 124 -and $j.infra -eq $false -and $j.reason -match 'no output')
+
+    $r = Wait-Remote (Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"exit 124"')) 60
+
+
+    # 20b. the hang rule (the runner's own watchdog, on the Job Object's CPU counter), the runner's own time limit, and a stop by hand.
+    # The idle command is `ping`: it prints a line a second (so the log keeps growing: output is not progress) and uses no CPU.
+    function Get-Pings([string]$size) { @(Get-CimInstance Win32_Process -Filter "Name='PING.EXE'" | Where-Object { $_.CommandLine -like "*-l $size 127.0.0.1*" -and $_.CreationDate -ge $testStart }) }
+    # the new run's folder once its state is `running` (the process list is too slow on a busy machine to look for the ping meanwhile); '' when not in time
+    function Wait-Running($watch, [string]$size, [int]$sec = 90) {
+        $t = Get-Date; $d = $null; $st = ''; $n = 0
+        while (((Get-Date) - $t).TotalSeconds -lt $sec) {
+            $d = & $watch
+            if ($d) { $st = Read-File "$($d.FullName)\state"; if ($st -eq 'running') { return $d.FullName }; $n = (Get-Pings $size).Count }
+            Start-Sleep -Milliseconds 300
+        }
+        Write-Host "     (not running in time: run folder '$($d.FullName)', state '$st', pings $n)"; ''
+    }
+    $rf = Join-Path $work 'res-hung.json'
+    $watch = New-RunDirWatcher
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Wait-Remote (Start-Remote @('-IdleLimit', '6', '-IdleCpu', '1', '-ResultFile', "`"$rf`"", '--', 'ping.exe', '-n', '120', '-l', "$mk1", '127.0.0.1')) 90
+    $hungSecs = $sw.Elapsed.TotalSeconds
+    $j = Get-Content $rf -Raw | ConvertFrom-Json
+    $hungRun = & $watch
+    Check "hung: a command whose tree uses no CPU for -IdleLimit s is ended: exit 124, not infrastructure, reason 'hung: no CPU for N s (tree: ping ...)' (exit $($r.Code), $([int]$hungSecs) s)" ($r.Code -eq 124 -and $j.code -eq 124 -and $j.infra -eq $false -and $j.reason -match '^hung: no CPU for \d+ s \(tree: .*ping\.?e?x?e? \d+ ' -and $hungSecs -lt 45)
+    Check 'hung: its output did not count as progress (the ping printed a line a second, and -NoProgress is ignored with the hang rule on: the CPU rule ended it)' ($r.Out -match 'Reply from 127\.0\.0\.1' -and $r.Out -match 'hung: no CPU for')
+    Check 'hung: the run folder says so (a `hung` file, exit 124, the reason in `infra`, state done) and no stop was involved' ((Test-Path "$($hungRun.FullName)\hung") -and (Read-File "$($hungRun.FullName)\exit") -eq '124' -and (Read-File "$($hungRun.FullName)\infra") -match '^hung: no CPU for' -and (Read-File "$($hungRun.FullName)\state") -eq 'done' -and -not (Test-Path "$($hungRun.FullName)\stop"))
+    Check 'hung: the tree was ended by pid (no ping of this case is left) and the slot and lock are free' ((Wait-Until { (Get-Pings $mk1).Count -eq 0 } 15) -and @(Get-ChildItem "$root\lock", "$root\slot" -ErrorAction SilentlyContinue).Count -eq 0)
+
+    # a command that uses CPU is left alone, and so is a SILENT one: it spins with no output (-NoProgress 5 is given and must be ignored while the hang rule is on) until the test
+    # makes the go file. The test does that only after the run has gone a whole window (5 s), two ticks (2 s each) and the 5 s of -NoProgress with the spin in it and nothing ended it.
+    $go = Join-Path $work 'spin-go'; $up = Join-Path $work 'spin-up'
+    $spin = Join-Path $work 'spin.ps1'
+    Set-Content $spin '[IO.File]::WriteAllText($args[0], "up"); while (-not [IO.File]::Exists($args[1])) { $x = 1 + 1 }; Write-Output spun'
+    $sp = Start-Remote @('-IdleLimit', '5', '-IdleCpu', '1', '-NoProgress', '5', '--', 'powershell', '-NoProfile', '-File', "`"$spin`"", "`"$up`"", "`"$go`"")
+    $spinning = Wait-Until { Test-Path $up } 90
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($spinning -and $sw.Elapsed.TotalSeconds -lt 10 -and -not $sp.P.HasExited) { Start-Sleep -Milliseconds 200 }
+    $stillRunning = -not $sp.P.HasExited
+    Set-Content $go 'go'
+    $r = Wait-Remote $sp 90
+    Check "hung: a silent command that spins for a whole window, two ticks and -NoProgress 5 s is neither hung nor stopped for silence (output is not progress, and -NoProgress is ignored with the rule on): exit 0 (exit $($r.Code))" ($spinning -and $stillRunning -and $r.Code -eq 0 -and $r.Out -match 'spun' -and $r.Out -notmatch 'hung|no output')
+    $r = Wait-Remote (Start-Remote @('-IdleLimit', '0', '--', 'ping.exe', '-n', '12', '-l', "$mk3", '127.0.0.1')) 90
+    Check '-IdleLimit 0 turns the rule off: an idle command that ends by itself keeps its exit code 0' ($r.Code -eq 0 -and $r.Out -notmatch 'hung')
+    # the runner's own time limit: the poller is killed, so nobody but the runner can end it
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('-Limit', '15', '-IdleLimit', '0', '-NoProgress', '0', '--', 'ping.exe', '-n', '120', '-l', "$mk4", '127.0.0.1')
+    $lrd = Wait-Running $watch $mk4
+    Check 'runner limit: the command runs' ([bool]$lrd)
+    try { $poller.P.Kill() } catch { }
+    Check 'runner limit: with no poller the runner ends the command itself at the limit (exit 124, reason `time limit 15 s`, no stop file)' (Wait-Until { Test-Path "$lrd\exit" } 90)
+    Check "runner limit: the exit file says 124 and the infra file 'time limit 15 s'" ((Read-File "$lrd\exit") -eq '124' -and (Read-File "$lrd\infra") -eq 'time limit 15 s' -and (Test-Path "$lrd\limit") -and -not (Test-Path "$lrd\stop"))
+    $rf = Join-Path $work 'res-attach-limit.json'
+    $r = Wait-Remote (Start-Remote @('-Attach', (Split-Path $lrd -Leaf), '-ResultFile', "`"$rf`"")) 60
+    $j = Get-Content $rf -Raw | ConvertFrom-Json
+    Check 'runner limit: -Attach of that run reads 124, not infrastructure, with the reason' ($r.Code -eq 124 -and $j.infra -eq $false -and $j.reason -eq 'time limit 15 s')
+    Check 'runner limit: the ping is gone' (Wait-Until { (Get-Pings $mk4).Count -eq 0 } 15)
+    # a stop by hand: exit 130, not infrastructure, with its own reason; the follower says so
+    $rf = Join-Path $work 'res-hand.json'
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('-ResultFile', "`"$rf`"", '--', 'ping.exe', '-n', '120', '-l', "$mk5", '127.0.0.1')
+    $hrd = Wait-Running $watch $mk5
+    Check 'stop by hand: the command runs' ([bool]$hrd)
+    $st = Wait-Remote (Start-Remote @('-Stop', (Split-Path $hrd -Leaf))) 60
+    $r = Wait-Remote $poller 60
+    $j = Get-Content $rf -Raw | ConvertFrom-Json
+    Check "stop by hand: remote.ps1 -Stop ends it and the follower reads exit 130, not infrastructure, reason 'stopped by hand: -Stop' (follower exit $($r.Code), -Stop exit $($st.Code))" ($st.Code -eq 0 -and $r.Code -eq 130 -and $j.code -eq 130 -and $j.infra -eq $false -and $j.reason -eq 'stopped by hand: -Stop' -and (Read-File "$hrd\stop") -eq 'hand')
+
+    Check 'stop by hand: the ping is gone' (Wait-Until { (Get-Pings $mk5).Count -eq 0 } 15)
+
+
+    # 21. runner lows. The runner is held for 6 s after the command ended (hook), so what the end of the command did can be looked at.
+    # a) a grandchild that does not hold the log pipe (ShellExecute does not inherit handles) is ended with the command, not at the runner's exit
+    $lone = Join-Path $work 'lone-child.ps1'
+    Set-Content $lone ('$i = New-Object Diagnostics.ProcessStartInfo "ping.exe", "-n 60 -l ' + $mk + ' 127.0.0.1"; $i.UseShellExecute = $true; $i.WindowStyle = "Hidden"; [void][Diagnostics.Process]::Start($i); Start-Sleep -Seconds 8; exit 0')
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('--', 'powershell', '-NoProfile', '-File', "`"$lone`"") $repo @{ MQ_REMOTE_TEST_DELAY_AFTER_RUN_MS = 6000 }
+    Check 'detached grandchild: it runs while the command runs' (Wait-Until { @(Get-MarkedPings).Count -ge 1 } 60)
+    $rd = (& $watch).FullName
+    Check 'detached grandchild: the command ended' (Wait-Until { (Read-File "$rd\log") -match 'command took' } 60)
+    Check 'detached grandchild: it is gone right after the command, while the runner still lives' (@(Get-MarkedPings).Count -eq 0 -and -not (Test-Path "$rd\exit"))
+    $r = Wait-Remote $poller 60
+    Check 'detached grandchild: the run still ends with the command exit code 0' ($r.Code -eq 0)
+    # b) `busy now` that appears after the command ended on its own does not turn its result 0 into 3
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo @{ MQ_REMOTE_TEST_DELAY_AFTER_RUN_MS = 6000 }
+    Check 'busy after exit: the run started' (Wait-Until { $null -ne (& $watch) })
+    $rd = (& $watch).FullName
+    Check 'busy after exit: the command ended' (Wait-Until { (Read-File "$rd\log") -match 'command took' } 60)
+    Set-Content "$root\busy" 'now'
+    Check 'busy after exit: the watchdog saw the flag (preempted file)' (Wait-Until { Test-Path "$rd\preempted" } 20)
+    $r = Wait-Remote $poller 60
+    Remove-Item "$root\busy" -ErrorAction SilentlyContinue
+    Check 'busy after exit: the finished result 0 stays (not 3)' ($r.Code -eq 0)
+    # c) `busy now` while the run waits for a slot: exit 3 at once (infrastructure), the command never starts
+    $holder = Start-Ping 120 "-l $mk7"
+    New-Item -ItemType Directory -Force "$root\slot\1" | Out-Null
+    Set-Content "$root\slot\1\pid" "$($holder.Id)"
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('--', 'ping', '-n', '30', $marker, '127.0.0.1')
+    Check 'busy while waiting: the run waits for the slot' (Wait-Until { $d = & $watch; $d -and ((Get-Content "$($d.FullName)\state" -ErrorAction SilentlyContinue) -eq 'waiting-slot') })
+    $t0 = Get-Date
+    Set-Content "$root\busy" 'now'
+    $r = Wait-Remote $poller 30
+    $secs = ((Get-Date) - $t0).TotalSeconds
+    Remove-Item "$root\busy" -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force "$root\slot\1" -ErrorAction SilentlyContinue; $holder.Kill()
+    Check ("busy while waiting: exit 3 within 10 s ({0:N1} s), infra says preempted, no command started" -f $secs) ($r.Code -eq 3 -and $secs -lt 10 -and (Read-File "$((& $watch).FullName)\infra") -match 'preempted' -and @(Get-MarkedPings).Count -eq 0)
+
+    # 14. -Env: the job's own variables reach the command (the runner sets them before it starts it)
+    $r = Wait-Remote (Start-Remote @('-Env', 'MQ_TEST_VAR=hello-env', '-Env', 'MQ_TEST_TWO=a=b', '--', 'powershell', '-NoProfile', '-Command', '"Write-Output (''v1='' + $env:MQ_TEST_VAR); Write-Output (''v2='' + $env:MQ_TEST_TWO)"'))
+    Check 'env: -Env NAME=VALUE (twice, a value with an = in it) is set for the command' ($r.Code -eq 0 -and $r.Out -match 'v1=hello-env' -and $r.Out -match 'v2=a=b')
+
+    # 15. a retried `start` (its first call is still waiting for the runner's pid; a test hook delays that pid by 5 s): one runner, one pid for both
+    # answers (the agent claims the run id with an exclusive file, and the runner holds runner.lock for its life)
+    $b64 = { param($t) [Convert]::ToBase64String((New-Object Text.UTF8Encoding $false).GetBytes($t)) }
+    function New-StartVars([string]$id, [bool]$delay, [string]$ref = 'wip/none') {
+        if ($delay) { $env:MQ_REMOTE_TEST_DELAY_BEFORE_PID_MS = '5000' }
+        try { $jt = New-JobFile $m ([ordered]@{ RunId = $id; Worktree = "claim-$id"; Ref = $ref; Command = @('cmd', '/c', 'exit 0'); RepoId = ''; OwnerPath = ''; Clone = '' }) }
+        finally { Remove-Item Env:MQ_REMOTE_TEST_DELAY_BEFORE_PID_MS -ErrorAction SilentlyContinue }
+        $f = Join-Path $work "start-vars-$id.xml"
+        Export-Clixml -Path $f -InputObject ([ordered]@{ RunId = $id; JobB64 = (& $b64 $jt); RunnerB64 = (& $b64 (Get-RunnerText $m)); Interactive = 0 })
+        $f
+    }
+    $agentStart = Join-Path $work 'agent-start.ps1'
+    Set-Content $agentStart @'
+param([string]$VarsFile)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $env:MQ_TEST_REPO 'lib\remote-lib.ps1')
+$m = Resolve-Machine (Import-Machines $env:MQ_MACHINES) 'local'
+$r = Invoke-Agent $m 'start' (Import-Clixml $VarsFile) 90
+Write-Output ("CODE=$($r.Code) OUT=$($r.Out.Trim()) ERR=$($r.Err.Trim())")
+'@
+    $claimId = New-RunId; $claimRd = "$root\run\$claimId"
+    $claimVars = New-StartVars $claimId $true
+    $c1 = Start-Ps $agentStart "`"$claimVars`"" $repo @{ MQ_TEST_REPO = $repo }
+    Check 'claim: the first start has taken the run id (its runner is still 5 s from writing its pid)' (Wait-Until { (Test-Path "$claimRd\claim") -and -not (Test-Path "$claimRd\pid") } 30)
+    $c2 = Start-Ps $agentStart "`"$claimVars`"" $repo @{ MQ_TEST_REPO = $repo }
+    $o1 = (Wait-Remote $c1 90).Out; $o2 = (Wait-Remote $c2 90).Out
+    $p1 = if ($o1 -match 'RC-STARTED (\d+)') { $Matches[1] } else { '' }; $p2 = if ($o2 -match 'RC-STARTED (\d+)') { $Matches[1] } else { '' }
+    $filePid = ((Read-File "$claimRd\pid") -split '\s+')[0]
+    Check "claim: both starts answer with the same runner pid ($p1, $p2; the pid file says $filePid)" ($p1 -and $p1 -eq $p2 -and $p1 -eq $filePid)
+    [void](Wait-Until { Test-Path "$claimRd\exit" } 60)
+    $runLines = @((Read-File "$claimRd\log") -split "`n" | Where-Object { $_ -match "^remote: run $claimId on " })
+    Check "claim: one runner only for the run id (log lines `"run $claimId on`": $($runLines.Count))" ($runLines.Count -eq 1)
+    # two runs started close together, the first one's runner 5 s from writing its pid: each has its own copy of runner.ps1 (a shared file that every
+    # start rewrites meets a sharing violation while another runner's powershell.exe reads it), and both runs end with exit 0
+    $twoA = New-RunId; $twoB = New-RunId; $twoRdA = "$root\run\$twoA"; $twoRdB = "$root\run\$twoB"
+    # (a ref the runner can fetch: an empty commit pushed to the test machine's repository; the two runs use worktrees of their own below)
+    $seed = Join-Path $work 'seed'; New-Item -ItemType Directory -Force $seed | Out-Null
+    & { $ErrorActionPreference = 'Continue'      # (a native command's stderr text is not an error here)
+        git init -q $seed *> $null; git -C $seed -c user.name=t -c user.email=t@t commit -q --allow-empty -m seed *> $null
+        if (-not (Test-Path "$root\repo.git\HEAD")) { git init --bare -q "$root\repo.git" *> $null }
+        git -C $seed push -q "$root\repo.git" HEAD:refs/heads/wip/two-starts *> $null }
+    $twoVarsA = New-StartVars $twoA $true 'wip/two-starts'; $twoVarsB = New-StartVars $twoB $false 'wip/two-starts'
+    $twoPA = Start-Ps $agentStart "`"$twoVarsA`"" $repo @{ MQ_TEST_REPO = $repo }
+    $twoPB = Start-Ps $agentStart "`"$twoVarsB`"" $repo @{ MQ_TEST_REPO = $repo }
+    $twoOA = (Wait-Remote $twoPA 90).Out; $twoOB = (Wait-Remote $twoPB 90).Out
+    [void](Wait-Until { (Test-Path "$twoRdA\exit") -and (Test-Path "$twoRdB\exit") } 60)
+    Check "two starts: both answered RC-STARTED ($($twoOA.Trim()) | $($twoOB.Trim()))" ($twoOA -match 'RC-STARTED \d+' -and $twoOB -match 'RC-STARTED \d+')
+    Check 'two starts: each run has its own runner copy under its run folder, none is shared in bin' ((Test-Path "$twoRdA\bin\runner.ps1") -and (Test-Path "$twoRdB\bin\runner.ps1") -and -not (Test-Path "$root\bin\runner.ps1"))
+    Check "two starts: both runs end with exit 0 (A $((Read-File "$twoRdA\exit")), B $((Read-File "$twoRdB\exit")))" ((Read-File "$twoRdA\exit") -eq '0' -and (Read-File "$twoRdB\exit") -eq '0')
+    # a `stop` that stands before the runner begins: it ends at once with exit 3 and does no work
+    $preId = New-RunId; $preRd = "$root\run\$preId"
+    New-Item -ItemType Directory -Force $preRd | Out-Null; Set-Content "$preRd\stop" 'stop'
+    $pre = Start-Ps $agentStart "`"$(New-StartVars $preId $false)`"" $repo @{ MQ_TEST_REPO = $repo }
+    [void](Wait-Remote $pre 90); [void](Wait-Until { Test-Path "$preRd\exit" } 60)
+    Check 'stop before the runner begins: exit 3, infra says stopped, no lock taken, the command never ran' ((Read-File "$preRd\exit") -eq '3' -and (Read-File "$preRd\infra") -match 'stopped by -Stop' -and -not ((Read-File "$preRd\log") -match "run $preId on") -and -not (Test-Path "$preRd\held"))
+
+    # 16. an agent call ends itself (a Windows worker leaked about 10 sshd + powershell pairs a minute, 2026-12-13: a client that died left its call
+    #     waiting for stdin or for its child, and sshd keeps a session until its child exits). The bootstrap process stands for the call there.
+    function Start-Boot([string]$b64, [switch]$NoRead) {     # -NoRead: nobody reads its output (a pipe that fills up)
+        $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $b64"
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $p = New-Object Diagnostics.Process; $p.StartInfo = $psi; [void]$p.Start(); [void]$started.Add($p)
+        if ($NoRead) { return [pscustomobject]@{ P = $p; Out = $null; Err = $null } }
+        [pscustomobject]@{ P = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
+    }
+    # a) the client died while it wrote (stdin never closes): the bootstrap gives up after its read limit (3 s here) and exits 255; the old one waits for ever
+    $new = Start-Boot (Get-BootB64 $false 3000)
+    $old = Start-Boot (Get-BootB64 $false 3000 $true)
+    foreach ($b in $new, $old) { $b.P.StandardInput.Write('Start-Sleep -Seconds 1; '); $b.P.StandardInput.Flush() }
+    Check 'client died mid-write: the bounded bootstrap ends by itself within its limit, exit 255, and says why' ($new.P.WaitForExit(60000) -and $new.P.ExitCode -eq 255 -and $new.Err.Result -match 'no script on stdin within 3 s')
+    Check 'client died mid-write (control): the old unbounded bootstrap is still waiting at that moment' (-not $old.P.HasExited)
+    $old.P.Kill()
+    # a2) the whole script arrived with its end mark but the end of stdin never does (seen on a Windows worker): the call runs at once
+    $mark = Start-Boot (Get-BootB64 $false)
+    $mb = (New-Object Text.UTF8Encoding $false).GetBytes('Write-Output marked-ok') + [byte]0
+    $mark.P.StandardInput.BaseStream.Write($mb, 0, $mb.Length); $mark.P.StandardInput.Flush()
+    Check 'end mark: a script that ends with a NUL byte runs without the end of stdin, and exits' ($mark.P.WaitForExit(60000) -and $mark.P.ExitCode -eq 0 -and $mark.Out.Result -match 'marked-ok')
+    # b) the client died while the agent script blocks on a child (a watchdog of 4 s is sent in front): the call and its child go, exit 124; a
+    #    process the script started detached (a runner starts through Win32_Process.Create) is not touched
+    $blocker = @'
+$i = New-Object Diagnostics.ProcessStartInfo 'ping.exe', '-n 300 -l @@MK@@ 127.0.0.1'; $i.UseShellExecute = $false; $i.CreateNoWindow = $true
+$kid = [Diagnostics.Process]::Start($i)
+$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'ping.exe -n 300 -l @@MK@@ 127.0.0.1' }
+Write-Output "kid=$($kid.Id) detached=$($r.ProcessId)"; [Console]::Out.Flush()
+$kid.WaitForExit()
+'@.Replace('@@MK@@', "$mk")
+    $wd = Start-Boot (Get-BootB64 $false)
+    $wd.P.StandardInput.Write((Get-WatchdogText $m 4) + $blocker); $wd.P.StandardInput.Close()
+    $ended = $wd.P.WaitForExit(90000)
+    $kidId = 0; $detId = 0
+    if ($wd.Out.Result -match 'kid=(\d+) detached=(\d+)') { $kidId = [int]$Matches[1]; $detId = [int]$Matches[2] }
+    if ($detId) { [void]$cimStarted.Add(@{ Id = $detId; Created = (Get-StartTicks $detId) }) }
+    Check 'client died while the agent blocks: the watchdog ended the call (exit 124) within its limit' ($ended -and $wd.P.ExitCode -eq 124)
+    Check 'client died while the agent blocks: the call''s child process is gone' ($kidId -gt 0 -and -not (Alive $kidId))
+    Check 'client died while the agent blocks: a process started detached (as a runner is) is untouched' ($detId -gt 0 -and (Alive $detId))
+    # b2) the walk of the tree cannot hold the exit back: a CIM call that hangs (a hook of the watchdog puts a 300 s sleep in its place) is given up after 25 s
+    $env:MQ_TEST_DOG_CIM_HANG = '300'
+    try { $hang = Start-Boot (Get-BootB64 $false) } finally { Remove-Item Env:MQ_TEST_DOG_CIM_HANG -ErrorAction SilentlyContinue }
+    $hsw = [Diagnostics.Stopwatch]::StartNew()
+    $hang.P.StandardInput.Write((Get-WatchdogText $m 3) + 'Start-Sleep -Seconds 600'); $hang.P.StandardInput.Close()
+    $hended = $hang.P.WaitForExit(90000)
+    Check "watchdog: a hanging CIM call does not hold the exit back (exit 124 after $([int]$hsw.Elapsed.TotalSeconds) s: the limit and at most 25 s)" ($hended -and $hang.P.ExitCode -eq 124 -and $hsw.Elapsed.TotalSeconds -lt 45)
+    # b3) the exit does not wait for a writer either: the script fills stderr (1 MB into a pipe nobody reads) and blocks in the write
+    $full = Start-Boot (Get-BootB64 $false) -NoRead
+    $fsw = [Diagnostics.Stopwatch]::StartNew()
+    $full.P.StandardInput.Write((Get-WatchdogText $m 3) + '[Console]::Error.Write(''x'' * 1048576); Start-Sleep -Seconds 600'); $full.P.StandardInput.Close()
+    $fended = $full.P.WaitForExit(90000)
+    Check "watchdog: a call blocked writing to a full stderr pipe is ended (exit 124 after $([int]$fsw.Elapsed.TotalSeconds) s)" ($fended -and $full.P.ExitCode -eq 124 -and $fsw.Elapsed.TotalSeconds -lt 45)
+    # c) a call that ends on its own is not held back by its watchdog (the second runspace must not keep the process alive)
+    $quick = Start-Boot (Get-BootB64 $false)
+    $quick.P.StandardInput.Write((Get-WatchdogText $m 600) + 'Write-Output quick'); $quick.P.StandardInput.Close()
+    Check 'a call that finishes: ends at once (the watchdog of 600 s does not hold it), exit 0, its answer' ($quick.P.WaitForExit(60000) -and $quick.P.ExitCode -eq 0 -and $quick.Out.Result -match 'quick')
+    # d) prepare and probe stop our own old leftovers and nothing else. A bootstrap of the test's own (a hook) stands for ours, so that no other
+    #    session's live call on this machine can match; a leftover is a process with exactly that command line, in the real shape of a call:
+    #    `powershell -c "powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand <b64>"`, the script on stdin.
+    function New-TestBoot { [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-BootText $false 120000) + ";#test-$([Guid]::NewGuid().ToString('N'))")) }
+    function Start-Leftover([string]$b64, [string]$script) {
+        $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -c `"powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $b64`""
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $p = New-Object Diagnostics.Process; $p.StartInfo = $psi; [void]$p.Start(); [void]$started.Add($p)
+        [void]$p.StandardOutput.ReadToEndAsync(); [void]$p.StandardError.ReadToEndAsync()
+        $bytes = (New-Object Text.UTF8Encoding $false).GetBytes($script) + [byte]0
+        $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length); $p.StandardInput.Flush()
+        $p
+    }
+    $pidFile = Join-Path $work 'leftover-pids.txt'
+    $ubA = New-TestBoot; $ubB = New-TestBoot
+    # A: starts a ping child (Process.Start: it is a descendant, must die with the call) and one through Win32_Process.Create (parent: the WMI
+    #    service, as a runner's is: must live), then blocks. B: only blocks; the test lists it as a LONG call.
+    $leftA = Start-Leftover $ubA (@'
+$i = New-Object Diagnostics.ProcessStartInfo 'ping.exe', '-n 300 -l @@MK@@ 127.0.0.1'; $i.UseShellExecute = $false; $i.CreateNoWindow = $true
+$kid = [Diagnostics.Process]::Start($i)
+$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'ping.exe -n 300 -l @@MK@@ 127.0.0.1' }
+[IO.File]::WriteAllText('@@F@@', "$($kid.Id) $($r.ProcessId) $PID")
+Start-Sleep -Seconds 600
+'@.Replace('@@F@@', $pidFile).Replace('@@MK@@', "$mk"))
+    $pidFileB = Join-Path $work 'leftover-b-pid.txt'
+    $leftB = Start-Leftover $ubB ('[IO.File]::WriteAllText(''' + $pidFileB + ''', "$PID"); Start-Sleep -Seconds 600')
+    $decoy = Start-Boot ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Start-Sleep -Seconds 120')))        # the shape of a call, another script
+    Set-Content (Join-Path $work 'runner.ps1') 'param([string]$RunDir); Start-Sleep -Seconds 120'
+    $fakeRunner = Start-CimProcess "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$(Join-Path $work 'runner.ps1')`" -RunDir `"$work\run1`""
+    Check 'leftover cleanup (setup): the test''s leftovers run in the shape of a call, A has started its two pings' ((Wait-Until { Test-Path $pidFile } 60) -and (Wait-Until { Test-Path $pidFileB } 60) -and -not $leftA.HasExited -and -not $leftB.HasExited)
+    # the shell (what Start-Leftover returns) is the parent; the bootstrap, which the cleanup names, is the powershell inside it
+    $kidId = 0; $detId = 0; $bootA = 0; $bootB = [int](Read-File $pidFileB)
+    if ((Read-File $pidFile) -match '^(\d+) (\d+) (\d+)$') { $kidId = [int]$Matches[1]; $detId = [int]$Matches[2]; $bootA = [int]$Matches[3] }
+    if ($detId) { [void]$cimStarted.Add(@{ Id = $detId; Created = (Get-StartTicks $detId) }) }
+    $env:MQ_REMOTE_TEST_BOOT_B64 = $ubA; $env:MQ_REMOTE_TEST_BOOT_LONG_B64 = $ubB
+    try {
+        $r = Invoke-Agent $m 'prepare' ([ordered]@{ Interactive = 0 }) 90
+        Check 'leftover cleanup: a call younger than its limit (10 min short, 40 min long) is left alone' ($r.Code -eq 0 -and $r.Out -notmatch 'mq-cleanup' -and -not $leftA.HasExited -and -not $leftB.HasExited)
+        # both are older than 2 s; the short limit is 1 s, the long one far away: only the short call (A) goes
+        $env:MQ_REMOTE_TEST_STALE_SHORT_SEC = '1'; $env:MQ_REMOTE_TEST_STALE_LONG_SEC = '100000'
+        [void](Wait-Until { ((Get-Date) - (Get-Process -Id $bootB).StartTime).TotalSeconds -gt 2 } 30)
+        $r = Invoke-Agent $m 'prepare' ([ordered]@{ Interactive = 0 }) 90
+        $logLine = (Read-File "$root\agent-cleanup.log") -split "`n" | Where-Object { $_ -match "pid $bootA " } | Select-Object -First 1
+        Check "leftover cleanup: the old short call is stopped and logged (bootstrap pid $bootA); the call listed LONG is not (its limit is 100000 s)" ($r.Code -eq 0 -and $leftA.WaitForExit(20000) -and -not (Alive $bootA) -and $r.Out -match "mq-cleanup: stopped leftover agent call pid $bootA " -and $logLine -and -not $leftB.HasExited -and (Alive $bootB) -and $r.Out -notmatch "pid $bootB ")
+        $nProc = if ("$logLine" -match '(\d+) processes\)') { [int]$Matches[1] } else { 0 }
+        Check "leftover cleanup: it stopped the call, its ping and the shell that started it ($nProc processes; a conhost may count)" ($nProc -ge 3 -and $nProc -le 5)
+        Check 'leftover cleanup: the ping the call started is gone' ($kidId -gt 0 -and -not (Alive $kidId))
+        Check 'leftover cleanup: the ping started through Win32_Process.Create (as a runner is), a fake runner and a powershell of the same shape with another script are spared' ($detId -gt 0 -and (Alive $detId) -and (Alive $fakeRunner) -and -not $decoy.P.HasExited -and $r.Out -match 'RC-OK busy=')
+        # a long call goes by its own limit; probe runs the cleanup too
+        $env:MQ_REMOTE_TEST_STALE_LONG_SEC = '1'
+        $r = Invoke-Agent $m 'probe' @{ Channel = 'stable' } 90
+        Check 'leftover cleanup: probe stops the old long call by the long limit, and still spares the runner and the decoy' ($r.Code -eq 0 -and $leftB.WaitForExit(20000) -and -not (Alive $bootB) -and $r.Out -match "mq-cleanup: stopped leftover agent call pid $bootB " -and (Alive $detId) -and (Alive $fakeRunner) -and -not $decoy.P.HasExited)
+        $r = Invoke-Agent $m 'probe' @{ Channel = 'stable' } 90
+        Check 'leftover cleanup: and then finds nothing more to stop' ($r.Code -eq 0 -and $r.Out -notmatch 'mq-cleanup')
+    } finally {
+        Remove-Item Env:MQ_REMOTE_TEST_BOOT_B64, Env:MQ_REMOTE_TEST_BOOT_LONG_B64, Env:MQ_REMOTE_TEST_STALE_SHORT_SEC, Env:MQ_REMOTE_TEST_STALE_LONG_SEC -ErrorAction SilentlyContinue
+    }
+    # 22. the project config reaches the transport: `Prefix` names the owner marker, the machine's `Env` and `PathAppend` reach the command (the job's own
+    #     -Env wins), `SyncDenyPath` and `SyncMaxMb` extend the sync guard
+    $pc = Join-Path $work 'project.psd1'
+    Write-TestFile $pc "@{ Name = 'tp'; Prefix = 'zz'; SyncDenyPath = @('*secret*'); SyncMaxMb = 2 }"
+    Write-TestFile (Join-Path $mhome 'machines\local.psd1') "@{ Alias = 'local'; Os = 'windows'; Root = '$root'; MaxJobs = 1; Transport = 'local'; Env = @{ MQ_MACHINE_VAR = 'from-machine'; MQ_BOTH = 'machine' }; PathAppend = @('%TEMP%\mq-path-test') }"
+    $pv = @{ MQ_PROJECT_CONFIG = $pc }
+    $r = Wait-Remote (Start-Remote @('-Env', 'MQ_BOTH=job', '--', 'powershell', '-NoProfile', '-Command', '"Write-Output (''mv='' + $env:MQ_MACHINE_VAR); Write-Output (''both='' + $env:MQ_BOTH); Write-Output (''path='' + ($env:PATH -split '';'' | Select-Object -Last 1))"') $repo $pv)
+    Check "machine config: the machine's Env reaches the command, the job's own -Env wins over it (got: $($r.Out -replace "`r?`n", ' / '))" ($r.Code -eq 0 -and $r.Out -match 'mv=from-machine' -and $r.Out -match 'both=job')
+    Check 'machine config: PathAppend is appended to PATH on the machine, %TEMP% expanded there' ($r.Out -match [regex]::Escape("path=$env:TEMP\mq-path-test"))
+    Check 'prefix: the project''s Prefix names the owner marker the runner writes (.zz-owner)' ((Read-File "$root\wt\$wtName\.zz-owner") -match "repo=$repoId" -and (Read-File "$root\wt\$wtName\.zz-owner") -match "(?m)^name=$([regex]::Escape($wtName))$")
+    # a bad prefix is refused by the agent (RC-FAIL, exit 3) and by the runner (infrastructure, before any lock); the controller refuses it first
+    $bp = Invoke-Agent $m 'poll' ([ordered]@{ RunId = '20260101-000009-abcd'; Offset = '0'; MQ_PREFIX = 'a b' })
+    Check 'prefix: the agent refuses a prefix with a character outside letters, digits, _ and - (RC-FAIL bad prefix, exit 3)' ($bp.Code -eq 3 -and $bp.Out -match 'RC-FAIL bad prefix')
+    $badId = New-RunId; $badRd = "$root\run\$badId"
+    $jbad = (New-JobFile $m ([ordered]@{ RunId = $badId; Worktree = "claim-$badId"; Ref = 'wip/none'; Command = @('cmd', '/c', 'exit 0'); RepoId = ''; OwnerPath = ''; Clone = '' })) | ConvertFrom-Json
+    $jbad.prefix = 'a b'
+    $badVars = Join-Path $work "start-vars-$badId.xml"
+    Export-Clixml -Path $badVars -InputObject ([ordered]@{ RunId = $badId; JobB64 = (& $b64 ($jbad | ConvertTo-Json -Depth 4)); RunnerB64 = (& $b64 (Get-RunnerText $m)); Interactive = 0 })
+    [void](Wait-Remote (Start-Ps $agentStart "`"$badVars`"" $repo @{ MQ_TEST_REPO = $repo }) 90)
+    [void](Wait-Until { Test-Path "$badRd\exit" } 60)
+    Check 'prefix: a runner given a bad prefix ends the run at once with exit 3 and says why (infrastructure), no lock taken' ((Read-File "$badRd\exit") -eq '3' -and (Read-File "$badRd\infra") -match 'bad prefix' -and -not (Test-Path "$badRd\held"))
+    $secretFile = Join-Path $scratch 'my-secret.txt'
+    Set-Content $secretFile 'k'
+    $r = Wait-Remote (Start-Remote $dry $scratch $pv)
+    Check "sync guard: the project's SyncDenyPath (*secret*) refuses an untracked file, exit 1, named" ($r.Code -eq 1 -and $r.Out -match 'my-secret\.txt' -and $r.Out -match 'matches \*secret\*')
+    $r = Wait-Remote (Start-Remote (@('-AllowUntracked', '*secret*') + $dry) $scratch $pv)
+    Check 'sync guard: -AllowUntracked still lets it through' ($r.Code -eq 0 -and $r.Out -match 'sync commit')
+    Remove-Item $secretFile
+    $fs = [IO.File]::Create("$scratch\three.bin"); $fs.SetLength(3MB); $fs.Dispose()
+    $r = Wait-Remote (Start-Remote $dry $scratch $pv)
+    Check 'sync guard: the project''s SyncMaxMb (2) is the size limit, not 20' ($r.Code -eq 1 -and $r.Out -match 'three\.bin' -and $r.Out -match 'over 2 MB')
+    Remove-Item "$scratch\three.bin"
+    # the probe through the command: no Toolchain named = no toolchain compared; a Toolchain no worker has is refused (permanent) in the printed line
+    $r = Wait-Remote (Start-Remote @('-Probe', '-ProbeItems', 'msvc') $repo @{}) 120
+    Check "probe: with no Toolchain in the project config nothing is compared and no rustc line is asked for (exit $($r.Code))" ($r.Code -eq 0 -and $r.Out -match '(?m)^local\s+ok ' -and $r.Out -match 'toolchain not checked' -and $r.Out -match 'msvc (yes|no)')
+    Write-TestFile (Join-Path $work 'tc.psd1') "@{ Name = 'tp'; Toolchain = 'no-such-toolchain-xyz' }"
+    $r = Wait-Remote (Start-Remote @('-Probe') $repo @{ MQ_PROJECT_CONFIG = (Join-Path $work 'tc.psd1') }) 120
+    Check "probe: a Toolchain the worker does not have is reported as missing (exit $($r.Code))" ($r.Code -eq 0 -and $r.Out -match "toolchain 'no-such-toolchain-xyz' missing")
+} finally {
+    foreach ($p in $started) { try { if (-not $p.HasExited) { $p.Kill() } } catch { } }     # only Process objects this test started
+    foreach ($c in $cimStarted) { try { if ((Get-Process -Id $c.Id -ErrorAction SilentlyContinue) -and (Get-StartTicks $c.Id) -eq $c.Created) { Stop-Process -Id $c.Id -Force } } catch { } }
+    # Detached runners (their command line is exactly what agent.ps1 builds, with this test's own root) and the marked pings the flood
+    # command started, both created after the test began. Never matched by a substring anywhere in a command line: that would hit
+    # whatever shell runs this test.
+    $sizes = ' -l (' + (($mk..($mk + 7)) -join '|') + ') 127\.0\.0\.1'
+    $runnerLine = '^powershell\.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + [regex]::Escape("$root\run\") + '[0-9a-f-]+' + [regex]::Escape('\bin\runner.ps1') + '" -RunDir "'
+    foreach ($c in @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='ping.exe'" -ErrorAction SilentlyContinue)) {
+        if ($c.CreationDate -lt $testStart) { continue }
+        if (($c.Name -eq 'powershell.exe' -and $c.CommandLine -match $runnerLine) -or ($c.Name -eq 'ping.exe' -and $c.CommandLine -match $sizes)) { Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+    [void](Wait-Until { -not (@(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match $runnerLine }).Count) } 20)
+    if ((Test-Path "$root\.mq-test") -and (Split-Path $root -Parent) -eq $base) { Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue }
+}
+Complete-Tests

@@ -1,0 +1,1 @@
+{"Id":"20261213141500123-4242-a3f","Time":639010000000000000,"Pid":4242,"Start":133500000000000000,"Worktree":"app-1a2b3c4d","Class":"build","Group":"","Only":"","Pinned":[],"Exclude":[],"Running":false,"Command":"cargo build -p core","Turn":3}

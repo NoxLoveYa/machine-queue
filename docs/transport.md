@@ -1,0 +1,142 @@
+# Transport
+
+How `mq remote` reaches a worker and runs one command there: the calls, the agent, the runner, the run folder and the rules that keep a run
+from hanging. The controller code is `lib/remote-lib.ps1` (calls and files it builds) and `lib/remote-main.ps1` (`mq remote`); the worker code
+is `remote/agent.{ps1,sh}`, `remote/runner.{ps1,sh}` and `remote/watchdog.{ps1,sh}`. Names here are invented (`builder`, `mini`, project `app`).
+
+## One call
+
+Every call to a worker is one `ssh <alias> <command>` with a script on stdin and the answer on stdout. Nothing is installed on the worker: the
+controller sends the agent (or the runner) text with every call.
+
+- **Windows worker:** the command is a fixed bootstrap, `powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand <base64>`. It reads
+  the script from stdin (at most 30 s; the script ends with a NUL byte so the read does not wait for the end of stdin) and runs it.
+- **macOS worker:** the command is `bash -s`.
+- **Exit 255** means ssh failed or the call timed out. SSH options: `BatchMode=yes`, `ServerAliveInterval=4`, `ServerAliveCountMax=3`, `ConnectTimeout=8`.
+- **The watchdog** (`remote/watchdog.*`, `@@SEC@@` is the call's timeout plus 20 s) goes in front of every script and ends the call's own process tree
+  when the call outlives it (Windows: exit 124, nothing written; macOS: a background subshell named `mq-watchdog`). A runner is never part of it.
+- **Leftovers:** `prepare` and `probe` stop calls of an older controller that outlived their limit (10 min, 40 min for a long call), recognised by their
+  exact bootstrap command line. One `<prefix>-cleanup:` line per call stopped is printed and appended to `<root>/agent-cleanup.log`.
+
+**The bootstrap is frozen** byte for byte. A controller of an older release recognises our leftovers by it and the reverse. `test/remote.test.ps1`
+pins the base64 of the four variants (short, long, unbounded legacy, the 3 s read of the tests). A change to the text needs the old text added to the
+legacy list (`BootLong`) first.
+
+## The agent
+
+The script's first part is a **prelude**: one assignment per variable, `$Name = 'value'` (PowerShell, ints bare) or `NAME='value'` (sh; the key
+`HeavyMatch` becomes `HEAVY_MATCH`, `MQ_PREFIX` stays, a value starting with `~/` becomes `"$HOME"/...`). The variables:
+
+| Variable (Windows / macOS) | Meaning |
+|---|---|
+| `Action`, `Root` / `ACTION`, `ROOT` | always. `Root` is the machine's build root |
+| `MQ_PREFIX` | the project's `Prefix` (default `mq`): the scheduled task `<prefix>-run-<id>` (Windows interactive runs), the owner marker `.<prefix>-owner`, the `<prefix>-cleanup:` lines. Only `[A-Za-z0-9_-]`; anything else answers `RC-FAIL bad prefix`, exit 3 |
+| `PathAppend` / `PATH_APPEND` | the machine's `PathAppend`, joined by `;` (Windows) or `:` (macOS), appended to PATH. `%VAR%` (Windows) and a leading `~/` are expanded per entry |
+| `Channel` / `CHANNEL` | probe only: the project's `Toolchain`. Empty or absent: **no `rustc=` line is asked for** (below) |
+| `ProbeMsvc` / `PROBE_XWIN` | probe only: non-empty adds `msvc=` (Windows) or `xwin=` (macOS) |
+| `HeavyMatch`, `HeavyIgnore`, `HeavyStateGlob`, `HeavyName` / `HEAVY_*` | probe only: the machine's `Heavy` keys (below) |
+| `RunId`, `Offset`, `Why`, `JobB64`, `RunnerB64`, `KeepB64`, `Repo`, `Clone`, `Leased`, `BudgetGb`, `Apply`, `Interactive` | the action's own arguments |
+| `Test*` / `TEST_*` | test hooks, never set in production (`MQ_REMOTE_TEST_<NAME>` in the controller's environment) |
+
+Actions and their answers (every answer is `RC...` lines; exit 3 with `RC-FAIL <why>` is a refusal):
+
+| Action | Does | Answer |
+|---|---|---|
+| `prepare` | makes `wt run bin slot lock`, the bare `repo.git`, drops finished runs beyond 30, stops leftovers | `RC-OK busy=<none\|drain\|text>` |
+| `start` | claims the run id (exclusive file), writes the job and the runner into the run folder, starts the runner detached (Windows: `Win32_Process.Create`, or a hidden scheduled task for `Interactive`; macOS: `nohup caffeinate -i bash`) | `RC-STARTED <pid>` (a repeated start of the same id answers the same pid) |
+| `poll` | records that somebody follows the run, returns the new log bytes | `RC\|state\|exit\|age\|offset\|base64 chunk\|infra\|peak` |
+| `stop` | writes `stop` (`hand` with `Why = hand`), waits for a live runner to end its job, else closes the run | `RC-STOPPED ...` |
+| `prune` | lists the worktree folders of this repository and clone and deletes the stale ones (`Apply = 1`) | `WT\|name\|MB\|last use\|status\|deleted` lines, `RC-OK pruned` |
+| `probe` | what the queue needs to place a job | `key=value` lines |
+
+**Poll line.** `state` is `starting`, `waiting-worktree`, `waiting-slot`, `syncing`, `running`, `done` or `missing`. `exit` is empty until the run ends.
+`age` is the seconds since the heartbeat (`-1` if none). `infra` (7th field, may be missing) is the reason when the runner itself set the exit;
+`peak` (8th, may be missing or empty) is the command's peak memory in MB. A reader ignores fields it does not know.
+
+**Probe lines:** `host`, `rustc` (only with a `Channel`), `msvc` / `xwin` (only when asked), `free_gb`, `mem_free_gb`, `mem_total_gb`, `cpus`, `ac`,
+`busy`, `runners` (runs alive here), `heavy`, `heavy_heap`, `heavy_cpu`, `cpu_pct`. A reader must not rely on the order..
+
+### Heavy
+
+A machine's `Heavy` section names a long job the queue leaves room for: `Match` and `Ignore` are regular expressions matched, case-insensitively, on
+each process's command line (.NET regular expressions on Windows, extended ones on macOS). A process that matches `Match` and not `Ignore` is heavy:
+the probe says `heavy=<HeavyName, default yes>` (any non-empty value means heavy), else `heavy=`. No `Match`: never heavy, no look at the process list.
+A process list that cannot be read counts as heavy (the safe side) on Windows when a `Match` is configured. macOS differs: an unreadable list is not heavy.
+
+When heavy, `StateGlob` (absolute, or relative to the build root; macOS accepts several globs separated by spaces, Windows by `;`) names state files.
+Of every file that has the line `status=running`, the largest `heap=` (GB) and `cpu=` (threads) are reported as `heavy_heap=` and `heavy_cpu=`;
+a line is written only for a number above 0. The queue reserves those, else the machine's `Heavy.MemGb` and `Heavy.Threads`.
+
+### The toolchain rule
+
+The project config's `Toolchain` names what a worker must match (for a Rust project the cargo preset defaults it from `rust-toolchain.toml`). **A project that
+names none is never compared**: the probe is sent no `Channel`, the worker answers no `rustc=` line, `Get-ToolchainRefusal` returns `$null`, and no job
+waits for it. (A job once waited for ever because the controller read a toolchain file a non-Rust project did not have.) With a `Toolchain` the id of a
+toolchain is the commit hash of `rustc +<toolchain> -Vv`: the worker's `rustc=` line against `Get-ControllerToolchainId`. `Get-ToolchainRefusal` returns
+`@{ Reason; Permanent = $true }` for a worker without it (`toolchain '<name>' missing`) or with another (`toolchain '<name>' differs from the controller's`).
+Another toolchain does not mend while a job waits, so the queue reports it as a **permanent** reason and does not wait for it.
+
+## The job file and the runner
+
+`start` carries the job file: JSON on Windows (`job.json`), a sourced sh file on macOS (`job.sh`, an array `JOB_CMD=(...)` for the command).
+
+| Windows field / macOS variable | Meaning |
+|---|---|
+| `runId`, `root`, `worktree`, `ref`, `slots` / `JOB_RUN_ID`, `JOB_ROOT`, `JOB_WORKTREE`, `JOB_REF`, `JOB_SLOTS` | the run, the build root, the folder `wt/<worktree key>`, the pushed ref `wip/<key>`, the slot count (the machine's `MaxJobs`) |
+| `autocrlf`, `repoId`, `ownerPath`, `clonePath` / `JOB_AUTOCRLF`, `JOB_REPO_ID`, `JOB_OWNER_PATH`, `JOB_CLONE_PATH` | git setting and the data of the owner marker |
+| `pollLimit`, `slotLimit` / `JOB_POLL_LIMIT`, `JOB_SLOT_LIMIT` | seconds without a poll before the run stops (infra), and waiting for a free slot before it gives up (infra) |
+| `limit`, `idleSeconds`, `idleCpuSeconds` / `JOB_LIMIT`, `JOB_IDLE_SECONDS`, `JOB_IDLE_CPU` | the time limit and the hang rule (below); 0 = off |
+| `env` / `export NAME=value` lines | the command's variables, later winning: the machine's `Env`, the thread grant (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, capped by the machine's `CargoBuildJobs`, `TestThreads`; a preset renames them with `ThreadEnv`), then `mq remote -Env` pairs |
+| `pathAppend` / `JOB_PATH_APPEND` | the machine's `PathAppend` (a list; a colon-separated string) |
+| `prefix` / `JOB_PREFIX` | the project's `Prefix`; absent in an old job file means `mq` |
+| `interactive`, `test*` / `JOB_TEST_*` | Windows interactive run; test hooks |
+
+The runner takes the worktree lock, a slot, syncs (`git fetch` of the ref from `<root>/repo.git`, `checkout -f --detach`), writes `.<prefix>-owner`
+(`repo`, `path`, `clone`, `name`), then runs the command with `MQ_REMOTE_RUN=<run id>` set. Windows starts the command **inside a Job Object**, macOS in
+its own process group; the run's watchdog samples only that run's processes and ends only those. No tool path is hard-coded: a tool folder is a
+`PathAppend` entry of the machine (for example `%USERPROFILE%\.cargo\bin`).
+
+**Run folder** `<root>/run/<id>/`: `job.json|job.sh`, `bin/runner.*`, `claim`, `pid` (`<pid> <start>`), `state`, `heartbeat`, `polled`, `log`, `exit`
+(written last, whole), `infra`, `peak`, `held` (the locks the runner holds), `stop`, `hung`, `limit`, `preempted`, `nopoller`. This layout is frozen:
+controllers of different releases share workers. A new field is optional and a reader ignores what it does not know.
+
+**Exit codes of a run.** The command's own; 124: the time limit or the hang rule ended it (reason in `infra`); 130: stopped by hand (`stop` holds
+`hand`); 3: infrastructure (no slot, no poller, busy flag, preempted, runner error, stopped by the queue; `infra` says why). 124 and 130 are results,
+never retried.
+
+## The hang rule
+
+The runner samples the CPU of the run's own processes (Windows: the Job Object's accounting, ever-started processes included; macOS: the command's
+process group and its descendants). A command whose tree used under `idleCpuSeconds` CPU-seconds in `idleSeconds` in a row is ended: exit 124, reason
+`hung: no CPU for N s (tree: <the busiest processes>)`. Output is not progress: a heartbeat that prints from a hung step does not hold the rule off.
+The clock starts with the command, not with the wait for a slot. `-IdleLimit 0` turns it off; then `-NoProgress <s>` (no output) is the poller's own stop.
+The limits come from one table, the project config's `Limits` file ([`examples/limits.example.psd1`](../examples/limits.example.psd1)): `Idle`,
+per-class `Limit` and `Idle`, and `Rules` (`@{ Class; Match; Limit }`, a regular expression on the command). `lib/job-limits.ps1` reads it
+(`Import-JobLimits <path>`, else `MQ_LIMITS`, else the defaults: 600 s under 2 CPU-seconds). The queue hands each attempt's numbers to `mq remote`.
+
+## `mq remote`
+
+`mq remote [-Machine m] -- <command>`, `-Probe [-ProbeItems msvc,xwin]`, `-Attach <id>`, `-Stop <id> [-Internal]`, `-DryRun`, and the switches in the
+header of `lib/remote-main.ps1`. Exit codes: the command's, 124, 130, 3 (infrastructure: `-ResultFile` says `infra: true`), 1 (refused locally).
+The sync commit is HEAD plus every uncommitted and untracked file in a temporary index; an untracked file that matches `*.exe *.dll *.node *.pdb *.run
+*.idx *.dmp *.etl .env*`, the project's `SyncDenyPath`, or is over `SyncMaxMb` (20) stops the run before anything is written (`-AllowUntracked <glob>`
+lets one through). The local copy of a run's log is `<jobs dir>/remote-logs/<machine>-<run id>.log`. `lib/remote-main.ps1` runs by itself when started
+as a script and exposes `Invoke-RemoteMain [string[]]` (it returns the exit code) when dot-sourced. A checkout without the queue's libraries
+(`lib/job-lib.ps1`, `job-queue.ps1`, `job-journal.ps1`) runs without a journal entry.
+
+## `lib/hidden-run.js`
+
+Runs a command with no console window, at below-normal priority and half the threads (unless `CARGO_BUILD_JOBS` / `RUST_TEST_THREADS` are set); the
+queue and a `Dispatcher.Wrapper` use it for a job on the controller. `--local "<reason>"` and `--journal <id>` in front are removed; without
+`--journal` it writes a journal entry of its own, unless the command starts a script that journals itself (`mq`, `mq.ps1`, `job.ps1`, `remote.ps1`, and
+the names in `MQ_JOURNALING_SCRIPTS`). Environment: `MQ_JOURNAL_DIR`, `MQ_JOBS_DIR`, `MQ_PROJECT`, `MQ_DISPATCHER`, `MQ_JOURNAL_ID` (tests).
+
+## Environment
+
+| Variable | Meaning |
+|---|---|
+| `MQ_REMOTE_POLL_LIMIT`, `MQ_REMOTE_SLOT_LIMIT` | shorten the runner's two waits (the tests) |
+| `MQ_REMOTE_TEST_<NAME>` | a test hook of the agent or runner |
+| `MQ_LIMITS` | the limits file when no path is given |
+| `MQ_TEST_ROOT` | the base folder of `test/remote-local.test.ps1`'s per-run folders (default `C:\mq-test`) |
+| `MQ_REMOTE_RUN` | set by the runner for the command: its run id |

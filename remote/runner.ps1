@@ -1,0 +1,588 @@
+# runner.ps1 -- runs ONE job detached on a Windows build machine (PowerShell 5.1). agent.ps1 starts it with
+# Win32_Process.Create, so the end of the SSH session does not kill it. It reads <RunDir>\job.json (docs/transport.md) and writes
+# <RunDir>\{pid,state,heartbeat,polled,log,exit,infra,held,peak}. The exit file holds the command's exit code, or 3 when the runner itself
+# ended the run (worktree locked, no slot, sync failed, stopped, busy flag, nobody polling, the job object helper or the runner's own start
+# time unusable): infrastructure, not a test result; then <RunDir>\infra holds the reason.
+# The command is STARTED inside a Windows Job Object (CreateProcess with PROC_THREAD_ATTRIBUTE_JOB_LIST; fallback: suspended, assign,
+# resume), so no child it spawns can escape before an assign. KILL_ON_JOB_CLOSE is intended: when the runner dies, its job handle closes
+# and the whole tree goes with it. `busy now`, -Stop and "nobody polls" end the job and, being sticky (a flag, and the watchdog fires every
+# loop while the reason stands), also a command that has not started yet. The command's output goes through one pipe this runner reads.
+param([Parameter(Mandatory = $true)][string]$RunDir)
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+$job = Get-Content -Raw -LiteralPath "$RunDir\job.json" | ConvertFrom-Json
+# the machine's own PATH additions (its `PathAppend` key), appended last so what the system provides still wins; `%VAR%` and a leading `~/` expanded here
+foreach ($pa in @($job.pathAppend)) {
+    $pa = "$pa"; if (-not $pa) { continue }
+    if ($pa -match '^~[\\/]') { $pa = $env:USERPROFILE + $pa.Substring(1) }
+    $env:PATH += ';' + [Environment]::ExpandEnvironmentVariables($pa)
+}
+# the name prefix of the project (default mq): the owner marker `.<prefix>-owner`. Absent in a job file of before the prefix existed.
+$prefix = if ($job.prefix) { "$($job.prefix)" } else { 'mq' }
+$root = $job.root
+$wt = "$root\wt\$($job.worktree)"
+$pollLimit = if ($job.pollLimit) { [int]$job.pollLimit } else { 300 }
+$slotLimit = if ($job.slotLimit) { [int]$job.slotLimit } else { 600 }
+
+# One runner per run, for the whole life of the process: an exclusive handle (the OS frees it when this process ends, however it ends). A second
+# runner for the same run folder (a retried `start` that was not caught by the agent's claim) finds it taken and goes away without touching anything.
+try { $runnerLock = New-Object IO.FileStream("$RunDir\runner.lock", 'OpenOrCreate', 'ReadWrite', 'None') } catch { exit 3 }
+
+$log = New-Object IO.StreamWriter((New-Object IO.FileStream("$RunDir\log", 'Append', 'Write', 'ReadWrite')), (New-Object Text.UTF8Encoding $false))
+$log.AutoFlush = $true
+function Log([string]$m) { $log.WriteLine("remote: $m") }
+# A reader (the watchdog thread's ReadAllText of `state` every 2 s, the agent's poll) may hold the file for an instant: its share mode refuses the writer,
+# and one such collision ended a run as a runner error (exit 3, infrastructure). So a write is tried again for up to 2 s.
+function Write-RunFile([string]$name, [string]$text) {
+    for ($i = 0; ; $i++) {
+        try { [IO.File]::WriteAllText("$RunDir\$name", $text); return } catch [IO.IOException] { if ($i -ge 20) { throw }; Start-Sleep -Milliseconds 100 }
+    }
+}
+function Set-State([string]$s) { Write-RunFile 'state' $s }
+function Set-Infra([string]$why) { Write-RunFile 'infra' ($why -replace '[|\r\n]', ' ') }
+# The exit file comes last and appears whole (rename): the poller finishes when it sees it and the log is complete.
+function Write-ExitFile([int]$c) { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); Move-Item -Force "$RunDir\exit.tmp" "$RunDir\exit" }
+# state done, then the exit file: the exit file is written whatever the state write does (a write that fails after its retries must not leave a finished run with no exit)
+function Write-Done([int]$c) { try { Set-State 'done' } catch { Log "could not write the state: $($_.Exception.Message)" } finally { Write-ExitFile $c } }
+# The runner cannot even start its work: infrastructure (exit 3), before any lock is taken.
+function Exit-Early([string]$why) {
+    Log "runner error: $why"; Set-Infra "runner error: $why"; Write-Done 3
+    $log.Dispose(); exit 3
+}
+
+# Constrained PowerShell (AppLocker, WDAC) cannot Add-Type: say so instead of failing later with a misleading 127.
+$mode = "$($ExecutionContext.SessionState.LanguageMode)"
+if ($mode -ne 'FullLanguage') { Exit-Early "PowerShell runs in $mode mode here (needs FullLanguage: a script policy on this machine?)" }
+# the prefix becomes part of a file name: only these characters
+if ($prefix -cnotmatch '^[A-Za-z0-9_-]+$') { Exit-Early 'bad prefix' }
+
+$typeError = ''
+if (-not $job.testTypeLoadFail) {
+    try { Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+// The job object could not be made or used: infrastructure of this machine, not a failed command.
+public class MqJobException : Exception { public MqJobException(string m) : base(m) { } }
+
+public static class MqJob {
+    [StructLayout(LayoutKind.Sequential)] struct BASIC { public long PerProcessUserTimeLimit; public long PerJobUserTimeLimit; public uint LimitFlags; public UIntPtr MinimumWorkingSetSize; public UIntPtr MaximumWorkingSetSize; public uint ActiveProcessLimit; public UIntPtr Affinity; public uint PriorityClass; public uint SchedulingClass; }
+    [StructLayout(LayoutKind.Sequential)] struct IOC { public ulong A; public ulong B; public ulong C; public ulong D; public ulong E; public ulong F; }
+    [StructLayout(LayoutKind.Sequential)] struct EXT { public BASIC Basic; public IOC Io; public UIntPtr ProcessMemoryLimit; public UIntPtr JobMemoryLimit; public UIntPtr PeakProcessMemoryUsed; public UIntPtr PeakJobMemoryUsed; }
+    [StructLayout(LayoutKind.Sequential)] struct SA { public int Length; public IntPtr Descriptor; public int Inherit; }
+    [StructLayout(LayoutKind.Sequential)] struct STARTUPINFO { public int cb; public IntPtr Reserved; public IntPtr Desktop; public IntPtr Title; public int X; public int Y; public int XSize; public int YSize; public int XChars; public int YChars; public int Fill; public int Flags; public short ShowWindow; public short Reserved2; public IntPtr Reserved2p; public IntPtr StdIn; public IntPtr StdOut; public IntPtr StdErr; }
+    [StructLayout(LayoutKind.Sequential)] struct STARTUPINFOEX { public STARTUPINFO Info; public IntPtr AttributeList; }
+    [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr Process; public IntPtr Thread; public int ProcessId; public int ThreadId; }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr attrs, string name);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int cls, IntPtr info, uint len);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int cls, IntPtr info, uint len, IntPtr returned);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateJobObject(IntPtr job, uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CreatePipe(out IntPtr read, out IntPtr write, ref SA sa, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetHandleInformation(IntPtr h, uint mask, uint flags);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateFileW(string name, uint access, uint share, ref SA sa, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr value, IntPtr size, IntPtr previous, IntPtr returned);
+    [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string dir, ref STARTUPINFOEX si, out PROCESS_INFORMATION pi);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint ResumeThread(IntPtr thread);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr process, uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
+    public static int TestDelayAfterStartMs = 0;        // test hooks (job.json test*): a pause right after the start, a job that cannot be made,
+    public static bool TestFailCreate = false;          // the fallback (suspended) start
+    public static bool TestForceSuspended = false;
+    static IntPtr job = IntPtr.Zero;
+    static volatile bool killed = false;                // sticky: set by Terminate(), so a kill that comes before the command has started still holds
+    public static volatile bool KilledWhileRunning = false;   // set by Run: a stop was in force before the command ended (one after a natural exit does not count)
+    static readonly object jobLock = new object();
+    static readonly object logLock = new object();
+
+    // One job object for the runner's life; KILL_ON_JOB_CLOSE: when the runner dies, so does everything in it (intended).
+    static void Create() {
+        lock (jobLock) {
+            if (job != IntPtr.Zero) return;
+            if (TestFailCreate) throw new MqJobException("test hook: no job object");
+            IntPtr j = CreateJobObject(IntPtr.Zero, null);
+            if (j == IntPtr.Zero) throw new MqJobException("CreateJobObject failed: " + Marshal.GetLastWin32Error());
+            EXT ext = new EXT();
+            ext.Basic.LimitFlags = 0x2000;   // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            int size = Marshal.SizeOf(typeof(EXT));
+            IntPtr mem = Marshal.AllocHGlobal(size);
+            try {
+                Marshal.StructureToPtr(ext, mem, false);
+                if (!SetInformationJobObject(j, 9, mem, (uint)size)) throw new MqJobException("SetInformationJobObject failed: " + Marshal.GetLastWin32Error());
+            } finally { Marshal.FreeHGlobal(mem); }
+            job = j;
+        }
+    }
+    // The most memory the job's processes held together (PeakJobMemoryUsed, committed bytes), in MB; 0 when it cannot be read. The peak
+    // stays readable after TerminateJobObject, as long as the handle is open (the runner's life).
+    public static long PeakMb() {
+        lock (jobLock) {
+            if (job == IntPtr.Zero) return 0;
+            int size = Marshal.SizeOf(typeof(EXT));
+            IntPtr mem = Marshal.AllocHGlobal(size);
+            try {
+                if (!QueryInformationJobObject(job, 9, mem, (uint)size, IntPtr.Zero)) return 0;
+                EXT ext = (EXT)Marshal.PtrToStructure(mem, typeof(EXT));
+                return (long)((ulong)ext.PeakJobMemoryUsed / 1048576UL);
+            } finally { Marshal.FreeHGlobal(mem); }
+        }
+    }
+    // CPU time (user + kernel, ms) of every process that was ever in the job, ended ones too (JobObjectBasicAccountingInformation); -1 when it
+    // cannot be read. The watchdog's hang rule reads it: a tree whose number does not move is doing nothing.
+    public static long CpuMs() {
+        lock (jobLock) {
+            if (job == IntPtr.Zero) return -1;
+            IntPtr mem = Marshal.AllocHGlobal(64);
+            try {
+                if (!QueryInformationJobObject(job, 1, mem, 48, IntPtr.Zero)) return -1;
+                return (Marshal.ReadInt64(mem, 0) + Marshal.ReadInt64(mem, 8)) / 10000;
+            } finally { Marshal.FreeHGlobal(mem); }
+        }
+    }
+    // The pids in the job right now (JobObjectBasicProcessIdList), at most 512; empty when it cannot be read.
+    public static int[] Pids() {
+        lock (jobLock) {
+            if (job == IntPtr.Zero) return new int[0];
+            int size = 8 + IntPtr.Size * 512;
+            IntPtr mem = Marshal.AllocHGlobal(size);
+            try {
+                for (int i = 0; i < size; i++) Marshal.WriteByte(mem, i, 0);
+                // ERROR_MORE_DATA (234) still fills the list; any other failure leaves nothing to read
+                if (!QueryInformationJobObject(job, 3, mem, (uint)size, IntPtr.Zero) && Marshal.GetLastWin32Error() != 234) return new int[0];
+                int n = Math.Min(Marshal.ReadInt32(mem, 4), 512);
+                int[] r = new int[n];
+                for (int i = 0; i < n; i++) r[i] = (int)Marshal.ReadIntPtr(mem, 8 + i * IntPtr.Size).ToInt64();
+                return r;
+            } finally { Marshal.FreeHGlobal(mem); }
+        }
+    }
+    // Ends every process in the job. The watchdog thread calls it, any time: before, during or after the command. The flag stays set, so a
+    // command that is not started yet never starts (Run returns 3) and one that starts meanwhile is ended at once.
+    public static void Terminate() { killed = true; lock (jobLock) { if (job != IntPtr.Zero) TerminateJobObject(job, 3); } }
+
+    static string Quote(string a) {
+        if (a.Length > 0 && a.IndexOfAny(new char[] { ' ', '\t', '\n', '\v', '"' }) < 0) return a;
+        StringBuilder sb = new StringBuilder("\"");
+        int bs = 0;
+        foreach (char c in a) {
+            if (c == '\\') { bs++; }
+            else if (c == '"') { sb.Append('\\', bs * 2 + 1); sb.Append('"'); bs = 0; }
+            else { sb.Append('\\', bs); bs = 0; sb.Append(c); }
+        }
+        sb.Append('\\', bs * 2); sb.Append('"');
+        return sb.ToString();
+    }
+    static Thread Pump(Stream from, Stream log) {
+        Thread t = new Thread(delegate () {
+            byte[] buf = new byte[16384];
+            try {
+                using (from) {                                       // closes the pipe's read end
+                    int n;
+                    while ((n = from.Read(buf, 0, buf.Length)) > 0) { lock (logLock) { log.Write(buf, 0, n); log.Flush(); } }
+                }
+            } catch (Exception) { }
+        });
+        t.IsBackground = true; t.Start();
+        return t;
+    }
+    // CreateProcess with stdin = NUL, stdout and stderr = the pipe's write end, only those handles inherited; inJob: the job is named in the
+    // attribute list (the process is born inside it), else the process is made suspended.
+    static bool Launch(string file, string cmd, string dir, IntPtr nul, IntPtr write, bool inJob, out PROCESS_INFORMATION pi, out int err) {
+        IntPtr size = IntPtr.Zero;
+        int count = inJob ? 2 : 1;
+        InitializeProcThreadAttributeList(IntPtr.Zero, count, 0, ref size);
+        IntPtr list = Marshal.AllocHGlobal(size);
+        IntPtr handles = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        IntPtr jobs = Marshal.AllocHGlobal(IntPtr.Size);
+        pi = new PROCESS_INFORMATION(); err = 0;
+        bool listed = false;
+        try {
+            if (!InitializeProcThreadAttributeList(list, count, 0, ref size)) { err = Marshal.GetLastWin32Error(); return false; }
+            listed = true;
+            Marshal.WriteIntPtr(handles, 0, nul); Marshal.WriteIntPtr(handles, IntPtr.Size, write);
+            if (!UpdateProcThreadAttribute(list, 0, (IntPtr)0x20002, handles, (IntPtr)(IntPtr.Size * 2), IntPtr.Zero, IntPtr.Zero)) { err = Marshal.GetLastWin32Error(); return false; }   // PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+            if (inJob) {
+                Marshal.WriteIntPtr(jobs, job);
+                if (!UpdateProcThreadAttribute(list, 0, (IntPtr)0x2000D, jobs, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero)) { err = Marshal.GetLastWin32Error(); return false; }   // PROC_THREAD_ATTRIBUTE_JOB_LIST
+            }
+            STARTUPINFOEX si = new STARTUPINFOEX();
+            si.Info.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+            si.Info.Flags = 0x100 | 0x1;                             // STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+            si.Info.ShowWindow = 0;                                  // SW_HIDE: a GUI child stays hidden too
+            si.Info.StdIn = nul; si.Info.StdOut = write; si.Info.StdErr = write;
+            si.AttributeList = list;
+            uint flags = 0x80000 | 0x08000000 | 0x400;               // EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
+            if (!inJob) flags |= 0x4;                                // CREATE_SUSPENDED
+            // lpEnvironment null = this process's environment; the command line is a writable buffer
+            if (!CreateProcessW(file, new StringBuilder(cmd), IntPtr.Zero, IntPtr.Zero, true, flags, IntPtr.Zero, dir, ref si, out pi)) { err = Marshal.GetLastWin32Error(); return false; }
+            return true;
+        } finally {
+            if (listed) DeleteProcThreadAttributeList(list);
+            Marshal.FreeHGlobal(list); Marshal.FreeHGlobal(handles); Marshal.FreeHGlobal(jobs);
+        }
+    }
+    // Runs file+args in dir inside the job, copying stdout and stderr to the log; returns the exit code (3 when a stop came before it
+    // started). After the command ends the job is always ended too, once the pipe has had graceMs to drain: a leftover child that holds the
+    // pipe open would hang us, one that does not hold it must not outlive the command either (this end does not set the sticky flag).
+    // A command that cannot be started is a Win32Exception; the job object failing (also NUL) is an MqJobException.
+    public static int Run(string file, string[] args, string dir, Stream log, int graceMs) {
+        KilledWhileRunning = false;
+        Create();
+        string[] q = new string[args.Length + 1];
+        q[0] = Quote(file);
+        for (int i = 0; i < args.Length; i++) q[i + 1] = Quote(args[i]);
+        string cmd = string.Join(" ", q);
+        SA sa = new SA(); sa.Length = Marshal.SizeOf(typeof(SA)); sa.Inherit = 1;
+        IntPtr read, write;
+        if (!CreatePipe(out read, out write, ref sa, 0)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        SetHandleInformation(read, 1, 0);                            // the read end is ours only
+        IntPtr nul = CreateFileW("NUL", 0x80000000, 3, ref sa, 3, 0, IntPtr.Zero);
+        if (nul == (IntPtr)(-1)) {
+            int en = Marshal.GetLastWin32Error();
+            CloseHandle(read); CloseHandle(write);
+            throw new MqJobException("cannot open NUL for the command's stdin: " + en);
+        }
+        PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
+        bool started = false;
+        try {
+            lock (jobLock) {
+                if (killed) { KilledWhileRunning = true; return 3; }
+                int err = 0;
+                bool inJob = !TestForceSuspended;
+                if (inJob) started = Launch(file, cmd, dir, nul, write, true, out pi, out err);
+                if (!started && (!inJob || err == 87 || err == 50)) {   // no job list on this Windows (invalid parameter / not supported): suspended, assign, resume
+                    started = Launch(file, cmd, dir, nul, write, false, out pi, out err);
+                    if (started) {
+                        if (!AssignProcessToJobObject(job, pi.Process)) {
+                            int e2 = Marshal.GetLastWin32Error();
+                            TerminateProcess(pi.Process, 1); CloseHandle(pi.Thread); CloseHandle(pi.Process);
+                            started = false;                         // the finally block closes the pipe's read end
+                            throw new MqJobException("AssignProcessToJobObject failed: " + e2);
+                        }
+                        if (killed) {                                // a stop came while we started: it never runs
+                            TerminateProcess(pi.Process, 3); CloseHandle(pi.Thread); CloseHandle(pi.Process);
+                            started = false; KilledWhileRunning = true;
+                            return 3;
+                        }
+                        if (ResumeThread(pi.Thread) == 0xFFFFFFFF) {
+                            int e3 = Marshal.GetLastWin32Error();
+                            TerminateProcess(pi.Process, 1); CloseHandle(pi.Thread); CloseHandle(pi.Process);
+                            started = false;
+                            throw new MqJobException("ResumeThread failed: " + e3);
+                        }
+                    }
+                }
+                if (!started) throw new Win32Exception(err);
+                if (killed) TerminateJobObject(job, 3);              // a stop came while we started
+            }
+        } finally {
+            CloseHandle(write);                                      // our copy: the pipe ends when the job's processes close theirs
+            if (nul != IntPtr.Zero && nul != (IntPtr)(-1)) CloseHandle(nul);
+            if (!started) CloseHandle(read);
+        }
+        CloseHandle(pi.Thread);
+        if (TestDelayAfterStartMs > 0) Thread.Sleep(TestDelayAfterStartMs);
+        Thread t1 = Pump(new FileStream(new SafeFileHandle(read, true), FileAccess.Read, 4096, false), log);
+        WaitForSingleObject(pi.Process, 0xFFFFFFFF);
+        KilledWhileRunning = killed;                                 // the state at the end of the command, not after
+        uint code = 0; GetExitCodeProcess(pi.Process, out code); CloseHandle(pi.Process);
+        bool drained = t1.Join(graceMs);
+        lock (jobLock) { TerminateJobObject(job, 3); }               // also a grandchild that does not hold the pipe
+        if (!drained) t1.Join(5000);
+        return unchecked((int)code);
+    }
+}
+'@
+    } catch { $typeError = $_.Exception.Message }
+}
+if (-not ('MqJob' -as [type])) { Exit-Early "cannot load the job object helper$(if ($typeError) { ": $typeError" })" }
+
+# A process start as FILETIME ticks (UTC, 100 ns, as GetProcessTimes gives it), from the process object (no local-time conversion of our
+# own); when that is not allowed (another user's elevated process) from CIM, whose start is only exact to a microsecond. 0 = no such
+# process, -1 = cannot be read. Two starts are the same process when they differ by under 50 ticks (5 us).
+function Get-StartTicks([int]$id) {
+    $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+    if (-not $p) { return [long]0 }
+    try { return [long]$p.StartTime.ToFileTimeUtc() } catch { }
+    try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction Stop; if ($c) { return [long]$c.CreationDate.ToUniversalTime().ToFileTimeUtc() } else { return [long]0 } } catch { return [long]-1 }
+}
+function Test-SameStart([long]$a, [long]$b) { [Math]::Abs($a - $b) -le 50 }
+# This runner is named `<pid> <start>`: -Stop, prune and the locks tell it from a stranger that was given its pid later. Its own start is
+# read up to 3 times; when it stays unreadable the run ends here (infrastructure), before any lock is taken: nobody could prove who holds them.
+$myStart = [long]-1
+for ($try = 0; $try -lt 3 -and $myStart -le 0; $try++) {
+    if ($try -gt 0) { Start-Sleep -Milliseconds 300 }
+    $myStart = if ($job.testStartUnreadable) { [long]-1 } else { Get-StartTicks $PID }
+}
+$me = "$PID $myStart"
+if ($job.testDelayBeforePidMs) { Start-Sleep -Milliseconds ([int]$job.testDelayBeforePidMs) }      # test hook: a runner that is slow to say it is there
+[IO.File]::WriteAllText("$RunDir\pid", $me)
+if ($myStart -le 0) { Exit-Early "cannot read this runner's own start time (pid $PID)" }
+# A `stop` that came before this runner began (the agent gave up waiting for it, or -Stop ran early): no work at all.
+if (Test-Path "$RunDir\stop") {
+    # `-Stop` by hand (the file says `hand`) is not infrastructure: exit 130, which the queue never retries
+    $byHand = ((Get-Content -Raw -LiteralPath "$RunDir\stop" -ErrorAction SilentlyContinue) -replace '\s', '') -eq 'hand'
+    $c0 = if ($byHand) { 130 } else { 3 }
+    Log 'stopped by -Stop before the runner started any work'; Set-Infra $(if ($byHand) { 'stopped by hand: -Stop (before the run started)' } else { 'stopped by -Stop (before the run started)' }); Write-Done $c0
+    $log.Dispose(); exit $c0
+}
+[IO.File]::WriteAllText("$RunDir\polled", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())")     # the poller's clock starts now
+Set-State 'starting'
+
+# Heartbeat: a thread of its own, so a silent compile still beats. The poller reads the file's age (the machine's own clock).
+$rs = [runspacefactory]::CreateRunspace(); $rs.Open()
+$ps = [powershell]::Create(); $ps.Runspace = $rs
+# The same thread is the watchdog. From the state `running` on it ends the command's Job Object (every process in it, within one loop of
+# 2 s) when: the flag file `<root>\busy` starts with `now` (and its optional `until=<time>` has not passed): it leaves `preempted`;
+# `<RunDir>\stop` exists (agent `stop`); or `<RunDir>\polled` is older than the limit (nobody follows the run): it leaves `nopoller`.
+# It does not fire once: every loop while one of these stands it ends the job again (a command that was not started yet, or that spawned
+# a child meanwhile, is caught; the kill is sticky inside MqJob). The runner then writes exit 3 and the reason (infrastructure: the whole
+# job moves to another machine).
+# Two more reasons end the command and are NOT infrastructure (exit 124, the reason in `infra`, which the queue reads as a failed job, never retried):
+#  - `limit`: the command has run for $runLimit s (job file `limit`, from `mq remote -Limit`; the clock starts with the command);
+#  - `hung`: the hang rule. The job's processes (every one that was ever in the Job Object: its CPU counter) used under $idleMs ms of CPU
+#    in $idleSec s in a row (job file `idleSeconds` and `idleCpuSeconds`; 0 = off). Output is not progress here: only CPU is. The reason names
+#    the busiest processes of the tree (`hung: no CPU for N s (tree: cl.exe 4120 12.0 s, ...)`).
+[void]$ps.AddScript({
+    param($hb, $busy, $dir, $limit, $runLimit, $idleSec, $idleMs)
+    $t0 = $null; $samples = New-Object Collections.ArrayList
+    # `state` is read with every share mode the writer may need (the runner rewrites it; a read that denies it a write made a run end as a runner error)
+    function Read-State([string]$p) {
+        $f = New-Object IO.FileStream($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try { (New-Object IO.StreamReader($f)).ReadToEnd() } finally { $f.Dispose() }
+    }
+    while ($true) {
+        try { [IO.File]::WriteAllText($hb, "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())") } catch { }
+        try {
+            if ((Read-State "$dir\state") -eq 'running') {
+                $why = ''
+                if (Test-Path "$dir\stop") { $why = 'stop' }
+                elseif ((Test-Path "$dir\preempted") -or (Test-Path "$dir\nopoller")) { $why = 'again' }
+                elseif (Test-Path $busy) {
+                    $t = ([IO.File]::ReadAllText($busy)).Trim()
+                    $on = $t -match '^now\b'
+                    if ($on -and $t -match 'until=(\S+)') {
+                        $d = [datetime]::MinValue
+                        if ([datetime]::TryParse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$d) -and (Get-Date) -ge $d) { $on = $false }
+                    }
+                    if ($on) { [IO.File]::WriteAllText("$dir\preempted", $t); $why = 'busy' }
+                }
+                if (-not $why -and (Test-Path "$dir\polled")) {
+                    $age = ((Get-Date) - [IO.File]::GetLastWriteTime("$dir\polled")).TotalSeconds
+                    if ($age -gt $limit) { [IO.File]::WriteAllText("$dir\nopoller", "$([int]$age)"); $why = 'nopoller' }
+                }
+                if (-not $why) {
+                    $now = Get-Date
+                    if (-not $t0) { $t0 = $now }
+                    if ((Test-Path "$dir\hung") -or (Test-Path "$dir\limit")) { $why = 'again' }
+                    elseif ($runLimit -gt 0 -and ($now - $t0).TotalSeconds -ge $runLimit) { [IO.File]::WriteAllText("$dir\limit", "time limit $runLimit s"); $why = 'limit' }
+                    elseif ($idleSec -gt 0) {
+                        $cpu = [MqJob]::CpuMs()
+                        if ($cpu -ge 0) {
+                            [void]$samples.Add(@($now, $cpu))
+                            while ($samples.Count -gt 1 -and ($now - $samples[1][0]).TotalSeconds -ge $idleSec) { $samples.RemoveAt(0) }
+                            $b = $samples[0]
+                            if (($now - $b[0]).TotalSeconds -ge $idleSec -and ($cpu - $b[1]) -lt $idleMs) {
+                                $top = @([MqJob]::Pids() | ForEach-Object {
+                                    $pr = Get-Process -Id $_ -ErrorAction SilentlyContinue
+                                    if ($pr) { $c = 0.0; try { $c = [double]$pr.CPU } catch { }; [pscustomobject]@{ N = $pr.ProcessName; Id = $pr.Id; C = $c } }
+                                } | Sort-Object C -Descending | Select-Object -First 5 | ForEach-Object { '{0} {1} {2:N1} s' -f $_.N, $_.Id, $_.C })
+                                if ($top.Count -eq 0) { $top = @('no process left') }
+                                [IO.File]::WriteAllText("$dir\hung", "hung: no CPU for $([int]($now - $b[0]).TotalSeconds) s (tree: $($top -join ', '))"); $why = 'hung'
+                            }
+                        }
+                    }
+                }
+                if ($why) { [MqJob]::Terminate() }
+            }
+        } catch { }
+        Start-Sleep -Seconds 2
+    }
+}).AddArgument("$RunDir\heartbeat").AddArgument("$root\busy").AddArgument($RunDir).AddArgument($pollLimit).AddArgument([int]$job.limit).AddArgument([int]$job.idleSeconds).AddArgument([double]$job.idleCpuSeconds * 1000)
+[void]$ps.BeginInvoke()
+
+# A lock is a folder made atomically with its owner `<pid> <start>` inside. Its owner is "gone" when the pid is dead or now has
+# another start time (a reused pid is a stranger). A stale lock is taken over by renaming it away (atomic: only one contender wins),
+# never by deleting in place. Every lock this run holds is listed in <RunDir>\held, so -Stop can free them.
+$held = @()
+function Test-OwnerAlive([string]$text) {
+    $p = @("$text".Trim() -split '\s+')
+    $id = 0; try { $id = [int]$p[0] } catch { }
+    if (-not $id -or -not (Get-Process -Id $id -ErrorAction SilentlyContinue)) { return $false }
+    if ($p.Count -lt 2) { return $true }
+    $now = Get-StartTicks $id
+    $rec = [long]0; try { $rec = [long]$p[1] } catch { }
+    $now -le 0 -or (Test-SameStart $now $rec)
+}
+function Lock-Dir([string]$dir) {
+    for ($try = 0; $try -lt 3; $try++) {
+        try {
+            New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+            [IO.File]::WriteAllText("$dir\pid", $me); Add-Content "$RunDir\held" $dir; $script:held += $dir
+            return $true
+        } catch { }
+        $text = ''
+        try { $text = ([IO.File]::ReadAllText("$dir\pid")).Trim() } catch { }
+        if (-not $text) {
+            # the owner made the folder and has not written its pid yet
+            $made = (Get-Item $dir -ErrorAction SilentlyContinue)
+            if ($made -and ((Get-Date) - $made.CreationTime).TotalSeconds -lt 10) { return $false }
+        } elseif (Test-OwnerAlive $text) { return $false }
+        $tomb = "$dir.stale.$PID." + [Guid]::NewGuid().ToString('N').Substring(0, 6)
+        try { [IO.Directory]::Move($dir, $tomb) } catch { return $false }     # another contender won the takeover
+        $seen = ''; try { $seen = ([IO.File]::ReadAllText("$tomb\pid")).Trim() } catch { }
+        if ($seen -ne $text) { try { [IO.Directory]::Move($tomb, $dir) } catch { }; return $false }    # it was replaced by a live lock meanwhile
+        Remove-Item -Recurse -Force $tomb -ErrorAction SilentlyContinue
+    }
+    $false
+}
+# The flag file `<root>\busy` starts with `now` and its optional `until=<time>` has not passed (the watchdog thread has its own copy).
+# Returns its text, or '' when it does not say now.
+function Get-BusyNow {
+    $t = ''
+    try { $t = ([IO.File]::ReadAllText("$root\busy")).Trim() } catch { return '' }
+    if ($t -notmatch '^now\b') { return '' }
+    if ($t -match 'until=(\S+)') {
+        $d = [datetime]::MinValue
+        if ([datetime]::TryParse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$d) -and (Get-Date) -ge $d) { return '' }
+    }
+    $t
+}
+function Test-StopByHand { ((Get-Content -Raw -LiteralPath "$RunDir\stop" -ErrorAction SilentlyContinue) -replace '\s', '') -eq 'hand' }
+function Test-Abort {
+    if (Test-Path "$RunDir\stop") { if (Test-StopByHand) { throw 'stopped by hand: -Stop' } else { throw 'stopped by -Stop' } }
+    $bn = Get-BusyNow
+    if ($bn) { throw "preempted: the busy flag says '$bn'" }
+    if (Test-Path "$RunDir\polled") {
+        $age = ((Get-Date) - [IO.File]::GetLastWriteTime("$RunDir\polled")).TotalSeconds
+        if ($age -gt $pollLimit) { throw "no poller for $([int]$age) s (nobody follows this run)" }
+    }
+}
+function Stop-Leftovers {
+    # Processes whose image lies under this worktree (test binaries of an earlier run), never this runner.
+    $prefix = $wt.TrimEnd('\') + '\'
+    foreach ($p in Get-CimInstance Win32_Process) {
+        if ($p.ProcessId -ne $PID -and $p.ExecutablePath -and $p.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            Log "stopping leftover pid $($p.ProcessId) $($p.ExecutablePath)"
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+function Invoke-Logged([string]$exe, [string[]]$a) {
+    Test-Abort
+    & $exe @a 2>&1 | ForEach-Object { $log.WriteLine("$_") }
+    $LASTEXITCODE
+}
+
+$code = 3
+try {
+    Log "run $($job.runId) on $env:COMPUTERNAME, worktree $($job.worktree)"
+    New-Item -ItemType Directory -Force "$root\lock", "$root\slot" | Out-Null
+    # One run per worktree at a time (a build tool's own lock would serialise them anyway).
+    Set-State 'waiting-worktree'
+    $t0 = Get-Date
+    while (-not (Lock-Dir "$root\lock\$($job.worktree)")) {
+        Test-Abort
+        if (((Get-Date) - $t0).TotalSeconds -gt 600) { throw 'the worktree is busy with another run for 10 minutes' }
+        Start-Sleep -Seconds 2
+    }
+    Set-State 'waiting-slot'
+    $slot = 0; $told = $false; $t0 = Get-Date
+    while (-not $slot) {
+        for ($i = 1; $i -le [int]$job.slots -and -not $slot; $i++) { if (Lock-Dir "$root\slot\$i") { $slot = $i } }
+        if (-not $slot) {
+            Test-Abort
+            if (((Get-Date) - $t0).TotalSeconds -gt $slotLimit) { throw "no free slot for $slotLimit s (of $($job.slots)); the machine is busy with other runs" }
+            if (-not $told) { Log "waiting for a free slot (of $($job.slots))"; $told = $true }
+            Start-Sleep -Seconds 2
+        }
+    }
+    Set-State 'syncing'
+    Stop-Leftovers
+    $repo = "$root\repo.git"; $ref = $job.ref
+    if (-not (Test-Path "$wt\.git")) { New-Item -ItemType Directory -Force $wt | Out-Null; [void](Invoke-Logged git @('init', '-q', $wt)); [void](Invoke-Logged git @('-C', $wt, 'remote', 'add', 'origin', $repo)) }
+    # The owner marker: prune deletes a folder only when it carries this repository's marker, this clone of it (the controller's
+    # common git dir) and this very folder name (a hand copy keeps another one), and the controller's worktree is gone.
+    [void](Invoke-Logged git @('-C', $wt, 'config', 'core.autocrlf', $job.autocrlf))
+    if ((Invoke-Logged git @('-C', $wt, 'fetch', '-q', 'origin', "+refs/heads/${ref}:refs/remotes/origin/$ref")) -ne 0) { throw 'git fetch failed' }
+    if ((Invoke-Logged git @('-C', $wt, 'checkout', '-q', '-f', '--detach', "refs/remotes/origin/$ref")) -ne 0) { throw 'git checkout failed' }
+    # (written after the checkout: a tracked or synced copy of an owner marker, e.g. from a run inside a remote worktree, must not overwrite it)
+    [IO.File]::WriteAllText("$wt\.$prefix-owner", "repo=$($job.repoId)`npath=$($job.ownerPath)`nclone=$($job.clonePath)`nname=$($job.worktree)`n")
+    Test-Abort
+    Set-State 'running'
+    Set-Location $wt
+    # The command knows it runs under a remote runner (the self test refuses to run anywhere else without -Local).
+    $env:MQ_REMOTE_RUN = "$($job.runId)"
+
+
+    # The command's variables, all in the job file's `env`: the machine's `Env`, then the queue's thread grant (`mq remote -Threads`, capped by the machine's own
+    # caps), then the job's own pairs (`mq remote -Env`), later ones winning; the command and everything it starts inherit them.
+    if ($job.env) { foreach ($p in $job.env.PSObject.Properties) { [Environment]::SetEnvironmentVariable($p.Name, "$($p.Value)", 'Process') } }
+    $cmd = @($job.command)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $threw = $false
+    try {
+        if ($job.testDelayBeforeRunMs) { Start-Sleep -Milliseconds ([int]$job.testDelayBeforeRunMs) }      # test hooks
+        if ($job.testDelayAfterStartMs) { [MqJob]::TestDelayAfterStartMs = [int]$job.testDelayAfterStartMs }
+        if ($job.testJobCreateFail) { [MqJob]::TestFailCreate = $true }
+        if ($job.testForceSuspended) { [MqJob]::TestForceSuspended = $true }
+        $app = Get-Command $cmd[0] -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $app) { throw [ComponentModel.Win32Exception]::new(2) }
+        $code = [MqJob]::Run($app.Source, [string[]]@($cmd | Select-Object -Skip 1), $wt, $log.BaseStream, 5000)
+    } catch {
+        $threw = $true
+        $ex = $_.Exception; while ($ex.InnerException) { $ex = $ex.InnerException }
+        if ($ex.GetType().Name -eq 'MqJobException') {
+            # the job object is this machine's, not the command's: the whole job moves on
+            $log.WriteLine("remote: the job object could not be used: $($ex.Message)"); Set-Infra "the job object could not be used: $($ex.Message)"; $code = 3
+        } else {
+            $log.WriteLine("remote: cannot run $($cmd[0]): $($ex.Message)"); $code = 127     # 127 = the command could not be found or started
+        }
+    }
+    Log ("command took {0:N1} s, exit {1}" -f $sw.Elapsed.TotalSeconds, $code)
+    # The peak memory of the command's job object, in MB, for the journal (before the exit file: whoever sees the exit finds it). A run whose
+    # command never started has no peak: no file.
+    try { $pk = [MqJob]::PeakMb(); if ($pk -gt 0) { [IO.File]::WriteAllText("$RunDir\peak", "$pk") } } catch { }
+    if ($job.testDelayAfterRunMs) { Start-Sleep -Milliseconds ([int]$job.testDelayAfterRunMs) }      # test hook
+    # A stop that comes after the command ended on its own does not turn its result into 3: only one in force before the end counts
+    # (MqJob.Run records it); when the start itself failed the files decide, as before.
+    if (-not ($threw -or [MqJob]::KilledWhileRunning)) { }
+    elseif (Test-Path "$RunDir\preempted") {
+        $why = "the busy flag says '$((Get-Content -Raw "$RunDir\preempted").Trim())'"
+        Log "stopped: $why; the job moves to another machine"; Set-Infra "preempted: $why"; $code = 3
+    } elseif ((Test-Path "$RunDir\hung") -or (Test-Path "$RunDir\limit")) {
+        # the run's own watchdog ended it: a failed job (exit 124, never retried), not infrastructure; the reason is the one the journal and the poller print
+        $why = (Get-Content -Raw "$(if (Test-Path "$RunDir\hung") { "$RunDir\hung" } else { "$RunDir\limit" })").Trim()
+        Log "stopped: $why"; Set-Infra $why; $code = 124
+    } elseif (Test-Path "$RunDir\stop") {
+        if (Test-StopByHand) { Log 'stopped by hand (-Stop)'; Set-Infra 'stopped by hand: -Stop'; $code = 130 }      # not infrastructure: never retried
+        else { Log 'stopped by -Stop'; Set-Infra 'stopped by -Stop'; $code = 3 }
+    }
+    elseif (Test-Path "$RunDir\nopoller") {
+        $why = "no poller for $((Get-Content -Raw "$RunDir\nopoller").Trim()) s (nobody follows this run)"
+        Log "stopped: $why"; Set-Infra $why; $code = 3
+    }
+    Stop-Leftovers
+} catch {
+    $m = $_.Exception.Message
+    if ($m -like 'preempted:*') { Log "stopped: $m; the job moves to another machine"; Set-Infra $m; $code = 3 }
+    elseif ($m -like 'stopped by hand*') { Log $m; Set-Infra $m; $code = 130 }
+    else { Log "runner error: $m"; Set-Infra "runner error: $m"; $code = 3 }
+} finally {
+    foreach ($d in $held) { if ((Get-Content "$d\pid" -ErrorAction SilentlyContinue) -eq $me) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue } }
+}
+Write-Done $code
+$log.Dispose()
+$ps.Stop(); $rs.Dispose()
+exit $code

@@ -1,0 +1,48 @@
+# The time limit and the hang rule of a queue attempt: one table for every run, read from the project config's `Limits` file (examples/limits.example.psd1,
+# docs/transport.md "The hang rule"). Dot-sourced after job-lib.ps1 (Get-AttemptLimit). Nothing here touches placement.
+#
+# The file is a data file:
+#   @{
+#       Idle    = @{ Seconds = 600; CpuSeconds = 2 }                                 # the hang rule of every run (Seconds 0 = off)
+#       Classes = @{ 'build' = @{ Limit = 1800; Idle = @{ CpuSeconds = 10 } } }      # per class: its own time limit, its own hang rule
+#       Rules   = @( @{ Class = 'build'; Match = '(?i)(^|\s)-Full(\s|$)'; Limit = 2700 } )   # a time limit for commands that match, first rule wins
+#   }
+# A rule's `Match` is a regular expression on the command (its words joined by one space); `Class` is optional (omitted: any class).
+
+# The limits table: the file at $Path, else $env:MQ_LIMITS, else the defaults (the hang rule at 600 s and 2 CPU-seconds, no class rows, no rules).
+# A file that cannot be read gives the defaults.
+function Import-JobLimits([string]$Path = '') {
+    $file = if ($Path) { $Path } elseif ($env:MQ_LIMITS) { $env:MQ_LIMITS } else { '' }
+    $t = $null
+    if ($file) { try { $t = Import-PowerShellDataFile -LiteralPath $file } catch { } }
+    if (-not $t) { $t = @{} }
+    if (-not $t.ContainsKey('Idle')) { $t.Idle = @{ Seconds = 600; CpuSeconds = 2 } }
+    if (-not $t.ContainsKey('Classes')) { $t.Classes = @{} }
+    $t.Rules = @($(if ($t.ContainsKey('Rules')) { $t.Rules } else { @() }) | Where-Object { $_ -is [hashtable] })
+    $t
+}
+
+# Seconds a command of $class may run on $machine: the first rule that matches the command (and the class), else the class's own Limit when the table
+# lists one, else the ranking's formula (Get-AttemptLimit). 0 = none (the machine is not in the class table: the dispatcher's wrapper has no limit
+# of its own).
+function Get-ClassLimit([string]$class, [string]$machine, $Ranking, $Limits = $null, [string[]]$Command = @()) {
+    $base = Get-AttemptLimit $class $machine $Ranking
+    if ($base -le 0) { return 0 }
+    if (-not $Limits) { $Limits = Import-JobLimits }
+    $text = (@($Command) | ForEach-Object { "$_" }) -join ' '
+    foreach ($r in @($Limits.Rules)) {
+        if (-not $r.ContainsKey('Limit') -or -not $r.ContainsKey('Match')) { continue }
+        if ($r.ContainsKey('Class') -and "$($r.Class)" -ne $class) { continue }
+        if ($text -match "$($r.Match)") { return [int]$r.Limit }
+    }
+    if ($Limits.Classes.ContainsKey($class) -and $Limits.Classes[$class].ContainsKey('Limit')) { return [int]$Limits.Classes[$class].Limit }
+    $base
+}
+
+# @{ Seconds; CpuSeconds }: the hang rule of a class (Seconds 0 = off). A class row may carry its own Idle.
+function Get-ClassIdle([string]$class, $Limits = $null) {
+    if (-not $Limits) { $Limits = Import-JobLimits }
+    $d = $Limits.Idle
+    $o = if ($Limits.Classes.ContainsKey($class) -and $Limits.Classes[$class].ContainsKey('Idle')) { $Limits.Classes[$class].Idle } else { @{} }
+    @{ Seconds = $(if ($o.ContainsKey('Seconds')) { [int]$o.Seconds } else { [int]$d.Seconds }); CpuSeconds = $(if ($o.ContainsKey('CpuSeconds')) { [double]$o.CpuSeconds } else { [double]$d.CpuSeconds }) }
+}
