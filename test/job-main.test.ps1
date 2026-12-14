@@ -231,8 +231,9 @@ try {
     # H2, whole: `mq job -Local` on a command that waits for ever ends with exit 124 at the class's limit (5 s) or at the hang rule (3 s), and nothing of it is left
     $h2 = New-TestRoot
     Write-TestFile (Join-Path $h2 'config.psd1') "@{ Dispatcher = @{ Wrapper = @('$($hostExe0.Replace("'", "''"))', '-NoProfile', '-File', '$($stubSleep.Replace("'", "''"))') } }"
+    # (the 5 s is a RULE: on the dispatcher a class row is raised to the ranking's formula when that is larger, a rule is not)
     foreach ($case in @(@{ N = 'limit'; Idle = 0; Limit = 5; Want = 'passed its time limit \(5 s\)' }, @{ N = 'hang'; Idle = 3; Limit = 120; Want = 'hung: no CPU for \d+ s' })) {
-        $lim = Join-Path $h2 "limits-$($case.N).psd1"; Write-TestFile $lim "@{ Idle = @{ Seconds = $($case.Idle); CpuSeconds = 2 }; Classes = @{ 'desktop-only' = @{ Limit = $($case.Limit) } } }"
+        $lim = Join-Path $h2 "limits-$($case.N).psd1"; Write-TestFile $lim "@{ Idle = @{ Seconds = $($case.Idle); CpuSeconds = 2 }; Classes = @{ 'desktop-only' = @{ Limit = $($case.Limit) } }; Rules = @(@{ Class = 'desktop-only'; Match = '.'; Limit = $($case.Limit) }) }"
         $pj = Join-Path $h2 "project-$($case.N).psd1"; Write-TestFile $pj "@{ Name = 'app'; Ranking = '$($rankingFile.Replace("'", "''"))'; Limits = '$($lim.Replace("'", "''"))' }"
         $pidFile = Join-Path $h2 "stub-$($case.N).pid"
         $sw.Restart()
