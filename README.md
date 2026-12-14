@@ -1,27 +1,89 @@
 # machine-queue
 
-> Outline only: the text is written in a later brief. Examples will use invented names only: machines `builder` and
-> `mini`, project `app`, user `alice`, roots `C:\mq` and `~/mq`.
-
 A job queue, a remote runner and a gate runner for building and testing a project on several machines from one
-controller.
+controller. `mq job -- <command>` picks a free worker for the command, copies your working tree there (committed and
+uncommitted files, nothing else), runs the command, streams the log back and returns its exit code. When no worker is
+free for too long, or all are down, the controller can run the job itself under rules you set.
 
-## Outline
+- **No daemon, nothing installed on a worker.** The controller sends a small script with every ssh call; the queue is
+  files in a temp folder that every waiting `mq` process reads.
+- **Machines are configuration.** Adding, removing or disabling a worker (for a while, with a reason) is one command or a
+  small file, never a code change.
+- **One entry, `mq`:** `mq job` (the queue), `mq remote` (one command on one worker), `mq machine` (the workers).
 
-1. **Pitch.** What the queue does: picks a free machine for each job, syncs the worktree, runs the command there, streams
-   the log, falls back to the local machine when a worker is down.
-2. **Quick start.** Add it as a submodule, copy the two examples (`machines.example.psd1`, `project.example.psd1`), run
-   `bin\remote.ps1 -Status`, then `bin\job.ps1 -- <command>`.
-3. **Commands and exit codes.** `job.ps1`, `remote.ps1`, `gate.ps1`; exit codes 0, 1, 3, 124.
-4. **Config and search paths.** Project config, machines file, ranking file, hooks, `MQ_*` environment variables.
-5. **Classes and fallback.** How a command gets a class, how the ranking places it, fairness, limits, fallback.
-6. **Busy flag.** What marks a machine as taken by someone else.
-7. **Journal.** The job journal writers and `mq job -History` ([docs/journal.md](docs/journal.md); the schema is also documented in machine-monitor).
-8. **Gate runner.** `Invoke-GateRun`: the checks a commit has to pass on the workers.
-9. **Security notes.** What is synced, what is never synced, what runs on a worker.
-10. **Platforms.** Controller: Windows (PowerShell 5.1 or 7, git, OpenSSH client, Node 22). Workers: Windows or macOS.
-    Linux workers are not supported.
-11. **Development and leak check.** See [CONTRIBUTING.md](CONTRIBUTING.md).
-12. **Continuous integration.** GitHub Actions on `windows-latest` and `macos-latest`: planned for after the first
-    publication, see [docs/continuous-integration.md](docs/continuous-integration.md).
-13. **Licence.** MIT, see [LICENSE](LICENSE).
+Platforms: the controller is Windows (Windows PowerShell 5.1 or PowerShell 7, git, the OpenSSH client, Node 22). Workers
+are Windows or macOS. Linux workers and a macOS controller are not supported.
+
+## Quick start
+
+For one controller and one or two workers. Names here are invented; use your own.
+
+```powershell
+# 1. In your project (Windows, PowerShell 5.1 or 7, git, the OpenSSH client, Node 22)
+git submodule add https://github.com/NoxLoveYa/machine-queue tools/machine-queue
+Copy-Item tools/machine-queue/examples/project.example.psd1 machine-queue.psd1   # name, classes, ranking
+New-Item -ItemType Directory .machine-queue | Out-Null
+Copy-Item tools/machine-queue/examples/ranking.example.psd1 .machine-queue/ranking.psd1
+# In machine-queue.psd1 delete the Hooks and Limits lines (or copy examples/hooks.example.ps1 and
+# examples/limits.example.psd1 into .machine-queue the same way); a Hooks path that does not exist is an error.
+# In ranking.psd1 change the class table to your classes and machines (docs/scheduler.md).
+
+# 2. Each worker: OpenSSH server, git, key login; a Host entry per worker in ~/.ssh/config (examples/ssh-config.example)
+#    The steps per OS are in docs/setup.md.
+tools/machine-queue/bin/mq machine add builder --ssh builder --os windows --root C:\mq
+tools/machine-queue/bin/mq machine add mini --ssh mini --os macos --root ~/mq
+tools/machine-queue/bin/mq machine probe              # every check ok, or the fix to make
+
+# 3. Run jobs
+tools/machine-queue/bin/mq job -- cargo test -p app   # placed on a free worker; the log streams here
+tools/machine-queue/bin/mq job -Status
+tools/machine-queue/bin/mq job -History
+
+# Taking a worker out for a while
+tools/machine-queue/bin/mq machine disable builder --for 2h --reason "using it"
+```
+
+Put `tools/machine-queue/bin` on `PATH` to type `mq`. The `mq machine add` commands write
+`~/.machine-queue/machines/builder.psd1` and `mini.psd1`; copying and editing `examples/machines/*.psd1` there does the
+same by hand. Until the first `mq machine probe` shows `ok`, check a worker by hand with
+`mq remote -Probe -Machine builder` ([docs/setup.md](docs/setup.md#check-a-worker)).
+
+With no worker the jobs run on the controller, under the dispatcher's rules
+([docs/scheduler.md](docs/scheduler.md#fallback-and-split-the-dispatcher-policy)).
+
+## Commands and exit codes
+
+| Command | Does |
+|---|---|
+| `mq job [switches] -- <command>` | run a command on a free machine of the queue; `-Plan`, `-Status`, `-Prune`, `-History`, `-SelfTest` ([docs/scheduler.md](docs/scheduler.md#the-cli-mq-job)) |
+| `mq remote [switches] -- <command>` | run or follow one command on one named machine; `-Probe`, `-Attach`, `-Stop`, `-DryRun` ([docs/transport.md](docs/transport.md#mq-remote)) |
+| `mq machine list\|probe` and `add\|remove\|disable\|enable\|import` | the workers ([docs/config.md](docs/config.md#commands)) |
+
+Exit codes: 0 done; the command's own code when it fails; 1 bad use or a refusal; 3 infrastructure (no machine can take
+the job, a worker stayed unreachable, a run gave no result); 124 the time limit ran out or the command hung; 130 stopped by
+hand. `mq job -SelfTest` adds 2 (refused here).
+
+## Documentation
+
+[docs/index.md](docs/index.md) lists every page: [setup of a worker](docs/setup.md), [configuration and search
+paths](docs/config.md), [classes and the dispatcher](docs/scheduler.md), [how a run reaches a worker](docs/transport.md),
+[the job journal](docs/journal.md), [continuous integration](docs/continuous-integration.md). The files to copy are in
+[examples/](examples/).
+
+## Security notes
+
+- A job runs any command you give it as the worker's ssh user. Only add machines you trust with your source tree.
+- The sync sends the working tree, so it refuses untracked secrets: `*.exe *.dll *.node *.pdb *.run *.idx *.dmp *.etl
+  .env*`, the project's `SyncDenyPath` and files over `SyncMaxMb`. Details and `-AllowUntracked`:
+  [docs/transport.md](docs/transport.md#mq-remote).
+- Addresses, user names and key files live in `~/.ssh/config` only, never in the machine files.
+- Calls use `BatchMode=yes`: key login is required, a password prompt never appears.
+
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md): running the tests, the leak check, the commit author rule.
+Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

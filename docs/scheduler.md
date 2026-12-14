@@ -55,6 +55,28 @@ The old keys `DesktopPenalty` and `DesktopWaitMinutes` are read when no project 
 the machine wins, else the entry of its OS (a copy), so a new worker of that OS takes the class with no ranking edit. The dispatcher takes a class only through an entry of its own
 name. A machine whose `Classes` key does not name a class loses its entry for it. Run the queue on the expanded ranking; keep a class that needs a prepared machine free of `os:` entries.
 
+### The smallest useful ranking
+
+One class, every Windows worker, this controller as the overflow. Save it as the file the project config's `Ranking` key names
+(`.machine-queue/ranking.psd1` in the [README](../README.md#quick-start)); every other key keeps its default. The numbers are
+guesses: `mq job -History -Needs` and the journal replace them with measured ones ([journal.md](journal.md)).
+
+```powershell
+@{
+    DefaultClass = 'test'
+    Needs   = @{ 'test' = @{ MemGb = 4; Share = 0.5 } }
+    Classes = @{
+        'test' = @{
+            'os:windows' = @{ Run = 120; Sync = 3; Cold = 300 }
+            desktop      = @{ Run = 120; Sync = 0; Split = $true }
+        }
+    }
+}
+```
+
+`mq job -Plan -- <command>` shows the class a command gets and which machines can or cannot take it, and why. A command whose class has
+no entry for any enabled machine fails at once with exit 3 ([Jobs that can never be placed](#jobs-that-can-never-be-placed)).
+
 ## Is a machine free, and does the job fit
 
 - `Get-MachineFree`: reachable, a busy flag file (`drain` or `now`, optional `until=`), the toolchain (when the project sets `Toolchain`, the probe's must equal the controller's), disk, AC power,
@@ -178,6 +200,7 @@ command that exits 3 by itself is a result (its attempt ended with `infra = fals
 invalid machines, the admission lock, exclusive drains, short-job jumps, thread caps, the journal entries. It starts real processes, so it is **refused on the dispatcher machine** (exit 2) unless
 `-Local` is given or a runner set `MQ_REMOTE_RUN` (the run id every runner exports): run it on a worker with `mq job -Machine <worker> -- powershell -NoProfile -File bin\mq.ps1 job -SelfTest`. It prints
 `job self test: N checks, M failed` and exits with M. `-Fake <dir>` alone runs one job against such a root (the layout is in the header of `lib/job-selftest.ps1`).
+
 ## Hooks
 
 `Import-ProjectHooks` dot-sources the project's hooks file and keeps the three functions it defines (`Get-ProjectJobClass`, `Convert-ProjectCommand`, `Test-DispatcherAdmission`); a function of the

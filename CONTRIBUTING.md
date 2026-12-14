@@ -1,40 +1,82 @@
 # Contributing
 
-> Outline: the details are filled in as the code arrives.
+Thanks for helping. This page says how to run the tests, how this repository runs its own tests on workers, and the
+two rules that keep private values out of the history: the author address and the leak check.
+
+## Layout
+
+| Folder | Holds |
+|---|---|
+| `bin/` | `mq.ps1`, `mq.cmd`: the one entry |
+| `lib/` | the controller: config, machines, queue, journal, transport calls (`lib/hidden-run.js` runs a job on the controller) |
+| `remote/` | what runs on a worker: `agent`, `runner`, `watchdog`, as `.ps1` (Windows) and `.sh` (macOS) |
+| `examples/` | files to copy: project, ranking, machines, ssh and sshd settings |
+| `docs/` | the documentation, indexed in [docs/index.md](docs/index.md) |
+| `test/` | PowerShell suites (`*.test.ps1`), shell suites (`*.test.sh`), node tests (`*.test.mjs`), fixtures |
+| `dev/` | `leakcheck.mjs` and the class table of this repository's own tests |
+
+## Tests
+
+| Command | Runs |
+|---|---|
+| `node --test` | the node tests, the leak check included (Node 22) |
+| `powershell -NoProfile -File test\run.ps1` | every `test\*.test.ps1`, each in its own process; `-Name config,machines` picks suites |
+| `bash test/run.sh` | the macOS worker's scripts (`remote/*.sh`); on another system it prints `SKIP` and exits 0 |
+| `mq job -SelfTest` | the queue against fake machines ([docs/scheduler.md](docs/scheduler.md#the-self-test-and-fake-machines)) |
+
+No network and no admin rights are needed. A few suites start real processes (the local transport) and use folders
+under `.mq-test/` or `MQ_TEST_ROOT`; they never reach another machine. A test that waits waits on an event with a long
+timeout, never on a fixed sleep. Add a test with every change that has a branch, a loop, parsing or a limit, in the style
+of the suite next to it.
+
+**How the maintainer's runs reach workers.** This repository has its own project config,
+[`machine-queue.psd1`](machine-queue.psd1), and class table, [`dev/ranking.psd1`](dev/ranking.psd1). With two
+workers set up ([docs/setup.md](docs/setup.md)), the suites go through the queue instead of the machine in front of you:
+
+```powershell
+mq job -- powershell -NoProfile -File test\run.ps1    # class test: any Windows worker, else this controller
+mq job -- bash test/run.sh                             # class shell-test: a macOS worker
+```
+
+`mq job -Plan -- <command>` shows where a command would go. Either way the run copies your working tree (uncommitted
+files included) to the worker; see [docs/transport.md](docs/transport.md#mq-remote).
 
 ## Authorship
 
 - Every commit uses a GitHub noreply address, never a real one. Set it for this clone only:
-  `git config user.name "<your GitHub name>"` and `git config user.email "<id>+<your GitHub name>@users.noreply.github.com"`.
+  `git config user.name "<your GitHub name>"` and
+  `git config user.email "<id>+<your GitHub name>@users.noreply.github.com"`.
 - The history scan of the leak check rejects any commit author or committer address that is not a noreply address.
-- Commit messages describe the generic change. Use invented values (`builder`, `mini`, `app`, `alice`) in code, tests,
-  docs and messages; never a real host name, account, path or address.
+- Commit messages describe the generic change. Use invented values (`builder`, `mini`, `app`, `alice`, `C:\mq`, `~/mq`)
+  in code, tests, docs and messages; never a real host name, account, path or address.
 
-## The pre-push hook
+## The leak check
 
-Enable it once per clone:
+`dev/leakcheck.mjs` scans for values that must not be published:
+
+- built in: IPv4 addresses (except `127.0.0.1`, `0.0.0.0`), e-mail addresses that are not noreply, Windows, macOS and
+  Linux home folders (the user name `alice` is allowed);
+- yours: every word or phrase of an untracked `.leakcheck.local` at the repository root (one case-insensitive entry per
+  line, `#` starts a comment). Put your host names, SSH aliases, account names and private paths there. `.gitignore`
+  lists it; never commit it. A hit prints the entry number, never the word.
 
 ```
-git config core.hooksPath .githooks
+node dev/leakcheck.mjs              # the files of the working tree
+node dev/leakcheck.mjs --history    # every file version and commit message in git history
 ```
 
-`.githooks/pre-push` runs `node dev/leakcheck.mjs --history` and refuses the push when it finds an IP address, an e-mail
-address, a home folder or a word of your private deny list, in the files or anywhere in the history.
+Exit code 1 on a hit. It also runs in `node --test` (`test/leakcheck.test.mjs`) and in CI with the built-in patterns only
+([docs/continuous-integration.md](docs/continuous-integration.md)).
 
-Your private words go in an untracked `.leakcheck.local` at the repository root (one case-insensitive word or phrase per
-line, `#` starts a comment). It is listed in `.gitignore`; never commit it. A hit prints the entry number, never the word.
-
-## Tests
-
-- **Everyone.** Run the suites plainly on a suitable machine:
-  - `node --test` (the leak check; Node 22);
-  - `powershell -NoProfile -File test\run.ps1` on Windows;
-  - `bash test/run.sh` on macOS.
-
-  No network and no admin rights are needed.
-- **The maintainer** runs the suites through this repository's own queue (`bin\job.ps1 -- <command>`), so they land on
-  the right worker instead of the machine in front of them.
+**The pre-push hook.** Enable it once per clone: `git config core.hooksPath .githooks`. `.githooks/pre-push` runs
+`node dev/leakcheck.mjs --history` and refuses the push on any hit, in the files or anywhere in the history.
 
 ## Before a pull request
 
-`node --test` and `node dev/leakcheck.mjs --history` pass; `CHANGELOG.md` marks any change to the agent/runner protocol.
+- `node --test`, `test\run.ps1` (Windows) or `test/run.sh` (macOS) pass, and `node dev/leakcheck.mjs --history` is clean.
+- A new command, switch or key is in the doc that owns it ([docs/index.md](docs/index.md)): one fact lives in one place,
+  the rest link to it. Every relative link and heading anchor in the `.md` files must resolve.
+- [CHANGELOG.md](CHANGELOG.md) lists the change under Unreleased. A change to the agent/runner protocol (the run folder
+  files, the poll line, the bootstrap text) is marked **PROTOCOL**, because old and new controllers share workers during
+  an update. The ssh bootstrap is frozen byte for byte ([docs/transport.md](docs/transport.md#one-call)).
+- The `job-journal/1` schema only gains optional fields ([docs/journal.md](docs/journal.md)).
