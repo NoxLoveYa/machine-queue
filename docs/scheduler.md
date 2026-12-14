@@ -311,7 +311,7 @@ invalid machines, the admission lock, exclusive drains, short-job jumps, thread 
 
 `Import-ProjectHooks` dot-sources the project's hooks file and keeps the three functions it defines (`Get-ProjectJobClass`, `Convert-ProjectCommand`, `Test-DispatcherAdmission`); a function of the
 same name from elsewhere is not taken. A hooks file that defines a function machine-queue already has is refused (`hooks file X defines Y, which machine-queue already has: rename it`). An error in a hook names the hook. A hook runs in a runspace of its own that has loaded the hooks file (its helper functions are there, and so are the ones a hook may call: the cargo preset's, `Get-LeafName` and `Get-JobsDir`; script
-variables of the file keep their values between calls) and ends after 10 s (`timed out after 10 s`). `examples/hooks.example.ps1`.
+variables of the file keep their values between calls) and ends after 10 s (`timed out after 10 s`). An error in a hook is an error: a command it cannot find, or a `Write-Error`, makes the call fail with that message (never an empty answer). The process folder (`[Environment]::CurrentDirectory`) is the caller's for the hook and is put back afterwards. `examples/hooks.example.ps1`.
 
 ## Functions a caller uses
 

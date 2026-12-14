@@ -17,6 +17,27 @@ function Test-MqRegex([string]$pattern) {
 function Get-MqUnknownKeys($table, [string[]]$known) { @($table.Keys | Where-Object { $known -notcontains $_ } | Sort-Object) }
 function Format-MqOneLine([string]$s) { ($s -replace '\s*[\r\n]+\s*', ' ').Trim() }
 
+# ---- readers the cargo preset calls ----
+# They are here, not in lib/job-lib.ps1, because the hook runspace (Invoke-ProjectHook) loads config.ps1 and the preset only: a hook that calls Convert-CargoCommand
+# needs them there, and without them it would silently get the wrong answer (a Windows machine's command as the macOS cross build).
+# A field of a hashtable or an object, $null when it has none.
+function Get-Field($o, [string]$name) {
+    if ($null -eq $o) { return $null }
+    if ($o -is [System.Collections.IDictionary]) { if ($o.Contains($name)) { return $o[$name] } else { return $null } }
+    if ($o.PSObject.Properties[$name]) { return $o.$name }
+    $null
+}
+# A property of a machine object (New-MachineObject's in lib/machines.ps1, or a hand-made one in tests): any property may be missing.
+function Get-MachineProp($m, [string]$name) { if ($m -and $m.PSObject.Properties[$name]) { $m.$name } else { $null } }
+# The thread GRANT of a need (what CARGO_BUILD_JOBS and RUST_TEST_THREADS are set to; `Threads` is the reservation, which learned history may put below it). A need
+# without a Grant (a hand-made one, an older caller) grants its Threads.
+function Get-NeedGrant($need) {
+    if (-not $need) { return 0 }
+    $g = Get-Field $need 'Grant'
+    if ($null -ne $g) { return [int]$g }
+    [int](Get-Field $need 'Threads')
+}
+
 # A config file: one hashtable of literals. The message names the file by its leaf only (it ends up in -Status and in the monitor's snapshot).
 # A read that fails while the file cannot be opened (a writer swaps it: mq machine disable, or holds it) is tried again, about 4 times 50 ms; only a file that opens and does not
 # parse is "not valid PowerShell data" (Import-PowerShellDataFile says the same for both). $script:ImportPause: test hook between two tries.
