@@ -167,12 +167,25 @@ $jvm = New-JobFile ($cfg.Machines['b']) ([ordered]@{ RunId = 'r1'; Worktree = 'w
 Check 'job file (Windows): the machine''s Env first, the job''s own pairs after it and winning; PathAppend as a list' ($jv.env.MQ_T -eq '2' -and $jv.env.EXTRA -eq 'e' -and @($jv.pathAppend).Count -eq 1 -and $jv.pathAppend[0] -eq '%USERPROFILE%\.tools\bin' -and $jhm -notmatch 'JOB_PATH_APPEND')
 $mEnv = [pscustomobject]@{ Name = 'e'; Alias = 'x'; Os = 'macos'; Root = '~/mq'; MaxJobs = 1; Transport = 'ssh'; Env = [ordered]@{ A = '1'; B = 'two words' }; PathAppend = @('~/tools/bin', '/opt/x/bin'); Heavy = @{} }
 $jem = New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ A = '9' } })
-Check 'job file (macOS): export lines for the machine Env and the job pairs (one line per name, the job''s value wins), JOB_PATH_APPEND colon-separated' (
-    $jem -match "(?m)^export A='9'$" -and $jem -match "(?m)^export B='two words'$" -and $jem -notmatch "(?m)^export A='1'$" -and $jem -match "(?m)^JOB_PATH_APPEND='~/tools/bin:/opt/x/bin'$" -and $jvm -match "(?m)^export EXTRA='it'\\''s'$")
+Check 'job file (macOS): JOB_ENV+=(NAME=value) lines for the machine Env and the job pairs (one line per name, the job''s value wins, no export line), JOB_PATH_APPEND colon-separated' (
+    $jem -match "(?m)^JOB_ENV\+=\(A='9'\)$" -and $jem -match "(?m)^JOB_ENV\+=\(B='two words'\)$" -and $jem -notmatch "(?m)^JOB_ENV\+=\(A='1'\)$" -and $jem -notmatch '(?m)^export ' -and $jem -match "(?m)^JOB_PATH_APPEND='~/tools/bin:/opt/x/bin'$" -and $jvm -match "(?m)^JOB_ENV\+=\(EXTRA='it'\\''s'\)$")
+foreach ($bad in 'JOB_LIMIT', 'MQ_REMOTE_RUN', 'JOB_TEST_DISK_FULL') {
+    $msg = ''; try { [void](New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ $bad = '0' } })) } catch { $msg = $_.Exception.Message }
+    Check "job file (macOS): the Env name $bad (JOB_* / MQ_*, the runner's own) is refused with a clear error" ($msg -match "'$bad' cannot be set.*JOB_ or MQ_")
+}
+# the runner starts the command as `env -- ...`: a first word with `=` would be read as a variable, so macOS refuses it; a first word that starts with `-` is fine (`--`)
+$msgEq = ''; try { [void](New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('FOO=1', 'make') })) } catch { $msgEq = $_.Exception.Message }
+Check 'job file (macOS): a first command word with = is refused with a clear error (env would read it as a variable)' ($msgEq -match "first word 'FOO=1' contains '='.*-Env NAME=value")
+$msgEq2 = ''; try { [void](New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('bash', '-c', 'echo a=b') })) } catch { $msgEq2 = $_.Exception.Message }
+$jdash = New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('-x', 'a=b') })
+Check 'job file (macOS): an = in a later word is fine, and a first word starting with - is written as it is (the runner passes --)' ($msgEq2 -eq '' -and $jdash -match "(?m)^JOB_CMD=\('-x' 'a=b'\)$")
+$jwin = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ JOB_X = '1' } })) | ConvertFrom-Json
+Check 'job file (Windows): a first word with = is fine there' ((New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('FOO=1') })) -match 'FOO=1')
+Check 'job file (Windows): the same name is fine there (the runner sets it in the command''s own environment)' ($jwin.env.JOB_X -eq '1')
 if ($bash) {
     $jf3 = Join-Path $work 'job3.sh'; [IO.File]::WriteAllText($jf3, $jem, (New-Object Text.UTF8Encoding $false))
-    $r = Invoke-Bash @('-c', ". '$($jf3.Replace('\', '/'))'; printf '%s|%s|%s' `"`$A`" `"`$B`" `"`$JOB_PATH_APPEND`"")
-    Check 'job file (macOS): sourced by bash it exports the variables and gives the PathAppend string' ($r.Out -eq '9|two words|~/tools/bin:/opt/x/bin')
+    $r = Invoke-Bash @('-c', ". '$($jf3.Replace('\', '/'))'; printf '%s|%s|%s|%s' `"`${JOB_ENV[0]}`" `"`${JOB_ENV[1]}`" `"`$JOB_PATH_APPEND`" `"`${A-unset}`"")
+    Check 'job file (macOS): sourced by bash it lists the variables as JOB_ENV elements (nothing is set in the sourcing shell) and gives the PathAppend string' ($r.Out -eq 'A=9|B=two words|~/tools/bin:/opt/x/bin|unset')
 }
 $pa = Get-AgentScript $a 'prepare' ([ordered]@{ Interactive = 0 }); $pam = Get-AgentScript $mEnv 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })
 Check 'agent prelude: PathAppend joined by ; (Windows) and : (macOS), absent when the machine has none' ($pa -match "(?m)^\`$PathAppend = '%USERPROFILE%\\\.tools\\bin'\r?$" -and $pam -match "(?m)^PATH_APPEND=`"\`$HOME`"'/tools/bin:/opt/x/bin'$" -and (Get-AgentScript $b 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })) -notmatch '(?m)^PATH_APPEND=')
@@ -201,14 +214,14 @@ $jt8 = (New-JobFile $mT8 (& $jbase 16)) | ConvertFrom-Json; $jt8n = (New-JobFile
 Check 'job file (Windows): the thread grant goes into env CARGO_BUILD_JOBS and RUST_TEST_THREADS, capped by the machine''s TestThreads 16 / 8 and CargoBuildJobs 12; slots = MaxJobs' ($jg16.env.CARGO_BUILD_JOBS -eq '16' -and $jg16.env.RUST_TEST_THREADS -eq '16' -and $jg16.slots -eq 4 -and $jg32.env.CARGO_BUILD_JOBS -eq '32' -and $jg32.env.RUST_TEST_THREADS -eq '16' -and $jt8.env.CARGO_BUILD_JOBS -eq '12' -and $jt8.env.RUST_TEST_THREADS -eq '8' -and $jt8.slots -eq 2)
 Check 'job file (Windows): without a grant (a direct run) the machine''s own caps stay, and no value is invented' ($null -eq $jg0.env.CARGO_BUILD_JOBS -and $jg0.env.RUST_TEST_THREADS -eq '16' -and $jt8n.env.CARGO_BUILD_JOBS -eq '12' -and $jt8n.env.RUST_TEST_THREADS -eq '8' -and $null -eq $jg0.cargoBuildJobs -and $null -eq $jg0.testThreads)
 $jsg = New-JobFile $mMac (& $jbase 6); $jsn = New-JobFile $mMac (& $jbase 0); $jsw = New-JobFile $mNone (& $jbase 0)
-Check 'job file (macOS): export CARGO_BUILD_JOBS and RUST_TEST_THREADS carry the grant (6, CargoBuildJobs 4 caps the build threads), JOB_SLOTS = MaxJobs; without a grant the machine''s caps, no line when none; no JOB_CARGO_BUILD_JOBS any more' (
-    $jsg -match "(?m)^JOB_SLOTS=3$" -and $jsg -match "(?m)^export CARGO_BUILD_JOBS='4'$" -and $jsg -match "(?m)^export RUST_TEST_THREADS='6'$" -and $jsn -match "(?m)^export CARGO_BUILD_JOBS='4'$" -and $jsn -notmatch 'RUST_TEST_THREADS' -and $jsw -match "(?m)^JOB_SLOTS=1$" -and $jsw -notmatch 'CARGO_BUILD_JOBS' -and $jsg -notmatch 'JOB_CARGO_BUILD_JOBS|JOB_TEST_THREADS')
+Check 'job file (macOS): JOB_ENV CARGO_BUILD_JOBS and RUST_TEST_THREADS carry the grant (6, CargoBuildJobs 4 caps the build threads), JOB_SLOTS = MaxJobs; without a grant the machine''s caps, no line when none; no JOB_CARGO_BUILD_JOBS any more' (
+    $jsg -match "(?m)^JOB_SLOTS=3$" -and $jsg -match "(?m)^JOB_ENV\+=\(CARGO_BUILD_JOBS='4'\)$" -and $jsg -match "(?m)^JOB_ENV\+=\(RUST_TEST_THREADS='6'\)$" -and $jsn -match "(?m)^JOB_ENV\+=\(CARGO_BUILD_JOBS='4'\)$" -and $jsn -notmatch 'RUST_TEST_THREADS' -and $jsw -match "(?m)^JOB_SLOTS=1$" -and $jsw -notmatch 'CARGO_BUILD_JOBS' -and $jsg -notmatch 'JOB_CARGO_BUILD_JOBS|JOB_TEST_THREADS')
 $jte = (New-JobFile $mBoth ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Threads = 8; ThreadEnv = @{ Build = 'BUILD_JOBS'; Test = 'TEST_THREADS' } })) | ConvertFrom-Json
 Check 'job file: ThreadEnv names the variables of the thread grant (the preset''s own)' ($jte.env.BUILD_JOBS -eq '8' -and $jte.env.TEST_THREADS -eq '8' -and $null -eq $jte.env.CARGO_BUILD_JOBS)
 if ($bash) {
     $jf2 = Join-Path $work 'job2.sh'; [IO.File]::WriteAllText($jf2, $jsg, (New-Object Text.UTF8Encoding $false))
-    $r = Invoke-Bash @('-c', ". '$($jf2.Replace('\', '/'))'; printf '%s|%s|%s' `"`$JOB_SLOTS`" `"`$CARGO_BUILD_JOBS`" `"`$RUST_TEST_THREADS`"")
-    Check 'job file (macOS): sourced by bash it gives the slots and the two exported caps' ($r.Out -eq '3|4|6')
+    $r = Invoke-Bash @('-c', ". '$($jf2.Replace('\', '/'))'; printf '%s|%s' `"`$JOB_SLOTS`" `"`${JOB_ENV[*]}`"")
+    Check 'job file (macOS): sourced by bash it gives the slots and the two caps as JOB_ENV elements' ($r.Out -eq '3|CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=6')
 }
 $runnerPs = [IO.File]::ReadAllText((Join-Path $repo 'remote\runner.ps1'))
 Check 'runner (Windows): the thread variables are not special any more (no cargoBuildJobs / testThreads field read); MQ_REMOTE_RUN is set; no tool path is hard-coded' (
