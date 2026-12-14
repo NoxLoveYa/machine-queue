@@ -142,7 +142,7 @@ The hold's "empty machine" room uses the same `eff` values.
 **Orphans** are runs the probe lists (a `run=` line) that no lease, live or just closed, explains. Their count is the larger of the probe's runner count less the seen leases (a lease that
 still syncs has no runner yet, so the count alone is too low) and the lines no lease names less the leases that have no run id (an older queue version's: their line is theirs). An orphan with a
 line reserves `U.peak x 1.15` memory and `max(1, ceil(U.cores30 x 1.15))` threads, but never less than `Jobs.Default` while its run is younger than `RampSeconds` (it has not reached its peak); one with
-none yet, or one of an old agent that lists no runs, reserves `Jobs.Default`. Direct runs get a lease of their own in a later change.
+none yet, or one of an old agent that lists no runs, reserves `Jobs.Default`. A direct run is not an orphan: it holds a lease ([Direct runs](#direct-runs-hold-a-lease)).
 
 **Admission gates** (`Test-JobFits`, none for a job that needs the whole machine except the first): `memory pressure` (macOS `mem_pressure` 2 or more: the machine is not free),
 `full: N jobs since the last probe` (at most `AdmitPerProbe` leases admitted after the probe started: a wrong estimate shows only when a probe sees the job; `AdmitPerProbe = 0` = no limit),
@@ -240,6 +240,39 @@ job, a hold), a maintenance window, a disable that ends within the give-up windo
 A machine blocked for good by its config or probe is also removed from the machines placement may use (`Get-PlacementNames`), so a class's `Fallback` or `Split` dispatcher entry takes
 over at once instead of waiting for it. If every machine is blocked for good, `Placeable` is false and the job fails. A job that waits only for a transient reason is bounded too:
 [Nothing waits for ever](#nothing-waits-for-ever).
+
+## Direct runs hold a lease
+
+`mq remote -- <command>` (and `mq remote -Attach`) without `-Journal` is a direct run: nobody placed it. It still takes a lease, so the room counts it and it is never an orphan (a run with no lease at all is
+a dead controller's, or one of another session's).
+
+- **When.** Before the `start` call, on the machine that takes the job (after the prepare and the push, so a run that is refused, cannot prepare or push, or finds the machine busy opens none). The lease is
+  `Open-DirectLease` (`lib/job-queue.ps1`): the memory and threads of the run's class need (`Get-TicketNeed`, the learned figure when there is one; the class is the one `mq job` would give the command, none = `Jobs.Default`), the
+  grant, `run` = the run id, `cwd`, `worktree`, `direct = true`. It is not admitted: a person asked for the run, the room is not asked. It is written under the machine's admission lock, so a dispatcher that is
+  placing a job reads it. The capacity is the machine file's `MemGb` and `Threads`, else the cached probe file as it is (a probe is never made for it); with neither, the need is the class's with unknown capacity.
+  When every `MaxJobs` slot file of the machine is held there is no lease: the run goes on and a warning line says so (it counts as a run no lease explains).
+- **End.** The lease is closed like a queue lease (`Close-Lease`: a record with `closed`, kept for the cached probe) on every way out of `mq remote`: the command's end, a refusal, a failed start, an error, Ctrl+C. A
+  killed controller (or `mq remote`) cannot close it, but the OS drops the hold on its file with the process: `Get-HeldLeases` lists a lease only while its holder lives, so the next reader counts the slot as free
+  and the run it started, which then has no lease, is an orphan until its runner stops it (no poller for 5 minutes) or `-Attach` follows it.
+- **`-Attach`.** An attach of a run nobody follows (its journal entry's owner is gone, or there is none) re-adopts it: it opens a lease of the entry's class for that run, unless a live lease already names the run.
+  An attach of a run that someone follows, or whose entry is finished, opens none.
+- **The queue's runs.** `mq job` starts `mq remote` with `-Journal <ticket> --force` and its own lease; that `mq remote` opens no second lease. (A direct run with `--force` by hand, with no `-Journal`, does.)
+
+## Toolchain per ticket
+
+One machine state (`Free`, the room) is shared by every ticket of a round, whichever dispatcher made it. A project that names no `Toolchain` compares nothing, and one that does compares the probe's `rustc=` id with the
+controller's. So the toolchain is not part of `Free`, and a ticket carries its own:
+
+- **The ticket** stores `Toolchain`: its dispatcher's controller id, or the marker `(no toolchain rule)` when the project names none or the controller cannot resolve it. A ticket without the field is an older queue
+  version's: it is not compared per ticket.
+- **The state** of a worker carries the probe's id as `Rustc` (absent for an unreachable machine, the dispatcher and a hand-made state: never compared). `Free` of the shared state is worked out with no toolchain check;
+  the job's own `Get-MachineFree` answer (with the rule) still gives its reasons and its permanent blockers.
+- **`Get-Assignments` skips a machine per ticket** (`Get-TicketToolchainRefusal`): a ticket with a rule skips a machine whose id differs (`toolchain differs from the controller`) or is missing (`toolchain missing`);
+  a no-rule ticket takes any machine. Skipped for one ticket, the machine stays free for the next: an older ticket whose toolchain does not fit never keeps the machine from a ticket that fits.
+- **No rule.** The cargo preset's default `Toolchain` is the channel of `rust-toolchain.toml`, else of the legacy file `rust-toolchain` (a bare channel name, or TOML; the `.toml` wins when both exist); a project with
+  neither has no rule. A probe of a project with no rule sends no `Channel`, the agents (`agent.ps1`, `agent.sh`) then run no `rustc` and print no `rustc=` line, and `mq remote -Probe` says `toolchain not checked`.
+- **Two caches.** The controller's id is worked out once when `mq job` starts (a toolchain installed later is seen by the next job); a worker's id is in the probe file `probe-<machine>.json`, shared by every
+  session and at most `Free.ProbeSeconds` old (a toolchain changed on a worker shows after that).
 
 ## Nothing waits for ever
 

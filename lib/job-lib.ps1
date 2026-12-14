@@ -408,6 +408,19 @@ function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [date
     if ($held -eq 0 -and $null -ne $cpu -and [int][Math]::Round($cpu) -ge $limit) { return (& $no "cpu $([int][Math]::Round($cpu)) % (limit $limit)") }
     [pscustomobject]@{ Free = $true; Reason = ''; Permanent = $false }
 }
+# The toolchain rule per ticket (docs/scheduler.md, "Toolchain per ticket"). A machine's state is shared by every ticket of a round, whichever dispatcher made it, so its Free carries no
+# toolchain check: the probe's toolchain id is on the state (`Rustc`) and a ticket carries its own dispatcher's (`Toolchain`: the controller's id, or the marker below when the project
+# names none). A ticket skips a machine whose toolchain differs from its own or is missing; a no-rule ticket takes any; a ticket without the field (an older queue version's) and a
+# state without `Rustc` (the dispatcher, a hand-made one) are not compared.
+function Get-NoToolchainMarker { '(no toolchain rule)' }
+# Why ticket $t may not use machine state $s because of the toolchain ('' = it may).
+function Get-TicketToolchainRefusal($t, $s) {
+    $tc = "$(Get-Field $t 'Toolchain')"
+    if (-not $tc -or $tc -ceq (Get-NoToolchainMarker) -or -not $s.PSObject.Properties['Rustc']) { return '' }
+    if (-not "$($s.Rustc)") { return 'toolchain missing' }
+    if ("$($s.Rustc)" -ne $tc) { return 'toolchain differs from the controller' }
+    ''
+}
 # The probe says a heavy run is there: its `heavy` field is not empty and not a "no".
 function Test-HeavyProbe($probe) { $h = "$(Get-MachineProp $probe 'Heavy')".Trim().ToLowerInvariant(); [bool]($h -and $h -notin '0', 'no', 'none', 'false') }
 
@@ -1302,11 +1315,13 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
     $copy = @($states | ForEach-Object {
         $room = $null
         if ($_.PSObject.Properties['Room'] -and $_.Room) { $room = @{} + $_.Room }
-        [pscustomobject]@{ Name = $_.Name; Free = $_.Free; FreeSlots = [int]$_.FreeSlots; Reachable = $(if ($null -eq $_.PSObject.Properties['Reachable']) { $true } else { [bool]$_.Reachable })
+        $cs = [pscustomobject]@{ Name = $_.Name; Free = $_.Free; FreeSlots = [int]$_.FreeSlots; Reachable = $(if ($null -eq $_.PSObject.Properties['Reachable']) { $true } else { [bool]$_.Reachable })
             Machine = $(if ($_.PSObject.Properties['Machine']) { $_.Machine } else { $null }); Room = $room; Worktrees = New-Object Collections.ArrayList(, @($_.Worktrees))
             DispatcherHold = $(if ($_.PSObject.Properties['DispatcherHold']) { "$($_.DispatcherHold)" } else { '' })
             Jumps = $(if ($_.PSObject.Properties['Jumps'] -and $_.Jumps) { @{ Id = "$($_.Jumps.Id)"; Seconds = [double]$_.Jumps.Seconds } } else { $null })
-            Leases = New-Object Collections.ArrayList(, @($(if ($_.PSObject.Properties['Leases'] -and $_.Leases) { @($_.Leases) } else { @() }))) } })
+            Leases = New-Object Collections.ArrayList(, @($(if ($_.PSObject.Properties['Leases'] -and $_.Leases) { @($_.Leases) } else { @() }))) }
+        if ($_.PSObject.Properties['Rustc']) { $cs | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($_.Rustc)" }      # (the probe's toolchain: Get-TicketToolchainRefusal)
+        $cs })
     $ordered = @(Get-TicketOrder $tickets)
     $nowT = $now.ToUniversalTime().Ticks; $holdSec = Get-HoldSeconds $Ranking
     $isOld = { param($o) (($nowT - [long]$o.Ticket.Time) / 1e7) -ge $holdSec }
@@ -1328,6 +1343,10 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
     foreach ($o in ($first + $rest)) {
         $t = $o.Ticket
         $w = @{}
+        # the machines this ticket may not use for its toolchain are not free for it (a copy of their state: the round's own is shared by the other tickets)
+        $skip = @{}; foreach ($ss in $copy) { $why0 = Get-TicketToolchainRefusal $t $ss; if ($why0) { $skip[$ss.Name] = $why0 } }
+        $view = $copy
+        if ($skip.Count) { $view = @($copy | ForEach-Object { if ($skip.ContainsKey($_.Name)) { $v = $_.PSObject.Copy(); $v.Free = $false; $v.FreeSlots = 0; $v } else { $_ } }) }
         # the wait for the machines that are full, for a Split entry (the dispatcher): Get-MachineWaitSeconds on each of them, the shortest counts. The queue before the
         # ticket is the waiting tickets ahead that lean on the machine (Test-TicketLeansOn), the leases are the running jobs plus the ones placed in this round.
         $est = { param($machines)
@@ -1335,6 +1354,7 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
             if ($null -ne $EstCache -and "$($t.Id)" -ne $FreshFor -and $EstCache.ContainsKey($ck)) { return $EstCache[$ck] }
             $bestW = $null
             foreach ($mn in @($machines)) {
+                if ($skip.ContainsKey("$mn")) { continue }
                 $ms = $copy | Where-Object { $_.Name -eq $mn } | Select-Object -First 1
                 if (-not $ms) { continue }
                 $ahead = @($waitingAhead | Where-Object { Test-TicketLeansOn $_ $mn $copy $Ranking $fcOf["$($_.Id)"] })
@@ -1350,9 +1370,10 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
             if ($null -ne $EstCache) { $EstCache[$ck] = $bestW }
             $bestW
         }      # (no GetNewClosure: a closure cannot see the functions the script dot-sourced; it is called from Get-Placement, inside this function's dynamic scope)
-        $name = Get-Placement $t.Class $copy $Ranking @($t.Exclude) "$($t.Worktree)" "$($t.Only)" $names $holds $w "$($t.Id)" (Get-TicketPinned $t) $est $Durations $t
+        $name = Get-Placement $t.Class $view $Ranking @($t.Exclude) "$($t.Worktree)" "$($t.Only)" $names $holds $w "$($t.Id)" (Get-TicketPinned $t) $est $Durations $t
+        foreach ($sk in $skip.Keys) { if (-not "$($w[$sk])") { $w[$sk] = $skip[$sk] } }
         $whys["$($t.Id)"] = $w
-        if (-not $name) { $waitingAhead += $t; $fcOf["$($t.Id)"] = [string](Get-FirstChoice $t $copy $Ranking) }
+        if (-not $name) { $waitingAhead += $t; $fcOf["$($t.Id)"] = [string](Get-FirstChoice $t $view $Ranking) }
         if ($name) {
             $s = $copy | Where-Object { $_.Name -eq $name }
             # a short job that went first on a machine held for a gate: the jump counts against the holder's budget (the next ticket of this round sees it)

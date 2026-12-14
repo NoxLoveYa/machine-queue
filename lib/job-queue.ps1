@@ -200,6 +200,30 @@ function Set-LeaseRun($lease, [string]$run, [string]$cwd) {
         $lease.Stream.Position = 0; $lease.Stream.Write($bytes, 0, $bytes.Length); $lease.Stream.SetLength($bytes.Length); $lease.Stream.Flush()
     } catch { }
 }
+# A direct run's lease (docs/scheduler.md, "Direct runs"). `mq remote` without -Journal (a run the queue did not place) takes the lease the queue would have written for its
+# class, so the room counts it and the run is never an orphan: the memory and threads of the class's need (the learned figure when there is one), `run` = its run id, `direct` = true.
+# It is not admitted (a person asked for the run, the room is not asked) but it is written under the machine's admission lock, so a dispatcher that is placing a job sees it.
+# The capacity comes from the machines file or, failing that, from the cached probe file as it is (a probe is never made here). Returns Open-Lease's @{ Stream; Slot; Info } for
+# Close-Lease, or $null when every slot file of the machine is held (the run then goes on with no lease, like a run of another session). Throws a "cannot write the lease" error
+# when the files cannot be written: the caller prints it and goes on.
+function Open-DirectLease([string]$dir, $m, [string]$runId, [string]$class, $Ranking, [string[]]$command, [string]$worktree, [string]$cwd, [string]$entryId = '') {
+    Initialize-JobsDir $dir
+    $lock = Enter-AdmitLock $dir $m.Name 2000
+    try {
+        $probe = Read-JsonFile (Join-Path $dir "probe-$($m.Name).json")
+        $cap = Get-MachineCapacity $probe $m $Ranking
+        Set-RankingNeedStore $Ranking $dir
+        $need = Get-TicketNeed ([pscustomobject]@{ Class = $class; Command = (@($command) -join ' '); Worktree = $worktree }) $m $Ranking $cap
+        $info = [ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = $entryId; worktree = $worktree; class = $class; command = (@($command) -join ' '); since = (Get-Date).ToString('s'); slot = 0
+            memGb = $need.MemGb; threads = $need.Threads; grant = (Get-NeedGrant $need); exclusive = [bool]$need.Exclusive; admitted = [DateTime]::UtcNow.Ticks
+            from = "$($need.From)"; runs = [int]$need.Runs; run = $runId; cwd = $cwd; direct = $true }
+        Open-Lease $dir $m.Name (Get-MachineCap $m) $info
+    } finally { if ($lock) { $lock.Dispose() } }
+}
+# Does a live lease of the machine already name this run (its holder follows it)? `mq remote -Attach` of such a run opens none.
+function Test-RunLeased([string]$dir, [string]$machine, [string]$runId) {
+    [bool](@(Get-HeldLeases $dir $machine | Where-Object { $_.PSObject.Properties['run'] -and "$($_.run)" -eq $runId }).Count)
+}
 
 # ---- `mq machine disable --now`: stop the runs of a machine and give their jobs back to placement ----
 # The marker <jobs dir>\stopnow\<machine>.json ({ machine, reason, at (UTC ticks) }) says every attempt on that machine admitted before `at` is to end. The attempt
@@ -241,6 +265,9 @@ function New-Ticket([string]$dir, [hashtable]$f) {
     }
     # the learning key (Get-TicketNeedKeys), worked out once here so every dispatcher that reads the ticket looks the same history up; none (no key, an older caller): a reader works it out
     if ($f.NeedKey) { $t['NeedKey'] = $f.NeedKey }
+    # the toolchain the ticket's dispatcher compares (its controller's id), or the no-rule marker (Get-NoToolchainMarker): every dispatcher that reads the ticket skips a machine whose
+    # toolchain differs (Get-TicketToolchainRefusal). A ticket without the field is an older queue version's: no toolchain check per ticket.
+    if ($f.ContainsKey('Toolchain')) { $t['Toolchain'] = "$($f.Toolchain)" }
     Write-AtomicText (Join-Path $dir "queue\$($t.Id).json") ($t | ConvertTo-Json -Compress)
     [pscustomobject]$t
 }
@@ -388,7 +415,9 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
         if ($env:MQ_ADMIT_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:MQ_ADMIT_DELAY_MS) }      # test hook: widens the window between the read and the write
         if ($afterRead) { & $afterRead }
         $tickets2 = @(Get-Tickets $dir | Where-Object { -not $_.Running })
-        $states2 = @($states | ForEach-Object { if ($_.Name -eq $m.Name) { [pscustomobject]@{ Name = $_.Name; Free = $_.Free; FreeSlots = [Math]::Max(0, [int]$room2.Cap - [int]$room2.Jobs); Reachable = $_.Reachable; Worktrees = @($held2 | ForEach-Object { $_.worktree }); Machine = $m; Room = $room2; DispatcherHold = $(if ($null -ne $hb) { $hb } elseif ($_.PSObject.Properties['DispatcherHold']) { "$($_.DispatcherHold)" } else { '' }); Leases = @($held2); Jumps = (Read-Jumps $dir $m.Name) } } else { $_ } })
+        $states2 = @($states | ForEach-Object { if ($_.Name -eq $m.Name) { $s2 = [pscustomobject]@{ Name = $_.Name; Free = $_.Free; FreeSlots = [Math]::Max(0, [int]$room2.Cap - [int]$room2.Jobs); Reachable = $_.Reachable; Worktrees = @($held2 | ForEach-Object { $_.worktree }); Machine = $m; Room = $room2; DispatcherHold = $(if ($null -ne $hb) { $hb } elseif ($_.PSObject.Properties['DispatcherHold']) { "$($_.DispatcherHold)" } else { '' }); Leases = @($held2); Jumps = (Read-Jumps $dir $m.Name) }
+                if ($_.PSObject.Properties['Rustc']) { $s2 | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($_.Rustc)" }
+                $s2 } else { $_ } })
         # (the estimates of this round, worked out outside the lock, are reused: only this ticket's is worked out again here)
         $res2 = Get-Assignments $tickets2 $states2 $c.Ranking $names $now $c.RunDurationsNow $c.EstCache "$($ticket.Id)"
         $out.Res = $res2
@@ -471,7 +500,7 @@ function Invoke-JobQueue([hashtable]$c) {
     # the learning key of the command, in the ticket (job-needs.ps1; a ticket without one is keyed by whoever reads it)
     $nk = $null
     if (Test-Path -LiteralPath 'function:Get-TicketNeedKeys') { try { $kc = Get-NeedKeyConfig $c.Ranking; $kc.Worktree = "$($c.WorktreePath)"; $nk = Get-TicketNeedKeys $c.Command "$($c.Class)" $kc } catch { $nk = $null } }
-    $ticket = New-Ticket $dir @{ Worktree = $c.Worktree; Class = $c.Class; Group = $c.Group; Only = $c.Only; Pinned = @($c.Pinned); Command = $c.Command; NeedKey = $nk }
+    $ticket = New-Ticket $dir @{ Worktree = $c.Worktree; Class = $c.Class; Group = $c.Group; Only = $c.Only; Pinned = @($c.Pinned); Command = $c.Command; NeedKey = $nk; Toolchain = $(if ("$($c.Toolchain)") { "$($c.Toolchain)" } else { Get-NoToolchainMarker }) }
     # every duration inside this process is a Stopwatch (monotonic: a step of the clock, an hour at the daylight-saving change, moves none of them); $c.Now is only the wall
     # clock the placement reads (maintenance windows, a busy flag's end)
     $queuedAt = [Diagnostics.Stopwatch]::StartNew(); $saySw = $null; $downSw = $null; $downAt = @{}; $inAttempt = 0.0
@@ -547,9 +576,13 @@ function Invoke-JobQueue([hashtable]$c) {
                 $held = @(Get-HeldLeases $dir $m.Name)
                 $probe = & $c.Probe $m
                 $f = Get-MachineFree $probe $c.Toolchain $held.Count $c.Ranking $now $m
+                # The machine's state is shared by every ticket of the round, whoever's dispatcher this is: its Free carries no toolchain check (this dispatcher's own rule would
+                # hide the machine from a ticket of a dispatcher that has none, and the lack of one would hand it to a ticket whose toolchain differs). The probe's toolchain goes
+                # on the state instead, and Get-Assignments skips the machine per ticket (Get-TicketToolchainRefusal). $f stays this job's own view (reasons, blockers).
+                $fs = if ($c.Toolchain) { Get-MachineFree $probe '' $held.Count $c.Ranking $now $m } else { $f }
                 # inside a maintenance window an unreachable machine is busy, not gone: the job waits and the dispatcher does not take over
                 $inMaint = $false
-                if (-not $probe.Ok) { $pst = Get-PlacementState $m $now; if ($pst.State -eq 'maintenance') { $inMaint = $true; $f = [pscustomobject]@{ Free = $false; Reason = "maintenance: $($pst.Why)"; Permanent = $false } } }
+                if (-not $probe.Ok) { $pst = Get-PlacementState $m $now; if ($pst.State -eq 'maintenance') { $inMaint = $true; $f = [pscustomobject]@{ Free = $false; Reason = "maintenance: $($pst.Why)"; Permanent = $false }; $fs = $f } }
                 $why[$m.Name] = $f.Reason
                 $freeMap[$m.Name] = $f
                 $probes[$m.Name] = $probe
@@ -567,7 +600,10 @@ function Invoke-JobQueue([hashtable]$c) {
                     if ($dt -gt 0) { $downTicks[$m.Name] = $dt }
                 }
                 $reach = if ($inMaint) { $true } else { Test-MachineReachable $probe $nowT $fb ([long]$downAt[$m.Name]) }
-                $states += [pscustomobject]@{ Name = $m.Name; Free = $f.Free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $reach; Worktrees = @($held | ForEach-Object { $_.worktree }); Machine = $m; Room = $room; DispatcherHold = ''; Leases = @($held); Jumps = (Read-Jumps $dir $m.Name) }
+                $mstate = [pscustomobject]@{ Name = $m.Name; Free = $fs.Free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $reach; Worktrees = @($held | ForEach-Object { $_.worktree }); Machine = $m; Room = $room; DispatcherHold = ''; Leases = @($held); Jumps = (Read-Jumps $dir $m.Name) }
+                # (the dispatcher is this controller, whatever the probe says; an unreachable machine has no toolchain to compare)
+                if ($probe.Ok -and -not (Test-NoResourceModel $m)) { $mstate | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($probe.Rustc)" }
+                $states += $mstate
             }
             # the machines placement may use this round: enabled, and not blocked for good by their probe (a toolchain that is missing or differs): the others are absent,
             # so a class's Fallback or Split dispatcher entry takes over at once

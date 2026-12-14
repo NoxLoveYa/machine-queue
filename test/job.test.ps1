@@ -286,6 +286,29 @@ try {
         }
     } finally { $holder.Dispose() }
 
+    # ---- QO: a direct run's lease ----
+    $qdD = Join-Path $td 'q-direct'
+    $mD = & $mach 'builder' 'windows' @{ MaxJobs = 2; MemGb = 16; Threads = 8 }
+    $needD = Get-JobNeed 'test' $mD $ranking (Get-MachineCapacity $null $mD $ranking)
+    $dl = Open-DirectLease $qdD $mD '20261214-100000-abcd' 'test' $ranking @('cargo', 'test') 'wt-direct' 'C:\work\wt' 'entry-1'
+    $heldD = @(Get-HeldLeases $qdD 'builder')
+    $roomD = Get-MachineRoom ([pscustomobject]@{ Ok = $true; Runners = 1; MemFreeGb = 12; CpuPct = 5 }) $heldD $mD $ranking @()
+    CheckTry "direct lease: one lease of the class: its run id, its memory and threads (the class's need: $($needD.MemGb) GB, $($needD.Threads) threads), direct = true, this process as holder" {
+        $dl -and $heldD.Count -eq 1 -and $heldD[0].run -eq '20261214-100000-abcd' -and $heldD[0].class -eq 'test' -and $heldD[0].direct -eq $true -and [int]$heldD[0].pid -eq $PID -and
+        [double]$heldD[0].memGb -eq [double]$needD.MemGb -and [int]$heldD[0].threads -eq [int]$needD.Threads -and [int]$heldD[0].threads -gt 0 -and $heldD[0].worktree -eq 'wt-direct' -and $heldD[0].cwd -eq 'C:\work\wt'
+    }
+    CheckTry 'direct lease: the room counts it (the one runner the probe sees is explained: 0 orphans, 1 job, the class''s threads off the thread room)' {
+        $roomD.Orphans -eq 0 -and $roomD.Jobs -eq 1 -and [int]$roomD.Threads -eq ([int]$roomD.ThreadLimit - [int]$needD.Threads)
+    }
+    $dl2 = Open-DirectLease $qdD $mD '20261214-100001-abcd' 'test' $ranking @('x') 'wt-2' 'C:\work\wt2'
+    $dl3 = Open-DirectLease $qdD $mD '20261214-100002-abcd' 'test' $ranking @('x') 'wt-3' 'C:\work\wt3'
+    CheckTry 'direct lease: a second direct run takes the second slot; with every MaxJobs slot held a third gets none ($null: it runs without a lease)' { $dl2 -and $dl2.Slot -ne $dl.Slot -and $null -eq $dl3 }
+    Close-Lease $dl; Close-Lease $dl2
+    CheckTry 'direct lease: closed, it is no longer held and is listed as just closed (a cached probe may still show its runner)' { @(Get-HeldLeases $qdD 'builder').Count -eq 0 -and @(Get-ClosedLeases $qdD 'builder').Count -eq 2 }
+    $dl4 = Open-DirectLease $qdD $mD '20261214-100003-abcd' 'test' $ranking @('x') 'wt-4' 'C:\work\wt4'
+    CheckTry 'direct lease: Test-RunLeased says whether a live lease names the run (-Attach opens none for such a run)' { (Test-RunLeased $qdD 'builder' '20261214-100003-abcd') -and -not (Test-RunLeased $qdD 'builder' '20261214-100000-abcd') }
+    Close-Lease $dl4
+
     # ---- the queue itself: Invoke-JobQueue with fake probes and attempts ----
     $qm = { param($name, $tr = 'ssh', $os = 'windows') [pscustomobject]@{ Name = $name; Slots = 1; Transport = $tr; Os = $os } }
     $mMac = & $qm 'mini' 'ssh' 'macos'; $mLap = & $qm 'builder'; $mDesk = & $qm 'desktop' 'self'
@@ -316,6 +339,27 @@ try {
     $script:q3down = $false; $script:calls = @()
     $code = & $runQ 'excl' 'build' @($mMac, $mLap, $mDesk) { param($m) if ($m.Name -ne 'desktop' -and $script:q3down) { & $downProbe } else { & $upProbe } } { param($m, $cmd, $t) $script:calls += $m.Name; if ($m.Name -eq 'mini') { $script:q3down = $true; return @{ Code = 3; Abandoned = $true; Reason = 'dropped' } }; @{ Code = 0; Abandoned = $false } }
     CheckTry "queue: the mini dropped the job (excluded), then mini and builder are down for 1000 s: the desktop takes it (calls: $($script:calls -join ','), exit $code)" { $code -eq 0 -and ($script:calls -join ',') -eq 'mini,desktop' }
+
+    # NTF: a machine's Free is shared by every ticket of a round, so a dispatcher with no toolchain rule must not hand the machine to an older ticket whose toolchain differs
+    # (the ticket R of a dispatcher that compares NIGHTLY, waiting on a machine whose toolchain is OTHER); the no-rule job (M) takes it, R keeps waiting
+    $qdNtf = Join-Path $td 'q-ntf'; Initialize-JobsDir $qdNtf
+    $tR = New-Ticket $qdNtf @{ Worktree = 'w-R'; Class = 'test'; Group = ''; Only = ''; Pinned = @(); Command = @('x'); Toolchain = 'NIGHTLY' }
+    Start-Sleep -Milliseconds 20      # (R is the older ticket: its Time is a clock reading)
+    $script:calls = @()
+    $code = & $runQ 'ntf' 'test' @($mLap, $mDesk) { param($m) & $upProbe @{ Rustc = 'OTHER' } } { param($m) $script:calls += $m.Name; @{ Code = 0; Abandoned = $false } } @{ Toolchain = '' }
+    CheckTry "queue: no toolchain rule, an older ticket of another toolchain (NIGHTLY) is waiting, the builder's is OTHER: the no-rule job takes the builder, the older ticket is not served first (calls: $($script:calls -join ','), exit $code)" {
+        $code -eq 0 -and ($script:calls -join ',') -eq 'builder' -and (Test-Path -LiteralPath (Join-Path $qdNtf "queue\$($tR.Id).json"))
+    }
+    Remove-Ticket $qdNtf $tR
+    # the ticket carries what its dispatcher compares: the controller's toolchain id, or the no-rule marker
+    $tNew = New-Ticket $qdNtf @{ Worktree = 'w-N'; Class = 'test'; Group = ''; Only = ''; Pinned = @(); Command = @('x'); Toolchain = 'R' }
+    $tNone = New-Ticket $qdNtf @{ Worktree = 'w-N2'; Class = 'test'; Group = ''; Only = ''; Pinned = @(); Command = @('x'); Toolchain = (Get-NoToolchainMarker) }
+    $tOld = New-Ticket $qdNtf @{ Worktree = 'w-N3'; Class = 'test'; Group = ''; Only = ''; Pinned = @(); Command = @('x') }
+    $back = @(Get-Tickets $qdNtf)
+    CheckTry 'tickets: a new ticket stores its toolchain (the id or the no-rule marker); a ticket made without one has no such field' {
+        ($back | Where-Object { $_.Id -eq $tNew.Id }).Toolchain -ceq 'R' -and ($back | Where-Object { $_.Id -eq $tNone.Id }).Toolchain -ceq (Get-NoToolchainMarker) -and -not ($back | Where-Object { $_.Id -eq $tOld.Id }).PSObject.Properties['Toolchain']
+    }
+    foreach ($x in $tNew, $tNone, $tOld) { Remove-Ticket $qdNtf $x }
 
     # Lows: 6 retries then the give-up, the same number in the messages, the last reason in the give-up line
     $script:calls = @()
@@ -1316,6 +1360,34 @@ CheckTry 'Get-MachineFree: a toolchain that is missing or differs is a permanent
     $f0.Permanent -and $f0.Reason -eq 'busy flag (drain, no end)' -and
     -not $a.Free -and $a.Permanent -and $a.Reason -eq 'toolchain differs from the controller' -and $b.Permanent -and $b.Reason -eq 'toolchain missing' -and -not $c.Permanent -and -not $d.Permanent -and $d.Reason -eq 'unreachable' -and -not $e.Permanent -and -not $f.Permanent -and
         (Get-MachineFree $pOld '' 0 $ranking $now).Free -and (Get-MachineFree $pNone '' 0 $ranking $now).Free -and (Get-MachineFree $pOk 'R' 0 $ranking $now).Free
+}
+
+# NTF: the toolchain rule per ticket (a machine's state carries the probe's toolchain, a ticket its dispatcher's; Get-Assignments skips per ticket)
+CheckTry 'toolchain per ticket: refusal by the ticket against the machine state: same, differs, missing, no-rule marker, no field, a state with no Rustc' {
+    $s = { param($r) $o = [pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Worktrees = @() }; if ($null -ne $r) { $o | Add-Member Rustc $r }; $o }
+    $t = { param($tc) $o = & $tk 'x' 1 'A'; if ($null -ne $tc) { $o | Add-Member Toolchain $tc }; $o }
+    (Get-TicketToolchainRefusal (& $t 'R') (& $s 'R')) -eq '' -and (Get-TicketToolchainRefusal (& $t 'R') (& $s 'X')) -eq 'toolchain differs from the controller' -and
+    (Get-TicketToolchainRefusal (& $t 'R') (& $s '')) -eq 'toolchain missing' -and (Get-TicketToolchainRefusal (& $t (Get-NoToolchainMarker)) (& $s 'X')) -eq '' -and
+    (Get-TicketToolchainRefusal (& $t $null) (& $s 'X')) -eq '' -and (Get-TicketToolchainRefusal (& $t 'R') (& $s $null)) -eq ''
+}
+CheckTry 'toolchain per ticket: R (NIGHTLY, older) and M (no rule), one machine with OTHER and one slot: M gets it, R nothing; an old ticket (no field) is not skipped; a match is served in order' {
+    $one = @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @(); Rustc = 'OTHER' })
+    $r = & $tk 'R' 1 'A'; $r | Add-Member Toolchain 'NIGHTLY'; $m = & $tk 'M' 2 'B'; $m | Add-Member Toolchain (Get-NoToolchainMarker)
+    $a = Get-Assignments @($r, $m) $one $ranking
+    $old = & $tk 'O' 1 'A'
+    $a2 = Get-Assignments @($old, $m) $one $ranking
+    $same = & $tk 'S' 1 'A'; $same | Add-Member Toolchain 'OTHER'
+    $a3 = Get-Assignments @($same, $m) $one $ranking
+    $a.Assign['M'] -eq 'builder' -and -not $a.Assign.ContainsKey('R') -and $a.Why['R']['builder'] -eq 'toolchain differs from the controller' -and
+    $a2.Assign['O'] -eq 'builder' -and -not $a2.Assign.ContainsKey('M') -and $a3.Assign['S'] -eq 'builder' -and -not $a3.Assign.ContainsKey('M')
+}
+CheckTry 'toolchain per ticket: a state with no Rustc (the dispatcher, a hand-made one) is never compared, and the skip leaves the round''s states as they were' {
+    $one = @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() })
+    $r = & $tk 'R' 1 'A'; $r | Add-Member Toolchain 'NIGHTLY'
+    $other = @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @(); Rustc = 'OTHER' })
+    $x = Get-Assignments @($r) $one $ranking
+    $y = Get-Assignments @($r) $other $ranking
+    $x.Assign['R'] -eq 'builder' -and -not $y.Assign.ContainsKey('R') -and $other[0].Free -eq $true -and $other[0].FreeSlots -eq 1
 }
 
 # ---- can the job ever be placed? ----

@@ -210,5 +210,18 @@ Write-TestFile (Join-Path $d 'machine-queue.psd1') "@{ Presets = @('cargo'); Too
 Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'beta' 'a Toolchain in the project config wins over the file'
 Write-TestFile (Join-Path $d 'machine-queue.psd1') "@{ }"
 Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain '' 'without the cargo preset the file is not read'
+# the legacy file `rust-toolchain` (no .toml) is a rule too: a bare channel name, or TOML; the .toml wins when both exist
+$d = New-TestRoot
+Write-TestFile (Join-Path $d 'machine-queue.psd1') "@{ Presets = @('cargo') }"
+Write-TestFile (Join-Path $d 'rust-toolchain') "nightly-2026-03-03`n"
+Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'nightly-2026-03-03' 'cargo preset: a legacy rust-toolchain file with a bare channel is a rule'
+Write-TestFile (Join-Path $d 'rust-toolchain') "# pinned`r`n`r`n1.80.0`r`n"
+Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain '1.80.0' 'cargo preset: a legacy file skips comment and empty lines'
+Write-TestFile (Join-Path $d 'rust-toolchain') "[toolchain]`nchannel = `"beta`""
+Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'beta' 'cargo preset: a legacy file may hold TOML'
+Write-TestFile (Join-Path $d 'rust-toolchain') "[toolchain]`ncomponents = [`"rustfmt`"]"
+Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'stable' 'cargo preset: a legacy TOML file with no channel is stable'
+Write-TestFile (Join-Path $d 'rust-toolchain.toml') "[toolchain]`nchannel = `"nightly-2026-04-04`""
+Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'nightly-2026-04-04' 'cargo preset: with both files the .toml wins'
 
 Complete-Tests

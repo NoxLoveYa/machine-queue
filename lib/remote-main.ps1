@@ -110,8 +110,21 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
     $utf8 = New-Object Text.UTF8Encoding $false
     $OutputEncoding = $utf8
     # Every way out writes the result file first: infra = the infrastructure ended it (the caller may retry elsewhere), not the command.
-    $st = @{ Run = ''; Machine = ''; Entry = $null; Done = $false; Code = 0 }
+    $st = @{ Run = ''; Machine = ''; Entry = $null; Done = $false; Code = 0; Lease = $null }
     if ($ResultFile) { Remove-Item -LiteralPath $ResultFile -ErrorAction SilentlyContinue }
+    # The direct run's lease (docs/scheduler.md, "Direct runs"): a run nobody gave a -Journal id (the queue always does, and holds the lease itself) takes a lease of its class on the
+    # machine before it starts and gives it back on every way out (Exit-With, and the finally blocks below for a Ctrl+C or a throw). A killed controller leaves the file: its holder is
+    # gone, so the next reader counts it as free. A lease that cannot be made never stops the run: it goes on as a run no lease explains.
+    function Close-RunLease([switch]$Discard) { if ($st.Lease) { $l = $st.Lease; $st.Lease = $null; Close-Lease $l -Discard:$Discard } }
+    function Open-RunLease($m, [string]$runId, [string]$class, [string[]]$cmd) {
+        if (-not $journaling -or $JournalId -or $st.Lease) { return }
+        try {
+            $rank = $null
+            try { $rank = Expand-RankingForMachines (Import-Ranking $project.Ranking $project) @($cfg.Machines.Keys | ForEach-Object { $cfg.Machines[$_] }) } catch { $rank = Import-Ranking '' }
+            $st.Lease = Open-DirectLease (Get-JobsDir) $m $runId $class $rank $cmd $name $top $(if ($st.Entry) { "$($st.Entry['id'])" } else { '' })
+            if (-not $st.Lease) { Write-Host "remote: warning: no free lease slot on $($m.Name) (MaxJobs $($m.MaxJobs)): run $runId goes on without a lease" }
+        } catch { Write-Host "remote: warning: no lease for run ${runId}: $($_.Exception.Message)" }
+    }
     function Exit-With([int]$code, [bool]$infra = $false, [string]$reason = '', [long]$peakMb = 0, $usage = $null) {
         # the figures of the runner's usage line (docs/transport.md, "Usage"); 0 = not measured
         $uf = @{ PeakCores = 0.0; AvgCores = 0.0; CpuSec = 0.0; RunSec = 0.0 }
@@ -130,6 +143,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             # a direct run with a class leaves a sample for the learning key (the queue's runs leave theirs in Invoke-JobQueue): never fails the run
             if ($st.Need) { try { [void](Add-NeedSample (Get-JobsDir) ($st.Need + @{ Outcome = (Get-JournalOutcome $code $infra $reason); Sec = $uf.RunSec; PeakMb = $peakMb; PeakCores = $uf.PeakCores; AvgCores = $uf.AvgCores; CpuSec = $uf.CpuSec })) } catch { } }
         }
+        Close-RunLease
         $st.Code = $code
         throw 'mq-remote-exit'
     }
@@ -273,9 +287,11 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             $st.Run = $Attach; $st.Machine = $machines[0].Name
             if ($journaling -and -not $JournalId) { $st.Entry = Resume-JournalEntry $Attach $machines[0].Name }
             try {
+                # a run nobody follows (Resume-JournalEntry gave it to us) is re-adopted: it gets a lease of its class again, unless a live one names it (a queue's, a poller's)
+                if ($st.Entry -and -not (Test-RunLeased (Get-JobsDir) $machines[0].Name $Attach)) { Open-RunLease $machines[0] $Attach "$($st.Entry['class'])" @("$($st.Entry['command'])") }
                 $w = Wait-Run $machines[0] $Attach
                 Exit-With $w.Code $w.Infra $w.Reason $w.PeakMb $w.Usage
-            } finally { if ($st.Entry -and -not $st.Done) { $st.Done = $true; Complete-JournalEntry $st.Entry $null 'stopped' } }
+            } finally { Close-RunLease; if ($st.Entry -and -not $st.Done) { $st.Done = $true; Complete-JournalEntry $st.Entry $null 'stopped' } }
         }
         if ($StopId) {
             if (-not (Test-RunId $StopId)) { Fail "'$StopId' is not a run id" }
@@ -380,6 +396,8 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 try { $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $name; Ref = $ref; Command = $Command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone; Interactive = ($Interactive -and $m.Os -eq 'windows'); PollLimit = [Math]::Max(300, $Lost + 120); Env = $EnvPairs; Threads = $Threads; Limit = $Limit; IdleSeconds = $IdleLimit; IdleCpu = $IdleCpu }) } catch { Fail $_.Exception.Message 1 }
                 $b64 = { param($t) [Convert]::ToBase64String($utf8.GetBytes($t)) }
                 $startVars = [ordered]@{ RunId = $runId; JobB64 = (& $b64 $job); RunnerB64 = (& $b64 (Get-RunnerText $m)); Interactive = $(if ($Interactive -and $m.Os -eq 'windows') { 1 } else { 0 }) }
+                # the lease comes before the start: from the moment the runner may be there, the room counts the run (a machine that does not take the job gives it back below)
+                Open-RunLease $m $runId $jClass $Command
                 # the biggest call (the job and the runner travel in it): SSH stalls on it now and then, so it is asked up to three times (the agent answers a run it started already)
                 for ($try = 1; $try -le 3; $try++) {
                     $r = Invoke-Agent $m 'start' $startVars 90
@@ -392,6 +410,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                     # a stalled call may have started it all the same (its answer was lost), and so may a start that answered RC-FAIL (the runner was slow to
                     # begin): the run id is never used again, so end it (a no-op when it never started), through the retrying call: a stalled stop would leave it
                     [void](Invoke-AgentRetry $m 'stop' @{ RunId = $runId } 30 3 2)
+                    Close-RunLease -Discard
                     continue
                 }
                 $chosen = $m
@@ -413,7 +432,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             # ---- 3. follow it ----
             $w = Wait-Run $chosen $runId
             Exit-With $w.Code $w.Infra $w.Reason $w.PeakMb $w.Usage
-        } finally { if ($st.Entry -and -not $st.Done) { $st.Done = $true; Complete-JournalEntry $st.Entry $null 'stopped' } }
+        } finally { Close-RunLease; if ($st.Entry -and -not $st.Done) { $st.Done = $true; Complete-JournalEntry $st.Entry $null 'stopped' } }
     } catch {
         if ($_.Exception.Message -ceq 'mq-remote-exit') { return $st.Code }
         throw

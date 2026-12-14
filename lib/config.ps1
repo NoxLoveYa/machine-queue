@@ -200,13 +200,16 @@ function Test-ProjectConfig($Raw) {
     @{ Errors = @($err); Warnings = @($warn) }
 }
 
-# The default `Toolchain` of a project with the cargo preset: the channel of <top>/rust-toolchain.toml ('stable' when the file names none), '' when the project has no such
-# file (no toolchain rule: nothing is compared).
+# The default `Toolchain` of a project with the cargo preset: the channel of <top>/rust-toolchain.toml, else of the legacy file <top>/rust-toolchain (rustup reads both; the .toml
+# wins; the legacy file is the bare channel name on its first line, or TOML like the other). 'stable' when the file names none, '' when the project has neither file (no
+# toolchain rule: nothing is compared).
 function Get-CargoToolchainDefault([string]$Top) {
     $f = Join-Path $Top 'rust-toolchain.toml'
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { $f = Join-Path $Top 'rust-toolchain' }
     if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { return '' }
     try { $t = [IO.File]::ReadAllText($f) } catch { return '' }
     if ($t -match '(?m)^\s*channel\s*=\s*["'']([^"'']+)["'']') { return $Matches[1] }
+    if ($t -notmatch '(?m)^\s*\[') { $first = @($t -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') }) | Select-Object -First 1; if ($first) { return "$first" } }
     'stable'
 }
 
