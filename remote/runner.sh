@@ -2,16 +2,21 @@
 # runner.sh -- runs ONE job detached on a macOS worker (bash 3.2, LF). agent.sh starts it with
 # `nohup caffeinate -i bash runner.sh <rundir>`. It sources <rundir>/job.sh and writes
 # <rundir>/{pid,state,heartbeat,polled,log,exit,infra,held,peak,usage}.
-# The job file (shell text the controller writes) sets JOB_* variables, the command as the array JOB_CMD, and may hold `export NAME=value` lines
-# (the machine's `Env`, the project's thread variables): the command runs with them. JOB_PREFIX is the project's `Prefix` (default `mq`),
+# The job file (shell text the controller writes) sets JOB_* variables, the command as the array JOB_CMD, and the command's variables (the machine's
+# `Env`, the project's thread variables, `mq remote -Env`) as `JOB_ENV+=(NAME=value)` lines. They reach ONLY the command (`env "${JOB_ENV[@]}" ...` below), never
+# this script: a job's TZ, LC_ALL, JOB_LIMIT, RUNDIR or PATH cannot change what the runner reads or does. JOB_PREFIX is the project's `Prefix` (default `mq`),
 # JOB_PATH_APPEND the machine's `PathAppend` (colon-separated, a leading `~/` is $HOME), appended to PATH.
 # The exit file holds the command's exit code, or 3 when the runner itself ended the run (worktree locked, no slot, sync failed,
-# stopped, busy flag, nobody polling): infrastructure, not a test result; then <rundir>/infra holds the reason.
+# stopped, busy flag, nobody polling, no process list): infrastructure, not a test result; then <rundir>/infra holds the reason.
 RUNDIR="$1"
 [ -f "$RUNDIR/job.sh" ] || exit 3
+JOB_ENV=()
 . "$RUNDIR/job.sh"
 exec >>"$RUNDIR/log" 2>&1
-pstart() { ps -o lstart= -p "$1" 2>/dev/null | sed -E 's/^ +//; s/ +$//; s/ +/ /g'; }
+# EVERY start time and process list is read through this: `ps -o lstart` follows TZ and LC_* (another zone is another text, a Japanese locale has 4 words), and a start
+# that reads differently from run to run is a stranger's. The agent reads them the same way (agent.sh).
+lps() { /usr/bin/env -u TZ LC_ALL=C ps "$@"; }
+pstart() { lps -o lstart= -p "$1" 2>/dev/null | sed -E 's/^ +//; s/ +$//; s/ +/ /g'; }
 # This runner is named `<pid> <start>`: -Stop, prune and the locks tell it from a stranger that was given its pid later. Its own start
 # is read up to 3 times; when it stays unreadable the run ends (infrastructure) before any lock is taken (below, once finish exists).
 ME_START=
@@ -38,6 +43,8 @@ POLL_LIMIT="${JOB_POLL_LIMIT:-300}"
 SLOT_LIMIT="${JOB_SLOT_LIMIT:-600}"
 HELD=()
 CHILD=
+CHILD_START=
+USAGE_WAIT=200      # x 0.05 s: how long the final usage line waits for a sampler tick that holds the usage lock (on_stop shortens it)
 
 log() { echo "remote: $*"; }
 # Writes of the run's own files never end the runner when they fail (the disk is full): the exit file must still appear. `testfull` is the test hook (job file
@@ -68,7 +75,7 @@ infra() {
 # children look like ours: the start is part of the name). $2 = the start $1 must have (a stranger that holds the pid now has another one: no output); empty = any.
 # A leader that is gone leaves nothing here: its children went to launchd (the process group still names them).
 tree_procs() {
-  ps -axo pid=,ppid=,lstart= 2>/dev/null | awk -v root="$1" -v rs="$2" '
+  lps -axo pid=,ppid=,lstart= 2>/dev/null | awk -v root="$1" -v rs="$2" '
     { pid[NR] = $1; ppid[NR] = $2; st[NR] = $3 " " $4 " " $5 " " $6 " " $7; n = NR }
     END {
       for (i = 1; i <= n; i++) if (pid[i] == root && (rs == "" || st[i] == rs)) r = i
@@ -118,27 +125,40 @@ killtree() {
 # A process that registers itself before it runs its program: `bash -c "$SPAWN_REG" name <file> <program> [args]` writes `<pid> <start>` of ITSELF to <file> (through a rename), then
 # `exec`s the program, which keeps that pid. The pid is on record from the first instruction of the program, so a runner killed at any moment leaves nothing it cannot find
 # (a record written by the parent after the fork would leave a gap).
-SPAWN_REG='f=$1; shift; s=$(ps -o lstart= -p $$ 2>/dev/null | sed -E "s/^ +//; s/ +$//; s/ +/ /g"); { echo "$$ $s" > "$f.tmp" && mv -f "$f.tmp" "$f"; } 2>/dev/null; exec "$@"'
+# The record is written only with a start that could be read (a record with an empty start proves nothing, and `child` with one made a dead runner's command look like a stranger's);
+# the runner writes it itself right after the fork when the process did not.
+SPAWN_REG='f=$1; shift; s=$(/usr/bin/env -u TZ LC_ALL=C ps -o lstart= -p $$ 2>/dev/null | sed -E "s/^ +//; s/ +$//; s/ +/ /g"); [ -n "$s" ] && { echo "$$ $s" > "$f.tmp" && mv -f "$f.tmp" "$f"; } 2>/dev/null; exec "$@"'
+# test hook: the registration stalls (the window between the fork and the record)
+[ -n "$JOB_TEST_DELAY_IN_SPAWN_MS" ] && SPAWN_REG="sleep $(awk -v ms="$JOB_TEST_DELAY_IN_SPAWN_MS" 'BEGIN { print ms / 1000 }'); $SPAWN_REG"
 # One git call of the sync, as the leader of a process group of its own (`set -m`) with its `<pid> <start>` in <rundir>/sync while it runs: a runner that dies or is stopped meanwhile
 # ends it (kill_sync) instead of leaving a `git fetch` writing into a worktree whose lock is freed. Returns the call's exit code.
+# TERM/INT/HUP are held off from the fork until `sync` is on record (a stop in between would end the runner with the call unknown: the call would run on, into a freed worktree);
+# the call itself gets them back. A stop that came meanwhile (the agent writes `stop` before it sends TERM) runs on_stop now.
 run_sync() {
-  local pid rc
+  local pid rc s
+  trap '' TERM INT HUP
   set -m
-  bash -c "$SPAWN_REG" mq-sync "$RUNDIR/sync" "$@" </dev/null &
+  ( trap - TERM INT HUP; exec bash -c "$SPAWN_REG" mq-sync "$RUNDIR/sync" "$@" ) </dev/null &
   pid=$!
   set +m
+  if [ ! -f "$RUNDIR/sync" ]; then
+    s="$(pstart "$pid")"
+    [ -n "$s" ] && { echo "$pid $s" > "$RUNDIR/sync.tmp" && mv -f "$RUNDIR/sync.tmp" "$RUNDIR/sync"; } 2>/dev/null
+  fi
+  trap on_stop TERM INT HUP
+  [ -f "$RUNDIR/stop" ] && on_stop
   wait "$pid"; rc=$?
   rm -f "$RUNDIR/sync"
   return $rc
 }
-# Ends the sync's git call when <rundir>/sync names a process that is still the one it recorded (a reused pid is a stranger). 0 = it ended one.
+# Ends the sync's git call when <rundir>/sync names a process that is still the one it recorded (a reused pid is a stranger). 0 = it ended one. The file goes AFTER the kill: while the
+# call is being ended (up to 5 s) anyone else who looks (the agent's -Stop, prepare) still finds it and waits for the same end, before it frees the worktree's lock.
 kill_sync() {
-  local sf sp ss
+  local sf sp ss rc=1
   sf="$(cat "$RUNDIR/sync" 2>/dev/null)"; sp="${sf%% *}"; ss="${sf#* }"
+  if [ -n "$sf" ] && [ "$sf" != "$sp" ] && [ -n "$sp" ] && [ "$(pstart "$sp")" = "$ss" ]; then killtree "$sp" "$ss"; rc=0; fi
   rm -f "$RUNDIR/sync"
-  [ -n "$sf" ] && [ "$sf" != "$sp" ] && [ -n "$sp" ] && [ "$(pstart "$sp")" = "$ss" ] || return 1
-  killtree "$sp" "$ss"
-  return 0
+  return $rc
 }
 finish() {
   local code=$1 d
@@ -153,7 +173,8 @@ on_stop() {
   if [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then log "stopped by hand"; infra "stopped by hand: -Stop"; code=130
   else log "stopped"; infra "stopped by -Stop"; fi
   # the command is ended and reaped first (its CPU is then in `times`), and only then the usage's final line is written: a stopped run reports what it used
-  if [ -n "$CHILD" ]; then killtree "$CHILD"; wait "$CHILD" 2>/dev/null; CHILD=; end_command; fi
+  # (the usage lock is waited for 2 s, not 10: the agent's -Stop waits 20 s for the exit file, and the command's tree (5 s) and the git sync's (5 s) take their share around it)
+  if [ -n "$CHILD" ]; then USAGE_WAIT=40; killtree "$CHILD" "$CHILD_START"; wait "$CHILD" 2>/dev/null; CHILD=; end_command; fi
   kill_sync
   finish "$code"
 }
@@ -185,9 +206,14 @@ poll_age() { echo $(( $(date +%s) - $(stat -f %m "$RUNDIR/polled" 2>/dev/null ||
 #  - the hang rule: the command's process group and every descendant of its leader used under JOB_IDLE_CPU CPU-seconds in JOB_IDLE_SECONDS s in a row (0 = off),
 #    file `hung`, reason `hung: no CPU for N s (tree: ...)`. CPU is read from `ps` (centiseconds, per pid and start: a process that came later counts all its CPU so far,
 #    one that left counts what it had when last seen, a pid given to another process is a new one); output is not progress. The sums are kept in bash 3.2 arrays (macOS).
+# One more reason ends the command as infrastructure (exit 3, file `blind`, reason `watchdog: the process list cannot be read for N s`): the samples failed one after the other for
+# max(5 x JOB_IDLE_SECONDS, 60) s. A failed sample gives no verdict (it is not "no CPU used"), so without this bound a `ps` that never answers would leave the command with no limit but its own.
 IDLE_CS="$(awk -v c="${JOB_IDLE_CPU:-2}" 'BEGIN { printf "%d", c * 100 }')"
+BLIND_MAX=$(( ${JOB_IDLE_SECONDS:-0} * 5 )); [ "$BLIND_MAX" -ge 60 ] || BLIND_MAX=60
+# the sample's one `ps` call (the hook makes it fail: the process list that cannot be read)
+sample_ps() { [ -n "$JOB_TEST_SAMPLE_PS_FAIL" ] && return 1; lps -axo pid=,ppid=,pgid=,rss=,time=,lstart=,comm= 2>/dev/null; }
 ( peak=0
-  t0=; cum=0; n=0; head=0; ST=(); SC=()
+  t0=; cum=0; n=0; head=0; ST=(); SC=(); blind0=
   UT=(); UC=(); UM=(); upk=0; upc=0
   # the runner is alive while its pid lives AND still has the start time it had at the beginning (a start that cannot be read this time is no proof of death)
   runner_alive() { local s; kill -0 $$ 2>/dev/null || return 1; s="$(pstart $$)"; [ -z "$s" ] || [ "$s" = "$ME_START" ]; }
@@ -202,7 +228,7 @@ IDLE_CS="$(awk -v c="${JOB_IDLE_CPU:-2}" 'BEGIN { printf "%d", c * 100 }')"
       # pid ppid pgid rss(KB) time lstart(5 words) comm
       # The group's members are always ours (a group id is not given away while it has a member); the leader's pid alone only with the start `child` names (a pid that was given to
       # another process is not the leader, and its children are not the command's).
-      snap="$(ps -axo pid=,ppid=,pgid=,rss=,time=,lstart=,comm= 2>/dev/null | awk -v pg="$pg" -v cs="$cs" '
+      snap="$(sample_ps | awk -v pg="$pg" -v cs="$cs" '
         { pid[NR] = $1; ppid[NR] = $2; pgid[NR] = $3; row[NR] = $0; st[NR] = $6 " " $7 " " $8 " " $9 " " $10; n = NR }
         END {
           for (i = 1; i <= n; i++) if (pgid[i] == pg || (pid[i] == pg && (cs == "" || st[i] == cs))) mem[pid[i]] = 1
@@ -248,9 +274,10 @@ IDLE_CS="$(awk -v c="${JOB_IDLE_CPU:-2}" 'BEGIN { printf "%d", c * 100 }')"
           if [ -f "$RUNDIR/child" ]; then
             # test hook: this tick stalls, holding the lock, once (the command ends meanwhile: the final line must wait for this tick and come last)
             if [ -n "$JOB_TEST_DELAY_IN_TICK_MS" ] && [ -z "$tickdelayed" ]; then tickdelayed=1; sleep "$(awk -v ms="$JOB_TEST_DELAY_IN_TICK_MS" 'BEGIN { print ms / 1000 }')"; fi
-            echo "v=1 run_sec=$((now - t0)) mem_mb=$mb mem_max60_mb=$umx peak_mb=$upk cores30=$c30 peak_cores=$upc cpu_sec=$(awk -v c="$cum" 'BEGIN { printf "%.2f", c / 100 }')" > "$RUNDIR/usage.tmp"
-            # looked at again right before the rename: a command that ended while this tick stalled (and a final line that did not wait for it) is never overwritten
-            if [ -f "$RUNDIR/child" ]; then mv -f "$RUNDIR/usage.tmp" "$RUNDIR/usage"; else rm -f "$RUNDIR/usage.tmp"; fi
+            echo "v=1 run_sec=$((now - t0)) mem_mb=$mb mem_max60_mb=$umx peak_mb=$upk cores30=$c30 peak_cores=$upc cpu_sec=$(awk -v c="$cum" 'BEGIN { printf "%.2f", c / 100 }')" > "$RUNDIR/usage.tick.tmp"
+            # looked at again right before the rename: a command that ended while this tick stalled (and a final line that did not wait for it) is never overwritten.
+            # The tick's temp file is its own (usage.tick.tmp): a final line that gave up waiting for the lock writes usage.tmp, and the two never share a file.
+            if [ -f "$RUNDIR/child" ]; then mv -f "$RUNDIR/usage.tick.tmp" "$RUNDIR/usage"; else rm -f "$RUNDIR/usage.tick.tmp"; fi
             if [ "$upk" -gt "$peak" ] && [ -f "$RUNDIR/child" ]; then
               peak=$upk; echo "$peak" > "$RUNDIR/peak.tmp" && mv -f "$RUNDIR/peak.tmp" "$RUNDIR/peak"
             fi
@@ -259,11 +286,14 @@ IDLE_CS="$(awk -v c="${JOB_IDLE_CPU:-2}" 'BEGIN { printf "%d", c * 100 }')"
           rmdir "$RUNDIR/ulock" 2>/dev/null
         fi
       fi
-      # once a reason stands (preempted, nopoller, hung, limit, a `stop` file) it keeps firing every loop: a child forked while the first kill ran is ended too
-      if [ -f "$RUNDIR/preempted" ] || [ -f "$RUNDIR/nopoller" ] || [ -f "$RUNDIR/stop" ] || [ -f "$RUNDIR/hung" ] || [ -f "$RUNDIR/limit" ]; then why=again
+      # since when the samples fail without a break (a good one clears it)
+      if [ -n "$have" ]; then blind0=; elif [ -z "$blind0" ]; then blind0=$now; fi
+      # once a reason stands (preempted, nopoller, hung, limit, blind, a `stop` file) it keeps firing every loop: a child forked while the first kill ran is ended too
+      if [ -f "$RUNDIR/preempted" ] || [ -f "$RUNDIR/nopoller" ] || [ -f "$RUNDIR/stop" ] || [ -f "$RUNDIR/hung" ] || [ -f "$RUNDIR/limit" ] || [ -f "$RUNDIR/blind" ]; then why=again
       elif busy_now; then tr -d '\r\n' < "$JOB_ROOT/busy" > "$RUNDIR/preempted"; why=busy
       elif [ "$(poll_age)" -gt "$POLL_LIMIT" ]; then poll_age > "$RUNDIR/nopoller"; why=nopoller
       elif [ "${JOB_LIMIT:-0}" -gt 0 ] && [ $((now - t0)) -ge "${JOB_LIMIT:-0}" ]; then printf 'time limit %s s' "$JOB_LIMIT" > "$RUNDIR/limit"; why=limit
+      elif [ -n "$blind0" ] && [ $((now - blind0)) -ge "$BLIND_MAX" ]; then printf 'watchdog: the process list cannot be read for %s s' "$((now - blind0))" > "$RUNDIR/blind"; why=blind
       elif [ -n "$have" ] && [ "${JOB_IDLE_SECONDS:-0}" -gt 0 ]; then
         ST[n]=$now; SC[n]=$cum; n=$((n + 1))
         while [ $((head + 1)) -lt "$n" ] && [ $((now - ST[head + 1])) -ge "$JOB_IDLE_SECONDS" ]; do head=$((head + 1)); done
@@ -345,7 +375,11 @@ stop_leftovers() {
 fail() { log "runner error: $*"; infra "runner error: $*"; finish 3; }
 # Milliseconds since the epoch, to the millisecond where perl is (macOS has it), else to the second. The command's seconds are two readings of this around the command itself
 # (bash's $SECONDS counts from a whole second, and from where it was set: it counted the test hook's delay, and a sub-second command as 0 or 1).
-now_ms() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )); }
+now_ms() {
+  local t
+  [ -n "$JOB_TEST_NO_PERL" ] || t="$(/usr/bin/perl -MTime::HiRes=time -e 'printf "%d", time * 1000' 2>/dev/null)"      # the hook forces the `date` fallback
+  [ -n "$t" ] && echo "$t" || echo $(( $(date +%s) * 1000 ))
+}
 # The usage file's final line (docs/transport.md, "Usage"), written once the command has ended and `child` is gone, before the exit file. $1 = the command's
 # milliseconds. cpu_sec is exact: bash `times` (line 2 = the user + sys time of the children this shell has reaped, grandchildren that ended inside the tree
 # included) after the wait minus before the fork. The sampler's last figures come from the line it wrote last, if any tick saw the command.
@@ -356,7 +390,7 @@ final_usage() {
   cpu="$(awk -v a="$(times_sec "$RUNDIR/times.1")" -v b="$(times_sec "$RUNDIR/times.0")" 'BEGIN { d = a - b; if (d < 0) d = 0; printf "%.2f", d }')"
   rm -f "$RUNDIR/times.0" "$RUNDIR/times.1"
   # a sampler tick that began before `child` went finishes first; it writes nothing after it
-  while ! mkdir "$RUNDIR/ulock" 2>/dev/null && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
+  while ! mkdir "$RUNDIR/ulock" 2>/dev/null && [ "$i" -lt "$USAGE_WAIT" ]; do sleep 0.05; i=$((i + 1)); done
   prev="$(cat "$RUNDIR/usage" 2>/dev/null)"
   mem="$(usage_val "$prev" mem_mb)"; mx="$(usage_val "$prev" mem_max60_mb)"; pk="$(usage_val "$prev" peak_mb)"; c30="$(usage_val "$prev" cores30)"; pkc="$(usage_val "$prev" peak_cores)"
   avg="$(awk -v c="$cpu" -v m="$ms" 'BEGIN { printf "%.2f", (m > 0) ? c / (m / 1000) : 0 }')"
@@ -454,11 +488,21 @@ times > "$RUNDIR/times.0" 2>/dev/null     # the CPU of the children reaped so fa
 T_RUN0="$(now_ms)"
 set -m
 # The command writes its own `<pid> <start>` to `child` before it runs (SPAWN_REG): whoever ends a command whose runner died knows it is still this process, with no gap between the fork
-# and the record. The runner's own write below is the fallback (the command's could not be written).
-( trap - TERM INT HUP; exec bash -c "$SPAWN_REG" mq-run "$RUNDIR/child" "${JOB_CMD[@]}" ) </dev/null &
+# and the record. The runner's own write below is the fallback (the command's could not be written): the start is read up to 3 times and `child` is never written without one.
+# The command's variables (the machine's `Env`, the thread grant, `-Env`) are applied by `env` here, to the command alone; `env` replaces itself by the command (the pid stays).
+( trap - TERM INT HUP; exec bash -c "$SPAWN_REG" mq-run "$RUNDIR/child" /usr/bin/env "${JOB_ENV[@]}" "${JOB_CMD[@]}" ) </dev/null &
 CHILD=$!
 set +m
-[ -f "$RUNDIR/child" ] || echo "$CHILD $(pstart "$CHILD")" > "$RUNDIR/child"
+CHILD_START=
+if [ ! -f "$RUNDIR/child" ]; then
+  for i in 1 2 3; do
+    CHILD_START="$(pstart "$CHILD")"; [ -n "$CHILD_START" ] && break
+    [ -f "$RUNDIR/child" ] && break
+    sleep 0.2
+  done
+  [ -f "$RUNDIR/child" ] || { [ -n "$CHILD_START" ] && { echo "$CHILD $CHILD_START" > "$RUNDIR/child.tmp" && mv -f "$RUNDIR/child.tmp" "$RUNDIR/child"; } 2>/dev/null; }
+fi
+CHILD_START="$(cut -s -d' ' -f2- "$RUNDIR/child" 2>/dev/null)"
 trap on_stop TERM INT HUP
 [ -f "$RUNDIR/stop" ] && on_stop
 wait "$CHILD"
@@ -478,6 +522,10 @@ elif [ -f "$RUNDIR/stop" ]; then
   else log "stopped by -Stop"; infra "stopped by -Stop"; code=3; fi
 elif [ -f "$RUNDIR/nopoller" ]; then
   why="no poller for $(cat "$RUNDIR/nopoller") s (nobody follows this run)"
+  log "stopped: $why"; infra "$why"; code=3
+elif [ -f "$RUNDIR/blind" ]; then
+  # the watchdog could not read the process list for too long: no limit but the command's own was watching it (infrastructure: the job moves to another machine)
+  why="$(cat "$RUNDIR/blind")"
   log "stopped: $why"; infra "$why"; code=3
 fi
 stop_leftovers

@@ -36,8 +36,10 @@ esac
 RD="$ROOT/run/$RUN_ID"
 small() { [ -f "$1" ] && tr -d '\r\n' < "$1" || true; }
 busy_text() { if [ -f "$ROOT/busy" ]; then b="$(small "$ROOT/busy")"; echo "${b:-drain}"; else echo none; fi; }
-# A process is named by `<pid> <start>` (ps lstart): a pid alone is reused.
-pstart() { ps -o lstart= -p "$1" 2>/dev/null | sed -E 's/^ +//; s/ +$//; s/ +/ /g'; }
+# A process is named by `<pid> <start>` (ps lstart): a pid alone is reused. EVERY start time is read through `lps` (the same function is in runner.sh): `ps -o lstart` follows TZ and
+# LC_*, and a start that reads differently in the runner and here would make a live run look like a stranger's.
+lps() { /usr/bin/env -u TZ LC_ALL=C ps "$@"; }
+pstart() { lps -o lstart= -p "$1" 2>/dev/null | sed -E 's/^ +//; s/ +$//; s/ +/ /g'; }
 # $1 = a pid file's text. A lock owner: the pid lives and (when a start is recorded) has that start.
 owner_alive() {
   local p="${1%% *}" rec="${1#* }" now
@@ -64,7 +66,7 @@ is_runner() { runner_state "$@"; [ $? -eq 0 ]; }
 # The tree below the process $1 as `<pid>|<start>` lines, children first, from ONE `ps` snapshot (the same function is in runner.sh: a pid that died and was given to another
 # process cannot make a stranger's children look like ours). $2 = the start $1 must have (another start: a stranger holds the pid: no output); empty = any.
 tree_procs() {
-  ps -axo pid=,ppid=,lstart= 2>/dev/null | awk -v root="$1" -v rs="$2" '
+  lps -axo pid=,ppid=,lstart= 2>/dev/null | awk -v root="$1" -v rs="$2" '
     { pid[NR] = $1; ppid[NR] = $2; st[NR] = $3 " " $4 " " $5 " " $6 " " $7; n = NR }
     END {
       for (i = 1; i <= n; i++) if (pid[i] == root && (rs == "" || st[i] == rs)) r = i
@@ -131,15 +133,17 @@ kill_child() {
 }
 # The git call of the sync (fetch, checkout) of a run whose runner is gone: `sync` holds `<pid> <start>` while the call runs (the runner writes it, as `child`), and the call is the
 # leader of a process group of its own. Ended only while it is still that process (a reused pid is a stranger), before the run's locks are freed (it writes into the worktree).
+# The file goes AFTER the kill (up to 5 s): a second caller that looks meanwhile (the runner's own watchdog, another -Stop) finds it and waits for the same end instead of freeing the lock early.
 # $1 = the run folder.
 kill_sync_of() {
   local sf sp ss
   sf="$(small "$1/sync")"; [ -n "$sf" ] || return 0
   sp="${sf%% *}"; ss="${sf#* }"
+  if [ "$sf" != "$sp" ] && [ -n "$sp" ] && [ "$(pstart "$sp")" = "$ss" ]; then
+    kill_tree "$sp" "$ss"
+    echo "remote: the runner is gone: its git sync (pid $sp) was ended" >> "$1/log"
+  fi
   rm -f "$1/sync"
-  [ "$sf" != "$sp" ] && [ -n "$sp" ] && [ "$(pstart "$sp")" = "$ss" ] || return 0
-  kill_tree "$sp" "$ss"
-  echo "remote: the runner is gone: its git sync (pid $sp) was ended" >> "$1/log"
 }
 # Locks a dead or killed runner left (its `held` file): removed only while they still carry that runner's pid ($1).
 remove_run_locks() {
@@ -339,8 +343,9 @@ stop)
   if [ "$rs" -eq 0 ]; then
     # A live runner (same pid and start, its command line names this run): TERM, its trap ends the command's tree (TERM, KILL after
     # 5 s) and writes exit 3 itself. Only when it does not answer is it killed by pid.
+    # The runner's own worst case after TERM: the command's tree 5 s (TERM, then KILL) + the usage lock 2 s + the git sync's tree 5 s + the exit file; 20 s covers it with room.
     kill -TERM "$p" 2>/dev/null
-    i=0; while [ "$i" -lt 24 ] && [ ! -f "$RD/exit" ]; do sleep 0.5; i=$((i + 1)); done
+    i=0; while [ "$i" -lt 40 ] && [ ! -f "$RD/exit" ]; do sleep 0.5; i=$((i + 1)); done
     if [ ! -f "$RD/exit" ]; then
       if is_runner "$pt" "$RD"; then
         cf="$(small "$RD/child")"; c="${cf%% *}"; cs=; [ "$cf" != "$c" ] && cs="${cf#* }"      # `child` is `<pid> <start>`

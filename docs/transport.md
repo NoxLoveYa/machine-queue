@@ -88,10 +88,10 @@ Another toolchain does not mend while a job waits, so the queue reports it as a 
 | `autocrlf`, `repoId`, `ownerPath`, `clonePath` / `JOB_AUTOCRLF`, `JOB_REPO_ID`, `JOB_OWNER_PATH`, `JOB_CLONE_PATH` | git setting and the data of the owner marker |
 | `pollLimit`, `slotLimit` / `JOB_POLL_LIMIT`, `JOB_SLOT_LIMIT` | seconds without a poll before the run stops (infra), and waiting for a free slot before it gives up (infra) |
 | `limit`, `idleSeconds`, `idleCpuSeconds` / `JOB_LIMIT`, `JOB_IDLE_SECONDS`, `JOB_IDLE_CPU` | the time limit and the hang rule (below); 0 = off |
-| `env` / `export NAME=value` lines | the command's variables, later winning: the machine's `Env`, the thread grant (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, capped by the machine's `CargoBuildJobs`, `TestThreads`; a preset renames them with `ThreadEnv`), then `mq remote -Env` pairs |
+| `env` / `JOB_ENV+=(NAME=value)` lines | the command's variables, later winning: the machine's `Env`, the thread grant (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, capped by the machine's `CargoBuildJobs`, `TestThreads`; a preset renames them with `ThreadEnv`), then `mq remote -Env` pairs. **macOS: they reach the command alone** (`env "${JOB_ENV[@]}" <command>`, run by `exec`, so the pid is the command's own); never the runner, whose `ps` start times, limits and folders a job's `TZ`, `LC_*`, `JOB_LIMIT` or `RUNDIR` would otherwise change. The controller refuses a macOS Env name that starts with `JOB_` or `MQ_` (the runner's own) with an error |
 | `pathAppend` / `JOB_PATH_APPEND` | the machine's `PathAppend` (a list; a colon-separated string) |
 | `prefix` / `JOB_PREFIX` | the project's `Prefix`; absent in an old job file means `mq` |
-| `interactive`, `test*` / `JOB_TEST_*` | Windows interactive run; test hooks (`testDelayInSyncMs` / `JOB_TEST_DELAY_IN_SYNC_MS`: the runner's sync is a call that hangs for that long, a stop or a dead runner ends it; macOS also `JOB_TEST_DELAY_IN_TICK_MS`: the first usage tick stalls while it holds the usage lock) |
+| `interactive`, `test*` / `JOB_TEST_*` | Windows interactive run; test hooks, one table (`RunnerHooks` in `lib/remote-lib.ps1`, set through `MQ_REMOTE_TEST_<NAME>`; a runner ignores the ones it has no use for): `testDelayInSyncMs` / `JOB_TEST_DELAY_IN_SYNC_MS` (the runner's sync is a call that hangs for that long, a stop or a dead runner ends it); macOS only: `testDelayInTickMs` / `JOB_TEST_DELAY_IN_TICK_MS` (the first usage tick stalls while it holds the usage lock), `testDelayInSpawnMs` (a command's or sync call's own registration waits that long before it writes `<pid> <start>`), `testSamplePsFail` (the watchdog's sample cannot read the process list), `testNoPerl` (the `date` fallback of the command's seconds) |
 
 The runner takes the worktree lock, a slot, syncs (`git fetch` of the ref from `<root>/repo.git`, `checkout -f --detach`), writes `.<prefix>-owner`
 (`repo`, `path`, `clone`, `name`), then runs the command with `MQ_REMOTE_RUN=<run id>` set. Windows starts the command **inside a Job Object**, macOS in
@@ -99,7 +99,7 @@ its own process group; the run's watchdog samples only that run's processes and 
 `PathAppend` entry of the machine (for example `%USERPROFILE%\.cargo\bin`).
 
 **Run folder** `<root>/run/<id>/`: `job.json|job.sh`, `bin/runner.*`, `claim`, `pid` (`<pid> <start>`), `state`, `heartbeat`, `polled`, `log`, `exit`
-(written last, whole), `infra`, `peak`, `usage`, `held` (the locks the runner holds), `stop`, `hung`, `limit`, `preempted`, `nopoller`. This layout is frozen:
+(written last, whole), `infra`, `peak`, `usage`, `held` (the locks the runner holds), `stop`, `hung`, `limit`, `preempted`, `nopoller`, `blind` (macOS). This layout is frozen:
 controllers of different releases share workers. A new field is optional and a reader ignores what it does not know.
 
 **Exit codes of a run.** The command's own; 124: the time limit or the hang rule ended it (reason in `infra`); 130: stopped by hand (`stop` holds
@@ -109,7 +109,10 @@ never retried.
 ### A runner that dies
 
 - **macOS.** `child` holds `<pid> <start>` of the command (the start is `ps lstart`, as in `pid`); the command writes it itself before it runs, so there is no gap between the fork and the record.
-  A sync's git call (fetch, checkout) is the leader of a process group of its own and is recorded the same way in `sync` while it runs. The heartbeat loop of the runner (a subshell that outlives a
+  Every start is read as `env -u TZ LC_ALL=C ps …` (the runner and `agent.sh` both): `lstart` follows the zone and the locale, and a start that reads differently in two processes makes a live run a stranger.
+  A record is written only with a start that could be read; the runner writes it itself (3 tries) when the command's own registration could not.
+  A sync's git call (fetch, checkout) is the leader of a process group of its own and is recorded the same way in `sync` while it runs; the runner holds TERM/INT/HUP off from the fork until `sync` is on
+  record (a stop in between would leave the call running) and the file is removed only after the call is gone, so a second caller (`stop`, `prepare`) waits for the same end before it frees a lock. The heartbeat loop of the runner (a subshell that outlives a
   `kill -9` of the runner; the runner counts as gone when its pid is dead or has another start time) sees the runner go within 2 s: when there is no `exit`, it ends the command's process group
   and tree if `child` still names that process, ends the sync's git call if `sync` still names it, frees the locks the runner held, and writes `infra`
   `runner died (killed or crashed)` plus `; its command was ended` and `; its git sync was ended` for what it really ended, and `exit` 3 (a `stop` file turns it into that stop's end: 130 for `hand`). `prepare` and `stop` do the same for a run folder whose
@@ -117,6 +120,8 @@ never retried.
   runner that lives, or that `ps` cannot tell apart, is left alone. A `child` whose start differs (a reused pid) ends nothing.
 - **Windows.** The runner holds the Job Object with `KILL_ON_JOB_CLOSE`: its death ends the command. `prepare` closes a run folder with no `exit`, a gone runner and a heartbeat older than twice
   its poll limit, the same way.
+- **macOS `stop`.** `stop` writes the `stop` file, sends TERM and waits up to 20 s for `exit`; the runner's own worst case is the command's tree 5 s (TERM, then KILL) + the usage lock 2 s +
+  the git sync's tree 5 s. Only then is the runner killed by pid and the run closed by the agent. The usage tick writes `usage.tick.tmp`, the final line `usage.tmp`: they never share a file.
 - **A run folder no start got going** (no `claim`, no `pid`, no job file, untouched for 2 minutes: a start refused by a full disk leaves one) is dropped by `prepare`. A `start` whose claim cannot be made
   because the folder refuses new files (not because an earlier start made it) ends at once with `RC-FAIL cannot write the run folder ...` and removes the empty folder.
 - **An `exit` file that is no integer** is never relayed: `poll` answers exit 3 with the infra reason `runner exit file unreadable`, and the controller's `Read-PollLine` does the same for any non-numeric field.
@@ -131,7 +136,8 @@ never retried.
 The runner samples the CPU of the run's own processes (Windows: the Job Object's accounting, ever-started processes included; macOS: the command's
 process group and its descendants). A command whose tree used under `idleCpuSeconds` CPU-seconds in `idleSeconds` in a row is ended: exit 124, reason
 `hung: no CPU for N s (tree: <the busiest processes>)`. Output is not progress: a heartbeat that prints from a hung step does not hold the rule off.
-A sample that cannot be read (macOS: `ps` fails or shows no process of the command's group) gives no figure and no verdict: the tick is skipped, the window waits for the next good one.
+A sample that cannot be read (macOS: `ps` fails or shows no process of the command's group) gives no figure and no verdict: the tick is skipped, the window waits for the next good one. Samples that fail one after the other for `max(5 × idleSeconds, 60)` s end the
+command as infrastructure (exit 3, file `blind`, reason `watchdog: the process list cannot be read for N s`): a watchdog that cannot see must not leave the command with no bound but its own.
 **macOS, a pid that was given away:** the group's members are always the command's; the leader's pid alone only while the process has the start `child` names. A tree kill (`killtree`,
 `kill_tree` of `agent.sh`) walks one `ps` snapshot of `<pid>|<start>` lines and signals only a process that still has its recorded start; a process that holds the leader's pid under another
 start is a stranger and is not touched.
