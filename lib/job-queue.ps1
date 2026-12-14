@@ -380,12 +380,15 @@ function Get-BlockedSeconds([hashtable]$c) {
     if ($c.Ranking -is [hashtable] -and $c.Ranking.Jobs -is [hashtable] -and $null -ne $c.Ranking.Jobs.BlockedSeconds) { return [int]$c.Ranking.Jobs.BlockedSeconds }
     1800
 }
+# The total cap of a job's wait, always more than 0 (no job waits for ever): the first source that gives a number above 0, else 21600. A 0 (or less, or text) in a source
+# is skipped as "not set", as the dispatcher's limit does.
 function Get-MaxWaitSeconds([hashtable]$c, [string]$class) {
-    if ($null -ne $c.MaxWaitSeconds) { return [int]$c.MaxWaitSeconds }
-    if ("$env:MQ_MAX_WAIT_SECONDS" -match '^\d+$') { return [int]$env:MQ_MAX_WAIT_SECONDS }
+    $pick = { param($v) $n = 0; try { $n = [int]$v } catch { }; $n }
+    $n = & $pick $c.MaxWaitSeconds; if ($n -gt 0) { return $n }
+    $n = & $pick $env:MQ_MAX_WAIT_SECONDS; if ($n -gt 0) { return $n }
     if ($c.Ranking -is [hashtable]) {
-        if ($c.Ranking.Needs -is [hashtable] -and $c.Ranking.Needs[$class] -is [hashtable] -and $null -ne $c.Ranking.Needs[$class].MaxWaitSeconds) { return [int]$c.Ranking.Needs[$class].MaxWaitSeconds }
-        if ($c.Ranking.Jobs -is [hashtable] -and $null -ne $c.Ranking.Jobs.MaxWaitSeconds) { return [int]$c.Ranking.Jobs.MaxWaitSeconds }
+        if ($c.Ranking.Needs -is [hashtable] -and $c.Ranking.Needs[$class] -is [hashtable]) { $n = & $pick $c.Ranking.Needs[$class].MaxWaitSeconds; if ($n -gt 0) { return $n } }
+        if ($c.Ranking.Jobs -is [hashtable]) { $n = & $pick $c.Ranking.Jobs.MaxWaitSeconds; if ($n -gt 0) { return $n } }
     }
     21600
 }
@@ -431,7 +434,7 @@ function Invoke-JobQueue([hashtable]$c) {
         while ($true) {
             # The whole wait is bounded at the top of every round, so a round that ends in `continue` (an attempt given back, a retry) cannot skip it: a job whose attempts are
             # given back for ever (an admission hook that says yes, then no) still ends at the max wait. Time inside attempts does not count.
-            if ($maxWait -gt 0 -and $queuedAt.Elapsed.TotalSeconds - $inAttempt -ge $maxWait) { & $giveUpWaiting; return 3 }
+            if ($queuedAt.Elapsed.TotalSeconds - $inAttempt -ge $maxWait) { & $giveUpWaiting; return 3 }
             # another process deleted our ticket (it could not read our start time), or the file is torn or corrupt: it is ours, write it again
             if (-not (Test-OwnTicketIntact $dir $ticket)) {
                 try { Save-Ticket $dir $ticket } catch { & $stateFail $_; return 3 }
@@ -583,7 +586,9 @@ function Invoke-JobQueue([hashtable]$c) {
                     if ($rid) { Set-LeaseRun $lease $rid "$($c.Top)" }
                     # (an abandoned attempt's runner may still be running: no closed record, which would hide it from the room until the probe sees it)
                     $r = $null
-                    try { $r = & $c.Attempt $m $c.Command $ticket $rid $need $plc } finally { $inAttempt += $sw.Elapsed.TotalSeconds; if ($r -and $r.Abandoned) { Close-Lease $lease -Discard } else { Close-Lease $lease } }
+                    # (time inside an attempt is not waiting; an attempt that was GIVEN BACK never ran, its seconds were waiting: a hook that is slow and then says no, every round, must not
+                    # push the max wait out to several times its limit. A stop by `machine disable --now` did run.)
+                    try { $r = & $c.Attempt $m $c.Command $ticket $rid $need $plc } finally { if (-not ($r -and $r -isnot [array] -and $r.Requeue -and -not $r.Disabled)) { $inAttempt += $sw.Elapsed.TotalSeconds }; if ($r -and $r.Abandoned) { Close-Lease $lease -Discard } else { Close-Lease $lease } }
                     # A result the loop cannot read (nothing returned, or stray output before it, or no exit code): never an exit 0. Stray output ahead of the result
                     # is skipped (the last item that has a `Code` is the result); without any, the attempt is infrastructure (exit 3) and the journal says why.
                     if ($r -is [array]) { $r = @($r | Where-Object { $null -ne $_ -and $null -ne $_.Code })[-1] }

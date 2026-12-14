@@ -342,6 +342,9 @@ function Invoke-JobAttempt($S, $m, [string[]]$cmd, $ticket, [string]$runId = '',
         try { $hb = if ($S.Admission) { "$(& $S.Admission $ticket $true)" } else { Get-DispatcherRefusal $S.Ranking $ticket $true } } catch { $hb = 'dispatcher admission failed' }
         if ($hb) { Write-JobLine "job: $hb just before the run: the split job goes back to the queue"; return @{ Code = 3; Abandoned = $true; Requeue = $true; Reason = $hb } }
     }
+    # A program that could not be started INSIDE the job object (Start-JobHoldProcess: the job refused it) ends the attempt as infrastructure with that reason, never a run
+    # outside the job; any other error is not ours to hide.
+    try {
     switch ($m.Transport) {
         'self' {
             # a split says so with the placement's own reason; the rest keep their reasons (-Local, offline fallback, dispatcher only). The time limit of a split or fallback run
@@ -386,6 +389,12 @@ function Invoke-JobAttempt($S, $m, [string[]]$cmd, $ticket, [string]$runId = '',
             elseif ([int]$res.code -eq 130 -and "$($res.reason)" -like 'stopped by hand*') { Write-JobLine "job: $($m.Name): $($res.reason): the job ends with exit 130 (it is not retried)" }
             return (ConvertTo-AttemptResult $res)     # (the first run's result file or, after a lost poll, the re-attached run's: one mapping)
         }
+    }
+    } catch {
+        if ("$($_.Exception.Message)" -notmatch '^AssignProcessToJobObject failed: ') { throw }
+        $why = "cannot start the command in the job object: $(Format-MqOneLine $_.Exception.Message)"
+        Write-JobLine "job: $($m.Name): ${why} (infrastructure)"
+        return @{ Code = 3; Abandoned = $true; Reason = $why }
     }
 }
 

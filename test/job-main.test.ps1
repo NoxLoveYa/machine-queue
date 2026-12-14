@@ -218,6 +218,13 @@ try {
     $S5.LimitArg = 90
     $null = Invoke-JobAttempt $S5 $disp5 @('make') ([pscustomobject]@{ Id = 'i10'; Class = 'rowed' }) '' $null $null; $a10 = $script:dLimit
     Assert-True ($a7 -eq 77 -and $a8 -eq 55 -and $a9 -eq 44 -and $a10 -eq 90) "dispatcher limit: the first matching rule, then the class's row, then the dispatcher entry's formula, then Dispatcher (here 77): got $a7, $a8, $a9, and -Limit 90 wins: $a10"
+    # Q7F1F: a run the job object refused (Start-JobHoldProcess threw) ends the attempt as infrastructure with the reason: abandoned, exit 3, a `job:` line; any other error is not hidden
+    function Invoke-DispatcherRun($S, [string[]]$cmd, [string]$label, [string]$reason, [string]$journalId = '', [string]$word = 'FALLBACK', [int]$limit = 0, $idle = $null) { throw (New-Object ComponentModel.Win32Exception 5, 'AssignProcessToJobObject failed: 5') }
+    $out11 = @(& { Invoke-JobAttempt $S5 $disp5 @('make') ([pscustomobject]@{ Id = 'i11'; Class = 'desktop-only' }) '' $null $null } 6>&1)
+    $res11 = @($out11 | Where-Object { $_ -is [hashtable] })[-1]
+    Assert-True ($res11.Abandoned -and $res11.Code -eq 3 -and $res11.Reason -eq 'cannot start the command in the job object: AssignProcessToJobObject failed: 5' -and (@($out11 | Where-Object { "$_" -match '^job: desktop: cannot start the command in the job object: AssignProcessToJobObject failed: 5 \(infrastructure\)$' }).Count -eq 1)) "dispatcher attempt (Q7F1F): a run the job object refused is an abandoned attempt (exit 3) with the reason ($($res11.Reason))"
+    function Invoke-DispatcherRun($S, [string[]]$cmd, [string]$label, [string]$reason, [string]$journalId = '', [string]$word = 'FALLBACK', [int]$limit = 0, $idle = $null) { throw 'boom' }
+    Assert-Throws { Invoke-JobAttempt $S5 $disp5 @('make') ([pscustomobject]@{ Id = 'i12'; Class = 'desktop-only' }) '' $null $null } '^boom$' 'dispatcher attempt (Q7F1F): an error that is not the job object''s refusal is thrown on, not turned into an attempt result'
     Remove-Item Function:\Invoke-DispatcherRun; Set-Item Function:\Invoke-DispatcherRun $realDR
 
     # H2, whole: `mq job -Local` on a command that waits for ever ends with exit 124 at the class's limit (5 s) or at the hang rule (3 s), and nothing of it is left

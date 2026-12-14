@@ -194,6 +194,37 @@ CheckTry "Q7F1: an attempt given back every time still ends at MaxWaitSeconds: e
         $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=waited \d+ s without a turn \(limit 3 s\)'
 }
 $script:calls = @()
+# Q7F1F: the seconds of an attempt that was GIVEN BACK are waiting, not running: a slow hook (2 s) that says no every round still ends the job near MaxWaitSeconds (3 s), not after
+# 3 s of rounds that all count as "inside an attempt" (it ended only at the guard below)
+$slowBack = { param($m) $script:calls += $m.Name; if ($script:calls.Count -gt 12) { throw 'given back for ever: the cap never fired' }; Start-Sleep -Seconds 2; @{ Code = 3; Abandoned = $true; Requeue = $true; Reason = 'dispatcher busy' } }
+$t = @{ Code = -1; Sec = 0 }
+try { $t = & $timed { & $runLoop 'q7f1f-slowback' 'prepared' @($mBuilder, $mDesk) $pUp $slowBack ($jx + @{ BlockedSeconds = 600; MaxWaitSeconds = 3 }) } } catch { $t = @{ Code = -1; Sec = 0; Err = "$_" } }
+CheckTry "Q7F1F: a given-back attempt's seconds count as waiting: 2 s rounds under MaxWaitSeconds 3 end after 2 attempts, near the cap (exit $($t.Code) after $([int]$t.Sec) s, $($script:calls.Count) attempts $($t.Err))" {
+    $t.Code -eq 3 -and $t.Sec -ge 3 -and $t.Sec -lt 9 -and $script:calls.Count -le 3 -and $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=waited \d+ s without a turn \(limit 3 s\)'
+}
+# Q7F1F: MaxWaitSeconds 0 is "not set" (the default, 21600 s), in the loop's two checks alike: a machine busy for two rounds is waited for, a job given back twice then runs
+$script:calls = @(); $script:flap = 0
+$loadThenFree = { $script:flap++; if ($script:flap -ge 3) { & $probeWith @{} } else { & $probeWith @{ CpuPct = 95 } } }
+$t = & $timed { & $runLoop 'q7f1f-max0-wait' 'prepared' @($mBuilder, $mDesk) $loadThenFree $neverRuns ($jx + @{ BlockedSeconds = 600; MaxWaitSeconds = 0 }) }
+CheckTry "Q7F1F: MaxWaitSeconds 0 is the default, not an end at once: a machine busy for two rounds is waited for and the job runs (exit $($t.Code), calls $($script:calls -join ','))" { $t.Code -eq 0 -and ($script:calls -join ',') -eq 'builder' }
+$script:calls = @()
+$backTwice = { param($m) $script:calls += $m.Name; if ($script:calls.Count -le 2) { @{ Code = 3; Abandoned = $true; Requeue = $true; Reason = 'dispatcher busy' } } else { @{ Code = 0 } } }
+$t = & $timed { & $runLoop 'q7f1f-max0-back' 'prepared' @($mBuilder, $mDesk) $pUp $backTwice ($jx + @{ BlockedSeconds = 600; MaxWaitSeconds = 0 }) }
+CheckTry "Q7F1F: MaxWaitSeconds 0 with a job given back twice: it runs the third time (exit $($t.Code), $($script:calls.Count) attempts)" { $t.Code -eq 0 -and $script:calls.Count -eq 3 }
+CheckTry 'Q7F1F: Get-MaxWaitSeconds never returns 0 or less: a 0, a negative number or text in the context, the environment, a class row or Jobs is skipped for the next source, the default 21600 last' {
+    $sv = $env:MQ_MAX_WAIT_SECONDS
+    try {
+        Remove-Item Env:MQ_MAX_WAIT_SECONDS -ErrorAction SilentlyContinue
+        $rk = @{ Jobs = @{ MaxWaitSeconds = 0 }; Needs = @{ x = @{ MaxWaitSeconds = -5 } } }
+        $a = (Get-MaxWaitSeconds @{ Ranking = $rk; MaxWaitSeconds = 0 } 'x') -eq 21600
+        $env:MQ_MAX_WAIT_SECONDS = '0'
+        $b = (Get-MaxWaitSeconds @{ Ranking = @{ Jobs = @{ MaxWaitSeconds = 900 } }; MaxWaitSeconds = 'abc' } 'y') -eq 900
+        $env:MQ_MAX_WAIT_SECONDS = '45'
+        $c = (Get-MaxWaitSeconds @{ Ranking = $rk; MaxWaitSeconds = -1 } 'x') -eq 45
+        $a -and $b -and $c
+    } finally { if ($null -eq $sv) { Remove-Item Env:MQ_MAX_WAIT_SECONDS -ErrorAction SilentlyContinue } else { $env:MQ_MAX_WAIT_SECONDS = $sv } }
+}
+$script:calls = @()
 # a machine that is down and up again resets the blocked count (the cap above bounds that): one healthy round between two outages
 $script:flap = 0
 $flapProbe = { $script:flap++; if ($script:flap -eq 3) { & $probeWith @{} } else { & $probeWith @{ FreeGb = 1 } } }
