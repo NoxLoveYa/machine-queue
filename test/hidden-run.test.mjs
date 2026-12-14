@@ -34,6 +34,18 @@ test('--local "<reason>" is removed before the command starts, its own arguments
   } finally { t.done(); }
 });
 
+test('MQ_STARTED_FILE: the queue\'s signal that the command starts now: the file is written before the command runs, and the command does not see the variable', () => {
+  const t = setup();
+  try {
+    const flag = path.join(t.dir, 'started.flag');
+    const out = t.run(['--local', 'x y', NODE, '-p', 'String(process.env.MQ_STARTED_FILE)'], { MQ_STARTED_FILE: flag });
+    assert.equal(out.stdout.trim(), 'undefined');
+    assert.match(readFileSync(flag, 'utf8'), /^\d+$/);
+    // an unwritable path is no failure of the run: the queue then keeps only the time limit
+    assert.equal(t.run(['--local', 'x y', NODE, '-p', '40+2'], { MQ_STARTED_FILE: path.join(t.dir, 'no-such-dir', 'f') }).stdout.trim(), '42');
+  } finally { t.done(); }
+});
+
 test('--journal <id> is stripped like --local, in either order, and writes no entry (the queue owns it)', () => {
   const t = setup();
   try {

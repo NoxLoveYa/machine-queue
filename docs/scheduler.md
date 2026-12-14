@@ -79,7 +79,7 @@ no entry for any enabled machine fails at once with exit 3 ([Jobs that can never
 
 ## Is a machine free, and does the job fit
 
-- `Get-MachineFree`: reachable, a busy flag file (`drain` or `now`, optional `until=`), the toolchain (when the project sets `Toolchain`, the probe's must equal the controller's), disk, AC power,
+- `Get-MachineFree`: reachable, a busy flag file (`drain` or `now`, optional `until=`; a flag with no `until=` has no end and is permanent, like a disable with no end), the toolchain (when the project sets `Toolchain`, the probe's must equal the controller's), disk, AC power,
   and, with none of our jobs there, the CPU under `Free.CpuIdle`. "Free" is binary.
 - `Get-MachineRoom` + `Test-JobFits`: memory and threads. A job's **need** (`Get-JobNeed`) is `Needs[class]` (or `Jobs.Default`), the class entry of the machine overriding `MemGb` or `Share`;
   `Exclusive` takes the whole machine. The room is the smaller of the ledger (capacity less KeepFree less every lease at its reservation) and the probe (what is free now, counting the jobs
@@ -183,7 +183,8 @@ A class entry of the dispatcher is plain, `Fallback` or `Split`. The dispatcher 
   the queued tickets ahead start in order when they fit, an exclusive job keeps everything else out. The statistics come from the job journal (`Get-RunStats`: median, p90, limit), else the
   entry's `Run`. The shortest wait of the full machines counts; a machine that can never fit the job gives none. A placement of this kind has `kind = split`, reason `builder wait ~75 min > 60: desktop`.
 - **Admission.** The hook `Test-DispatcherAdmission($Ticket, $Fresh)` says whether the dispatcher may take a job now: `$true` admits, a text is the reason it may not, anything else refuses.
-  It is asked fresh under the dispatcher's admission lock and again just before the run. A refusal before the run gives the attempt back (`Requeue`, journal `abandoned`) and the
+  It is asked fresh, just BEFORE the dispatcher's admission lock is taken (a slow hook must not hold every other dispatcher up), and again just before the run; every hook has a time limit
+  ([Nothing waits for ever](#nothing-waits-for-ever)). A refusal before the run gives the attempt back (`Requeue`, journal `abandoned`) and the
   ticket waits again. It guards only the Split path: `-Local` and the offline fallback ignore it. No hook admits.
 
 ### Short jobs jump a held exclusive job
@@ -219,15 +220,37 @@ for ever. `Get-JobBlockers` decides, each round, before and after the probes.
 | the machine's `Classes` list does not name the class | `class X is not in the machine's Classes list` |
 | the ranking has no entry for the machine or its `os:` entry | `class X is not offered here (the ranking has no entry for <m> or os:<os>)` |
 | the machine file is invalid | `invalid config: <why>` |
-| disabled with no end, or an end later than the give-up window (`MQ_UNREACHABLE_SECONDS`, 600 s) | `disabled: <reason>` |
+| disabled with no end, or an end later than the give-up window (`Jobs.BlockedSeconds`, `MQ_BLOCKED_SECONDS`, 1800 s) | `disabled: <reason>` |
+| a busy flag with no `until=` (it has no end) | `busy flag (drain, no end)` |
 | the probe says the toolchain is missing or differs from the controller's (when the project sets `Toolchain`) | `toolchain missing`, `toolchain differs from the controller` |
 
-**Transient reasons** (the job waits): unreachable or offline, busy flag, CPU busy, on battery, disk low, full or held (room, cap, an exclusive job, a hold), a maintenance window, a disable that
-ends within the give-up window.
+**Transient reasons** (the job waits, within the bounds below): unreachable or offline, a busy flag with an end, CPU busy, on battery, disk low, full or held (room, cap, an exclusive
+job, a hold), a maintenance window, a disable that ends within the give-up window.
 
 A machine blocked for good by its config or probe is also removed from the machines placement may use (`Get-PlacementNames`), so a class's `Fallback` or `Split` dispatcher entry takes
-over at once instead of waiting for it. If every machine is blocked for good, `Placeable` is false and the job fails. Separately, a job whose usable machines are all unreachable
-for `UnreachableSeconds` (600) also ends with exit 3.
+over at once instead of waiting for it. If every machine is blocked for good, `Placeable` is false and the job fails. A job that waits only for a transient reason is bounded too:
+[Nothing waits for ever](#nothing-waits-for-ever).
+
+## Nothing waits for ever
+
+No job, dispatcher, runner, probe, lease or wait can block for ever, and a killed process, a reboot, a dropped network, a full disk, a corrupt file or a step of the clock leaves the queue able
+to place the next job within these bounds, with the cause in the job journal and in the line the job prints (infrastructure, exit 3):
+
+| What waits | Bound | Knob |
+|---|---|---|
+| a job blocked only by reasons that are not load (every machine it could use unreachable, disk below `Free.MinFreeGb`, a busy flag with an end, on battery, maintenance) | 1800 s, then exit 3 naming each machine's reason; the count starts over when a machine is free or blocked by load | `Jobs.BlockedSeconds`, `MQ_BLOCKED_SECONDS` (the older `MQ_UNREACHABLE_SECONDS` is read too) |
+| a job that has waited in all (not counting its attempts; checked at the top of every round, so attempts that are given back for ever do not skip it) | 21600 s, then exit 3 with every machine's reason | `Jobs.MaxWaitSeconds`, `Needs.<class>.MaxWaitSeconds`, `MQ_MAX_WAIT_SECONDS` |
+| a busy flag with no `until=`, a disable with no end | no wait: the job that needs only that machine fails at once; a `Fallback` class falls back | |
+| a run on the dispatcher | its limit (`-Limit`, the class's row of the limits file, the formula for the dispatcher's entry, else the limits file's `Dispatcher`, 3600 s), and the hang rule (no CPU in the run's job for the class's `Idle` window): exit 124 | `Limits` file: `Dispatcher`, `Classes.<c>.Limit`, `Idle` |
+| the `mq remote` of an attempt | the attempt's limit (6 h when it has none) + 1800 s of waits and sync + `-Lost` + 120 s: its tree is ended, the run is stopped on the machine (`-Stop -Internal`), the attempt is abandoned | |
+| `git push` of the sync | 300 s per try (three tries) | `MQ_PUSH_LIMIT_SECONDS` |
+| a call to a machine | its timeout, the write of the script included | |
+| a project hook (`Get-ProjectJobClass`, `Convert-ProjectCommand`, `Test-DispatcherAdmission`) | 10 s in a runspace of its own; a timeout is an error (class, command) or a refusal (admission) with the reason `timed out after 10 s`; a call that cannot be stopped stays in its runspace, and until it ends the hook's calls answer `timed out` at once (one stuck runspace per hook, not one per call) | |
+| a ticket or lease whose holder cannot be read from the process list | a lease is judged by the hold on its file; a ticket lives 6 h after it was last written; a ticket file that is not valid JSON goes after 10 minutes | |
+| `mq job` itself dying | the dispatcher's wrapper and the `mq remote` it started end with it (a Windows job object with `KILL_ON_JOB_CLOSE`) | |
+
+A duration inside one process is a Stopwatch and an age across processes is UTC against UTC (`Get-AgeSeconds`), so a step of the clock, the daylight-saving change included, moves neither.
+Queue state that cannot be written (the disk is full) ends the job with `cannot write queue state: <why>`. The workers' side is in [transport.md](transport.md#a-runner-that-dies).
 
 ## Limits, retries, state files
 
@@ -235,7 +258,7 @@ for `UnreachableSeconds` (600) also ends with exit 3.
   lookup is one function so a limits file can replace it later.
 - An abandoned attempt: `Get-RetryAfterAbandon` says `same` (the machine again, up to 6 times when only a Fallback machine is left, else 2), `move` (the next capable machine) or `giveup` (exit 3).
 - Files in the jobs dir: `queue/<id>.json`, `lease/<machine>-<n>.lease`, `lease/<machine>.admit` (lock), `lease/<machine>.jumps`, `probe-<machine>.json` (+ `.lock`; shared by all sessions, 30 s).
-- Environment: `MQ_UNREACHABLE_SECONDS`, `MQ_FALLBACK_SECONDS`, `MQ_HOLD_SECONDS`, `MQ_SHORT_SECONDS`, `MQ_SPLIT_WAIT_MINUTES`, `MQ_ADMIT_DELAY_MS` (a test hook), `MQ_REMOTE_RUN` (set by the runners; the self test reads it), `MQ_JOB_START_DELAY_MS` (a test hook: holds a dispatcher run before its exit code is read), `MQ_SELFTEST_THROW` (a test hook: the self test throws, to show an error ends it as a failure).
+- Environment: `MQ_BLOCKED_SECONDS` (`MQ_UNREACHABLE_SECONDS`, its older name), `MQ_MAX_WAIT_SECONDS`, `MQ_PUSH_LIMIT_SECONDS`, `MQ_FALLBACK_SECONDS`, `MQ_HOLD_SECONDS`, `MQ_SHORT_SECONDS`, `MQ_SPLIT_WAIT_MINUTES`, `MQ_ADMIT_DELAY_MS` (a test hook), `MQ_REMOTE_RUN` (set by the runners; the self test reads it), `MQ_JOB_START_DELAY_MS` (a test hook: holds a dispatcher run before its exit code is read), `MQ_SELFTEST_THROW` (a test hook: the self test throws, to show an error ends it as a failure).
 
 ## The CLI: `mq job`
 
@@ -250,7 +273,7 @@ mq job -SelfTest                a queue with fake machines (below)
 
 The switches come before `--` (or before the first word that is not a switch); the command's own `-p` stays the command's. **Exit code:** the command's; 124 (the time limit ran
 out or the command was hung: a failure, never retried); 130 (stopped by hand with `mq remote -Stop`, never retried); 3 (infrastructure: every capable machine dropped the job,
-no machine can ever take it, the machine it is pinned to stayed unreachable for 10 minutes, or an attempt returned no usable result); 1 (refused or bad use); 2 (`-SelfTest` refused). A
+no machine can ever take it, every machine it could use stayed blocked for 30 minutes (or it waited 6 hours in all), or an attempt returned no usable result); 1 (refused or bad use); 2 (`-SelfTest` refused). A
 command that exits 3 by itself is a result (its attempt ended with `infra = false`).
 
 - **A job pinned to a machine** (`-Machine`, or `-Local` for the dispatcher) goes only there. Pinned to a machine that is **disabled**, it is refused with exit 1 and a line that names the
@@ -259,12 +282,17 @@ command that exits 3 by itself is a result (its attempt ended with `infra = fals
   `mq remote` the same way ([transport.md](transport.md)); the attempts the queue starts itself carry `--force`, so a machine disabled after the queue admitted a job is draining it, not refusing it.
 - **The machines list is re-read** every 5 s while a job waits (`MachinesNow`), so `mq machine disable` is seen. The job sees the dispatcher as the last machine.
 - **Limits.** `-Limit`, else the class's row of the project's limits file (`Limits`), else `max(3 x the class median + 120 s, 2 x the cold build)` from the ranking; the hang rule
-  (`Idle`) goes to every remote attempt as `-IdleLimit` / `-IdleCpu`, and `-NoProgress` only while that rule is off. On the dispatcher only a split or fallback run has the default
-  limit; a `-Local` run and a class of the dispatcher alone have none unless `-Limit` is given (a live run may take as long as it needs).
+  (`Idle`) goes to every remote attempt as `-IdleLimit` / `-IdleCpu`, and `-NoProgress` only while that rule is off. A run on the dispatcher has one too (`-Limit`, the class's row, the formula for the dispatcher's
+  entry, else the limits file's `Dispatcher`, 3600 s; a `Limit` of 0 in a rule or class row is skipped, not "no limit") and the hang rule: its tree used no CPU for the class's `Idle`
+  window (exit 124, `hung: no CPU for N s`). Under a dispatcher **wrapper** the hang rule is off until the wrapper's command starts: `mq job` sets `MQ_STARTED_FILE` and `lib/hidden-run.js`
+  writes that file when the wrapper has given it its turn, so the wrapper's wait for a shared slot is no hang. A wrapper that does not pass the environment on (or does not run
+  `hidden-run.js`) never signals: such a run has only its time limit. The wait for a slot counts against that limit: raise `Dispatcher` or the class's `Limit` where a run may wait longer.
 - **A job on the dispatcher** runs `<Wrapper...> <Node> lib/hidden-run.js [--journal <id>] --local "<reason>" <command>`; the wrapper's words may hold `{label}` (`<prefix> job <class>
   <worktree>`); without a wrapper it is `<Node> lib/hidden-run.js ...`. `Dispatcher.Env` is set for the run (the name's case kept) and put back after it. A wrapper or program that is
   not found abandons the attempt (exit 3 when no machine is left); with `Dispatcher.Required` and no wrapper the job is refused at once (exit 1). A run that is ended at its limit
-  has its whole process tree ended by pid.
+  has its whole process tree ended (it runs in a job object `mq job` holds: it ends with `mq job`, however `mq job` ends). A program of `mq job` is started suspended, put in the
+  job object and then resumed, so nothing it forks is ever outside the job (also the very first start of a process, which compiles the job object's type); a stop runs `taskkill /T` on
+  its tree first and ends the job object after.
 - **A split job** takes the dispatcher only while the admission hook says yes, asked fresh just before the run; a no gives the attempt back (journal `abandoned`, `requeued: <why>`).
 - **The queue never fails on its journal and never reads an unreadable result as success.** Every journal call of the loop is guarded; an attempt that returns nothing, a table
   with no exit code, or an exception is infrastructure: exit 3, the attempt and the job closed as `infra` with the reason `the attempt on <machine> returned no result`. Stray
@@ -281,7 +309,8 @@ invalid machines, the admission lock, exclusive drains, short-job jumps, thread 
 ## Hooks
 
 `Import-ProjectHooks` dot-sources the project's hooks file and keeps the three functions it defines (`Get-ProjectJobClass`, `Convert-ProjectCommand`, `Test-DispatcherAdmission`); a function of the
-same name from elsewhere is not taken. An error in a hook names the hook. `examples/hooks.example.ps1`.
+same name from elsewhere is not taken. An error in a hook names the hook. A hook runs in a runspace of its own that has loaded the hooks file (its helper functions are there; script
+variables of the file keep their values between calls) and ends after 10 s (`timed out after 10 s`). `examples/hooks.example.ps1`.
 
 ## Functions a caller uses
 

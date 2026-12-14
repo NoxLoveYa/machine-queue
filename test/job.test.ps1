@@ -1193,7 +1193,9 @@ CheckTry 'names: Get-PlacementNames leaves out the disabled, the invalid and the
 CheckTry 'Get-MachineFree: a toolchain that is missing or differs is a permanent not-free; busy, battery, disk and an offline machine are not; without a toolchain to compare nothing is compared' {
     $pOk = & $p @{ Rustc = 'R' }; $pOld = & $p @{ Rustc = 'X' }; $pNone = & $p @{ Rustc = '' }
     $a = Get-MachineFree $pOld 'R' 0 $ranking $now; $b = Get-MachineFree $pNone 'R' 0 $ranking $now; $c = Get-MachineFree (& $p @{ Ac = 'no' }) 'R' 0 $ranking $now; $d = Get-MachineFree $null 'R' 0 $ranking $now
-    $e = Get-MachineFree (& $p @{ FreeGb = 1 }) 'R' 0 $ranking $now; $f = Get-MachineFree (& $p @{ Busy = 'drain' }) 'R' 0 $ranking $now
+    $e = Get-MachineFree (& $p @{ FreeGb = 1 }) 'R' 0 $ranking $now; $f = Get-MachineFree (& $p @{ Busy = "drain until=$($now.AddDays(1).ToString('s'))" }) 'R' 0 $ranking $now; $f0 = Get-MachineFree (& $p @{ Busy = 'drain' }) 'R' 0 $ranking $now
+    # (Q7 H1: a busy flag with no end is permanent, like a disable with no end; one with an end is waited for)
+    $f0.Permanent -and $f0.Reason -eq 'busy flag (drain, no end)' -and
     -not $a.Free -and $a.Permanent -and $a.Reason -eq 'toolchain differs from the controller' -and $b.Permanent -and $b.Reason -eq 'toolchain missing' -and -not $c.Permanent -and -not $d.Permanent -and $d.Reason -eq 'unreachable' -and -not $e.Permanent -and -not $f.Permanent -and
         (Get-MachineFree $pOld '' 0 $ranking $now).Free -and (Get-MachineFree $pNone '' 0 $ranking $now).Free -and (Get-MachineFree $pOk 'R' 0 $ranking $now).Free
 }
@@ -1364,6 +1366,88 @@ CheckTry 'admission: a job that is not a split candidate (-Local, a dispatcher-o
         if (-not $r.Lease) { $ok = $false; Write-Host "     $($k[0]): no lease" } else { Close-Lease $r.Lease }
     }
     $ok -and $script:p2Asked.Count -eq 0
+}
+
+# ---- Q7 round 0, M3: a project hook that hangs is ended after the hook time limit, and the dispatcher's is asked BEFORE the admission lock ----
+$hangHooks = Join-Path $p2Root 'hanghooks.ps1'
+Write-TestFile $hangHooks @'
+function Test-DispatcherAdmission($Ticket, $Fresh) {
+    # does the admission lock of the dispatcher stand while this hook runs? (the test names the lock file and the answer file in the environment)
+    $f = $null
+    try { $f = New-Object IO.FileStream $env:MQ_TEST_ADMIT_LOCK, 'OpenOrCreate', 'ReadWrite', 'None'; [IO.File]::AppendAllText($env:MQ_TEST_LOCK_FREE, "free`n") } catch { [IO.File]::AppendAllText($env:MQ_TEST_LOCK_FREE, "held`n") } finally { if ($f) { $f.Dispose() } }
+    if ("$($Ticket.Command)" -match 'hang-me') { Start-Sleep -Seconds 120 }
+    $true
+}
+function Get-ProjectJobClass($Command) { if ("$Command" -match 'hang-me') { Start-Sleep -Seconds 120 }; $null }
+function Convert-ProjectCommand($Command, $Machine, $Class, $Context) { if ("$Command" -match 'hang-me') { Start-Sleep -Seconds 120 }; $null }
+'@
+$hangRank = @{}; foreach ($k in $ranking.Keys) { $hangRank[$k] = $ranking[$k] }; $hangRank.Hooks = (Import-ProjectHooks $hangHooks)
+CheckTry 'hooks: a hook that hangs is ended after the hook time limit and counts as an error (the class hook, the command hook) or a refusal (the admission hook), each within the limit, not after the sleep' {
+    $script:HookTimeoutSec = 2
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $m1 = ''; try { Get-JobClass @('hang-me') $hangRank | Out-Null } catch { $m1 = $_.Exception.Message }
+    $m2 = ''; try { Convert-CommandForMachine @('hang-me') $deskM 'test' $false $false $hangRank | Out-Null } catch { $m2 = $_.Exception.Message }
+    $r3 = Get-DispatcherRefusal $hangRank ([pscustomobject]@{ Id = 't'; Class = 'test'; Command = 'hang-me' })
+    $fast = Get-DispatcherRefusal $hangRank ([pscustomobject]@{ Id = 't'; Class = 'test'; Command = 'ok' }) $true
+    $script:HookTimeoutSec = 10
+    $m1 -eq 'hook Get-ProjectJobClass failed: timed out after 2 s' -and $m2 -eq 'hook Convert-ProjectCommand failed: timed out after 2 s' -and $r3 -eq 'admission hook failed: timed out after 2 s' -and $fast -eq '' -and $sw.Elapsed.TotalSeconds -lt 40
+}
+CheckTry 'hooks (Q7F1): 30 calls of a hook that a stop cannot end start at most ONE runspace (each used to leave a stuck thread and its memory behind): the first times out, the rest answer "timed out" at once' {
+    $script:HookTimeoutSec = 1
+    try {
+        $rkS = @{ Hooks = @{ 'Test-DispatcherAdmission' = { param($t, $f) [Threading.Thread]::Sleep(30000) } } }
+        $n0 = @(Get-Runspace).Count
+        $first = Get-DispatcherRefusal $rkS ([pscustomobject]@{ Id = 'x' }) $true
+        $n1 = @(Get-Runspace).Count
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $texts = @(1..30 | ForEach-Object { Get-DispatcherRefusal $rkS ([pscustomobject]@{ Id = 'x' }) $true })
+        $n2 = @(Get-Runspace).Count
+        $first -match '^admission hook failed: timed out after 1 s' -and ($n1 - $n0) -le 1 -and $n2 -eq $n1 -and $sw.Elapsed.TotalSeconds -lt 10 -and @($texts | Where-Object { $_ -match '^admission hook failed: timed out after 1 s' }).Count -eq 30
+    } finally { $script:HookTimeoutSec = 10 }
+}
+CheckTry 'hooks (Q7F1): a hook that a stop CAN end (Start-Sleep) leaves nothing stuck: the next call runs the hook again' {
+    $script:HookTimeoutSec = 1
+    try {
+        $rkE = @{ Hooks = @{ 'Test-DispatcherAdmission' = { param($t, $f) if ("$($t.Id)" -eq 'slow') { Start-Sleep -Seconds 60 }; $true } } }
+        $a = Get-DispatcherRefusal $rkE ([pscustomobject]@{ Id = 'slow' }) $true
+        $b = Get-DispatcherRefusal $rkE ([pscustomobject]@{ Id = 'quick' }) $true
+        $a -match 'timed out after 1 s' -and $b -eq ''
+    } finally { $script:HookTimeoutSec = 10 }
+}
+CheckTry 'hooks: a hook sees its own hooks file (the helper functions it defines), runs again in the same runspace (a script variable of the file keeps its value), and an error it throws reaches the caller with its text' {
+    $hf = Join-Path $p2Root 'stateful-hooks.ps1'
+    Write-TestFile $hf @'
+$script:n = 0
+function Get-Helper($x) { "helped-$x" }
+function Get-ProjectJobClass($Command) { $script:n++; if ($Command[0] -eq 'throw') { throw 'hook says no' }; @{ Class = (Get-Helper $script:n); Reason = 'counted' } }
+'@
+    $rk = @{}; foreach ($k in $ranking.Keys) { $rk[$k] = $ranking[$k] }; $rk.Hooks = (Import-ProjectHooks $hf)
+    $a = Get-JobClass @('x') $rk; $b = Get-JobClass @('x') $rk
+    $e = ''; try { Get-JobClass @('throw') $rk | Out-Null } catch { $e = $_.Exception.Message }
+    $a.Class -eq 'helped-1' -and $b.Class -eq 'helped-2' -and $e -eq 'hook Get-ProjectJobClass failed: hook says no'
+}
+CheckTry 'admission: the dispatcher''s hook is asked BEFORE the admission lock is taken, so a slow or hung hook holds no other dispatcher up: the hook finds the lock free, its timeout is a refusal with the reason, and the next ticket is admitted at once' {
+    $hd = & $p2Jobs 'adm-hook'
+    $lockFree = Join-Path $hd 'lock-free.txt'
+    $env:MQ_TEST_ADMIT_LOCK = Join-Path $hd 'lease\desktop.admit'; $env:MQ_TEST_LOCK_FREE = $lockFree
+    $script:HookTimeoutSec = 2
+    try {
+        $states = @($lapFull4, $deskFree); $durs = @{ 'test|builder' = (70 * 60 + 200) }
+        $tkHang = New-Ticket $hd @{ Worktree = 'wh'; Class = 'test'; Command = @('hang-me') }
+        $c = @{ Dir = $hd; Ranking = $hangRank; Worktree = 'wh'; Command = @('hang-me'); RunDurationsNow = $durs }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $r1 = Invoke-Admission $c $tkHang $deskM ([pscustomobject]@{ Ok = $true }) $states $null (& $nowAt 1)
+        $t1 = $sw.Elapsed.TotalSeconds
+        Remove-Ticket $hd $tkHang      # (the job whose hook hung has ended its wait: its refusal sent it back to the workers)
+        $tkOk = New-Ticket $hd @{ Worktree = 'wh2'; Class = 'test'; Command = @('ok') }
+        $c2 = @{ Dir = $hd; Ranking = $hangRank; Worktree = 'wh2'; Command = @('ok'); RunDurationsNow = $durs }
+        $sw.Restart()
+        $r2 = Invoke-Admission $c2 $tkOk $deskM ([pscustomobject]@{ Ok = $true }) $states $null (& $nowAt 1)
+        $t2 = $sw.Elapsed.TotalSeconds
+        if ($r2.Lease) { Close-Lease $r2.Lease }
+        $seen = @(Get-Content $lockFree -ErrorAction SilentlyContinue)
+        (-not $r1.Lease) -and $r1.Res.Why["$($tkHang.Id)"]['desktop'] -match 'timed out after 2 s' -and $t1 -lt 30 -and [bool]$r2.Lease -and $t2 -lt 20 -and ($seen -join ',') -eq 'free,free'
+    } finally { $script:HookTimeoutSec = 10; Remove-Item Env:MQ_TEST_ADMIT_LOCK, Env:MQ_TEST_LOCK_FREE -ErrorAction SilentlyContinue }
 }
 
 # ---- the heavy reserve in the room: what the run reports first, then the machine's key, then the ranking's, then 8 GB and 4 threads ----

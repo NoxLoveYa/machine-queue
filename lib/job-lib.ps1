@@ -117,6 +117,79 @@ function Import-ProjectHooks([string]$Path) {
 function Get-ProjectHook($Ranking, [string]$Name) {
     if ($Ranking -is [hashtable] -and $Ranking.Hooks -is [hashtable] -and $Ranking.Hooks.ContainsKey($Name)) { $Ranking.Hooks[$Name] } else { $null }
 }
+# Calls the project's hook $Name with $HookArgs in a runspace of its own and waits at most $script:HookTimeoutSec (10) seconds: a hook that hangs (a share, a lock, a
+# prompt) must not hold the queue, least of all under an admission lock. The hooks file is dot-sourced into that runspace first (its own helper functions are there; a
+# runspace for a file is kept between calls, so script variables of the file keep their values), a hook with no file (a hand-made table) runs from its text.
+# A timeout throws "timed out after N s" (the callers count a throw as a refusal or an error) and the stuck runspace is dropped; an error the hook throws is thrown again.
+# A call that a stop cannot end stays in its runspace (one per hook, $script:HookStuck): until it ends the hook's calls answer "timed out" at once and start no runspace.
+$script:HookTimeoutSec = 10
+$script:HookRunspaces = @{}
+$script:HookFileDefines = @{}
+$script:HookStuck = @{}     # hook key -> the timed-out call (@{ Ps; Rs; Ar }) that may still run: at most one runspace is left behind per hook
+function Invoke-ProjectHook($Ranking, [string]$Name, [object[]]$HookArgs = @()) {
+    $hook = Get-ProjectHook $Ranking $Name
+    if (-not $hook) { return $null }
+    # a hook that is a function of a hooks file: the file is what the runspace loads (a lambda of a test or a caller is no function of any file, whatever file it was written in)
+    $file = ''
+    try { $file = "$($hook.File)" } catch { }
+    if ($file -and -not (Test-Path -LiteralPath $file -PathType Leaf)) { $file = '' }
+    if ($file) {
+        $key = "$file|$Name"
+        if (-not $script:HookFileDefines.ContainsKey($key)) {
+            $tok = $null; $err = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tok, [ref]$err)
+            $script:HookFileDefines[$key] = [bool]@($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true)).Count
+        }
+        if (-not $script:HookFileDefines[$key]) { $file = '' }
+    }
+    # A call of this hook that timed out may still be stuck in its runspace (a thread that cannot be stopped): while it is, every call answers "timed out" at once with no new
+    # runspace (each one would leave another stuck thread and its memory behind); once it has ended, its runspace is released and the hook runs again.
+    $stuckKey = if ($file) { "$file|$Name" } else { "text|$Name|$($hook.ToString())" }
+    if ($script:HookStuck.ContainsKey($stuckKey)) {
+        $st = $script:HookStuck[$stuckKey]
+        if (-not $st.Ar.IsCompleted) { throw "timed out after $($script:HookTimeoutSec) s (the previous call of the hook is still running)" }
+        $script:HookStuck.Remove($stuckKey)
+        try { $st.Ps.Dispose() } catch { }
+        try { $st.Rs.Dispose() } catch { }
+    }
+    $rs = $null
+    if ($file -and $script:HookRunspaces.ContainsKey($file)) { $rs = $script:HookRunspaces[$file] }
+    if (-not $rs) {
+        $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
+        if ($file) {
+            $init = [powershell]::Create(); $init.Runspace = $rs
+            try { [void]$init.AddScript({ param($__mqHookFile) . $__mqHookFile; Remove-Variable __mqHookFile }).AddArgument($file); [void]$init.Invoke() } finally { $init.Dispose() }
+            $script:HookRunspaces[$file] = $rs
+        }
+    }
+    $ps = [powershell]::Create(); $ps.Runspace = $rs
+    $done = $false
+    try {
+        # (the wrapper runs in a local scope with names no hooks file uses: a hosted runspace's script scope is its global scope, and a plain `$n` here would be the hooks file's `$script:n`)
+        [void]$ps.AddScript({ param($__mqName, $__mqText, $__mqArgs) if (Test-Path -LiteralPath "function:$__mqName") { & $__mqName @__mqArgs } else { & ([scriptblock]::Create($__mqText)) @__mqArgs } }, $true).AddArgument($(if ($file) { $Name } else { '-' })).AddArgument($hook.ToString()).AddArgument($HookArgs)
+        $ar = $ps.BeginInvoke()
+        if (-not $ar.AsyncWaitHandle.WaitOne([int]($script:HookTimeoutSec * 1000))) {
+            # stuck: stop it without waiting for it, and never use that runspace again
+            if ($file) { $script:HookRunspaces.Remove($file) }
+            try { [void]$ps.BeginStop($null, $null); $rs.CloseAsync() } catch { }
+            # a hook that a stop reaches (Start-Sleep, a cmdlet) ends within a moment and leaves nothing; one that a stop cannot reach (a .NET call, a blocked read) is remembered
+            # so that its next calls do not start a runspace each
+            $ended = $false; try { $ended = $ar.AsyncWaitHandle.WaitOne(500) } catch { }
+            if ($ended) { try { $ps.Dispose() } catch { }; try { $rs.Dispose() } catch { } } else { $script:HookStuck[$stuckKey] = @{ Ps = $ps; Rs = $rs; Ar = $ar } }
+            $ps = $null
+            throw "timed out after $($script:HookTimeoutSec) s"
+        }
+        try { $out = $ps.EndInvoke($ar) } catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; throw $e.Message }
+        $done = $true
+        $vals = @($out | ForEach-Object { if ($_ -is [psobject] -and $null -ne $_.BaseObject) { $_.BaseObject } else { $_ } })
+        if ($vals.Count -eq 0) { return $null }
+        if ($vals.Count -eq 1) { return $vals[0] }
+        $vals
+    } finally {
+        if ($ps) { $ps.Dispose() }
+        if (-not $file -and $rs -and $done) { $rs.Dispose() } elseif (-not $file -and $rs) { try { $rs.CloseAsync() } catch { } }
+    }
+}
 # A field of a hashtable or an object, $null when it has none.
 function Get-Field($o, [string]$name) {
     if ($null -eq $o) { return $null }
@@ -142,7 +215,7 @@ function Get-JobClass([string[]]$Command, $Ranking) {
     $warning = ''
     $hook = Get-ProjectHook $Ranking 'Get-ProjectJobClass'
     if ($hook) {
-        try { $h = & $hook $cmd } catch { throw "hook Get-ProjectJobClass failed: $($_.Exception.Message)" }
+        try { $h = Invoke-ProjectHook $Ranking 'Get-ProjectJobClass' @(, $cmd) } catch { throw "hook Get-ProjectJobClass failed: $($_.Exception.Message)" }
         if ($h) {
             $hw = "$(Get-Field $h 'Warning')"; if ($hw) { $warning = $hw }
             $hc = "$(Get-Field $h 'Class')"
@@ -202,7 +275,7 @@ function Convert-CommandForMachine([string[]]$Command, $m, [string]$Class, [bool
     $cmd = @($Command | ForEach-Object { "$_" })
     $hook = Get-ProjectHook $Ranking 'Convert-ProjectCommand'
     if ($hook) {
-        try { $h = & $hook $cmd $m $Class @{ Owner = $Owner; Fake = $Fake } } catch { throw "hook Convert-ProjectCommand failed: $($_.Exception.Message)" }
+        try { $h = Invoke-ProjectHook $Ranking 'Convert-ProjectCommand' (@(, $cmd) + @($m, $Class, @{ Owner = $Owner; Fake = $Fake })) } catch { throw "hook Convert-ProjectCommand failed: $($_.Exception.Message)" }
         if ($null -ne $h -and @($h).Count) { $cmd = @($h | ForEach-Object { "$_" }) }
     }
     if ("$(Get-MachineProp $m 'Os')" -eq 'windows' -and $cmd.Count -gt 0 -and $cmd[0] -eq 'bash') {
@@ -236,7 +309,7 @@ function New-DispatcherMachine($Ranking, [string]$Root = '') {
 function Get-DispatcherRefusal($Ranking, $Ticket, [bool]$Fresh = $false) {
     $hook = Get-ProjectHook $Ranking 'Test-DispatcherAdmission'
     if (-not $hook) { return '' }
-    try { $r = & $hook $Ticket $Fresh } catch { return "admission hook failed: $(Format-MqOneLine $_.Exception.Message)" }
+    try { $r = Invoke-ProjectHook $Ranking 'Test-DispatcherAdmission' @($Ticket, $Fresh) } catch { return "admission hook failed: $(Format-MqOneLine $_.Exception.Message)" }
     if ($r -is [bool] -and $r) { return '' }
     if ($r -is [string] -and $r.Trim()) { return $r.Trim() }
     'the dispatcher does not admit the job now'
@@ -273,7 +346,8 @@ function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [date
     $no = { param($why, $perm = $false) [pscustomobject]@{ Free = $false; Reason = $why; Permanent = [bool]$perm } }
     if (-not $probe -or -not $probe.Ok) { return (& $no "unreachable$(if ($probe -and $probe.Error) { ': ' + $probe.Error })") }
     $b = Get-BusyState $probe.Busy $now
-    if ($b.Active) { return (& $no "busy flag ($($b.Mode))") }
+    # a flag with no `until=` has no end: like a disable with no end it is permanent (the job that needs only this machine fails at once with the reason; a Fallback takes over)
+    if ($b.Active) { return (& $no "busy flag ($($b.Mode)$(if ($null -eq $b.Until) { ', no end' }))" ($null -eq $b.Until)) }
     if ($toolchain) {
         if (-not $probe.Rustc) { return (& $no 'toolchain missing' $true) }
         if ($probe.Rustc -ne $toolchain) { return (& $no 'toolchain differs from the controller' $true) }

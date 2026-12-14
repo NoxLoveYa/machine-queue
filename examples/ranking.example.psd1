@@ -32,7 +32,9 @@
     # CpuFullPct: two probes in a row at or over this CPU % admit no job that shares the machine (0 = off). ProbeTerms = $false: the probe's commit headroom and memory pressure are not read.
     # The rollback to the decisions before learning: Learn = @{ Enabled = $false; Live = $false; ProbeTerms = $false; AdmitPerProbe = 0; CpuFullPct = 0 }
     #   Learn = @{ Enabled = $true; Live = $true; ProbeTerms = $true; Window = 10; MaxAgeDays = 30; MemMarginPct = 20; MemPlusGb = 0.25; MemMinGb = 0.5; CoresMarginPct = 25; FirstRunFloor = 0.5; AdmitPerProbe = 2; CpuFullPct = 95 }
-    Jobs = @{ HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Share = 0.5 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300; Heavy = @{ MemGb = 8; Threads = 4 } }
+    # BlockedSeconds: a job that waits only for reasons that are not load (every machine it could use unreachable, disk low, a busy flag with an end, on battery, maintenance)
+    # gives up (exit 3, infrastructure) after that long; MaxWaitSeconds: no job waits longer in all (a class may have its own, Needs.<class>.MaxWaitSeconds). Defaults 1800 and 21600.
+    Jobs = @{ BlockedSeconds = 1800; MaxWaitSeconds = 21600; HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Share = 0.5 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300; Heavy = @{ MemGb = 8; Threads = 4 } }
 
     # What one job of a class reserves on a machine: MemGb, Share (the fraction of the machine's logical CPUs: its thread grant), Exclusive (the whole machine: nothing else
     # runs there meanwhile; its MemGb is the free memory above KeepFreeGb it needs to start). A class entry of a machine may override MemGb or Share for that machine.

@@ -16,8 +16,8 @@
 #   -Parent <id>: the journal id of the group this job belongs to.  -Worktree <name>, -Name <n>: the folder name on the workers, and the fake machines' run name.
 #   -FailFirst: this run is a fail-first proof (new tests against the old code): its failure is expected. The journal entry gets `expect: "fail"`; the outcome stays as it is.
 #   -Limit <s>: time limit of an attempt, counted from the command's start (default: the class's row of the limits file, else max(3 x the class median + 120 s, 2 x the cold
-#   build there)). On the dispatcher only a split or fallback run has the default (past it the run's process tree is ended by pid: exit 124); a -Local run and a class of the
-#   dispatcher only have none without -Limit.
+#   build there)). A run on the dispatcher has one too: -Limit, else the class's row of the limits file, else the formula for the dispatcher's entry, else the limits file's
+#   `Dispatcher` (3600 s); past it the run's whole process tree is ended (exit 124), and so it is when its tree used no CPU for the hang rule's window (the class's `Idle`).
 # Exit code: the command's; 124 = the attempt's time limit ran out or its command was hung (no CPU for the window): a failure, never retried; 130 = stopped by hand
 # (mq remote -Stop), never retried; 3 = infrastructure (every capable machine dropped the job, or none exists or can ever take it, or the machine it is pinned to stayed
 # unreachable for 10 minutes, or an attempt gave no result); 1 = refused or bad use; 2 = -SelfTest refused. Remote attempts report through `mq remote -ResultFile`: only an
@@ -35,6 +35,7 @@
 . (Join-Path $PSScriptRoot 'job-journal.ps1')
 . (Join-Path $PSScriptRoot 'job-journal-history.ps1')
 . (Join-Path $PSScriptRoot 'job-needs.ps1')
+. (Join-Path $PSScriptRoot 'job-object.ps1')
 
 $script:JobMainRoot = Split-Path -Parent $PSScriptRoot      # the repo folder: bin\mq.ps1 and lib\hidden-run.js are found from it
 $script:JobWorktreeName = ''                                  # the name Add-JobHistory writes
@@ -115,9 +116,9 @@ function Get-JobMachines($cfg, $dispatcher, [string[]]$only = @(), [bool]$force 
 # ---- the measured run time per class and machine (the wait estimate of a split reads it) ----
 # From the job journal's finished jobs, cached 60 s per run; never throws: no journal = an empty table, and the ranking's `Run` stands in.
 function Get-JobRunDurations($S) {
-    if (((Get-Date) - $S.DurAt).TotalSeconds -lt 60) { return $S.DurTable }
+    if ($S.DurSw -and $S.DurSw.Elapsed.TotalSeconds -lt 60) { return $S.DurTable }
     try { $S.DurTable = Get-JournalRunStats (Select-JournalWindow (Read-JournalEntries)) } catch { $S.DurTable = @{} }
-    $S.DurAt = Get-Date
+    $S.DurSw = [Diagnostics.Stopwatch]::StartNew()
     $S.DurTable
 }
 function Add-JobHistory([string]$d, [string]$class, [string]$machine, [double]$sec, $code, [bool]$abandoned) {
@@ -176,9 +177,11 @@ function Get-DispatcherRunLine($Ranking, [string[]]$cmd, [string]$label, [string
     if ($wrapper.Count) { return @{ Exe = $wrapper[0]; Args = @($wrapper | Select-Object -Skip 1) + $inner; Wrapped = $true } }
     @{ Exe = $node; Args = @($hidden) + $jargs + @('--local', $reason) + @($cmd); Wrapped = $false }
 }
-# $limit: seconds the run may last (0 = none): past it the run's process tree is ended by pid and the result is @{ Code = 124; Limit = $true } (the same exit and outcome
-# `limit` as a remote attempt that hit its time limit). Otherwise the exit code of the run, or $null (nothing to run it with: the attempt is abandoned).
-function Invoke-DispatcherRun($S, [string[]]$cmd, [string]$label, [string]$reason, [string]$journalId = '', [string]$word = 'FALLBACK', [int]$limit = 0) {
+# $limit: seconds the run may last (0 = none; the queue always gives one: Get-DispatcherLimit): past it the run's whole process tree is ended and the result is @{ Code = 124; Limit = $true;
+# Reason } (the same exit and outcome `limit` as a remote attempt that hit its time limit). $idle (@{ Seconds; CpuSeconds }): the hang rule, the same result when the run's tree used
+# less CPU than that in that many seconds in a row. The run is started inside the job object `mq job` holds, so it ends with `mq job`. Otherwise the exit code of the run, or $null
+# (nothing to run it with: the attempt is abandoned).
+function Invoke-DispatcherRun($S, [string[]]$cmd, [string]$label, [string]$reason, [string]$journalId = '', [string]$word = 'FALLBACK', [int]$limit = 0, $idle = $null) {
     Set-Location $S.Top
     $reason = ($reason -replace '"', "'"); if ($reason -notmatch ' ') { $reason += " ($($S.DispatcherName))" }
     $line = Get-DispatcherRunLine $S.Ranking $cmd $label $reason $journalId
@@ -198,36 +201,110 @@ function Invoke-DispatcherRun($S, [string[]]$cmd, [string]$label, [string]$reaso
     try {
         # quoted only where the text needs it (a space, a quote, empty), as a native call from PowerShell does: a monitor reads `--local "<reason>"` from this command line
         $argLine = (@($line.Args) | ForEach-Object { if ("$_" -eq '' -or "$_" -match '[\s"]') { '"' + ("$_" -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { "$_" } }) -join ' '
-        # Process.Start, not Start-Process -PassThru: Windows PowerShell 5.1 opens the handle of the Start-Process result after the start, so a program that ends at once leaves
-        # ExitCode empty (the job read as exit 3, infra, and was retried). Process.Start keeps the handle CreateProcess returned.
-        $psi = New-Object Diagnostics.ProcessStartInfo $line.Exe, $argLine
-        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true     # as -NoNewWindow: the run's output goes to this console
-        $psi.EnvironmentVariables['MQ_PROJECT'] = "$($S.Project.Name)"; $psi.EnvironmentVariables['MQ_DISPATCHER'] = "$($S.DispatcherName)"
-        $p = [Diagnostics.Process]::Start($psi)
+        # a run held by a wrapper: hidden-run.js writes this file when the wrapper's command starts, and only then does the hang rule count (the wrapper's wait for a shared slot is no hang)
+        $started = ''
+        $runVars = @{ MQ_PROJECT = "$($S.Project.Name)"; MQ_DISPATCHER = "$($S.DispatcherName)" }
+        if ($line.Wrapped) { $started = Join-Path ([IO.Path]::GetTempPath()) "mq-started-$PID-$([guid]::NewGuid().ToString('N')).flag"; $runVars.MQ_STARTED_FILE = $started }
+        $p = Start-HeldProcess $line.Exe $argLine $runVars
         # test hook: holds the job here for N ms, so a program that ends at once has ended before anything reads its handle (the window of the old Start-Process race, widened on purpose)
         if ("$env:MQ_JOB_START_DELAY_MS" -match '^\d+$') { Start-Sleep -Milliseconds ([int]$env:MQ_JOB_START_DELAY_MS) }
-        if ($limit -gt 0) {
-            if (-not $p.WaitForExit($limit * 1000)) {
-                Write-JobLine "job: the run on $($S.DispatcherName) passed its time limit ($limit s): ending the wrapper's run (pid $($p.Id)) and its processes"
-                & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null
-                [void]$p.WaitForExit(15000)
-                return @{ Code = 124; Limit = $true; Reason = "time limit $limit s" }
-            }
-        } else { $p.WaitForExit() }
+        # every run is bounded: the time limit (the caller always gives one) and the hang rule (no CPU in the whole job for the idle window), both counted by a Stopwatch
+        $end = Wait-HeldProcess $p $limit $idle $started
+        if ($end.Kind -eq 'limit') {
+            Write-JobLine "job: the run on $($S.DispatcherName) passed its time limit ($limit s): ending the wrapper's run (pid $($p.Id)) and its processes"
+            Stop-JobHoldProcesses $p
+            [void]$p.WaitForExit(15000)
+            return @{ Code = 124; Limit = $true; Reason = "time limit $limit s" }
+        }
+        if ($end.Kind -eq 'hung') {
+            Write-JobLine "job: the run on $($S.DispatcherName) is hung ($($end.Reason)): ending the wrapper's run (pid $($p.Id)) and its processes"
+            Stop-JobHoldProcesses $p
+            [void]$p.WaitForExit(15000)
+            return @{ Code = 124; Limit = $true; Reason = "$($end.Reason)" }
+        }
         return $p.ExitCode
-    } finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) } }
+    } finally {
+        foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
+        if ($started) { Remove-Item -LiteralPath $started -ErrorAction SilentlyContinue }
+    }
+}
+# Starts a program for `mq job` inside the job object this process holds (lib/job-object.ps1): it ends with `mq job` however `mq job` ends. Never Start-Process -PassThru:
+# Windows PowerShell 5.1 opens the handle of the Start-Process result after the start, so a program that ends at once leaves ExitCode empty (the job read as exit 3, infra, and
+# was retried); the Process returned here has its handle from before the program ran. The program's output goes to this console (no window of its own).
+function Start-HeldProcess([string]$exe, [string]$argLine, [hashtable]$vars = @{}) {
+    # with a job object the program is started suspended, put in the job and then resumed (Start-JobHoldProcess: not even its first child is outside the job, and the job's type is
+    # compiled before the first start); without one (Constrained language, no job object) it is a plain Process.Start and the callers end its tree with taskkill
+    $held = Start-JobHoldProcess $exe $argLine $vars
+    if ($held) { return $held }
+    $psi = New-Object Diagnostics.ProcessStartInfo $exe, $argLine
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    foreach ($k in $vars.Keys) { $psi.EnvironmentVariables["$k"] = "$($vars[$k])" }
+    [Diagnostics.Process]::Start($psi)
+}
+# Waits for $p, at most $limit seconds (0 = no limit) and, when $idle (@{ Seconds; CpuSeconds }, Seconds 0 = off) says so, until the job object's CPU has moved less than
+# CpuSeconds in Seconds in a row: the hang rule of the remote runner, here for a run on this controller. Output is not progress, only CPU. Without a job object (none could be
+# made) the hang rule is off and only the limit counts. Returns @{ Kind = 'exited' | 'limit' | 'hung'; Reason }. Never waits without a bound the caller did not give.
+function Wait-HeldProcess([Diagnostics.Process]$p, [int]$limit = 0, $idle = $null, [string]$startedFile = '') {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $idleSec = if ($idle) { [int]$idle.Seconds } else { 0 }
+    $idleMs = if ($idle) { [double]$idle.CpuSeconds * 1000 } else { 0 }
+    $markT = 0.0; $markCpu = Get-JobHoldCpuMs
+    # $startedFile (a run a dispatcher wrapper holds: the wrapper may wait for a shared slot with no CPU, which is no hang): the hang rule is off until that file exists (hidden-run.js
+    # writes it when the wrapper's command starts), and its window starts then. A wrapper that never signals leaves only the time limit.
+    $armed = -not $startedFile
+    while (-not $p.WaitForExit(500)) {
+        $t = $sw.Elapsed.TotalSeconds
+        if ($limit -gt 0 -and $t -ge $limit) { return @{ Kind = 'limit'; Reason = "time limit $limit s" } }
+        if (-not $armed) {
+            if (-not (Test-Path -LiteralPath $startedFile)) { continue }
+            $armed = $true; $markT = $t; $markCpu = Get-JobHoldCpuMs
+        }
+        if ($idleSec -gt 0 -and $markCpu -ge 0) {
+            $cpu = Get-JobHoldCpuMs
+            if ($cpu -lt 0) { continue }
+            if ($cpu - $markCpu -ge $idleMs) { $markT = $t; $markCpu = $cpu }
+            elseif ($t - $markT -ge $idleSec) { return @{ Kind = 'hung'; Reason = "hung: no CPU for $([int]($t - $markT)) s (tree: $(Get-JobHoldActive) processes)" } }
+        }
+    }
+    @{ Kind = 'exited'; Reason = '' }
 }
 
 # ---- one attempt on one machine ----
-# One `mq remote` call; its result file says whether the infrastructure ended the attempt. No result file = the call itself died.
-function Invoke-RemoteScript([string[]]$a, [string]$rf, [string]$exe = '') {
+# One `mq remote` call; its result file says whether the infrastructure ended the attempt. No result file = the call itself died. The call is a child process inside
+# the job object `mq job` holds (it ends with `mq job`) and lasts at most $boundSec seconds (0 = no bound: only for a caller that has one of its own): past it the child's
+# whole tree is ended and the answer is @{ TimedOut = $true; Code = 124; Res = $null }.
+function Invoke-RemoteScript([string[]]$a, [string]$rf, [string]$exe = '', [int]$boundSec = 0) {
     if (-not $exe) { $exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName }
     Remove-Item -LiteralPath $rf -ErrorAction SilentlyContinue
-    & $exe @a | Out-Host
-    $code = $LASTEXITCODE
-    $res = Read-JsonFile $rf
+    $p = Start-HeldProcess $exe (Join-QuotedArgs $a)
+    $timedOut = $false
+    if ($boundSec -gt 0) {
+        if (-not $p.WaitForExit($boundSec * 1000)) { $timedOut = $true; Stop-JobHoldProcesses $p; [void]$p.WaitForExit(15000) }
+    } else { $p.WaitForExit() }
+    $code = if ($timedOut) { 124 } else { $p.ExitCode }
+    $res = if ($timedOut) { $null } else { Read-JsonFile $rf }
     Remove-Item -LiteralPath $rf -ErrorAction SilentlyContinue
-    [pscustomobject]@{ Code = $code; Res = $res }
+    [pscustomobject]@{ Code = $code; Res = $res; TimedOut = $timedOut }
+}
+# The longest an attempt's `mq remote` may last: the run's own limit (the class's, or 6 h where there is none: a limit-less run still ends), the waits before it (the
+# worktree lock and a slot, 600 s each, prepare, the pushes, the start: 1800 s all told), the poll it may lose (-Lost) and a margin. `mq remote` ends itself well inside
+# this; the bound is for the one that does not (a hung child, a stalled ssh the keep-alive misses). $S.RemoteBound is the tests' override.
+function Get-RemoteAttemptBound($S, [int]$limit, [int]$lost) {
+    if ($S.ContainsKey('RemoteBound') -and [int]$S.RemoteBound -gt 0) { return [int]$S.RemoteBound }
+    $run = if ($limit -gt 0) { $limit } else { 21600 }
+    $run + 1800 + $(if ($lost -gt 0) { $lost } else { 60 }) + 120
+}
+# An attempt whose `mq remote` outlived its bound was ended (its tree is gone): the run it started may still be on the machine, so it is stopped there too (-Stop -Internal: the
+# queue's own stop, infrastructure; bounded as well), and the attempt is abandoned with the reason: the queue moves the job on or tries again, within its own limits.
+function Stop-TimedOutAttempt($S, $m, $ra, [string]$rf, [string]$runId, [int]$bound) {
+    Write-JobLine "job: $($m.Name): mq remote did not end within $bound s: ended it; stopping run $runId on the machine"
+    $stopped = 'stopped'
+    $sb = if ($S.ContainsKey('StopBound') -and [int]$S.StopBound -gt 0) { [int]$S.StopBound } else { 180 }
+    try {
+        $st = Invoke-RemoteScript (@($ra.Base) + @('-Stop', $runId, '-Internal')) $rf $S.Exe $sb
+        if ($st.PSObject.Properties['TimedOut'] -and $st.TimedOut) { $stopped = "the stop did not end within $sb s either" } elseif ($st.Code -ne 0) { $stopped = "the stop failed (exit $($st.Code))" }
+    } catch { $stopped = "the stop failed ($(Format-MqOneLine $_.Exception.Message))" }
+    @{ Code = 3; Abandoned = $true; Reason = "mq remote did not end within $bound s (ended; run ${runId}: $stopped)" }
 }
 # The arguments of `mq remote` for one attempt (after the host program): @{ Base; Flags; All }. -Journal <id>: the job's journal entry is ours, remote writes none; -RunId: the
 # run id the entry's attempt already names (it is the link). --force: the queue has placed the job (a machine disabled since is draining, not refused).
@@ -268,13 +345,18 @@ function Invoke-JobAttempt($S, $m, [string[]]$cmd, $ticket, [string]$runId = '',
         try { $hb = if ($S.Admission) { "$(& $S.Admission $ticket $true)" } else { Get-DispatcherRefusal $S.Ranking $ticket $true } } catch { $hb = 'dispatcher admission failed' }
         if ($hb) { Write-JobLine "job: $hb just before the run: the split job goes back to the queue"; return @{ Code = 3; Abandoned = $true; Requeue = $true; Reason = $hb } }
     }
+    # A program that could not be started INSIDE the job object (Start-JobHoldProcess: the job refused it) ends the attempt as infrastructure with that reason, never a run
+    # outside the job; any other error is not ours to hide.
+    try {
     switch ($m.Transport) {
         'self' {
             # a split says so with the placement's own reason; the rest keep their reasons (-Local, offline fallback, dispatcher only). The time limit of a split or fallback run
             # (and of any run with -Limit): a -Local run and a class of the dispatcher only have none unless asked.
-            $dl = if ($split -or "$($placement.kind)" -eq 'fallback' -or $S.LimitArg -gt 0) { $limit } else { 0 }
+            # EVERY run on the dispatcher has a limit (-Limit, else the class's row of the limits file, else the formula for the dispatcher's entry, else Limits.Dispatcher) and the
+            # hang rule: a command that waits for ever must not hold the controller's slot for ever
+            $dl = if ($S.LimitArg -gt 0) { $S.LimitArg } else { Get-DispatcherLimit $ticket.Class $m.Name $S.Ranking $S.Limits $cmd }
             $label = "$($S.Prefix) job $($ticket.Class) $($S.WorktreeName)"
-            $c = Invoke-DispatcherRun $S $cmd2 $label $(if ($split) { "$($placement.reason)" } else { Get-DispatcherReason $S $ticket.Class }) $ticket.Id $(if ($split) { 'SPLIT' } else { 'FALLBACK' }) $dl
+            $c = Invoke-DispatcherRun $S $cmd2 $label $(if ($split) { "$($placement.reason)" } else { Get-DispatcherReason $S $ticket.Class }) $ticket.Id $(if ($split) { 'SPLIT' } else { 'FALLBACK' }) $dl $idle
             if ($null -eq $c) { return @{ Code = 3; Abandoned = $true; Reason = "the dispatcher $($S.DispatcherName) could not run the command (no wrapper or program)" } }
             if ($c -is [hashtable]) { return @{ Code = [int]$c.Code; Abandoned = $false; Reason = "$($c.Reason)" } }
             return @{ Code = [int]$c; Abandoned = $false }
@@ -284,19 +366,24 @@ function Invoke-JobAttempt($S, $m, [string[]]$cmd, $ticket, [string]$runId = '',
             # `mq remote` says in its result file whether the INFRASTRUCTURE ended the attempt (retry elsewhere) or the command did (its exit code, 3 included, is the result).
             # No result file = it died itself: abandoned.
             $rf = Join-Path $S.Dir "result-$PID-$($m.Name).json"
+            # the run has a name before `mq remote` starts, so an attempt that has to be ended from outside can be stopped on the machine too
+            if (-not $runId) { $runId = New-RunId }
             $ra = Get-RemoteAttemptArgs $S $m $cmd2 $ticket $runId $need $limit $idle $rf
-            $one = Invoke-RemoteScript $ra.All $rf $S.Exe
+            $bound = Get-RemoteAttemptBound $S $limit (Get-AttemptLost $ticket.Class $m.Name $S.Ranking)
+            $one = Invoke-RemoteScript $ra.All $rf $S.Exe $bound
+            if ($one.PSObject.Properties['TimedOut'] -and $one.TimedOut) { return (Stop-TimedOutAttempt $S $m $ra $rf $runId $bound) }
             $code = $one.Code; $res = $one.Res
             # The poll was lost (SSH stalled for -Lost seconds) but the run goes on there, detached: follow THAT run again before any retry starts a second one (it would wait
             # for the first one's worktree lock and slot, and both would run).
             if ($res -and $res.infra -and "$($res.reason)" -match 'unreachable for' -and "$($res.runId)") {
                 Write-JobLine "job: $($m.Name): the poll was lost; following run $($res.runId) again before any retry"
-                $again = Invoke-RemoteScript (@($ra.Base) + @('-Attach', "$($res.runId)") + $ra.Flags) $rf $S.Exe
+                $again = Invoke-RemoteScript (@($ra.Base) + @('-Attach', "$($res.runId)") + $ra.Flags) $rf $S.Exe $bound
+                if ($again.PSObject.Properties['TimedOut'] -and $again.TimedOut) { return (Stop-TimedOutAttempt $S $m $ra $rf "$($res.runId)" $bound) }
                 if ($again.Res -and -not $again.Res.infra) { $code = $again.Code; $res = $again.Res }     # (its result file carries peakMemMb: $res is read below)
                 elseif ($again.Res -and $again.Res.infra -and "$($again.Res.reason)" -match 'unreachable for') {
                     # still lost: end that run (its runner stops itself without a poller anyway), so the retry finds the machine free
                     Write-JobLine "job: $($m.Name): run $($res.runId) still unreachable; stopping it"
-                    [void](Invoke-RemoteScript (@($ra.Base) + @('-Stop', "$($res.runId)", '-Internal')) $rf $S.Exe)
+                    [void](Invoke-RemoteScript (@($ra.Base) + @('-Stop', "$($res.runId)", '-Internal')) $rf $S.Exe 180)
                 }
             }
             if (-not $res) { return @{ Code = $code; Abandoned = $true; Reason = "mq remote left no result file (exit $code)" } }
@@ -305,6 +392,12 @@ function Invoke-JobAttempt($S, $m, [string[]]$cmd, $ticket, [string]$runId = '',
             elseif ([int]$res.code -eq 130 -and "$($res.reason)" -like 'stopped by hand*') { Write-JobLine "job: $($m.Name): $($res.reason): the job ends with exit 130 (it is not retried)" }
             return (ConvertTo-AttemptResult $res)     # (the first run's result file or, after a lost poll, the re-attached run's: one mapping)
         }
+    }
+    } catch {
+        if ("$($_.Exception.Message)" -notmatch '^AssignProcessToJobObject failed: ') { throw }
+        $why = "cannot start the command in the job object: $(Format-MqOneLine $_.Exception.Message)"
+        Write-JobLine "job: $($m.Name): ${why} (infrastructure)"
+        return @{ Code = 3; Abandoned = $true; Reason = $why }
     }
 }
 
@@ -502,7 +595,7 @@ function Invoke-JobMainCore($o) {
     $S = @{
         Dir = $dir; Top = $top; Setup = $setup; Project = $project; Ranking = $ranking; Machines = $machines; DispatcherName = $dn; Local = $Local; Fake = "$($o.Fake)"; Name = "$($o.Name)"
         Toolchain = $toolchain; ToolchainId = $toolchainId; Limits = $limits; LimitArg = [int]$o.Limit; WorktreeName = $worktreeName; Prefix = "$($project.Prefix)"; Apply = [bool]$o.Apply
-        Exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName; DurAt = [datetime]::MinValue; DurTable = @{}; Admission = $null
+        Exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName; DurSw = $null; DurTable = @{}; Admission = $null
     }
     # the self test's admission hook: the file <fake dir>\dispatcher-busy says the dispatcher may not take a job now
     if ($o.Fake) { $fk = $o.Fake; $S.Admission = { param($ticket, $fresh) if (Test-Path -LiteralPath (Join-Path $fk 'dispatcher-busy')) { 'dispatcher busy' } else { '' } }.GetNewClosure() }
@@ -532,16 +625,16 @@ function Invoke-JobMainCore($o) {
         return 1
     }
     [void](Invoke-JournalSweep)      # finishes the entries of dispatchers that died (the journal's `stopped`)
-    $reload = @{ At = [datetime]::MinValue; List = $machines }
+    $reload = @{ Sw = $null; List = $machines }
     $machinesNow = {
         param($now, $force = $false)
-        # the machines again, at most every 5 s (at once when the queue asks: a run was just stopped by `mq machine disable --now`): a disable while the job waits is seen
-        if ($force -or (([datetime]$now) - $reload.At).TotalSeconds -ge 5) {
+        # the machines again, at most every 5 s (a Stopwatch's seconds; at once when the queue asks: a run was just stopped by `mq machine disable --now`): a disable while the job waits is seen
+        if ($force -or -not $reload.Sw -or $reload.Sw.Elapsed.TotalSeconds -ge 5) {
             try {
                 $c2 = Get-MachinesConfig -Now ([datetime]$now) -DispatcherName $dn -Defaults $project.MachineDefaults
                 $reload.List = @(Get-JobMachines $c2 $dispatcher $only ([bool]$o.Force))
             } catch { }
-            $reload.At = [datetime]$now
+            $reload.Sw = [Diagnostics.Stopwatch]::StartNew()
         }
         $reload.List
     }.GetNewClosure()

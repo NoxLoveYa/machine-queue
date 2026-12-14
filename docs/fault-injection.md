@@ -18,7 +18,6 @@ a listed id that passes fails the suite as `XPASS` (the list is stale: delete th
 - KNOWN-FAIL F08-run-exit: an `exit` file that is not a number is relayed by the agent's poll; `Read-PollLine` casts it to int and `mq remote -Attach` dies with exit 1 and no result file.
 - KNOWN-FAIL F08m-line-exit: macOS: the same, `agent.sh poll` relays a non-numeric `exit` file as the exit field.
 - KNOWN-FAIL F09-lease-closed: `Get-ClosedLeases` has no upper bound: a closed lease stamped in the future (the clock stepped back) counts as recently closed until the clock catches up.
-- KNOWN-FAIL F02m-orphan: macOS: a runner killed with SIGKILL leaves its command running; a stop of the run (runner gone) kills nothing, so the command lives until it ends by itself (Windows ends it with the job object).
 - KNOWN-FAIL F07m-claim: macOS: `start` in an unwritable run folder fails its `mkdir claim`, reads that as "claimed by an earlier start", waits 45 s and gives that wrong reason.
 
 ## Running
