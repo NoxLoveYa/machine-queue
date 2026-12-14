@@ -353,7 +353,8 @@ function Test-OwnTicketIntact([string]$dir, $ticket) {
 # channel sets its entry, a probe with none (or a failed one) leaves the map as it was. A fresh file whose map has no entry for the caller's channel, or an entry older than
 # the TTL (or from the future, beyond the clock slack), is stale for that caller: it probes again. So is a file with no `Toolchains` at all (an older version's: its `Rustc` may be '' because
 # that prober had no rule) when the caller names a channel; a caller with none reads it as it was. When the lock stays held, a file with a map but no entry for the channel is still
-# returned: Get-MachineFree and Get-TicketToolchainRefusal then say "not probed yet" (not free, not permanent) until the next probe writes the entry. The
+# returned: Get-MachineFree and Get-TicketToolchainRefusal then say "not probed yet" (not free, not permanent) until the next probe writes the entry; so it is for an entry older than the TTL
+# (or from the future) in a file another channel keeps young: that entry is dropped from the returned map. The
 # returned probe's `Rustc` is the id of the caller's channel when the map has one.
 function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scriptblock]$clock = { [DateTime]::UtcNow }, [int]$lockWaitSeconds = 10, [string]$channel = '') {
     $path = Join-Path $dir "probe-$($m.Name).json"
@@ -428,7 +429,26 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
             # returned as `Stale` (not free, and Test-MachineReachable counts it as reachable: the job waits for the next probe, it never goes to the dispatcher)
             $c = Read-JsonFile $path
             # (a file with no map says nothing about this channel: Stale. One with a map but no entry for it is returned: Get-MachineFree and Get-TicketToolchainRefusal wait for the entry)
-            if ($c -and $c.Ok -and (-not $channel -or ($c.PSObject.Properties['Toolchains'] -and $null -ne $c.Toolchains))) { $a = & $ageOf $c; if ($a -ge -$slack -and $a -le (Get-ProbeTrustSeconds)) { return (& $shape $c) } }
+            if ($c -and $c.Ok -and (-not $channel -or ($c.PSObject.Properties['Toolchains'] -and $null -ne $c.Toolchains))) {
+                $a = & $ageOf $c
+                if ($a -ge -$slack -and $a -le (Get-ProbeTrustSeconds)) {
+                    # a file another channel's probe keeps fresh may carry this channel's id from long ago (or from the future): that id says nothing about now, so the entry is dropped
+                    # and the caller reads "not probed yet" (not free, not permanent) until the next probe
+                    if ($channel -and $null -ne $c.Toolchains.PSObject.Properties[$channel]) {
+                        $tt = $c.PSObject.Properties['ToolchainTimes']
+                        $e = if ($tt -and $null -ne $tt.Value) { $tt.Value.PSObject.Properties[$channel] } else { $null }
+                        if ($e -and "$($e.Value)" -match '^\d+$') {
+                            $ea = (((& $clock).Ticks) - [long]$e.Value) / 1e7
+                            if ($ea -lt -$slack -or $ea -ge $ttl) {
+                                $kept = [ordered]@{}
+                                foreach ($x in $c.Toolchains.PSObject.Properties) { if ($x.Name -ne $channel) { $kept[$x.Name] = "$($x.Value)" } }
+                                $c | Add-Member -NotePropertyName Toolchains -NotePropertyValue ([pscustomobject]$kept) -Force
+                            }
+                        }
+                    }
+                    return (& $shape $c)
+                }
+            }
             return [pscustomobject]@{ Ok = $false; Stale = $true; DownSince = 0; Error = 'probe lock held, no recent cache' }
         }
     }
