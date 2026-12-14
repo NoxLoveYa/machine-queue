@@ -196,4 +196,41 @@ CheckTry "stop now: a marker from before the lease is ignored: an attempt abando
     $code -eq 0 -and @($script:qLines | Where-Object { $_ -match 'abandoned after' }).Count -eq 1 -and @($script:qLines | Where-Object { $_ -match 'machine disabled' }).Count -eq 0
 }
 
+# ---- M1: a machine disabled after the loop read its list takes no job (the list is up to 5 s old) ----
+# The marker and the file are written (by the probe, after the loop read its list and before the admission) while MachinesNow still answers from its cache, as job-main's does:
+# only the call with $force = $true reads the machines again. The admission makes that call under the machine's lock.
+$script:truthOff = $false; $script:cacheList = $null; $script:mnCalls = @()
+$cachedNow = { param($now, $force = $false)
+    $script:mnCalls += [bool]$force
+    if ($force -or -not $script:cacheList) { $script:cacheList = if ($script:truthOff) { @($mBuilderOff, $mDesk) } else { @($mBuilder, $mDesk) } }
+    $script:cacheList
+}
+$pDisableOnce = { if (-not $script:truthOff) { $script:truthOff = $true; [void](Request-MachineStopNow $script:qDir 'builder' 'moved desk') }; & $pUp }
+$script:calls = @()
+$code = & $runLoop 'stale' 'test' @($mBuilder, $mDesk) $pDisableOnce { param($m) $script:calls += $m.Name; @{ Code = 0; Abandoned = $false } } @{ MachinesNow = $cachedNow }
+CheckTry "stale list: a machine disabled after the loop read its list (the cache is 5 s old) is not admitted: the job runs on the dispatcher only (exit $code, calls $($script:calls -join ','))" {
+    $code -eq 0 -and ($script:calls -join ',') -eq 'desktop'
+}
+CheckTry 'stale list: the admission read the machines again (force), and the loop did as well on its next round' { @($script:mnCalls | Where-Object { $_ }).Count -ge 2 -and @(Get-HeldLeases $script:qDir 'builder').Count -eq 0 -and @(Get-Tickets $script:qDir).Count -eq 0 }
+$script:truthOff = $false; $script:cacheList = $null; $script:calls = @()
+$code = & $runLoop 'fresh' 'test' @($mBuilder, $mDesk) $pUp { param($m) $script:calls += $m.Name; @{ Code = 0; Abandoned = $false } } @{ MachinesNow = $cachedNow }
+CheckTry "stale list: a machine that is still enabled is admitted as before (exit $code, calls $($script:calls -join ','))" { $code -eq 0 -and ($script:calls -join ',') -eq 'builder' }
+
+# ---- M2: the lease names the run with no journal as well (`mq machine disable --now` stops what the lease names) ----
+$script:leaseSeen = $null
+$leaseAttempt = { param($m, $command, $ticket, $runId, $need, $placement)
+    $l = @(Get-HeldLeases $script:qDir $m.Name)[0]
+    $script:leaseSeen = [pscustomobject]@{ Run = $(if ($l -and $l.PSObject.Properties['run']) { "$($l.run)" } else { '' }); Cwd = $(if ($l -and $l.PSObject.Properties['cwd']) { "$($l.cwd)" } else { '' }); RunIdArg = "$runId" }
+    @{ Code = 0; Abandoned = $false }
+}
+$code = & $runLoop 'leaserun' 'prepared' @($mBuilder, $mDesk) $pUp $leaseAttempt @{ Top = 'C:\work\app'; Journal = $false }
+CheckTry "lease run: with Journal = `$false and an ssh machine the lease names the run (the id the attempt gets) and the folder (exit $code)" {
+    $code -eq 0 -and $script:leaseSeen.Run -eq 'run-20261214-120000-ab' -and $script:leaseSeen.RunIdArg -eq 'run-20261214-120000-ab' -and $script:leaseSeen.Cwd -eq 'C:\work\app'
+}
+$code = & $runLoop 'leaserun2' 'prepared' @($mBuilder, $mDesk) $pUp $leaseAttempt (@{ Top = 'C:\work\app' } + $jx)
+CheckTry "lease run: the same with the journal on (the journal's attempt has the same run id) (exit $code)" { $code -eq 0 -and $script:leaseSeen.Run -eq 'run-20261214-120000-ab' -and @($script:jlog | Where-Object { $_ -eq 'attempt machine=builder threads=16 runId=True link=1' }).Count -eq 1 }
+$mBuilderFake = & $mach 'builder' 'windows' @{ Transport = 'fake' }
+$code = & $runLoop 'leaserun3' 'prepared' @($mBuilderFake, $mDesk) $pUp $leaseAttempt @{ Top = 'C:\work\app' }
+CheckTry "lease run: a fake machine has no run to stop: no run id, no run in the lease (exit $code)" { $code -eq 0 -and $script:leaseSeen.Run -eq '' -and $script:leaseSeen.RunIdArg -eq '' }
+
 Complete-Tests

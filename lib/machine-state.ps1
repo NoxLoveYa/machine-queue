@@ -3,6 +3,28 @@
 
 $script:StateKeys = @('Enabled', 'DisabledUntil', 'DisabledReason')
 
+# Every .psd1 the commands write is UTF-8 with a BOM: Windows PowerShell 5.1 reads a file without one as the ANSI code page, which turns an e-acute of a Root or a reason into two wrong characters.
+$script:MachineFileEncoding = New-Object System.Text.UTF8Encoding($true)
+function Write-MachineFile([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, $script:MachineFileEncoding) }
+# The text of a machine file as the rewrite sees it: a BOM says UTF-8; without one valid UTF-8 is UTF-8 (the file is written back with a BOM), anything else is the code
+# page PowerShell 5.1 itself would use (PowerShell 7 reads UTF-8).
+function Read-MachineFileText([string]$Path) {
+    $b = [IO.File]::ReadAllBytes($Path)
+    if ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) { return (New-Object System.Text.UTF8Encoding($false)).GetString($b, 3, $b.Length - 3) }
+    try { return (New-Object System.Text.UTF8Encoding($false, $true)).GetString($b) } catch { }
+    [Text.Encoding]::Default.GetString($b)
+}
+
+# Test hook: runs between two tries of the swap below (a scriptblock; the tests release their handle there). Default: a short pause.
+$script:FileSwapPause = { Start-Sleep -Milliseconds 50 }
+# [IO.File]::Replace of $File by $Tmp (the old file kept as $Backup), tried again when a reader holds the file (IOException, about 1 s in all).
+function Switch-MachineFile([string]$Tmp, [string]$File, [string]$Backup) {
+    for ($try = 1; $true; $try++) {
+        try { [IO.File]::Replace($Tmp, $File, $Backup); return }
+        catch [IO.IOException], [UnauthorizedAccessException] { if ($try -ge 20) { throw }; & $script:FileSwapPause }
+    }
+}
+
 # The top-level assignments of a machine file's hashtable, found without parsing it: strings, comments, here-strings and nested ( ) { } are skipped, so a
 # `Enabled = ...` inside `Project = @{ ... }` is never taken. @{ Open = <index just after the first {> ; Spans = name -> @(valueStart, valueEnd) } for the
 # keys in $Keys; Open is -1 when the text has no hashtable. A value ends at `;`, a line end or the closing brace of the table.
@@ -19,6 +41,11 @@ function Find-TopLevelKeys([string]$Text, [string[]]$Keys) {
         if ($c -eq '<' -and $i + 1 -lt $n -and $Text[$i + 1] -eq '#') { $e = $Text.IndexOf('#>', $i + 2); $i = if ($e -lt 0) { $n } else { $e + 2 }; continue }
         if ($c -eq '@' -and $i + 2 -lt $n -and ($Text[$i + 1] -eq "'" -or $Text[$i + 1] -eq '"') -and $Text[$i + 2] -match '[\r\n]') {
             $q = $Text[$i + 1]; $e = $Text.IndexOf("`n$q@", $i + 2); $i = if ($e -lt 0) { $n } else { $e + 3 }; $lastNonSpace = $i - 1; continue
+        }
+        # a quoted key at the start of a statement: 'Enabled' = $true
+        if ($atStmt -and $null -eq $key -and ($c -eq "'" -or $c -eq '"')) {
+            $m = [regex]::Match($Text.Substring($i), '^([''"])([A-Za-z_]\w*)\1[ \t]*=\s*')
+            if ($m.Success) { $key = $m.Groups[2].Value; $i += $m.Length; $valStart = $i; $lastNonSpace = $i - 1; $atStmt = $false; continue }
         }
         if ($c -eq "'" -or $c -eq '"') {
             $q = $c; $i++
@@ -43,7 +70,8 @@ function Find-TopLevelKeys([string]$Text, [string[]]$Keys) {
         if ($depth -eq 1) {
             if ($c -eq ';' -or $c -eq "`n") { . $close; $atStmt = $true; $i++; continue }
             if ($atStmt -and $null -eq $key -and $c -match '[A-Za-z_]') {
-                $m = [regex]::Match($Text.Substring($i), '^([A-Za-z_]\w*)[ \t]*=[ \t]*')
+                # (the value may start on a later line: `Enabled =` and then `$true` below)
+                $m = [regex]::Match($Text.Substring($i), '^([A-Za-z_]\w*)[ \t]*=\s*')
                 if ($m.Success) { $key = $m.Groups[1].Value; $i += $m.Length; $valStart = $i; $lastNonSpace = $i - 1; $atStmt = $false; continue }
             }
         }
@@ -53,7 +81,9 @@ function Find-TopLevelKeys([string]$Text, [string[]]$Keys) {
     @{ Open = $open; Spans = $spans }
 }
 
-function ConvertTo-PsdString([string]$s) { "'" + $s.Replace("'", "''") + "'" }
+# A single-quoted PowerShell literal. PowerShell takes the typographic single quotes (U+2018 to U+201B) as quotes too, so each is doubled like the plain one (the class is built from code points: the file stays ASCII).
+$script:SingleQuoteChars = '[' + "'" + [string][char]0x2018 + [string][char]0x2019 + [string][char]0x201A + [string][char]0x201B + ']'
+function ConvertTo-PsdString([string]$s) { "'" + ($s -replace $script:SingleQuoteChars, '$0$0') + "'" }
 
 # $Text with Enabled, DisabledUntil and DisabledReason set. A key the file has keeps its place and its `key =` text, only the value changes; a key it lacks is
 # inserted on its own line after the opening `@{`. Everything else (comments, order, other keys) is untouched, and the line ending of the file is kept.
@@ -71,7 +101,8 @@ function Set-MachineStateText([string]$Text, [bool]$Enabled, [string]$Until = ''
         if ($found.Spans.ContainsKey($k)) { $edits += , @($found.Spans[$k][0], $found.Spans[$k][1], $vals[$k]) } else { $insert += "    $k = $($vals[$k])" }
     }
     $out = $Text
-    foreach ($e in ($edits | Sort-Object { $_[0] } -Descending)) { $out = $out.Substring(0, $e[0]) + $e[2] + $out.Substring($e[1]) }
+    # (a list, not the pipeline: with ONE edit the pipeline hands out its three items, not the edit)
+    foreach ($e in [object[]]@($edits | Sort-Object { $_[0] } -Descending)) { $out = $out.Substring(0, $e[0]) + $e[2] + $out.Substring($e[1]) }
     if ($insert.Count) {
         # (the edits above all lie after Open, so Open is still the right index)
         $rest = $out.Substring($found.Open)
@@ -89,20 +120,24 @@ function Set-MachineState([string]$Path, [string]$Name, [bool]$Enabled, [string]
     $file = Join-Path (Join-Path $Path 'machines') "$Name.psd1"
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "no machine '$Name' (no file $Name.psd1 in the machines folder)" }
     if (-not $Enabled -and -not "$Reason".Trim()) { throw 'a reason is required to disable a machine' }
-    $old = [IO.File]::ReadAllText($file)
+    $old = Read-MachineFileText $file
     $parsed = $true; try { [void](Import-MqDataFile $file) } catch { $parsed = $false }
-    $new = Set-MachineStateText $old $Enabled $Until $(if ($Enabled) { '' } else { $Reason })
+    try { $new = Set-MachineStateText $old $Enabled $Until $(if ($Enabled) { '' } else { $Reason }) }
+    catch { throw "could not rewrite $Name.psd1 (it is unchanged): $($_.Exception.Message)" }
     if ($new -ceq $old) { return $false }
     $tmp = "$file.$PID.tmp"
-    [IO.File]::WriteAllText($tmp, $new, (New-Object System.Text.UTF8Encoding($false)))
     try {
+        Write-MachineFile $tmp $new
         if ($parsed) {
             $t = Import-MqDataFile $tmp
             $okEnabled = ($t.Enabled -is [bool] -and $t.Enabled -eq $Enabled)
             $okReason = $Enabled -or ($t.DisabledReason -ceq (Format-MqOneLine $Reason))
             if (-not ($okEnabled -and $okReason)) { throw 'the rewritten file does not read back as asked' }
+        } else {
+            # the file did not parse before, and the rewrite is made anyway (a broken machine can still be disabled): say so when it still does not
+            try { [void](Import-MqDataFile $tmp) } catch { Write-Warning "$Name.psd1 does not parse, before or after the rewrite ($($_.Exception.Message)): the machine reads as invalid until the file is corrected" }
         }
-        [IO.File]::Replace($tmp, $file, "$file.bak")
+        Switch-MachineFile $tmp $file "$file.bak"
     } catch { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue; throw "could not rewrite $Name.psd1 (it is unchanged): $($_.Exception.Message)" }
     $true
 }
@@ -153,17 +188,21 @@ function ConvertTo-DisableEnd([string]$For = '', [string]$Until = '', [datetime]
 # ---- waiting for a drain ----
 # Returns when the machine has no live lease (a job of any session on this jobs dir) and the probe's `runners` is 0 (a run nobody holds a lease for), or after
 # $TimeoutSec. The probe is optional: $Probe = scriptblock name -> @{ Ok; Runners }; none, or one that cannot reach the machine, counts as no runners (a dead
-# machine must be removable). $Sleep and $Clock are for the tests (a fake clock). Needs Get-HeldLeases (lib/job-queue.ps1).
+# machine must be removable). The probe (an ssh call) is made only when no lease is held: a held lease already says "not drained". $Sleep and $Clock are for the
+# tests (a fake clock; the default is UtcNow, which a change of the local clock does not move). Needs Get-HeldLeases (lib/job-queue.ps1).
+# $SettleSec: a queue process that read the machines up to 5 s ago may still admit a job (the admission rechecks the machine under its lock, but the answer "drained"
+# must not depend on that alone), so "drained" is said only after that long (the TimeoutSec still ends the wait first).
 # @{ Drained; Leases (the live ones, the last look); Runners ($null = unknown); Waited (seconds) }
 function Wait-MachineDrained([string]$JobsDir, [string]$Name, [int]$TimeoutSec = 7200, [scriptblock]$Probe = $null, [int]$PollMs = 2000,
-    [scriptblock]$Sleep = { param($ms) Start-Sleep -Milliseconds $ms }, [scriptblock]$Clock = { Get-Date }, [scriptblock]$Say = $null) {
+    [scriptblock]$Sleep = { param($ms) Start-Sleep -Milliseconds $ms }, [scriptblock]$Clock = { [DateTime]::UtcNow }, [scriptblock]$Say = $null, [int]$SettleSec = 5) {
     $t0 = & $Clock; $lastSaid = ''
     while ($true) {
         $held = @(Get-HeldLeases $JobsDir $Name)
         $runners = $null
-        if ($Probe) { $p = & $Probe $Name; if ($p -and $p.Ok -and "$($p.Runners)" -match '^\d+$') { $runners = [int]$p.Runners } }
+        if ($Probe -and $held.Count -eq 0) { $p = & $Probe $Name; if ($p -and $p.Ok -and "$($p.Runners)" -match '^\d+$') { $runners = [int]$p.Runners } }
         $waited = ((& $Clock) - $t0).TotalSeconds
-        $r = @{ Drained = ($held.Count -eq 0 -and (-not $runners)); Leases = $held; Runners = $runners; Waited = $waited }
+        $clear = ($held.Count -eq 0 -and (-not $runners))
+        $r = @{ Drained = ($clear -and ($waited -ge $SettleSec -or $waited -ge $TimeoutSec)); Leases = $held; Runners = $runners; Waited = $waited }
         if ($r.Drained -or $waited -ge $TimeoutSec) { return $r }
         $said = "$($held.Count)/$runners"
         if ($Say -and $said -ne $lastSaid) { $lastSaid = $said; & $Say "waiting for $Name to drain: $($held.Count) job(s) hold a lease$(if ($null -ne $runners) { ", $runners run(s) there" })" }

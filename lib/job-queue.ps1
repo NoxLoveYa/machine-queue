@@ -274,11 +274,17 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
 # be saved: the next poll tries again); Res = the second look's Get-Assignments (its reasons); Room = the room it saw.
 function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states, $names, [datetime]$now, [scriptblock]$afterRead = $null, [int]$lockWaitMs = 2000) {
     $dir = $c.Dir
-    $out = @{ Lease = $null; Need = $null; Room = $null; Res = $null; Locked = $false }
+    $out = @{ Lease = $null; Need = $null; Room = $null; Res = $null; Locked = $false; Stale = $false }
     $lock = Enter-AdmitLock $dir $m.Name $lockWaitMs
     if (-not $lock) { return $out }
     $out.Locked = $true
     try {
+        # The machine as it is now, read again (MachinesNow's $true: no cache): the caller's list may be 5 s old, and `mq machine disable|remove` waits for the leases it sees.
+        # A machine that is disabled or invalid by now takes no job; Stale tells the caller to read its list again.
+        if ($c.MachinesNow) {
+            $fresh = @(@(& $c.MachinesNow $now $true) | Where-Object { "$($_.Name)" -eq "$($m.Name)" }) | Select-Object -First 1
+            if ($fresh -and (Get-MachineAbsence $fresh $now)) { $out.Stale = $true; return $out }
+        }
         $held2 = @(Get-HeldLeases $dir $m.Name)
         $room2 = Get-MachineRoom $probe $held2 $m $c.Ranking @(Get-ClosedLeases $dir $m.Name)
         $out.Room = $room2
@@ -467,6 +473,7 @@ function Invoke-JobQueue([hashtable]$c) {
                 if (-not $m) { $m = $all | Where-Object { $_.Name -eq $mine } | Select-Object -First 1 }
                 $adm = Invoke-Admission $c $ticket $m $probes[$m.Name] $states $names $now $c.AfterRead
                 $lease = $adm.Lease; $need = $adm.Need; $room2 = $adm.Room; $res2 = $adm.Res
+                if ($adm.Stale) { $reloadNow = $true }     # the machine was disabled after the list was read (the admission saw it under the lock): read the list again
                 # the second look under the lock is the newer one: when it found no room (another dispatcher took it), that is the reason the job waits
                 if ($res2 -and -not $lease) { $mw = $res2.Why["$($ticket.Id)"]; if ($mw) { foreach ($k in $mw.Keys) { if (-not "$($why2[$k])") { $why2[$k] = $mw[$k] } } } }
                 if ($lease) {
@@ -482,11 +489,13 @@ function Invoke-JobQueue([hashtable]$c) {
                     try { $plc = Get-PlacementReason $ticket.Class $m.Name $states $why2 $c.Ranking "$($ticket.Only)" @($c.Pinned | Where-Object { $_ }) $downTicks $need $room2 @($ticket.Exclude) } catch { if ($j) { Write-JournalWarning (Format-JournalError $_) } }
                     # (a group runner reads this line to put the same placement on its group entry)
                     if ($plc -and "$($plc.kind)" -in 'split', 'fallback') { & $say "job: placement $($plc.kind): $($plc.reason)" }
+                    # (made with or without a journal: the lease needs it below, so `mq machine disable --now` can stop the run)
+                    try { if ($m.Transport -notin 'self', 'fake') { $rid = New-RunId } } catch { $rid = ''; if ($j) { Write-JournalWarning (Format-JournalError $_) } }
                     if ($j) {
                         try { if ($plc) { Set-JournalPlacement $j $plc } } catch { Write-JournalWarning (Format-JournalError $_) }
                         $jLog = ''; $jLink = @()
                         try {
-                            if ($m.Transport -notin 'self', 'fake') { $rid = New-RunId; $jLog = Get-RemoteLocalLogPath $m.Name $rid; $jLink = @($rid) }
+                            if ($rid) { $jLog = Get-RemoteLocalLogPath $m.Name $rid; $jLink = @($rid) }
                             elseif ($m.Transport -eq 'self') { $jLink = @($ticket.Id) }
                         } catch { $rid = ''; $jLog = ''; $jLink = @(); Write-JournalWarning (Format-JournalError $_) }
                         try { Add-JournalAttempt $j $m.Name $rid $jLog $jLink ([int]$need.Threads) } catch { & $jWarn $_ }

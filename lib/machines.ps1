@@ -29,6 +29,8 @@ function Test-MachineConfig([string]$Name, $Raw, [string]$DispatcherName = 'desk
     $warn = New-Object System.Collections.Generic.List[string]
     if ($Name -cnotmatch $script:MqNamePattern) { $err.Add("name '$Name' must be a lowercase word of 1-32 letters, digits or - (it starts with a letter)") }
     elseif ($Name -eq $DispatcherName) { $err.Add("name '$Name' is the dispatcher's name") }
+    # the name is a file name (<name>.psd1) and a folder name on the controller: Windows refuses these for ever
+    elseif ($Name -cmatch '^(con|prn|aux|nul|com[1-9]|lpt[1-9])$') { $err.Add("name '$Name' is a reserved Windows device name (pick another)") }
     if ($Raw -isnot [hashtable]) { $err.Add('the machine entry must be a hashtable'); return @{ Ok = $false; Errors = @($err); Warnings = @($warn) } }
     foreach ($k in (Get-MqUnknownKeys $Raw $script:MachineKeys)) { $warn.Add("$k is not a known key (a typo? project keys go in Project)") }
 
