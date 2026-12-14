@@ -33,7 +33,13 @@ function Import-Ranking([string]$Path = '', $Config = $null) {
     }
     $r.First = @($r.First | Where-Object { $_ } | ForEach-Object { "$_" })
     $disp = Get-DispatcherDefaults
-    if ($Config) { foreach ($k in $Config.Dispatcher.Keys) { $disp[$k] = $Config.Dispatcher[$k] } }
+    if ($Config) {
+        foreach ($k in $Config.Dispatcher.Keys) { $disp[$k] = $Config.Dispatcher[$k] }
+        # the old ranking keys still count for what the project config's Dispatcher does not set itself (a project that has its penalty and split wait in its ranking file)
+        $set = @($Config.DispatcherSet)
+        if ($r.ContainsKey('DesktopPenalty') -and $set -notcontains 'Penalty') { $disp.Penalty = $r.DesktopPenalty }
+        if ($r.ContainsKey('DesktopWaitMinutes') -and $set -notcontains 'SplitWaitMinutes') { $disp.SplitWaitMinutes = $r.DesktopWaitMinutes }
+    }
     else {
         if ($r.ContainsKey('DesktopPenalty')) { $disp.Penalty = $r.DesktopPenalty }
         if ($r.ContainsKey('DesktopWaitMinutes')) { $disp.SplitWaitMinutes = $r.DesktopWaitMinutes }
@@ -96,6 +102,7 @@ function Get-RankingWarnings($Ranking, [object[]]$Machines) {
 #   Convert-ProjectCommand($Command, $Machine, $Class, $Context)     -> $null (unchanged) or the new command; $Context = @{ Owner; Fake }; runs for every machine, the dispatcher included, before the core's own changes
 #   Test-DispatcherAdmission($Ticket, $Fresh)                          -> $true to admit; a reason text (or $false) to refuse; asked fresh under the dispatcher's admission lock and just before the run
 $script:HookNames = @('Get-ProjectJobClass', 'Convert-ProjectCommand', 'Test-DispatcherAdmission')
+$script:HookHelpers = @()     # the other functions of the hooks file, put in the script scope by Import-ProjectHooks
 # The hook functions of $Path as a table name -> script block. Only a function the file itself defines counts (a function of the same name from elsewhere does not).
 function Import-ProjectHooks([string]$Path) {
     $hooks = @{}
@@ -105,11 +112,21 @@ function Import-ProjectHooks([string]$Path) {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errs)
     if ($errs -and $errs.Count) { throw "hooks file $(Split-Path -Leaf $Path) does not parse: $($errs[0].Message)" }
     $defined = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
+    # a function the file defines that the core already has is not taken: the hooks file can never replace one of the core's functions
+    # (the helpers of an earlier hooks file in this process are ours to replace)
+    $taken = @($defined | Where-Object { (Test-Path -LiteralPath "function:$_") -and $script:HookHelpers -notcontains $_ })
     . $Path
     foreach ($n in $script:HookNames) {
         if ($defined -notcontains $n) { continue }
         $f = Get-Item -LiteralPath "function:$n" -ErrorAction SilentlyContinue
         if ($f) { $hooks[$n] = $f.ScriptBlock }
+    }
+    # The file's other functions are the hooks' helpers. They were defined in this function's scope, which ends with it: a hook called later would not find them. Put them in the
+    # script scope (the scope of the code that calls the hooks).
+    foreach ($n in $defined) {
+        if ($taken -contains $n) { continue }
+        $f = Get-Item -LiteralPath "function:$n" -ErrorAction SilentlyContinue
+        if ($f) { Set-Item -Path "function:script:$n" -Value $f.ScriptBlock; if ($script:HookHelpers -notcontains $n) { $script:HookHelpers += $n } }
     }
     $hooks
 }

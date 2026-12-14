@@ -179,6 +179,16 @@ function Test-ProjectConfig($Raw) {
     @{ Errors = @($err); Warnings = @($warn) }
 }
 
+# The default `Toolchain` of a project with the cargo preset: the channel of <top>/rust-toolchain.toml ('stable' when the file names none), '' when the project has no such
+# file (no toolchain rule: nothing is compared).
+function Get-CargoToolchainDefault([string]$Top) {
+    $f = Join-Path $Top 'rust-toolchain.toml'
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { return '' }
+    try { $t = [IO.File]::ReadAllText($f) } catch { return '' }
+    if ($t -match '(?m)^\s*channel\s*=\s*"([^"]+)"') { return $Matches[1] }
+    'stable'
+}
+
 # The project config of the worktree holding $Dir (or of $Path), with defaults filled in:
 #   @{ Source; Top; Dir; Name; Ranking; Limits; Hooks; Presets; Classify; CargoClasses; Cargo; Toolchain; SyncDenyPath; SyncMaxMb; Prefix;
 #      Dispatcher; MachineDefaults; NeedKey; Warnings }
@@ -211,17 +221,23 @@ function Get-ProjectConfig([string]$Path = '', [string]$Dir = '.', [hashtable]$U
         $full
     }
     $disp = Get-DispatcherDefaults
-    if ($raw.ContainsKey('Dispatcher')) { foreach ($k in $raw.Dispatcher.Keys) { if ($script:DispatcherKeys -contains $k) { $disp[$k] = $raw.Dispatcher[$k] } } }
-    if ($User.ContainsKey('Dispatcher')) { foreach ($k in $User.Dispatcher.Keys) { $disp[$k] = $User.Dispatcher[$k] } }
-    $disp.Wrapper = @($disp.Wrapper)
+    $dispSet = @()      # the Dispatcher keys the project or the user config sets itself (the ranking file's old DesktopPenalty and DesktopWaitMinutes fill the others)
+    if ($raw.ContainsKey('Dispatcher')) { foreach ($k in $raw.Dispatcher.Keys) { if ($script:DispatcherKeys -contains $k) { $disp[$k] = $raw.Dispatcher[$k]; $dispSet += $k } } }
+    if ($User.ContainsKey('Dispatcher')) { foreach ($k in $User.Dispatcher.Keys) { $disp[$k] = $User.Dispatcher[$k]; $dispSet += $k } }
+    # A data file holds literals only, but a program's place differs per controller: `%NAME%` in a Wrapper word or in Node is replaced by the environment variable.
+    $disp.Wrapper = @(@($disp.Wrapper) | ForEach-Object { [Environment]::ExpandEnvironmentVariables("$_") })
+    if ("$($disp.Node)") { $disp.Node = [Environment]::ExpandEnvironmentVariables("$($disp.Node)") }
+    $presets = @(& $get 'Presets' @())
+    $toolchain = & $get 'Toolchain' ''
+    if (-not $toolchain -and $presets -contains 'cargo') { $toolchain = Get-CargoToolchainDefault $top }
     $name = & $get 'Name' ''
     if (-not $name) { $name = (Split-Path -Leaf $top) -replace '[^A-Za-z0-9._-]', '-'; if ($name -cnotmatch '^[A-Za-z0-9]') { $name = "p$name" } }
     @{
         Source = $Path; Top = $top; Dir = $cfgDir; Name = $name
         Ranking = (& $abs 'Ranking'); Limits = (& $abs 'Limits'); Hooks = (& $abs 'Hooks')
-        Presets = @(& $get 'Presets' @()); Classify = @(& $get 'Classify' @())
-        CargoClasses = (& $get 'CargoClasses' @{}); Cargo = (& $get 'Cargo' @{}); Toolchain = (& $get 'Toolchain' '')
+        Presets = $presets; Classify = @(& $get 'Classify' @())
+        CargoClasses = (& $get 'CargoClasses' @{}); Cargo = (& $get 'Cargo' @{}); Toolchain = $toolchain
         SyncDenyPath = @(& $get 'SyncDenyPath' @()); SyncMaxMb = (& $get 'SyncMaxMb' $null); Prefix = (& $get 'Prefix' 'mq')
-        Dispatcher = $disp; MachineDefaults = (& $get 'MachineDefaults' @{}); NeedKey = (& $get 'NeedKey' @{}); Warnings = @($warn)
+        Dispatcher = $disp; DispatcherSet = @($dispSet); MachineDefaults = (& $get 'MachineDefaults' @{}); NeedKey = (& $get 'NeedKey' @{}); Warnings = @($warn)
     }
 }
