@@ -82,7 +82,7 @@ attempt: limit=720 lost=300 interactive=True fallback=False
 threads: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16 env: 
 == mini-drain/machines ==
 builder: free=True reason=[] reachable=True worktrees= room: jobs=0/4 mem=20 threads=30/32 exclusive=False orphans=0 known=True memFree=26 emptyMem=20 emptyThreads=30
-mini: free=False reason=[busy flag (drain)] reachable=True worktrees= room: jobs=0/3 mem=18 threads=11/12 exclusive=False orphans=0 known=True memFree=20 emptyMem=18 emptyThreads=11
+mini: free=False reason=[busy flag (drain, no end)] reachable=True worktrees= room: jobs=0/3 mem=18 threads=11/12 exclusive=False orphans=0 known=True memFree=20 emptyMem=18 emptyThreads=11
 desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- threads=- exclusive=False orphans=0 known=False memFree=- emptyMem=- emptyThreads=-
 == mini-drain/build ==
 capable: builder,mini,desktop

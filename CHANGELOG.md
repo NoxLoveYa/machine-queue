@@ -5,6 +5,8 @@ because old and new controllers share workers during an update.
 
 ## Unreleased
 
+- Found when a project's queue scripts moved onto machine-queue (round 2): the ranking key `Unforced` (classes a `-Class` keeps even when an `Env` rule or a hook forces another: `Resolve-JobInfo`); a hooks file that defines a function the core already has is refused (`hooks file X defines Y, which machine-queue already has: rename it`; it used to skip it silently); `MQ_CLI` names the project's wrapper in the `-SelfTest` refusal; the class's warning is printed once, when an attempt starts on a machine that is not the dispatcher (never for `-Plan` or a dispatcher run); the cargo preset's `Toolchain` default reads `channel = '...'` too.
+
 - The parity corpus: `test/parity.test.ps1` and `test/fixtures/parity/` (an invented project, a recorded corpus of decisions and scenes, `-Record`, `-Extract`, `-Mutate`).
 
 - Fixes found when a project's queue scripts moved onto machine-queue: a hooks file's helper functions are visible to its hooks; `%NAME%` in `Dispatcher.Wrapper` and `Dispatcher.Node` is the environment variable; the cargo preset's `Toolchain` default (the channel of `rust-toolchain.toml`) is implemented as documented; the ranking file's old `DesktopPenalty` and `DesktopWaitMinutes` still fill `Dispatcher.Penalty` and `SplitWaitMinutes` under a project config that does not set them (`config.DispatcherSet`).
