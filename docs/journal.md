@@ -57,7 +57,8 @@ monitor's tests pin too. Names in this page are invented: machines `builder` and
 | `parent` | The id of a group entry (a caller that runs several jobs) or `null`. A group entry has `kind: "group"` and no attempts of its own. |
 | `kind` | `test`, `build`, `run`, `group`, or any word of at most 20 characters. From the command (`test`, `nextest`, `checks.ps1`, `.test.` give `test`; `build`, `check`, `clippy`, `fmt`, `doc` give `build`), else from the class: the ranking's optional `Kinds` table (`Kinds = @{ 'smoke' = 'test' }`), else the class name (`build` or `release` in it: `build`; `test`, `gate`, `timing`, `window`, `stress`, `portable`, `check`, `lint` in it: `test`), else `run`. |
 | `label`, `command` | `label`: the first 6 words of the command plus the test filter of a `cargo test`, at most 200 characters; `command`: at most 1500. |
-| `class`, `project`, `worktree` | Free text of at most 40, 80 and 80 characters. `project` is the project config's `Name`. |
+| `class`, `project`, `worktree` | Free text of at most 40, 80 and 80 characters. `project` is the project config's `Name`. `worktree` is a label (the folder's name). |
+| `worktreeKey` | Optional, at most 80 characters: the worktree's key (the name the leases carry as `worktree`), set by a direct run (`mq remote`) and by the queue. An adopted run has none (read as `''`). `mq remote -Attach` gives the re-adopted run's lease this key, so the lease names the run's worktree and not the attacher's. |
 | `origin` | The controller's name (`Dispatcher.Name`, default `desktop`) and the dispatching process. `pidStart` is epoch ms; it lets a reader detect pid reuse. |
 | `owner` | The process that writes the file now. It differs from `origin` only after adoption (`mq remote -Attach`). |
 | `state` | `queued`, `waiting` (queued with a known reason in `wait`), `running`, `done`, `failed` or `stopped`. |
@@ -80,7 +81,8 @@ monitor's tests pin too. Names in this page are invented: machines `builder` and
   change), takes a slot (`Set-JournalPlacement`, `Add-JournalAttempt`), ends an attempt (`Close-JournalAttempt`) and ends (`Complete-JournalEntry`, which then prunes).
   Its `mq remote` attempts get `-Journal <id> -RunId <id>`, so the poller writes none of its own.
 - `mq remote` run by hand: one entry, placement `direct`, one attempt linked to the run. `-Attach <run id>` adopts the entry of a run whose dispatcher is gone, or makes a
-  `direct` entry marked `adopted`.
+  `direct` entry marked `adopted`. The owner check and the write that takes the entry are one step under `resume.lock` in the journal folder (held for at most 5 s: a lock not
+  got gives no entry), so two attachers of one run cannot both take it.
 - `lib/hidden-run.js`: a command run through the dispatcher wrapper by hand writes a one-attempt entry (kind `run`, class = the dispatcher's name) unless it is the queue's own
   (`--journal <id>`) or starts a script that journals itself.
 - **The sweep.** A live entry whose owner process is gone and that was not written for 10 minutes (`MQ_JOURNAL_SWEEP_SECONDS`) is finished as `stopped`, reason

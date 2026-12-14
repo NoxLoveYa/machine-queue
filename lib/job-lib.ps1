@@ -379,13 +379,14 @@ function Get-MachineAbsence($m, [datetime]$Now = (Get-Date), [int]$GiveUpSeconds
 }
 
 # ---- is a machine free ----
-# $probe: Ok, Rustc (the worker's toolchain id), FreeGb, MemFreeGb, CpuPct, Busy, Ac, Runners (our runs alive there), Heavy (non-empty: a heavy run is there)
-# ($null or Ok = $false: unreachable). $toolchain: the controller's toolchain id, '' = the toolchains are not compared. $held = how many of our jobs run there by
+# $probe: Ok, Rustc (the worker's toolchain id; with a `Toolchains` map the id of each channel is in it, see Get-ProbeToolchainIdFor), FreeGb, MemFreeGb, CpuPct, Busy, Ac, Runners (our runs alive there), Heavy (non-empty: a heavy run is there)
+# ($null or Ok = $false: unreachable). $toolchain: the controller's toolchain id, '' = the toolchains are not compared; $channel: the project's `Toolchain` (the key of the probe's
+# `Toolchains` map; '' = the probe's `Rustc`). $held = how many of our jobs run there by
 # this controller's leases; runs the machine itself reports (other sessions, a drained job) count too: held = the larger of the two. "Free" is binary and says
 # only that the machine may take jobs at all; whether one more job FITS (memory, threads, MaxJobs) is Get-MachineRoom + Test-JobFits. The CPU limit applies only
 # while none of our jobs run there (then a busy CPU is somebody at work); with jobs there the thread room (Get-MachineRoom) accounts for it.
 # Returns @{ Free; Reason; Permanent }. Permanent: waiting will not change the answer (the toolchain is missing or differs): the queue does not wait for the machine.
-function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [datetime]$now, $m = $null) {
+function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [datetime]$now, $m = $null, [string]$channel = '') {
     $t = $Ranking.Free
     $no = { param($why, $perm = $false) [pscustomobject]@{ Free = $false; Reason = $why; Permanent = [bool]$perm } }
     if (-not $probe -or -not $probe.Ok) { return (& $no "unreachable$(if ($probe -and $probe.Error) { ': ' + $probe.Error })") }
@@ -393,8 +394,11 @@ function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [date
     # a flag with no `until=` has no end: like a disable with no end it is permanent (the job that needs only this machine fails at once with the reason; a Fallback takes over)
     if ($b.Active) { return (& $no "busy flag ($($b.Mode)$(if ($null -eq $b.Until) { ', no end' }))" ($null -eq $b.Until)) }
     if ($toolchain) {
-        if (-not $probe.Rustc) { return (& $no 'toolchain missing' $true) }
-        if ($probe.Rustc -ne $toolchain) { return (& $no 'toolchain differs from the controller' $true) }
+        $wid = Get-ProbeToolchainIdFor $probe $channel
+        if ($null -ne $wid) {
+            if (-not $wid) { return (& $no 'toolchain missing' $true) }
+            if ($wid -ne $toolchain) { return (& $no 'toolchain differs from the controller' $true) }
+        }
     }
     if ($probe.FreeGb -ne $null -and "$($probe.FreeGb)" -ne '' -and [int]$probe.FreeGb -lt [int]$t.MinFreeGb) { return (& $no "disk: $($probe.FreeGb) GB free") }
     # A heavy run there (the machine's `Heavy` key) does not make the machine not free: its memory and threads are RESERVED in the room (Get-MachineRoom), and
@@ -413,12 +417,29 @@ function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [date
 # names none). A ticket skips a machine whose toolchain differs from its own or is missing; a no-rule ticket takes any; a ticket without the field (an older queue version's) and a
 # state without `Rustc` (the dispatcher, a hand-made one) are not compared.
 function Get-NoToolchainMarker { '(no toolchain rule)' }
-# Why ticket $t may not use machine state $s because of the toolchain ('' = it may).
+# The worker's toolchain id the probe (or a state) holds for $channel, or $null when there is none to compare. The probe cache keeps one id per channel (`Toolchains` = @{ channel = id },
+# Get-ProbeCached: the channels of several projects share one file): a probe with a `Toolchains` map and no entry for the channel says nothing about it ($null), and an entry of
+# '' says the channel's toolchain is missing on the machine. A probe with no map (an older version's file, a direct probe, a hand-made one) or a call with no channel reads `Rustc`
+# as before ('' when it has none: the toolchain is missing).
+function Get-ProbeToolchainIdFor($probe, [string]$channel) {
+    if (-not $probe) { return $null }
+    if ($channel -and $probe.PSObject.Properties['Toolchains'] -and $null -ne $probe.Toolchains) {
+        $map = $probe.Toolchains
+        if ($map -is [Collections.IDictionary]) { if ($map.Contains($channel)) { return "$($map[$channel])" }; return $null }
+        $e = $map.PSObject.Properties[$channel]
+        if ($e) { return "$($e.Value)" }
+        return $null
+    }
+    "$($probe.Rustc)"
+}
+# Why ticket $t may not use machine state $s because of the toolchain ('' = it may). The id is the one of the ticket's own `Channel` (a ticket of an older version has none: the state's `Rustc`).
 function Get-TicketToolchainRefusal($t, $s) {
     $tc = "$(Get-Field $t 'Toolchain')"
     if (-not $tc -or $tc -ceq (Get-NoToolchainMarker) -or -not $s.PSObject.Properties['Rustc']) { return '' }
-    if (-not "$($s.Rustc)") { return 'toolchain missing' }
-    if ("$($s.Rustc)" -ne $tc) { return 'toolchain differs from the controller' }
+    $id = Get-ProbeToolchainIdFor $s "$(Get-Field $t 'Channel')"
+    if ($null -eq $id) { return '' }
+    if (-not $id) { return 'toolchain missing' }
+    if ($id -ne $tc) { return 'toolchain differs from the controller' }
     ''
 }
 # The probe says a heavy run is there: its `heavy` field is not empty and not a "no".
@@ -1258,6 +1279,9 @@ function Test-TicketLeansOn($a, [string]$n, [object[]]$states, $Ranking, [string
     if (-not $tb -or -not $tb.ContainsKey($n) -or "$($a.Only)") { return $false }
     if (@($a.Exclude) -contains $n) { return $false }
     $pin = @(Get-TicketPinned $a); if ($pin.Count -and $pin -notcontains $n) { return $false }
+    # a ticket that skips the machine for its toolchain does not wait on it (Get-TicketToolchainRefusal)
+    $ns = @($states | Where-Object { $_.Name -eq $n }) | Select-Object -First 1
+    if ($ns -and (Get-TicketToolchainRefusal $a $ns)) { return $false }
     $fc = if ($FirstChoice -eq '?') { Get-FirstChoice $a $states $Ranking } else { $FirstChoice }
     "$fc" -eq $n
 }
@@ -1321,6 +1345,7 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
             Jumps = $(if ($_.PSObject.Properties['Jumps'] -and $_.Jumps) { @{ Id = "$($_.Jumps.Id)"; Seconds = [double]$_.Jumps.Seconds } } else { $null })
             Leases = New-Object Collections.ArrayList(, @($(if ($_.PSObject.Properties['Leases'] -and $_.Leases) { @($_.Leases) } else { @() }))) }
         if ($_.PSObject.Properties['Rustc']) { $cs | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($_.Rustc)" }      # (the probe's toolchain: Get-TicketToolchainRefusal)
+        if ($_.PSObject.Properties['Toolchains']) { $cs | Add-Member -NotePropertyName Toolchains -NotePropertyValue $_.Toolchains }
         $cs })
     $ordered = @(Get-TicketOrder $tickets)
     $nowT = $now.ToUniversalTime().Ticks; $holdSec = Get-HoldSeconds $Ranking

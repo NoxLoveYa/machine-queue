@@ -304,6 +304,8 @@ function Get-WatchdogText($m, [int]$sec) {
 # One call to a machine: the agent script on stdin, the answer on stdout. Code 255 = SSH failed or timed out. Lines the agent starts with
 # `<prefix>-cleanup:` (the leftovers it stopped) are shown.
 function Invoke-Agent($m, [string]$action, [System.Collections.IDictionary]$vars = @{}, [int]$timeoutSec = 60) {
+    # test hook (test/remote-local.test.ps1): MQ_TEST_NET_DOWN_ACTIONS = actions (`start`, or `start@<machine>`, comma apart) that answer 255 without reaching the worker, what a dead link does to one call
+    if ($env:MQ_TEST_NET_DOWN_ACTIONS -and @($env:MQ_TEST_NET_DOWN_ACTIONS -split ',' | Where-Object { $_ -eq $action -or $_ -eq "$action@$($m.Name)" }).Count) { return [pscustomobject]@{ Code = 255; Out = ''; Err = 'test hook: the network is down for this action'; Secs = 0; Bytes = 0 } }
     $r = Invoke-RemoteText $m (Get-AgentScript $m $action $vars) $timeoutSec
     foreach ($l in ($r.Out -split "`r?`n" | Where-Object { $_ -like "$(Get-RemotePrefix)-cleanup:*" })) { Write-Host "remote: $($m.Name): $l" }
     $r

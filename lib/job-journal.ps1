@@ -90,7 +90,7 @@ function ConvertTo-JournalJson($e) {
     $text
 }
 
-# $f: Id (default a new ticket-style id), Parent, Kind, Label, Command (string[]), Class, Project, Worktree, Adopted, Expect ('fail' = a fail-first run). Returns the entry (an ordered
+# $f: Id (default a new ticket-style id), Parent, Kind, Label, Command (string[]), Class, Project, Worktree, WorktreeKey, Adopted, Expect ('fail' = a fail-first run). Returns the entry (an ordered
 # dictionary; the other functions mutate and save it) or $null when it could not be made. Writes the file: state `queued`.
 function New-JournalEntry([hashtable]$f) {
     try {
@@ -112,6 +112,8 @@ function New-JournalEntry([hashtable]$f) {
             attempts = (New-Object Collections.ArrayList)
             exit = $null; outcome = $null; updated = $now
         }
+        # the worktree's key (the one the leases name, Get-WorktreeKey): `worktree` is only a label. Left out when unknown (an adopted run), read as ''.
+        if ("$($f.WorktreeKey)") { $e['worktreeKey'] = Limit-JournalText "$($f.WorktreeKey)" 80 }
         if ($f.Adopted) { $e['adopted'] = $true }
         if ("$($f.Expect)" -eq 'fail') { $e['expect'] = 'fail' }
         Save-JournalEntry $e
@@ -262,7 +264,25 @@ function ConvertTo-JournalDict($o) {
 # The entry whose LAST attempt names this run id, as a live entry object, once its owner is gone (it becomes ours); a finished entry, one whose owner lives,
 # or one that has moved on to another attempt since (this run is an abandoned one) is left alone ($null: the caller journals nothing). No entry at all: a new
 # `direct` entry marked adopted, with a running attempt on $machine.
-function Resume-JournalEntry([string]$runId, [string]$machine) {
+#
+# The check of the owner and the write that takes the entry run under one lock (`resume.lock` in the journal folder, FileShare.None, the OS frees it when its holder dies), so two
+# attachers of one run cannot both find the owner gone and both take it: the second one finds the first's pid alive and gets $null. A lock that is not got in 5 s gives $null as well
+# (the run is followed with no entry): never two owners, never a wait without end.
+function Resume-JournalEntry([string]$runId, [string]$machine, [int]$lockWaitMs = 5000) {
+    $lock = $null
+    try {
+        $dir = Get-JournalDir
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $lock) {
+            try { $lock = New-Object IO.FileStream (Join-Path $dir 'resume.lock'), 'OpenOrCreate', 'ReadWrite', 'None' }
+            catch { if ($sw.ElapsedMilliseconds -ge $lockWaitMs) { return $null }; Start-Sleep -Milliseconds 50 }      # (a lock that cannot be had for whatever reason: the same bounded wait)
+        }
+        return (Resume-JournalEntryLocked $runId $machine)
+    } catch { Write-JournalWarning (Format-JournalError $_); return $null }
+    finally { if ($lock) { $lock.Dispose() } }
+}
+function Resume-JournalEntryLocked([string]$runId, [string]$machine) {
     try {
         $dir = Get-JournalDir
         $needle = '"runId":"' + $runId + '"'

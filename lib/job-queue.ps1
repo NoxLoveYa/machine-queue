@@ -110,13 +110,13 @@ function Add-Jumps([string]$dir, [string]$machine, [string]$holder, [double]$sec
     $total = $seconds; if ($old -and $old.Id -eq $holder) { $total += $old.Seconds }
     Write-AtomicText (Join-Path $dir "lease\$machine.jumps") ((@{ id = $holder; seconds = $total } | ConvertTo-Json -Compress))
 }
-# Takes the first free slot of the machine: the file is opened for writing with FileShare.Read, so a second opener (even in the
+# Takes the first free slot of the machine (from $firstSlot up to $slots): the file is opened for writing with FileShare.Read, so a second opener (even in the
 # same process) fails while the first lives. Returns @{ Stream; Slot; Info } or $null. A slot whose last holder closed it less than
 # Get-ClosedKeepSeconds ago is taken only when no other slot is free: its closed record (Close-Lease) still explains a runner that a cached probe saw.
-function Open-Lease([string]$dir, [string]$machine, [int]$slots, $info) {
+function Open-Lease([string]$dir, [string]$machine, [int]$slots, $info, [int]$firstSlot = 1) {
     $keep = [long]((Get-ClosedKeepSeconds) * 1e7); $nowT = [DateTime]::UtcNow.Ticks
     foreach ($pass in 1, 2) {
-        for ($n = 1; $n -le $slots; $n++) {
+        for ($n = $firstSlot; $n -le $slots; $n++) {
             try { $fs = New-Object IO.FileStream (Get-LeasePath $dir $machine $n), 'OpenOrCreate', 'ReadWrite', 'Read' }
             catch { if (Test-FileContention $_) { continue }; throw (New-LeaseWriteError $_) }
             if ($pass -eq 1 -and $fs.Length -gt 0) {
@@ -203,21 +203,39 @@ function Set-LeaseRun($lease, [string]$run, [string]$cwd) {
 # A direct run's lease (docs/scheduler.md, "Direct runs"). `mq remote` without -Journal (a run the queue did not place) takes the lease the queue would have written for its
 # class, so the room counts it and the run is never an orphan: the memory and threads of the class's need (the learned figure when there is one), `run` = its run id, `direct` = true.
 # It is not admitted (a person asked for the run, the room is not asked) but it is written under the machine's admission lock, so a dispatcher that is placing a job sees it.
+# The lock is waited for $lockWaitMs (10 s: a dispatcher holds it for the milliseconds of one admission); when it is still held the lease is written without it and the returned
+# record says `Unlocked` (a dispatcher placing a job at that moment may miss the lease for one round).
 # The capacity comes from the machines file or, failing that, from the cached probe file as it is (a probe is never made here). Returns Open-Lease's @{ Stream; Slot; Info } for
-# Close-Lease, or $null when every slot file of the machine is held (the run then goes on with no lease, like a run of another session). Throws a "cannot write the lease" error
-# when the files cannot be written: the caller prints it and goes on.
-function Open-DirectLease([string]$dir, $m, [string]$runId, [string]$class, $Ranking, [string[]]$command, [string]$worktree, [string]$cwd, [string]$entryId = '') {
+# Close-Lease (plus Unlocked, Over), or $null (the reason in $Why.Value when $Why is a [ref]): a live lease already names this run (-Attach of a run that is followed), or every slot
+# file is held. With the MaxJobs slots held, the lease takes an OVER-CAP slot (MaxJobs+1 .. 2 x MaxJobs, `over` = true in the file, `Over` in the record): the run is a person's, it
+# goes on, and the room counts it (Jobs above Cap: no free slot, its memory and threads reserved) until it ends. Throws a "cannot write the lease" error when the files cannot be
+# written: the caller prints it and goes on.
+# $worktreePath: the worktree's path, for the learning key (a command that names it is keyed as the queue keys it: Get-TicketNeedKeys).
+function Open-DirectLease([string]$dir, $m, [string]$runId, [string]$class, $Ranking, [string[]]$command, [string]$worktree, [string]$cwd, [string]$entryId = '', [string]$worktreePath = '', $Why = $null, [int]$lockWaitMs = 10000) {
     Initialize-JobsDir $dir
-    $lock = Enter-AdmitLock $dir $m.Name 2000
+    $lock = Enter-AdmitLock $dir $m.Name $lockWaitMs
     try {
+        # (under the lock: two attachers of one run cannot both pass this check)
+        if (Test-RunLeased $dir $m.Name $runId) { if ($Why) { $Why.Value = "a live lease on $($m.Name) already names run $runId" }; return $null }
         $probe = Read-JsonFile (Join-Path $dir "probe-$($m.Name).json")
         $cap = Get-MachineCapacity $probe $m $Ranking
         Set-RankingNeedStore $Ranking $dir
-        $need = Get-TicketNeed ([pscustomobject]@{ Class = $class; Command = (@($command) -join ' '); Worktree = $worktree }) $m $Ranking $cap
+        $nk = $null
+        if (Test-Path -LiteralPath 'function:Get-TicketNeedKeys') { try { $kc = Get-NeedKeyConfig $Ranking; $kc.Worktree = "$worktreePath"; $nk = Get-TicketNeedKeys @($command) $class $kc } catch { $nk = $null } }
+        $need = Get-TicketNeed ([pscustomobject]@{ Class = $class; Command = @($command); Worktree = $worktree; NeedKey = $nk }) $m $Ranking $cap
         $info = [ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = $entryId; worktree = $worktree; class = $class; command = (@($command) -join ' '); since = (Get-Date).ToString('s'); slot = 0
             memGb = $need.MemGb; threads = $need.Threads; grant = (Get-NeedGrant $need); exclusive = [bool]$need.Exclusive; admitted = [DateTime]::UtcNow.Ticks
             from = "$($need.From)"; runs = [int]$need.Runs; run = $runId; cwd = $cwd; direct = $true }
-        Open-Lease $dir $m.Name (Get-MachineCap $m) $info
+        $maxJobs = Get-MachineCap $m
+        $lease = Open-Lease $dir $m.Name $maxJobs $info
+        if ($lease) { $lease.Over = $false }
+        else {
+            $info['over'] = $true
+            $lease = Open-Lease $dir $m.Name (2 * $maxJobs) $info ($maxJobs + 1)
+            if ($lease) { $lease.Over = $true } else { $info.Remove('over'); if ($Why) { $Why.Value = "every lease slot of $($m.Name) is held (MaxJobs $maxJobs, and as many extra ones)" } }
+        }
+        if ($lease) { $lease.Unlocked = -not $lock }
+        $lease
     } finally { if ($lock) { $lock.Dispose() } }
 }
 # Does a live lease of the machine already name this run (its holder follows it)? `mq remote -Attach` of such a run opens none.
@@ -268,6 +286,9 @@ function New-Ticket([string]$dir, [hashtable]$f) {
     # the toolchain the ticket's dispatcher compares (its controller's id), or the no-rule marker (Get-NoToolchainMarker): every dispatcher that reads the ticket skips a machine whose
     # toolchain differs (Get-TicketToolchainRefusal). A ticket without the field is an older queue version's: no toolchain check per ticket.
     if ($f.ContainsKey('Toolchain')) { $t['Toolchain'] = "$($f.Toolchain)" }
+    # `Channel`: the project's `Toolchain` (the key of the probe cache's `Toolchains` map): the id above is compared with the worker's id of THIS channel. A ticket without it is an
+    # older version's: its id is compared with the state's `Rustc`.
+    if ($f.ContainsKey('Channel') -and "$($f.Channel)") { $t['Channel'] = "$($f.Channel)" }
     Write-AtomicText (Join-Path $dir "queue\$($t.Id).json") ($t | ConvertTo-Json -Compress)
     [pscustomobject]$t
 }
@@ -326,13 +347,30 @@ function Test-OwnTicketIntact([string]$dir, $ticket) {
 # ---- probe cache: at most one probe per machine per ProbeSeconds, shared by all sessions ----
 # $probeFn: scriptblock m -> @{ Ok; Rustc; FreeGb; MemFreeGb; CpuPct; Busy; Ac; Runners; Heavy; HeavyHeap; HeavyCpu; Error }. The first process to find the cache old takes
 # probe-<m>.lock and probes; the others wait for the fresh file (at most 10 s, then use what is there).
-function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scriptblock]$clock = { [DateTime]::UtcNow }, [int]$lockWaitSeconds = 10) {
+#
+# $channel: the caller's project `Toolchain` ('' = none named). The file is shared by every project of the jobs folder, so it keeps one toolchain id per channel
+# (`Toolchains` = @{ channel = id }, with `ToolchainTimes` = the UTC ticks of the probe that read each id), merged with the previous file's map on each write: a probe with a
+# channel sets its entry, a probe with none (or a failed one) leaves the map as it was. A fresh file whose map has no entry for the caller's channel, or an entry older than
+# the TTL, is stale for that caller: it probes again. A file with no `Toolchains` at all (an older version's) is read as it was: its `Rustc` stands for every caller. The
+# returned probe's `Rustc` is the id of the caller's channel when the map has one.
+function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scriptblock]$clock = { [DateTime]::UtcNow }, [int]$lockWaitSeconds = 10, [string]$channel = '') {
     $path = Join-Path $dir "probe-$($m.Name).json"
     $ttl = [int]$Ranking.Free.ProbeSeconds
     # the file's age in seconds; a file from the future (the clock stepped back) is neither fresh nor trusted: age < -slack
     $slack = Get-ProbeClockSlackSeconds
     $ageOf = { param($f) (((& $clock).Ticks) - [long]$f.Time) / 1e7 }
-    $fresh = { $c = Read-JsonFile $path; if ($c) { $a = & $ageOf $c; if ($a -ge -$slack -and $a -lt $ttl) { return $c } }; $null }
+    # does the file say something about the caller's channel (a failed probe and a file with no map say what they say to every caller)?
+    $knows = {
+        param($f)
+        if (-not $channel -or -not $f.Ok -or -not $f.PSObject.Properties['Toolchains'] -or $null -eq $f.Toolchains) { return $true }
+        if ($null -eq (Get-ProbeToolchainIdFor $f $channel)) { return $false }
+        $tt = $f.PSObject.Properties['ToolchainTimes']
+        if ($tt -and $null -ne $tt.Value) { $e = $tt.Value.PSObject.Properties[$channel]; if ($e -and "$($e.Value)" -match '^\d+$') { return ((((& $clock).Ticks) - [long]$e.Value) / 1e7) -lt $ttl } }
+        $true
+    }
+    # the file as this caller reads it: `Rustc` = the id of its channel
+    $shape = { param($f) if ($channel -and $f.Ok -and $f.PSObject.Properties['Toolchains'] -and $null -ne $f.Toolchains) { $id = Get-ProbeToolchainIdFor $f $channel; if ($null -ne $id) { $f | Add-Member -NotePropertyName Rustc -NotePropertyValue $id -Force } }; $f }
+    $fresh = { $c = Read-JsonFile $path; if ($c) { $a = & $ageOf $c; if ($a -ge -$slack -and $a -lt $ttl -and (& $knows $c)) { return (& $shape $c) } }; $null }
     $c = & $fresh; if ($c) { return $c }
     $t0 = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
@@ -361,7 +399,16 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
                 # since one sample is 2 s of a machine that may be at 100 % for a moment only
                 $prevCpu = ''
                 if ($old -and $old.Ok -and "$($old.Time)" -match '^[1-9]\d*$' -and "$($old.CpuPct)" -ne '' -and (($probeStart - [long]$old.Time) / 1e7) -le (Get-ProbeTrustSeconds) -and $probeStart -ge [long]$old.Time) { $prevCpu = "$($old.CpuPct)" }
-                $o = [ordered]@{ Time = (& $clock).Ticks; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; PrevCpuPct = $prevCpu; Rustc = "$($p.Rustc)"; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)"
+                # the toolchain ids of the channels: the previous file's map, with this probe's channel set to what it read (even ''), a failed probe changes none
+                $tcs = [ordered]@{}; $tts = [ordered]@{}; $wroteAt = (& $clock).Ticks
+                if ($old) {
+                    foreach ($pair in @(@('Toolchains', $tcs), @('ToolchainTimes', $tts))) {
+                        $src = $old.PSObject.Properties[$pair[0]]
+                        if ($src -and $null -ne $src.Value -and $src.Value -isnot [string]) { foreach ($e in $src.Value.PSObject.Properties) { $pair[1]["$($e.Name)"] = "$($e.Value)" } }
+                    }
+                }
+                if ($channel -and $p.Ok) { $tcs[$channel] = "$($p.Rustc)"; $tts[$channel] = "$wroteAt" }
+                $o = [ordered]@{ Time = $wroteAt; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; PrevCpuPct = $prevCpu; Rustc = "$($p.Rustc)"; Toolchains = $tcs; ToolchainTimes = $tts; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)"
                     # what the live runs there use (the probe's `run=` lines), the Windows commit headroom and the macOS memory pressure: measured, no decision reads them yet
                     CommitFreeGb = "$($p.CommitFreeGb)"; MemPressure = "$($p.MemPressure)"; Runs = @($p.Runs | Where-Object { $_ } | ForEach-Object { [ordered]@{ Id = "$($_.Id)"; MemMb = [double]$_.MemMb; MemMax60Mb = [double]$_.MemMax60Mb; PeakMb = [double]$_.PeakMb; Cores30 = [double]$_.Cores30; RunSec = [double]$_.RunSec } }) }
                 # a write that keeps failing (a reader holds the file ~2 s) must not end the job: the probe answer is still good, only not shared
@@ -376,7 +423,7 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
             # is older than the TTL (the lock holder's recovery probe may be about to overwrite it), one from the future, an old file, or none, is
             # returned as `Stale` (not free, and Test-MachineReachable counts it as reachable: the job waits for the next probe, it never goes to the dispatcher)
             $c = Read-JsonFile $path
-            if ($c -and $c.Ok) { $a = & $ageOf $c; if ($a -ge -$slack -and $a -le (Get-ProbeTrustSeconds)) { return $c } }
+            if ($c -and $c.Ok) { $a = & $ageOf $c; if ($a -ge -$slack -and $a -le (Get-ProbeTrustSeconds)) { return (& $shape $c) } }
             return [pscustomobject]@{ Ok = $false; Stale = $true; DownSince = 0; Error = 'probe lock held, no recent cache' }
         }
     }
@@ -417,6 +464,7 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
         $tickets2 = @(Get-Tickets $dir | Where-Object { -not $_.Running })
         $states2 = @($states | ForEach-Object { if ($_.Name -eq $m.Name) { $s2 = [pscustomobject]@{ Name = $_.Name; Free = $_.Free; FreeSlots = [Math]::Max(0, [int]$room2.Cap - [int]$room2.Jobs); Reachable = $_.Reachable; Worktrees = @($held2 | ForEach-Object { $_.worktree }); Machine = $m; Room = $room2; DispatcherHold = $(if ($null -ne $hb) { $hb } elseif ($_.PSObject.Properties['DispatcherHold']) { "$($_.DispatcherHold)" } else { '' }); Leases = @($held2); Jumps = (Read-Jumps $dir $m.Name) }
                 if ($_.PSObject.Properties['Rustc']) { $s2 | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($_.Rustc)" }
+                if ($_.PSObject.Properties['Toolchains']) { $s2 | Add-Member -NotePropertyName Toolchains -NotePropertyValue $_.Toolchains }
                 $s2 } else { $_ } })
         # (the estimates of this round, worked out outside the lock, are reused: only this ticket's is worked out again here)
         $res2 = Get-Assignments $tickets2 $states2 $c.Ranking $names $now $c.RunDurationsNow $c.EstCache "$($ticket.Id)"
@@ -500,7 +548,7 @@ function Invoke-JobQueue([hashtable]$c) {
     # the learning key of the command, in the ticket (job-needs.ps1; a ticket without one is keyed by whoever reads it)
     $nk = $null
     if (Test-Path -LiteralPath 'function:Get-TicketNeedKeys') { try { $kc = Get-NeedKeyConfig $c.Ranking; $kc.Worktree = "$($c.WorktreePath)"; $nk = Get-TicketNeedKeys $c.Command "$($c.Class)" $kc } catch { $nk = $null } }
-    $ticket = New-Ticket $dir @{ Worktree = $c.Worktree; Class = $c.Class; Group = $c.Group; Only = $c.Only; Pinned = @($c.Pinned); Command = $c.Command; NeedKey = $nk; Toolchain = $(if ("$($c.Toolchain)") { "$($c.Toolchain)" } else { Get-NoToolchainMarker }) }
+    $ticket = New-Ticket $dir @{ Worktree = $c.Worktree; Class = $c.Class; Group = $c.Group; Only = $c.Only; Pinned = @($c.Pinned); Command = $c.Command; NeedKey = $nk; Toolchain = $(if ("$($c.Toolchain)") { "$($c.Toolchain)" } else { Get-NoToolchainMarker }); Channel = "$($c.Channel)" }
     # every duration inside this process is a Stopwatch (monotonic: a step of the clock, an hour at the daylight-saving change, moves none of them); $c.Now is only the wall
     # clock the placement reads (maintenance windows, a busy flag's end)
     $queuedAt = [Diagnostics.Stopwatch]::StartNew(); $saySw = $null; $downSw = $null; $downAt = @{}; $inAttempt = 0.0
@@ -575,11 +623,11 @@ function Invoke-JobQueue([hashtable]$c) {
                 if (-not $want[$m.Name]) { continue }
                 $held = @(Get-HeldLeases $dir $m.Name)
                 $probe = & $c.Probe $m
-                $f = Get-MachineFree $probe $c.Toolchain $held.Count $c.Ranking $now $m
+                $f = Get-MachineFree $probe $c.Toolchain $held.Count $c.Ranking $now $m "$($c.Channel)"
                 # The machine's state is shared by every ticket of the round, whoever's dispatcher this is: its Free carries no toolchain check (this dispatcher's own rule would
                 # hide the machine from a ticket of a dispatcher that has none, and the lack of one would hand it to a ticket whose toolchain differs). The probe's toolchain goes
                 # on the state instead, and Get-Assignments skips the machine per ticket (Get-TicketToolchainRefusal). $f stays this job's own view (reasons, blockers).
-                $fs = if ($c.Toolchain) { Get-MachineFree $probe '' $held.Count $c.Ranking $now $m } else { $f }
+                $fs = if ($c.Toolchain) { Get-MachineFree $probe '' $held.Count $c.Ranking $now $m } else { $f }      # (no toolchain: no channel to read either)
                 # inside a maintenance window an unreachable machine is busy, not gone: the job waits and the dispatcher does not take over
                 $inMaint = $false
                 if (-not $probe.Ok) { $pst = Get-PlacementState $m $now; if ($pst.State -eq 'maintenance') { $inMaint = $true; $f = [pscustomobject]@{ Free = $false; Reason = "maintenance: $($pst.Why)"; Permanent = $false }; $fs = $f } }
@@ -602,7 +650,10 @@ function Invoke-JobQueue([hashtable]$c) {
                 $reach = if ($inMaint) { $true } else { Test-MachineReachable $probe $nowT $fb ([long]$downAt[$m.Name]) }
                 $mstate = [pscustomobject]@{ Name = $m.Name; Free = $fs.Free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $reach; Worktrees = @($held | ForEach-Object { $_.worktree }); Machine = $m; Room = $room; DispatcherHold = ''; Leases = @($held); Jumps = (Read-Jumps $dir $m.Name) }
                 # (the dispatcher is this controller, whatever the probe says; an unreachable machine has no toolchain to compare)
-                if ($probe.Ok -and -not (Test-NoResourceModel $m)) { $mstate | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($probe.Rustc)" }
+                if ($probe.Ok -and -not (Test-NoResourceModel $m)) {
+                    $mstate | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($probe.Rustc)"
+                    if ($probe.PSObject.Properties['Toolchains']) { $mstate | Add-Member -NotePropertyName Toolchains -NotePropertyValue $probe.Toolchains }
+                }
                 $states += $mstate
             }
             # the machines placement may use this round: enabled, and not blocked for good by their probe (a toolchain that is missing or differs): the others are absent,
