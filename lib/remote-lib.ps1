@@ -310,6 +310,7 @@ function Invoke-AgentRetry($m, [string]$action, [System.Collections.IDictionary]
 function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60) {
     $utf8 = New-Object Text.UTF8Encoding $false
     if ($text.Contains([string][char]0)) { throw 'Invoke-RemoteText: the script holds a NUL character (it is the end mark of the bootstrap: the call would end before the script does)' }
+    if ($env:MQ_TEST_NET_DOWN_CALLS_FILE -and (Test-Path -LiteralPath $env:MQ_TEST_NET_DOWN_CALLS_FILE) -and ($mqDown = [int](Get-Content -LiteralPath $env:MQ_TEST_NET_DOWN_CALLS_FILE -Raw -ErrorAction SilentlyContinue)) -gt 0) { Set-Content -LiteralPath $env:MQ_TEST_NET_DOWN_CALLS_FILE -Value ($mqDown - 1) -ErrorAction SilentlyContinue; return [pscustomobject]@{ Code = 255; Out = ''; Err = 'test hook: the network is down'; Secs = 0; Bytes = 0 } }     # test hook (test/fault): the next N calls (N = the number in that file, counted down) fail as a dead link does
     $long = $timeoutSec -gt $script:LongCallSec
     # The call must be over (its timeout, the watchdog's margin and the bootstrap's read) before the cleanup of a new session counts it a leftover.
     # (Age is wall-clock: a forward step of the machine's clock of more than the limit could make a live call look stale.)

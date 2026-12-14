@@ -210,19 +210,30 @@ function Convert-CargoCommand([string[]]$Command, $m, [string]$Class, $Cargo, $C
 # Returns @{ Exact (the words of the exact key); Family (the family key) } for the first cargo call of $Tokens (the command words, paths already in forward-slash
 # form), $null when there is none. Exact: the words as given, minus what does not change what the job needs (--target-dir, --color, --message-format, -q/-v, -j/--jobs,
 # --no-fail-fast; only in front of a `--`: after it they are the test binary's). It keeps the profile, --features, the target selectors and the filters.
-# Family: `cargo [+toolchain] [xwin] <sub> <-p packages (sorted) | --workspace> <selectors> <profile>`: no features, no filters, nothing after a `--`.
+# Family: `cargo [+toolchain] [xwin] <sub> [<word of a subcommand that is not built in>] <-p packages (sorted) | --workspace> [--exclude names (sorted)] <selectors>
+# [--manifest-path <p>] [--target <t>] <profile>`: no features, no filters, nothing after a `--`. `-r` is `--release`. A subcommand that is not built in (nextest, xtask,
+# miri ...) keeps the first word after it that is not a flag (`nextest run` is not `nextest list`). Names are sorted by ordinal comparison (`-p Foo` is not `-p foo`).
 # Selectors, in this order: --lib --bins --bin <n> --test <n> --tests --doc --benches --bench <n> --examples --example <n> --all-targets --no-run (the names sorted).
+$script:CargoBuiltIn = 'build', 'b', 'check', 'c', 'clean', 'doc', 'd', 'fetch', 'fix', 'run', 'r', 'rustc', 'rustdoc', 'test', 't', 'bench', 'update', 'init', 'install', 'new', 'search', 'publish',
+    'uninstall', 'package', 'add', 'remove', 'rm', 'tree', 'metadata', 'generate-lockfile', 'locate-project', 'login', 'logout', 'owner', 'pkgid', 'report', 'vendor', 'verify-project',
+    'yank', 'help', 'version', 'clippy', 'fmt'
+function Get-CargoSortedNames($names) {
+    $set = New-Object 'Collections.Generic.SortedSet[string]' ([StringComparer]::Ordinal)
+    foreach ($n in @($names)) { [void]$set.Add("$n") }
+    @($set)
+}
 function Get-CargoNeedKey([string[]]$Tokens) {
     $call = Get-CargoCall @($Tokens)
     if (-not $call) { return $null }
     $drop = {
-        # $w: the words (before the `--`); returns the words kept
+        # $w: the words (before the `--`); returns the words kept (`-r` as `--release`)
         param([string[]]$w)
         $o = @(); $i = 0
         while ($i -lt $w.Count) {
             $f = $w[$i]
             if ($f -cin '--target-dir', '--color', '--message-format', '-j', '--jobs') { $i += 2; continue }
             if ($f -cmatch '^(--(target-dir|color|message-format|jobs)=.*|-j\d+|-q+|-v+|--quiet|--verbose|--no-fail-fast)$') { $i++; continue }
+            if ($f -ceq '-r') { $o += '--release'; $i++; continue }
             $o += $f; $i++
         }
         , @($o)
@@ -236,6 +247,7 @@ function Get-CargoNeedKey([string[]]$Tokens) {
     $exact = @($head) + @($globals) + $(if ($call.Xwin) { @('xwin') } else { @() }) + @($call.Sub) + @($keptBefore) + @($after)
     # the family: the selectors of the call, not its filters or features
     $pkgs = New-Object Collections.ArrayList; $bins = New-Object Collections.ArrayList; $tests = New-Object Collections.ArrayList; $benchN = New-Object Collections.ArrayList; $exN = New-Object Collections.ArrayList
+    $excl = New-Object Collections.ArrayList; $manifest = ''; $target = ''
     $on = @{}; $profile = ''
     for ($i = 0; $i -lt $before.Count; $i++) {
         $f = $before[$i]
@@ -253,22 +265,36 @@ function Get-CargoNeedKey([string[]]$Tokens) {
             '^--example$' { $i++; if ($i -lt $before.Count) { [void]$exN.Add($before[$i]) } }
             '^--example=(.+)$' { [void]$exN.Add($Matches[1]) }
             '^--(lib|bins|tests|doc|benches|examples|all-targets|no-run)$' { $on[$f] = $true }
-            '^--release$' { $profile = '--release' }
+            '^--exclude$' { $i++; if ($i -lt $before.Count) { [void]$excl.Add($before[$i]) } }
+            '^--exclude=(.+)$' { [void]$excl.Add($Matches[1]) }
+            '^--manifest-path$' { $i++; if ($i -lt $before.Count) { $manifest = $before[$i] } }
+            '^--manifest-path=(.+)$' { $manifest = $Matches[1] }
+            '^--target$' { $i++; if ($i -lt $before.Count) { $target = $before[$i] } }
+            '^--target=(.+)$' { $target = $Matches[1] }
+            '^(--release|-r)$' { $profile = '--release' }
             '^--profile$' { $i++; if ($i -lt $before.Count) { $profile = "--profile $($before[$i])" } }
             '^--profile=(.+)$' { $profile = "--profile $($Matches[1])" }
         }
     }
     $fam = @('cargo') + @($globals) + $(if ($call.Xwin) { @('xwin') } else { @() }) + @($call.Sub)
-    if ($on['--workspace']) { $fam += '--workspace' } else { foreach ($p in @($pkgs | Sort-Object -Unique)) { $fam += '-p', $p } }
+    # a subcommand that is not built in (nextest, xtask, miri ...) keeps its own first word
+    if ($call.Sub -and $call.Sub -cnotin $script:CargoBuiltIn) {
+        $first = @($before | Where-Object { "$_" -and -not "$_".StartsWith('-') } | Select-Object -First 1)
+        if ($first.Count) { $fam += $first[0] }
+    }
+    if ($on['--workspace']) { $fam += '--workspace' } else { foreach ($p in (Get-CargoSortedNames $pkgs)) { $fam += '-p', $p } }
+    foreach ($n in (Get-CargoSortedNames $excl)) { $fam += '--exclude', $n }
     if ($on['--lib']) { $fam += '--lib' }
     if ($on['--bins']) { $fam += '--bins' }
-    foreach ($n in @($bins | Sort-Object -Unique)) { $fam += '--bin', $n }
-    foreach ($n in @($tests | Sort-Object -Unique)) { $fam += '--test', $n }
+    foreach ($n in (Get-CargoSortedNames $bins)) { $fam += '--bin', $n }
+    foreach ($n in (Get-CargoSortedNames $tests)) { $fam += '--test', $n }
     foreach ($s in '--tests', '--doc', '--benches') { if ($on[$s]) { $fam += $s } }
-    foreach ($n in @($benchN | Sort-Object -Unique)) { $fam += '--bench', $n }
+    foreach ($n in (Get-CargoSortedNames $benchN)) { $fam += '--bench', $n }
     if ($on['--examples']) { $fam += '--examples' }
-    foreach ($n in @($exN | Sort-Object -Unique)) { $fam += '--example', $n }
+    foreach ($n in (Get-CargoSortedNames $exN)) { $fam += '--example', $n }
     foreach ($s in '--all-targets', '--no-run') { if ($on[$s]) { $fam += $s } }
+    if ($manifest) { $fam += '--manifest-path', $manifest }
+    if ($target) { $fam += '--target', $target }
     if ($profile) { $fam += $profile }
     @{ Exact = @($exact); Family = (($fam | Where-Object { "$_" }) -join ' ') }
 }

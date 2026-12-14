@@ -18,10 +18,22 @@ function Get-MqUnknownKeys($table, [string[]]$known) { @($table.Keys | Where-Obj
 function Format-MqOneLine([string]$s) { ($s -replace '\s*[\r\n]+\s*', ' ').Trim() }
 
 # A config file: one hashtable of literals. The message names the file by its leaf only (it ends up in -Status and in the monitor's snapshot).
+# A read that fails while the file cannot be opened (a writer swaps it: mq machine disable, or holds it) is tried again, about 4 times 50 ms; only a file that opens and does not
+# parse is "not valid PowerShell data" (Import-PowerShellDataFile says the same for both). $script:ImportPause: test hook between two tries.
+$script:ImportPause = { Start-Sleep -Milliseconds 50 }
+function Test-MqFileBusy([string]$Path) {
+    try { [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete').Dispose(); $false } catch [IO.IOException], [UnauthorizedAccessException] { $true }
+}
 function Import-MqDataFile([string]$Path) {
     $leaf = Split-Path -Leaf $Path
-    try { $data = Import-PowerShellDataFile -LiteralPath $Path -ErrorAction Stop }
-    catch { throw "$leaf is not valid PowerShell data: $(Format-MqOneLine ($_.Exception.Message.Replace($Path, $leaf)))" }
+    for ($try = 1; $true; $try++) {
+        try { $data = Import-PowerShellDataFile -LiteralPath $Path -ErrorAction Stop; break }
+        catch {
+            $msg = $_.Exception.Message
+            if ($try -lt 5 -and (Test-MqFileBusy $Path)) { & $script:ImportPause; continue }
+            throw "$leaf is not valid PowerShell data: $(Format-MqOneLine ($msg.Replace($Path, $leaf)))"
+        }
+    }
     if ($data -isnot [hashtable]) { throw "$leaf must hold one hashtable (@{ ... })" }
     $data
 }

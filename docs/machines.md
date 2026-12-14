@@ -1,0 +1,89 @@
+# Machines as configuration
+
+Adding, removing, disabling or enabling a machine is a config change or one `mq machine` command, never a code change. The keys of a
+machine file, the states and the validation are in [config.md](config.md); this page is the commands and what they do to jobs.
+
+## Where the files are
+
+```
+~/.machine-queue/            (or the folder MQ_MACHINES names)
+  config.psd1                Default (machine), Dispatcher overrides
+  machines/
+    builder.psd1             one file per machine; the file name is the machine name
+    .removed/                files of removed machines, <name>-<yyyyMMdd-HHmmss>.psd1
+```
+
+One file per machine: `add` writes a new file and `remove` renames one, so no command rewrites another machine's file. `disable` and
+`enable` rewrite three lines of one file. A legacy single file (`MQ_MACHINES` names a file) is read only: every command that writes
+refuses it and prints `run: mq machine import <file>`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `mq machine list [--json]` | One line per machine: name (`*` = default), transport and alias, OS, capacity, classes, the last probe the queue cached and its age, the state (`enabled`, `enabled (disable expired)`, `disabled until Tue 14:00: <reason>`, `maintenance now ...`, `invalid: <why>`). |
+| `mq machine probe [<name>...] [--json] [--config-only]` | Validates each file, then calls the machine and prints each check (`ssh`, `agent shell`, `git`, `toolchain`); a failing one prints its `fix:`. Works on a disabled machine. `--config-only` calls nothing. Exit 1 when a file is invalid or a check fails. |
+| `mq machine add <name> --ssh <alias> --os windows\|macos --root <path> [--max-jobs n] [--disabled --reason <text>] [--no-probe]` | Validates, refuses an existing name or alias, writes `machines/<name>.psd1` from a commented template, then probes. A machine that fails the probe stays written: exit 3 and the failing checks. |
+| `mq machine disable <name> --reason <text> [--for 2h\|--until <time>] [--now] [--wait [--timeout <s>]]` | Sets `Enabled = $false`, `DisabledUntil`, `DisabledReason`. The reason is required. `--for` takes `30m`, `2h`, `1d`; `--until` takes an ISO 8601 time (with an offset, or the controller's local time without), `yyyy-MM-dd HH:mm`, `14:00` (the next one) or `Tue 14:00`. A time in the past is refused. `--timeout` (a whole number of seconds, 0 or more) is read before anything changes. |
+| `mq machine enable <name>` | Sets `Enabled = $true` and clears the other two keys. |
+| `mq machine remove <name> [--now] [--timeout <s>]` | `disable` with the reason `removed`, waits for the drain (default cap 2 h; exit 124 and the machine stays disabled when it does not end), renames the file into `.removed/`, deletes the machine's probe cache. It leaves the build root and the scheduled tasks on the machine alone and prints them. |
+| `mq machine import <legacy file>` | Splits a legacy single file into `machines/*.psd1` and `config.psd1` under the machines path (`MQ_MACHINES` or `~/.machine-queue`). The legacy file is kept. `Slots` becomes `MaxJobs` when `MaxJobs` is not set; the legacy `Classes` list (it named atoms the queue never read) is dropped; any other key the machine format does not know (a project's own tool path, say) goes to `Project.<name of the current project>`. One line says each thing dropped or moved. Keeps `DisabledUntil`. The files are made as `<name>.psd1.import.tmp` in the target folder, read back, and renamed together at the end: nothing is written when a machine is invalid, a target file exists, an alias is already used in the target folder (or twice in the import), or a write fails. |
+
+Exit codes: 0 done, 1 bad use or a refusal, 3 a machine added but not ready, 124 a drain that did not end in time.
+
+### The three-line rewrite
+
+`disable` and `enable` replace the value of `Enabled`, `DisabledUntil` and `DisabledReason` at the top level of the file's table, where
+they are. A key the file lacks is inserted on its own line after the opening `@{`. Everything else stays: comments, order, other keys, the
+line ending, a `Enabled` inside `Project = @{ ... }`. The new text is parsed before it replaces the file (a rewrite that does not read back
+throws and the file is unchanged); the old file is kept as `<name>.psd1.bak`. Both forms of a hand-written key are found: `'Enabled' = $true` and a value on the next line. A file that did not parse before and still does not after is rewritten all the same, with a warning. The swap is tried again for about a second when a reader holds the file; the loader reads a file again a few times before it calls it invalid (only a file that opens and does not parse is invalid).
+
+Machine files are UTF-8 **with a BOM** (every command writes one; a file without it is read as UTF-8 and rewritten with it): Windows PowerShell 5.1 reads a file without a BOM as the ANSI code page, which would turn an `é` of a `Root` or a reason into two wrong characters.
+
+### Expiry
+
+A `DisabledUntil` in the past reads as enabled: no daemon, every command reads the clock. `list` shows `enabled (disable expired)`; the
+three lines stay in the file until `enable` or the next `disable`.
+
+## What happens to jobs
+
+- **Disabled = absent.** A disabled machine takes no new admission. A job that waits for it shows `disabled: <reason>`. A class whose
+  machines are all disabled or unreachable falls back to the dispatcher at once (its `Fallback` or `Split` entry, under the dispatcher's
+  rules). A running queue sees the change within 5 s, and the admission reads the machine file again under the machine's lock, so a job is never admitted to a machine disabled since the queue read its list.
+- **Maintenance = busy.** Inside a `Maintenance` window an unreachable machine counts as busy: jobs wait, no fallback.
+- **Invalid file = disabled.** The machine reads as disabled with the errors; the rest of the queue keeps working.
+- **Drain.** A disable lets running jobs finish: they keep their leases, and a ticket placed before the change keeps its attempt.
+- **`--now`.** The command writes a marker (`<jobs dir>/stopnow/<machine>.json`: the reason and the time), then stops every live run there
+  with `mq remote -Stop <run> -Machine <m> -Internal` (the run ids come from the leases, which the queue fills in when it starts an
+  attempt, with or without the journal; the stops run at the same time, in the folder the job was started from, and all end within 3 minutes). The queue, seeing the marker newer than the attempt's lease, gives the job
+  back to placement as a new round: the attempt is `abandoned` with the reason `machine disabled: <reason>` and no exit code, the machine
+  is not excluded and no retry is counted, so the dispatcher fallback may take the job. A job that finished on its own before the stop
+  keeps its result. A stop that fails is printed; the disable stands.
+- **Waiting.** `remove`, and `disable --wait`, return when the drain ends: no live lease, and the machine's probe reports no run
+  (a run nobody holds a lease for). A machine that cannot be reached counts as no runs, so a dead machine can be removed. The probe (an ssh call) is made only while no lease is held. "Drained" is said after the machine has looked idle for 5 s (one reload period of a queue), unless `--timeout` ends the wait first. One command, so a
+  session can start it in the background.
+- **Pinned jobs.** `mq job -Machine x` and `mq remote -Machine x` on a disabled machine are refused (exit 1) with the reason and the end of the
+  disable; `--force` runs it there with a warning. An invalid machine is always refused ([config.md](config.md#a-machine-a-command-is-pinned-to)).
+  The attempts the queue starts carry `--force`, so a machine disabled after the queue admitted a job drains it.
+- **Removed machine.** Disabled until its leases end; its run folders, worktrees and ledger stay on the machine. A ranking entry that names
+  it is ignored with a warning.
+
+## The probe's checks
+
+| Check | Fails when | Fix it prints |
+|---|---|---|
+| `ssh alias` | ssh cannot resolve the alias | add a `Host` entry to `~/.ssh/config` |
+| `ssh key` | `Permission denied (publickey)` | add the public key to `authorized_keys` of the account (Windows administrators: `administrators_authorized_keys`) |
+| `sshd` | refused, timed out, no route | start `sshd`, open the firewall |
+| `ssh` | any other failure of the call | `ssh -v <alias>`; the default shell must be PowerShell (Windows) or a POSIX shell with bash (macOS) |
+| `agent shell` | the probe answered no `host=` line | set the machine's default ssh shell |
+| `git` | `git --version` fails over ssh | install git where an ssh login finds it |
+| `toolchain` | the project names a `Toolchain` the machine lacks or differs in | install it |
+
+## Tests
+
+`test/machine-commands.test.ps1` (the rewrite and its encoding, the end of a disable on a fake clock, the drain wait, each command in a temp folder with the
+transport and the stop of a run replaced by hooks), `test/job.test.ps1` and `test/job-loop.test.ps1` (the stop marker and a stopped attempt
+in the queue loop), `test/remote-local.test.ps1` (a real `mq job` on a `local` machine stopped by a real `mq machine disable --now`: the lease names the run, the stop is `mq remote -Stop -Internal`, the journal says `machine disabled: <reason>`), and the self test of `mq job -SelfTest` (a running job on a machine disabled meanwhile finishes; `--now` moves it to the
+other machine; a class whose only machine is disabled goes to the dispatcher; an invalid file reads as disabled and the rest works;
+`disable --wait`).

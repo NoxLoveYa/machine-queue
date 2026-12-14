@@ -431,26 +431,40 @@ $r = Invoke-Mq 'machine', 'list', '--nope'
 Assert-True ($r.Code -eq 1 -and $r.Text -match 'unknown option --nope') 'an unknown option exits 1'
 $r = Invoke-Mq 'machine', 'list', 'builder'
 Assert-True ($r.Code -eq 1 -and $r.Text -match 'takes no names') 'list takes no names'
-$r = Invoke-Mq 'machine', 'probe'
-Assert-Equal $r.Code 0 'probe exits 0 when every config is valid'
+$r = Invoke-Mq 'machine', 'probe', '--config-only'
+Assert-Equal $r.Code 0 'probe --config-only exits 0 when every config is valid, and calls no machine'
 Assert-Match $r.Text 'builder: config ok' 'probe: builder ok'
 Assert-Match $r.Text 'mini: config ok' 'probe works on a disabled machine'
-Assert-Match $r.Text 'agent probe: not available' 'probe says the agent probe is not built yet'
-$r = Invoke-Mq 'machine', 'probe', 'builder', '--json'
+Assert-NotMatch $r.Text 'agent probe|FAIL' 'probe --config-only says nothing of the agent'
+$r = Invoke-Mq 'machine', 'probe', 'builder', '--json', '--config-only'
 Assert-Equal $r.Code 0 'probe builder --json exits 0'
 $pj = $r.Text | ConvertFrom-Json
 Assert-True (@($pj).Count -eq 1 -and $pj.name -eq 'builder' -and $pj.configOk) 'probe --json lists the named machine only'
 $r = Invoke-Mq 'machine', 'probe', 'nosuch'
 Assert-True ($r.Code -eq 1 -and $r.Text -match "no machine 'nosuch' \(have: builder, mini\)") 'probe of an unknown machine exits 1 and lists the names'
 Write-TestFile (Join-Path $root 'machines\bad.psd1') "@{ Alias = 'bad'; Os = 'beos'; Root = 'C:\mq' }"
-$r = Invoke-Mq 'machine', 'probe'
+$r = Invoke-Mq 'machine', 'probe', '--config-only'
 Assert-True ($r.Code -eq 1 -and $r.Text -match 'bad: config INVALID' -and $r.Text -match 'error: Os must be') 'probe exits 1 and names the error of an invalid machine'
+Write-TestFile (Join-Path $root 'machines\fk.psd1') "@{ Transport = 'fake'; Os = 'macos' }"
+$r = Invoke-Mq 'machine', 'probe', 'fk'
+Assert-True ($r.Code -eq 0 -and $r.Text -match "fk: config ok" -and $r.Text -match "agent probe: none for transport 'fake'") 'probe of a machine with no agent (a fake one) says so and exits 0'
+Remove-Item (Join-Path $root 'machines\fk.psd1')
 $r = Invoke-Mq 'machine', 'list'
 Assert-True ($r.Code -eq 0 -and $r.Text -match 'bad\s.*invalid: Os must be') 'list still exits 0 with an invalid machine'
-foreach ($c in 'add', 'remove', 'disable', 'enable', 'import') {
-    $r = Invoke-Mq 'machine', $c, 'x'
-    Assert-True ($r.Code -eq 1 -and $r.Text -match "mq machine ${c}: not built yet") "machine $c is not built yet: exit 1"
+$r = Invoke-Mq 'machine', 'add', 'x'
+Assert-True ($r.Code -eq 1 -and $r.Text -match 'mq machine add <name> --ssh <alias> --os windows\|macos --root <path>') 'add without --ssh, --os and --root prints its usage and exits 1'
+foreach ($c in 'remove', 'disable', 'enable') {
+    $r = Invoke-Mq (@('machine', $c, 'x') + $(if ($c -eq 'disable') { @('--reason', 'r') } else { @() }))
+    Assert-True ($r.Code -eq 1 -and $r.Text -match "mq machine ${c}: no machine 'x' \(have: bad, builder, mini\)") "machine ${c} of an unknown machine exits 1 and lists the names"
 }
+$r = Invoke-Mq 'machine', 'import', 'x'
+Assert-True ($r.Code -eq 1 -and $r.Text -match 'mq machine import: x is not a file') 'import of a missing file exits 1'
+$r = Invoke-Mq 'machine', 'disable'
+Assert-True ($r.Code -eq 1 -and $r.Text -match 'mq machine disable: name one machine') 'disable without a name exits 1'
+$r = Invoke-Mq 'machine', 'disable', 'builder', '--frob'
+Assert-True ($r.Code -eq 1 -and $r.Text -match 'mq machine disable: unknown option --frob') 'an option the command does not know exits 1'
+$r = Invoke-Mq 'machine', 'disable', 'builder', '--reason'
+Assert-True ($r.Code -eq 1 -and $r.Text -match 'mq machine disable: --reason needs a value') 'an option without its value exits 1'
 $r = Invoke-Mq 'job', '--', 'x'
 Assert-True ($r.Code -eq 1 -and $r.Text -match 'job: no class for this command' -and $r.Text -notmatch 'not built yet') 'mq job is wired to lib/job-main.ps1: a command with no class and no ranking is refused with exit 1'
 $r = Invoke-Mq 'remote', '--', 'x'
@@ -469,7 +483,7 @@ Assert-True ($r.Code -eq 1 -and $r.Text -match 'mq: machines path .* not found')
 $env:MQ_MACHINES = $root
 $r = Invoke-Mq 'machine', 'probe', 'nosuch' 'cmd'
 Assert-Equal $r.Code 1 'mq.cmd passes the exit code through'
-$r = Invoke-Mq 'machine', 'probe', 'builder' 'cmd'
+$r = Invoke-Mq 'machine', 'probe', 'builder', '--config-only' 'cmd'
 Assert-True ($r.Code -eq 0 -and $r.Text -match 'builder: config ok') 'mq.cmd runs mq.ps1 with its arguments'
 foreach ($v in 'MQ_MACHINES', 'MQ_JOBS_DIR', 'MQ_PROJECT_CONFIG') { Remove-Item -Path "Env:$v" -ErrorAction SilentlyContinue }
 

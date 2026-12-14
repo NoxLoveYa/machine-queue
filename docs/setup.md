@@ -94,8 +94,8 @@ bare `repo.git`, one folder per worktree, run folders and state. Give it enough 
 2. `mq remote -Probe -Machine builder,mini` makes one call per worker and prints what the queue sees: reachable,
    toolchain, free disk, memory, CPUs, runs, busy flag, AC power ([transport.md](transport.md#the-agent)). A failed call
    is an ssh failure: check key, alias and sshd first.
-3. `mq machine probe` checks the config of every machine, then the agent probe (until the agent probe is wired in,
-   it prints `agent probe: not available` and only the config check counts).
+3. `mq machine probe` checks the config of every machine, then calls each one: ssh alias, key, sshd, the agent's shell,
+   git and the toolchain, each with a `fix:` line when it fails (`--config-only` skips the calls; [machines.md](machines.md)).
 4. `mq remote -DryRun -Machine builder -- <command>` builds the sync commit and prints the plan for the worker;
    nothing is sent.
 5. `mq job -Plan -- <command>` shows the class the command gets and the machines that can or cannot take it.

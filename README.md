@@ -45,8 +45,7 @@ tools/machine-queue/bin/mq machine disable builder --for 2h --reason "using it"
 
 Put `tools/machine-queue/bin` on `PATH` to type `mq`. The `mq machine add` commands write
 `~/.machine-queue/machines/builder.psd1` and `mini.psd1`; copying and editing `examples/machines/*.psd1` there does the
-same by hand. Until the first `mq machine probe` shows `ok`, check a worker by hand with
-`mq remote -Probe -Machine builder` ([docs/setup.md](docs/setup.md#check-a-worker)).
+same by hand. `mq machine probe` checks each worker and prints the fix for any failed check ([docs/setup.md](docs/setup.md#check-a-worker)).
 
 With no worker the jobs run on the controller, under the dispatcher's rules
 ([docs/scheduler.md](docs/scheduler.md#fallback-and-split-the-dispatcher-policy)).
@@ -57,7 +56,7 @@ With no worker the jobs run on the controller, under the dispatcher's rules
 |---|---|
 | `mq job [switches] -- <command>` | run a command on a free machine of the queue; `-Plan`, `-Status`, `-Prune`, `-History`, `-SelfTest` ([docs/scheduler.md](docs/scheduler.md#the-cli-mq-job)) |
 | `mq remote [switches] -- <command>` | run or follow one command on one named machine; `-Probe`, `-Attach`, `-Stop`, `-DryRun` ([docs/transport.md](docs/transport.md#mq-remote)) |
-| `mq machine list\|probe` and `add\|remove\|disable\|enable\|import` | the workers ([docs/config.md](docs/config.md#commands)) |
+| `mq machine list\|probe` and `add\|remove\|disable\|enable\|import` | the workers ([docs/machines.md](docs/machines.md)) |
 
 Exit codes: 0 done; the command's own code when it fails; 1 bad use or a refusal; 3 infrastructure (no machine can take
 the job, a worker stayed unreachable, a run gave no result); 124 the time limit ran out or the command hung; 130 stopped by

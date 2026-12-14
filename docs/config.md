@@ -26,7 +26,7 @@ Machines and the user config are per user: every project on the controller share
 ## Machine files
 
 The file name, without `.psd1`, is the machine name: a lowercase word of 1 to 32 letters, digits or `-`, starting with a
-letter, and not the dispatcher's name. One file per machine means a command that changes one machine never rewrites another
+letter, not the dispatcher's name and not a Windows device name (`con`, `prn`, `aux`, `nul`, `com1`-`com9`, `lpt1`-`lpt9`). One file per machine means a command that changes one machine never rewrites another
 machine's file or loses your comments.
 
 | Key | Meaning |
@@ -81,7 +81,7 @@ ranking lacks.
 `MQ_MACHINES` may name one file `@{ Default = 'builder'; Machines = @{ builder = @{ ... } } }`. It is read, never written.
 `Slots` is read as `MaxJobs`, and the old `Classes` list (it named steps the queue never read) is dropped, each with a
 warning. Keys the machine format does not know stay available to code through `Extra`, and `Get-MachineProjectKey` falls back
-to them for a legacy machine. `mq machine import` (a later release) splits the file into a folder.
+to them for a legacy machine. `mq machine import <file>` splits the file into a folder ([machines.md](machines.md)).
 
 ## User config (`config.psd1`)
 
@@ -133,9 +133,9 @@ rename; a failure is a warning). The monitor reads it.
 
 | Command | State |
 |---|---|
-| `mq machine list [--json]` | one line per machine: name (`*` marks the default), transport and alias, OS, capacity, classes, probe, state. `--json` prints one JSON document, warnings included |
-| `mq machine probe [<name>...] [--json]` | checks the config of each machine (works on disabled machines); exit 1 when one is invalid or a name is unknown. The agent probe arrives with the transport |
-| `add`, `remove`, `disable`, `enable`, `import` | not built yet: they print that and exit 1 |
+| `mq machine list [--json]` | one line per machine: name (`*` marks the default), transport and alias, OS, capacity, classes, the last cached probe and its age, state. `--json` prints one JSON document, warnings included |
+| `mq machine probe [<name>...] [--json] [--config-only]` | checks the config of each machine, then calls it (works on disabled machines); exit 1 when one is invalid, a check fails or a name is unknown |
+| `mq machine add`, `disable`, `enable`, `remove`, `import` | change the machines folder without a code change: [machines.md](machines.md). A legacy single file is read only: they refuse it and name `mq machine import` |
 | `mq job [switches] -- <command>` | `Invoke-JobMain` in `lib/job-main.ps1`: run a command on a free machine; also `-Plan`, `-Status`, `-Prune`, `-History`, `-SelfTest` ([scheduler.md](scheduler.md)) |
 | `mq remote [switches] -- <command>` | `Invoke-RemoteMain` in `lib/remote-main.ps1`: run or follow a command on one machine ([transport.md](transport.md)) |
 
