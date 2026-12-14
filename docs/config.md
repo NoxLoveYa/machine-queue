@@ -146,6 +146,8 @@ Exit codes: 0 done, 1 bad use or failed validation, or a failure message of `mq`
 | `MQ_MACHINES` | machines folder or legacy file |
 | `MQ_PROJECT_CONFIG` | project config file |
 | `MQ_JOBS_DIR` | jobs dir |
+| `MQ_UNREACHABLE_SECONDS`, `MQ_FALLBACK_SECONDS`, `MQ_HOLD_SECONDS`, `MQ_SHORT_SECONDS`, `MQ_SPLIT_WAIT_MINUTES` | queue timings (seconds; the split wait in minutes): [scheduler.md](scheduler.md) |
+| `MQ_ADMIT_DELAY_MS`, `MQ_REMOTE_RUN` | a test hook of the admission lock; the run id the runners set |
 
 Platforms in this version: a Windows controller (Windows PowerShell 5.1 or PowerShell 7, git). Workers: Windows and macOS.
 Linux workers and a macOS controller are not supported.

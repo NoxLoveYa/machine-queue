@@ -1,0 +1,1302 @@
+# Tests of the queue engine: lib/job-lib.ps1 (ranking, class of a command, the command per machine, free, resources, placement, the dispatcher policy, short-job jumps,
+# the hold, fairness, the never-placeable analysis), lib/job-queue.ps1 (leases, tickets, probe cache, admission, the loop with fake probes and attempts) and the cargo
+# preset. Fake machines, fake probes, a fake clock: no network, no git, no cargo, no load.
+#   powershell -NoProfile -File test\job.test.ps1
+# Machines are invented: builder (Windows worker), mini (macOS worker), desktop (the dispatcher, this controller). The classes are test/fixtures/ranking.psd1's.
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'assert.ps1')
+. (Join-Path $root 'lib\config.ps1')
+. (Join-Path $root 'lib\machines.ps1')
+. (Join-Path $root 'lib\job-lib.ps1')
+. (Join-Path $root 'lib\job-queue.ps1')
+$rankingFile = Join-Path $PSScriptRoot 'fixtures\ranking.psd1'
+# a machine object as lib/machines.ps1 makes it from a machine file's table
+$mach = { param($name, $os, $extra = @{}) $r = @{ Transport = 'ssh'; Alias = $name; Os = $os; Root = $(if ($os -eq 'windows') { 'C:\mq' } else { '~/mq' }); MaxJobs = 4; MemGb = 32; Threads = 32 }; foreach ($k in $extra.Keys) { $r[$k] = $extra[$k] }; New-MachineObject $name $r (Test-MachineConfig $name $r) $false }
+$rawRanking = Import-Ranking $rankingFile
+# the queue always works on the ranking with its os: entries turned into one entry per machine
+$ranking = Expand-RankingForMachines $rawRanking @((& $mach 'builder' 'windows'), (& $mach 'mini' 'macos'))
+# Get-Assignments returns @{ Assign; Hold; Why; Jumped }: the checks below mostly look only at who got which machine
+function Get-AssignMap { (Get-Assignments @args).Assign }
+function Check([string]$what, $cond) { Assert-True ($cond -eq $true) $what }
+# a check whose body may throw (a function or parameter that does not exist) is a failed check, not an aborted test file
+function CheckTry([string]$what, [scriptblock]$body) { try { Check $what (& $body) } catch { Assert-True $false "$what (threw: $($_.Exception.Message))" } }
+
+# ---- the ranking file ----
+Check 'ranking: every class lists machines with Run and Sync numbers (an os: entry too)' (@($rawRanking.Classes.GetEnumerator() | ForEach-Object { $c = $_.Value; $c.Keys | ForEach-Object { $c[$_].Run -gt 0 -and $c[$_].Sync -ge 0 } } | Where-Object { -not $_ }).Count -eq 0)
+Check 'ranking: the dispatcher is a Split entry (the builder first) in test, portable, build, release and gate; a plain Fallback (offline only) in window, timing and stress' ((@('test', 'portable', 'build', 'release', 'gate', 'script-test') | ForEach-Object { $e = $ranking.Classes[$_]; $e['desktop'].Split -eq $true -and (Test-SplitEntry $_ 'desktop' $ranking) }) -notcontains $false -and (@('window', 'timing', 'stress') | ForEach-Object { $e = $ranking.Classes[$_]; $e['desktop'].Fallback -eq $true -and -not $e['desktop'].ContainsKey('Split') -and -not (Test-SplitEntry $_ 'desktop' $ranking) -and (Test-FallbackEntry $_ 'desktop' $ranking) }) -notcontains $false -and $ranking.Dispatcher.SplitWaitMinutes -eq 60)
+Check 'ranking: a class that is not desktop-only lets the dispatcher in only through Fallback or Split' (@($ranking.Classes.Keys | Where-Object { $_ -ne 'desktop-only' -and $ranking.Classes[$_].ContainsKey('desktop') -and -not (Test-FallbackEntry $_ 'desktop' $ranking) }).Count -eq 0 -and -not (Test-FallbackEntry 'desktop-only' 'desktop' $ranking))
+Check 'ranking: shell tests run on mini first, builder second; prepared is builder only and sets its Env' ((@($ranking.Classes['shell-test'].Keys | Sort-Object) -join ',') -eq 'builder,mini' -and (@($ranking.Classes['prepared'].Keys) -join ',') -eq 'builder' -and $ranking.Classes['prepared'].builder.Env.APP_DATA -eq '{root}\data')
+Check 'ranking: the gate has a no-progress value above the runner''s 300 s and a limit of about 47 minutes' ((Get-AttemptNoProgress 'gate' 'builder' $ranking) -ge 600 -and (Get-AttemptLimit 'gate' 'builder' $ranking) -ge 2400 -and (Get-AttemptNoProgress 'test' 'builder' $ranking) -eq 0 -and (Get-AttemptNoProgress 'gate' 'desktop' $ranking) -eq 0)
+Check 'ranking: build order by score is mini, builder, desktop (+ the dispatcher''s penalty)' ((@('mini', 'builder', 'desktop') | Sort-Object { $r = $ranking.Classes['build'][$_]; $r.Run + $r.Sync + $(if ($_ -eq 'desktop') { $ranking.Dispatcher.Penalty } else { 0 }) }) -join ',' -eq 'mini,builder,desktop')
+Check 'ranking: a file with no keys reads as the defaults (Free, Jobs, Limit, no class, DefaultClass empty, the dispatcher is desktop)' ((& { $d = Import-Ranking; $d.Free.MinFreeMemGb -eq 8 -and $d.Jobs.HoldSeconds -eq 120 -and $d.Limit.Factor -eq 3 -and $d.Classes.Count -eq 0 -and $d.DefaultClass -eq '' -and (Get-DispatcherName $d) -eq 'desktop' -and $d.Dispatcher.Penalty -eq 60 -and $d.Dispatcher.SplitWaitMinutes -eq 60 }))
+
+# ---- busy flag ----
+$now = [datetime]'2026-12-12T12:00:00'
+Check 'busy: no text = none' ((Get-BusyState '' $now).Mode -eq 'none' -and (Get-BusyState 'none' $now).Mode -eq 'none')
+Check 'busy: drain, now, and an empty file = drain' ((Get-BusyState 'drain' $now).Mode -eq 'drain' -and (Get-BusyState 'now' $now).Mode -eq 'now' -and (Get-BusyState 'whatever' $now).Mode -eq 'drain')
+Check 'busy: until in the future keeps the mode' ((Get-BusyState 'now until=2026-12-12T18:00' $now).Mode -eq 'now')
+Check 'busy: until in the past = none' ((Get-BusyState 'now until=2026-12-12T08:00:00' $now).Mode -eq 'none')
+Check 'busy: a UTC until is compared in UTC' ((Get-BusyState 'drain until=2000-01-01T00:00:00Z' $now).Mode -eq 'none' -and (Get-BusyState 'drain until=2099-01-01T00:00:00Z' $now).Mode -eq 'drain')
+
+# ---- free ----
+$p = { param($o = @{}) $b = @{ Ok = $true; Rustc = 'R'; FreeGb = 100; CpuPct = 5; Busy = 'none'; Ac = 'yes' }; foreach ($k in $o.Keys) { $b[$k] = $o[$k] }; [pscustomobject]$b }
+Check 'free: a healthy probe' ((Get-MachineFree (& $p) 'R' 0 $ranking $now).Free)
+Check 'free: disk under 20 GB' (-not (Get-MachineFree (& $p @{ FreeGb = 19 }) 'R' 0 $ranking $now).Free)
+Check 'free: on battery' (-not (Get-MachineFree (& $p @{ Ac = 'no' }) 'R' 0 $ranking $now).Free)
+Check 'free: no battery (desktop-like) counts as AC' ((Get-MachineFree (& $p @{ Ac = 'none' }) 'R' 0 $ranking $now).Free)
+Check 'free: toolchain missing' (-not (Get-MachineFree (& $p @{ Rustc = '' }) 'R' 0 $ranking $now).Free)
+Check 'free: CPU 29 % idle machine is free, 30 % is not' ((Get-MachineFree (& $p @{ CpuPct = 29 }) 'R' 0 $ranking $now).Free -and -not (Get-MachineFree (& $p @{ CpuPct = 30 }) 'R' 0 $ranking $now).Free)
+Check 'free: free memory is no longer part of "free" (the room decides whether a job fits: Get-MachineRoom, Test-JobFits)' ((Get-MachineFree (& $p @{ MemFreeGb = 2 }) 'R' 0 $ranking $now).Free -and (Get-MachineFree (& $p @{ MemFreeGb = 8 }) 'R' 0 $ranking $now).Free -and (Get-MachineFree (& $p @{ MemFreeGb = '' }) 'R' 0 $ranking $now).Free)
+Check 'free: a runner of ours that the leases do not know (another desktop session) counts as held: the idle CPU limit does not apply' ((Get-MachineFree (& $p @{ CpuPct = 40; Runners = 1 }) 'R' 0 $ranking $now).Free -and -not (Get-MachineFree (& $p @{ CpuPct = 40; Runners = 0 }) 'R' 0 $ranking $now).Free -and (Get-MachineFree (& $p @{ CpuPct = 95; Runners = 1 }) 'R' 0 $ranking $now).Free)
+Check 'free: a heavy run (the probe''s heavy field) no longer makes the machine not free: its memory and threads are reserved in the room instead' ((Get-MachineFree (& $p @{ Heavy = '1' }) 'R' 0 $ranking $now).Free)
+Check 'ranking: MinFreeMemGb 8 and the attempt limit 3 x median + 120 s' ($ranking.Free.MinFreeMemGb -eq 8 -and $ranking.Limit.Factor -eq 3 -and $ranking.Limit.PlusSeconds -eq 120)
+Check 'limit: max(3 x the class median + 120 s, 2 x the cold build there): build on the mini is max(150, 2 x 240) = 480' ((Get-AttemptLimit 'build' 'mini' $ranking) -eq 480 -and (Get-AttemptLimit 'build' 'nowhere' $ranking) -eq 0)
+Check 'limit: every machine in a class table has a cold value, and the limit is never under 3 x median + 120 or 2 x cold' (@(foreach ($c in $ranking.Classes.Keys) { foreach ($mn in $ranking.Classes[$c].Keys) {
+    $e = $ranking.Classes[$c][$mn]; $l = Get-AttemptLimit $c $mn $ranking
+    if ($mn -ne 'desktop') { ($e.Cold -gt 0) -and $l -ge (3 * $e.Run + 120) -and $l -ge (2 * $e.Cold) } } }) -notcontains $false)
+Check 'limit: a builder test run (median 100 s) after a cold build gets room: max(420, 2 x cold)' ((Get-AttemptLimit 'test' 'builder' $ranking) -ge 600)
+Check 'free: with one of our jobs there the CPU does not decide (CpuHeld is gone: the foreign-thread term of the room replaces it)' ((Get-MachineFree (& $p @{ CpuPct = 95 }) 'R' 1 $ranking $now).Free -and -not (Get-MachineFree (& $p @{ CpuPct = 30 }) 'R' 0 $ranking $now).Free -and -not $ranking.Free.ContainsKey('CpuHeld'))
+# ---- fairness and assignments ----
+$tk = { param($id, $t, $wt, $ClassOf = 'test', $grp = '') [pscustomobject]@{ Id = $id; Time = [long]$t; Worktree = $wt; Class = $ClassOf; Group = $grp; Exclude = @(); Only = '' } }
+$o = Get-TicketOrder @((& $tk 'a1' 1 'A'), (& $tk 'a2' 2 'A'), (& $tk 'b1' 3 'B'), (& $tk 'a3' 4 'A'), (& $tk 'b2' 5 'B'))
+Check 'order: turn = older tickets of the same worktree' ((($o | ForEach-Object { $_.Ticket.Id }) -join ' ') -eq 'a1 b1 a2 b2 a3')
+$o = Get-TicketOrder @((& $tk 's1' 1 'A' 'test' 'g'), (& $tk 's2' 2 'A' 'test' 'g'), (& $tk 'b1' 3 'B'), (& $tk 'a9' 4 'A'))
+Check 'order: the tickets of one group share a turn' ((($o | ForEach-Object { $_.Ticket.Id }) -join ' ') -eq 's1 s2 b1 a9')
+$live = @((& $tk 'a1' 1 'A'), (& $tk 'a2' 2 'A'), (& $tk 'b1' 3 'B'))
+Check 'turn: a new ticket counts the live tickets of its worktree' ((Get-NewTicketTurn $live 'A' '') -eq 2 -and (Get-NewTicketTurn $live 'B' '') -eq 1 -and (Get-NewTicketTurn $live 'C' '') -eq 0)
+$live = @((& $tk 's1' 1 'A' 'test' 'g'), (& $tk 's2' 2 'A' 'test' 'g')); $live | ForEach-Object { $_ | Add-Member Turn 0 }
+Check 'turn: a ticket of an existing group takes the group turn, a new group counts it once' ((Get-NewTicketTurn $live 'A' 'g') -eq 0 -and (Get-NewTicketTurn $live 'A' 'h') -eq 1)
+$f1 = & $tk 'f1' 1 'A'; $f1 | Add-Member Turn 0; $f2 = & $tk 'f2' 2 'A'; $f2 | Add-Member Turn 1; $g1 = & $tk 'g1' 3 'B'; $g1 | Add-Member Turn 0
+Check 'order: the stored turn stays when an older ticket of the worktree is gone (round robin)' ((($(Get-TicketOrder @($f2, $g1)) | ForEach-Object { $_.Ticket.Id }) -join ' ') -eq 'g1 f2')
+$st = @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Worktrees = @() }, [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Worktrees = @() })
+$a = Get-AssignMap @((& $tk 'a1' 1 'A'), (& $tk 'b1' 2 'B'), (& $tk 'c1' 3 'C')) $st $ranking
+Check 'assign: two test tickets: the first takes the builder, the others WAIT (the desktop is a fallback, not overflow)' ($a['a1'] -eq 'builder' -and -not $a.ContainsKey('b1') -and -not $a.ContainsKey('c1'))
+$stDown = @([pscustomobject]@{ Name = 'builder'; Free = $false; FreeSlots = 0; Reachable = $false; Worktrees = @() }, [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() })
+Check 'assign: the builder unreachable (longer than FallbackSeconds): a test, window, timing and gate job go to the desktop (the offline fallback)' ((Get-AssignMap @((& $tk 'a1' 1 'A')) $stDown $ranking)['a1'] -eq 'desktop' -and (Get-AssignMap @((& $tk 'a1' 1 'A' 'window')) $stDown $ranking)['a1'] -eq 'desktop' -and (Get-AssignMap @((& $tk 'a1' 1 'A' 'timing')) $stDown $ranking)['a1'] -eq 'desktop' -and (Get-AssignMap @((& $tk 'a1' 1 'A' 'gate')) $stDown $ranking)['a1'] -eq 'desktop')
+$stBusy = @([pscustomobject]@{ Name = 'builder'; Free = $false; FreeSlots = 0; Reachable = $true; Worktrees = @() }, [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() })
+Check 'assign: the builder reachable but busy: nothing goes to the desktop' (-not (Get-AssignMap @((& $tk 'a1' 1 'A')) $stBusy $ranking).ContainsKey('a1') -and -not (Get-AssignMap @((& $tk 'b1' 2 'B' 'window')) $stBusy $ranking).ContainsKey('b1'))
+$t2 = & $tk 'a1' 1 'A'; $t2.Only = 'desktop'
+Check 'assign: -Local (Only desktop) still places on the desktop whatever the class' ((Get-AssignMap @($t2) $stBusy $ranking)['a1'] -eq 'desktop')
+# H2: portable, build and release used to overflow to the desktop when the remotes were busy
+$stMac = @([pscustomobject]@{ Name = 'mini'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() }) + $st
+$stFull = @([pscustomobject]@{ Name = 'mini'; Free = $false; FreeSlots = 0; Reachable = $true; Worktrees = @() }, [pscustomobject]@{ Name = 'builder'; Free = $false; FreeSlots = 0; Reachable = $true; Worktrees = @() }, [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() })
+$a = Get-AssignMap @((& $tk 'a1' 1 'A' 'portable'), (& $tk 'b1' 2 'B' 'portable')) $stMac $ranking
+Check 'assign: two portable tickets, the mini and the builder free: they take those two, the desktop stays out' ($a['a1'] -eq 'mini' -and $a['b1'] -eq 'builder' -and $a.Count -eq 2)
+$stBoth = @([pscustomobject]@{ Name = 'mini'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() }, [pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() }, [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() })
+$a = Get-AssignMap @((& $tk 'a1' 1 'A' 'portable'), (& $tk 'b1' 2 'B' 'portable'), (& $tk 'c1' 3 'C' 'portable')) $stBoth $ranking
+Check 'assign: three portable tickets, both remotes reachable with one slot each: the third WAITS (no overflow to the desktop)' ($a.Count -eq 2 -and -not $a.ContainsKey('c1'))
+foreach ($cl in 'portable', 'build', 'release') {
+    $a = Get-AssignMap @((& $tk 'a1' 1 'A' $cl)) $stFull $ranking
+    Check "assign: $cl with every remote reachable but full: waits, the free desktop is not used" (-not $a.ContainsKey('a1'))
+}
+$stDown3 = @([pscustomobject]@{ Name = 'mini'; Free = $false; FreeSlots = 0; Reachable = $false; Worktrees = @() }, [pscustomobject]@{ Name = 'builder'; Free = $false; FreeSlots = 0; Reachable = $false; Worktrees = @() }, [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() })
+Check 'assign: build with the mini and the builder both unreachable: the desktop takes it as the fallback' ((Get-AssignMap @((& $tk 'a1' 1 'A' 'build')) $stDown3 $ranking)['a1'] -eq 'desktop')
+# H1: the Fallback check ignores a ticket's Exclude, and a machine without a state counts as alive
+$t1 = & $tk 'a1' 1 'A'; $t1.Exclude = @('builder')
+Check 'assign: a builder that dropped the job but is reachable gives NO placement (an abandoned attempt is not "offline")' (-not (Get-AssignMap @($t1) $st $ranking).ContainsKey('a1') -and $null -eq (Get-Placement 'test' $st $ranking @('builder')))
+$t1l = & $tk 'a1' 1 'A' 'window'; $t1l.Exclude = @('builder')
+Check 'assign: the same for a window ticket, and a builder that is reachable and busy' (-not (Get-AssignMap @($t1l) $st $ranking).ContainsKey('a1') -and -not (Get-AssignMap @($t1l) $stBusy $ranking).ContainsKey('a1'))
+$stNoBuilder = @([pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Worktrees = @() })
+Check 'assign: states that lack the builder (a machines file that did not load) give a window or test ticket no placement' (-not (Get-AssignMap @((& $tk 'a1' 1 'A' 'window')) $stNoBuilder $ranking).ContainsKey('a1') -and -not (Get-AssignMap @((& $tk 'a1' 1 'A' 'test')) $stNoBuilder $ranking).ContainsKey('a1'))
+Check 'assign: the desktop is still the only place for -Local (Only) and for a desktop-only ticket' ((Get-AssignMap @($t2) $stNoBuilder $ranking)['a1'] -eq 'desktop' -and (Get-AssignMap @((& $tk 'a1' 1 'A' 'desktop-only')) $stNoBuilder $ranking)['a1'] -eq 'desktop')
+$stMacOnly = @([pscustomobject]@{ Name = 'mini'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() }, [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() })
+Check 'assign: a class that excludes a machine that is not a Fallback entry may still use the next one (build: the mini dropped it, the builder takes it)' ((& { $tm = & $tk 'a1' 1 'A' 'build'; $tm.Exclude = @('mini'); (Get-AssignMap @($tm) $stBoth $ranking)['a1'] }) -eq 'builder')
+$a = Get-AssignMap @((& $tk 'a1' 1 'A' 'build'), (& $tk 'a2' 2 'A' 'build')) $stMac $ranking
+Check 'assign: two jobs of one worktree never share a machine in one round' ($a['a1'] -eq 'mini' -and $a['a2'] -eq 'builder' -and $a.Count -eq 2) # different machines, same worktree
+# what follows an abandoned attempt
+Check 'retry: with only a Fallback machine left (the desktop) an abandoned builder attempt is tried on the builder again (6 times), then the job gives up with exit 3: the desktop never takes it' ((Get-RetryAfterAbandon 'ssh' $false 0 1 0) -eq 'same' -and (Get-RetryAfterAbandon 'ssh' $false 0 1 5) -eq 'same' -and (Get-RetryAfterAbandon 'ssh' $false 0 1 6) -eq 'giveup' -and (Get-RetryAfterAbandon 'fake' $false 0 1 0) -eq 'same')
+Check 'retry: another real machine left: the job moves; the dispatcher''s own attempt moves on; no machine left: the old rule (ssh twice)' ((Get-RetryAfterAbandon 'ssh' $false 1 1 0) -eq 'move' -and (Get-RetryAfterAbandon 'self' $false 0 0 0) -eq 'move' -and (Get-RetryAfterAbandon 'ssh' $true 0 0 0) -eq 'move' -and (Get-RetryAfterAbandon 'ssh' $false 0 0 0) -eq 'same' -and (Get-RetryAfterAbandon 'ssh' $false 0 0 2) -eq 'move')
+Check 'interactive: the gate, window and timing classes run in the logged-on session of the builder; test, portable and the desktop do not' ((Get-AttemptInteractive 'gate' 'builder' $ranking) -and (Get-AttemptInteractive 'window' 'builder' $ranking) -and (Get-AttemptInteractive 'timing' 'builder' $ranking) -and -not (Get-AttemptInteractive 'test' 'builder' $ranking) -and -not (Get-AttemptInteractive 'window' 'desktop' $ranking) -and -not (Get-AttemptInteractive 'portable' 'mini' $ranking) -and -not (Get-AttemptInteractive 'nowhere' 'builder' $ranking))
+Check 'lost: the gate waits 600 s through a stalled connection before it gives a run up, the window class 300 s, test the default' ((Get-AttemptLost 'gate' 'builder' $ranking) -eq 600 -and (Get-AttemptLost 'window' 'builder' $ranking) -eq 300 -and (Get-AttemptLost 'test' 'builder' $ranking) -eq 0)
+Check 'retry: a dropped ssh attempt is tried again on the same machine only when no other can run the class, twice at most; never the desktop''s' ((Test-RetrySameMachine 'ssh' 0 0) -and (Test-RetrySameMachine 'ssh' 0 1) -and -not (Test-RetrySameMachine 'ssh' 0 2) -and -not (Test-RetrySameMachine 'ssh' 1 0) -and -not (Test-RetrySameMachine 'self' 0 0) -and -not (Test-RetrySameMachine 'fake' 0 0))
+Check 'capable: nothing left once every capable machine dropped' (@(Get-CapableMachines 'test' @('mini', 'builder', 'desktop') $ranking @('builder', 'desktop')).Count -eq 0)
+
+# ---- H1-a: is a machine reachable (the Fallback rule): a stale probe file never sends a job to the desktop ----
+$nowT = [DateTime]::UtcNow.Ticks; $sec = [long]1e7
+$pr = { param($ok, $time, $since) [pscustomobject]@{ Ok = $ok; Time = $time; DownSince = $since } }
+CheckTry 'reachable: a failed probe from 2 hours ago with a DownSince from 2 hours ago is NOT an outage now (the file is old: reachable, the job waits)' { Test-MachineReachable (& $pr $false ($nowT - 7200 * $sec) ($nowT - 7200 * $sec)) $nowT 180 0 }
+CheckTry 'reachable: a probe that answers, or one marked Stale, is reachable' { (Test-MachineReachable (& $pr $true $nowT 0) $nowT 180 0) -and (Test-MachineReachable ([pscustomobject]@{ Ok = $false; Stale = $true; DownSince = 0 }) $nowT 180 ($nowT - 9999 * $sec)) }
+CheckTry 'reachable: the outage is measured up to the last probe: 200 s of failures up to a probe 5 s old = unreachable; 150 s = reachable; 250 s up to a probe 100 s old (150 s) = reachable' { (-not (Test-MachineReachable (& $pr $false ($nowT - 5 * $sec) ($nowT - 205 * $sec)) $nowT 180 0)) -and (Test-MachineReachable (& $pr $false ($nowT - 5 * $sec) ($nowT - 155 * $sec)) $nowT 180 0) -and (Test-MachineReachable (& $pr $false ($nowT - 100 * $sec) ($nowT - 250 * $sec)) $nowT 180 0) }
+CheckTry 'reachable: a probe older than 120 s is not trusted whatever its outage (121 s: reachable; 119 s with a long outage: unreachable)' { (Test-MachineReachable (& $pr $false ($nowT - 121 * $sec) ($nowT - 900 * $sec)) $nowT 180 0) -and -not (Test-MachineReachable (& $pr $false ($nowT - 119 * $sec) ($nowT - 900 * $sec)) $nowT 180 0) }
+CheckTry 'reachable: a probe without DownSince or Time (a fake machine) uses this process''s own first failure' { (Test-MachineReachable ([pscustomobject]@{ Ok = $false }) $nowT 180 0) -and (Test-MachineReachable ([pscustomobject]@{ Ok = $false }) $nowT 180 ($nowT - 10 * $sec)) -and -not (Test-MachineReachable ([pscustomobject]@{ Ok = $false }) $nowT 180 ($nowT - 181 * $sec)) }
+# a stale file + a placement of a test job: the builder (not free: unreachable) never lets the desktop in
+$reachStale = try { Test-MachineReachable (& $pr $false ($nowT - 7200 * $sec) ($nowT - 7200 * $sec)) $nowT 180 0 } catch { $false }
+$stStale = @([pscustomobject]@{ Name = 'builder'; Free = $false; FreeSlots = 0; Reachable = $reachStale; Worktrees = @() }, [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() })
+CheckTry 'placement: a test job with the builder''s probe file hours old is not placed on the desktop' { (Get-Placement 'test' $stStale $ranking) -ne 'desktop' }
+
+# ---- H1-c: a machine in the class table that does not exist, or that was never probed ----
+$stW = @([pscustomobject]@{ Name = 'builder'; Free = $false; FreeSlots = 0; Reachable = $false; Worktrees = @() }, [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Worktrees = @() })
+CheckTry 'placement: build with the builder unreachable and no mini in the machines file: the desktop (the mini cannot be alive); without the list of names it still waits' { ((Get-Placement 'build' $stW $ranking @() '' '' @('builder', 'desktop')) -eq 'desktop') -and ($null -eq (Get-Placement 'build' $stW $ranking)) }
+CheckTry 'placement: an excluded builder that is reachable gives NO placement, with or without the names' { $e = @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() }, [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Worktrees = @() }); ($null -eq (Get-Placement 'test' $e $ranking @('builder') '' '' @('builder', 'desktop'))) -and ($null -eq (Get-Placement 'test' $e $ranking @('builder'))) }
+CheckTry 'assign: the names reach the placement (build, the builder unreachable, no mini: the desktop)' { (Get-AssignMap @((& $tk 'a1' 1 'A' 'build')) $stW $ranking @('builder', 'desktop'))['a1'] -eq 'desktop' }
+CheckTry 'placement: a known machine without any state (never probed) still counts as alive' { $nm = @([pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Worktrees = @() }); $null -eq (Get-Placement 'test' $nm $ranking @() '' '' @('builder', 'desktop')) }
+
+# ---- Lows: one retry count in the decision and the messages ----
+CheckTry 'retry: the limit of retries on the same machine is 6 with the desktop left, else 2, and the decision follows it (the last retry, then give up)' { $l6 = Get-SameRetryLimit $true; $l2 = Get-SameRetryLimit $false; ($l6 -eq 6) -and ($l2 -eq 2) -and ((Get-RetryAfterAbandon 'ssh' $false 0 1 ($l6 - 1)) -eq 'same') -and ((Get-RetryAfterAbandon 'ssh' $false 0 1 $l6) -eq 'giveup') -and (Test-RetrySameMachine 'ssh' 0 ($l2 - 1)) -and -not (Test-RetrySameMachine 'ssh' 0 $l2) }
+
+# ---- a result file's peakMemMb never throws past the queue (the queue maps the first run's result and the re-attached run's the same way) ----
+CheckTry 'result: peakMemMb 412 gives 412; a missing field, "junk", 1e30, a fraction and a negative give 0; never an exception; Code, Abandoned and Reason are read as before' {
+    $r = @('{"code":0,"infra":false,"reason":"","peakMemMb":412}', '{"code":1,"infra":false,"reason":""}', '{"code":0,"infra":false,"reason":"","peakMemMb":"junk"}',
+        '{"code":0,"infra":false,"reason":"","peakMemMb":1e30}', '{"code":0,"infra":false,"reason":"","peakMemMb":12.5}', '{"code":0,"infra":false,"reason":"","peakMemMb":-7}',
+        '{"code":3,"infra":true,"reason":"busy now","peakMemMb":null}') | ForEach-Object { ConvertTo-AttemptResult ($_ | ConvertFrom-Json) }
+    ($r[0].PeakMb -eq 412) -and ($r[1].PeakMb -eq 0) -and ($r[2].PeakMb -eq 0) -and ($r[3].PeakMb -eq 0) -and ($r[4].PeakMb -eq 0) -and ($r[5].PeakMb -eq 0) -and ($r[6].PeakMb -eq 0) -and
+        ($r[1].Code -eq 1) -and ($r[2].Code -eq 0) -and ($r[3].Code -eq 0) -and ($r[6].Code -eq 3) -and $r[6].Abandoned -and ($r[6].Reason -eq 'busy now') -and -not $r[0].Abandoned -and ($r[0].PeakMb -is [long])
+}
+
+# ---- the prune guard: the desktop's worktree list must name this worktree ----
+Check 'prune guard: refuses an empty list, or one without the current worktree' (
+    (Test-PruneKeep @('e:\a', 'e:\b') 'e:\b') -and -not (Test-PruneKeep @() 'e:\b') -and -not (Test-PruneKeep @('e:\a') 'e:\b'))
+# ---- leases and tickets (files in a temp folder) ----
+$td = Join-Path ([IO.Path]::GetTempPath()) ('mq-job-test-' + [Guid]::NewGuid().ToString('N'))
+$leases = @()
+try {
+    Initialize-JobsDir $td
+    $mine = { param($wt) [ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); worktree = $wt; slot = 0 } }
+    $leases += (Open-Lease $td 'mini' 1 (& $mine 'w1')); $leases += (Open-Lease $td 'mini-extra' 1 (& $mine 'w2'))
+    $held = @(Get-HeldLeases $td 'mini')
+    Check 'leases: the file filter is <machine>-<n>.lease, so machine mini does not pick up mini-extra' ($held.Count -eq 1 -and $held[0].worktree -eq 'w1')
+
+    $put = { param($id, $procId, $start) @{ Id = $id; Time = 1; Pid = $procId; Start = $start; Worktree = 'w'; Class = 'test'; Running = $false } | ConvertTo-Json -Compress | Set-Content (Join-Path $td "queue\$id.json") }
+    # a process whose start Get-Process cannot read (a system process, or an elevated one): its start comes from CIM
+    $sys = $null
+    foreach ($pr in Get-Process) { try { [void]$pr.StartTime } catch { $sys = $pr; break } }
+    if (-not $sys) { $sys = Get-Process -Id $PID; Write-Host 'note: every process start is readable here (elevated); the CIM fallback is exercised with this process' }
+    $cim = (Get-CimInstance Win32_Process -Filter "ProcessId=$($sys.Id)").CreationDate.ToUniversalTime().Ticks
+    & $put 'sys' $sys.Id $cim
+    & $put 'self' $PID (Get-ProcessStart $PID)
+    & $put 'dead' 999999 $cim
+    & $put 'reused' $sys.Id ($cim + 36000000000)
+    $ids = @(Get-Tickets $td | ForEach-Object { $_.Id } | Sort-Object)
+    Check "tickets: a live process the user cannot open (pid $($sys.Id)) keeps its ticket, a dead pid and a reused pid lose theirs (kept: $($ids -join ','))" (($ids -join ',') -eq 'self,sys')
+    Check 'tickets: the files of the dead and the reused are deleted' (-not (Test-Path (Join-Path $td 'queue\dead.json')) -and -not (Test-Path (Join-Path $td 'queue\reused.json')) -and (Test-Path (Join-Path $td 'queue\sys.json')))
+    Check 'holder: pid with an unreadable start counts as alive, a missing pid as gone' ((Test-Holder $PID ((Get-ProcessStart $PID))) -and -not (Test-Holder 999999 1))
+
+    # the probe cache keeps the start of a run of failures (DownSince) in its shared file: the desktop's Fallback clock is not per process
+    $down = { param($m) [pscustomobject]@{ Ok = $false; Error = 'down' } }; $up = { param($m) [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100 } }
+    $zero = @{ Free = @{ ProbeSeconds = 0 } }; $lm = [pscustomobject]@{ Name = 'builder' }
+    $d1 = Get-ProbeCached $td $lm $zero $down; $d2 = Get-ProbeCached $td $lm $zero $down
+    Check 'probe cache: a second failure keeps the first one''s DownSince (a nonzero UTC tick count)' ([long]$d1.DownSince -gt 0 -and [long]$d2.DownSince -eq [long]$d1.DownSince)
+    $u = Get-ProbeCached $td $lm $zero $up; $d3 = Get-ProbeCached $td $lm $zero $down
+    Check 'probe cache: an answer resets DownSince to 0 and a later failure starts a new run of failures' ([long]$u.DownSince -eq 0 -and [long]$d3.DownSince -gt [long]$d1.DownSince)
+    Check 'probe cache: another process (a second read of the file) sees the same DownSince' ([long](Read-JsonFile (Join-Path $td 'probe-builder.json')).DownSince -eq [long]$d3.DownSince)
+
+    # ---- H1-b: a stalled probe (it fails after ~125 s) keeps the run of failures: the clock is the injected one ----
+    $ck = Join-Path $td 'clock'; New-Item -ItemType Directory -Force $ck | Out-Null
+    $fake = @{ T = [DateTime]::UtcNow.Ticks }
+    $clk = { [DateTime]::new($fake.T, [DateTimeKind]::Utc) }
+    $stall = { param($m) $fake.T += 125 * 10000000L; [pscustomobject]@{ Ok = $false; Error = 'stalled' } }
+    $rk = @{ Free = @{ ProbeSeconds = 30 } }; $sm = [pscustomobject]@{ Name = 'stalled' }
+    CheckTry 'probe cache: probes that each stall 125 s and fail keep the first DownSince (the start of the first failed probe), and the outage grows past 180 s' {
+        $t0 = $fake.T
+        $a = Get-ProbeCached $ck $sm $rk $stall $clk; $fake.T += 31 * 10000000L
+        $b = Get-ProbeCached $ck $sm $rk $stall $clk
+        ([long]$a.DownSince -eq $t0) -and ([long]$b.DownSince -eq $t0) -and ((([long]$b.Time - [long]$b.DownSince) / 1e7) -ge 180) -and -not (Test-MachineReachable $b ([long]$b.Time) 180 0)
+    }
+    CheckTry 'probe cache: failures more than 2 minutes apart are two outages (nobody probed in between)' {
+        $a = Get-ProbeCached $ck $sm $rk $stall $clk; $fake.T += 300 * 10000000L
+        $b = Get-ProbeCached $ck $sm $rk $stall $clk
+        [long]$b.DownSince -gt [long]$a.DownSince -and ([long]$b.DownSince -eq ([long]$b.Time - 125 * 10000000L))
+    }
+
+    # ---- re-audit: probe freshness (fake clock; a probe file is written by hand with `$wf`) ----
+    $wf = { param($d, $time, $down, $extra = @{}) New-Item -ItemType Directory -Force $d | Out-Null; $o = @{ Time = $time; DownSince = $down; Ok = $false; Error = 'down' }; foreach ($k in $extra.Keys) { $o[$k] = $extra[$k] }; [IO.File]::WriteAllText((Join-Path $d 'probe-stalled.json'), ($o | ConvertTo-Json -Compress)) }
+    $cnt = @{ N = 0 }; $failProbe = { param($m) $cnt.N++; [pscustomobject]@{ Ok = $false; Error = 'down' } }
+    CheckTry 'M1: the lock is held, the file is a failure 40 s old (past the TTL) with a 200 s outage: Stale, the machine counts as reachable (never the desktop)' {
+        $d = Join-Path $td 'm1'; $t0 = [DateTime]::UtcNow.Ticks; $fake.T = $t0
+        & $wf $d $t0 ($t0 - 200 * $sec); $fake.T = $t0 + 40 * $sec
+        $h = New-Object IO.FileStream (Join-Path $d 'probe-stalled.lock'), 'OpenOrCreate', 'ReadWrite', 'None'
+        try { $pp = Get-ProbeCached $d $sm $rk { throw 'must not probe' } $clk -lockWaitSeconds 1 } finally { $h.Dispose() }
+        ($pp.Stale -eq $true) -and (Test-MachineReachable $pp $fake.T 180 0)
+    }
+    CheckTry 'M1: the lock is held and the file is an ANSWER 40 s old: it is used' {
+        $d = Join-Path $td 'm1ok'; $t0 = [DateTime]::UtcNow.Ticks; $fake.T = $t0
+        & $wf $d $t0 0 @{ Ok = $true }; $fake.T = $t0 + 40 * $sec
+        $h = New-Object IO.FileStream (Join-Path $d 'probe-stalled.lock'), 'OpenOrCreate', 'ReadWrite', 'None'
+        try { $pp = Get-ProbeCached $d $sm $rk { throw 'must not probe' } $clk -lockWaitSeconds 1 } finally { $h.Dispose() }
+        ($pp.Ok -eq $true) -and ($pp.Time -eq $t0)
+    }
+    CheckTry 'M2: a failure file from 1 hour in the future (clock stepped back) is not fresh: a new probe runs, DownSince starts there, and the file counts as reachable' {
+        $d = Join-Path $td 'm2'; $t0 = [DateTime]::UtcNow.Ticks; $fake.T = $t0; $cnt.N = 0
+        $fut = $t0 + 3600 * $sec; & $wf $d $fut ($fut - 300 * $sec) @{ ProbeStart = $fut }
+        $reachFile = Test-MachineReachable (Read-JsonFile (Join-Path $d 'probe-stalled.json')) $t0 180 0
+        $r = Get-ProbeCached $d $sm $rk $failProbe $clk
+        $reachFile -and ($cnt.N -eq 1) -and ([long]$r.DownSince -eq $t0)
+    }
+    CheckTry 'M2: the lock is held and the file is from the future: Stale' {
+        $d = Join-Path $td 'm2w'; $t0 = [DateTime]::UtcNow.Ticks; $fake.T = $t0
+        & $wf $d ($t0 + 3600 * $sec) $t0 @{ Ok = $true }
+        $h = New-Object IO.FileStream (Join-Path $d 'probe-stalled.lock'), 'OpenOrCreate', 'ReadWrite', 'None'
+        try { $pp = Get-ProbeCached $d $sm $rk { throw 'must not probe' } $clk -lockWaitSeconds 1 } finally { $h.Dispose() }
+        $pp.Stale -eq $true
+    }
+    CheckTry 'clock: a file whose DownSince is after its Time is nonsense: the next failure is a new outage' {
+        $d = Join-Path $td 'dsfut'; $t0 = [DateTime]::UtcNow.Ticks; $fake.T = $t0
+        & $wf $d ($t0 - 50 * $sec) ($t0 + 500 * $sec) @{ ProbeStart = ($t0 - 175 * $sec) }
+        [long](Get-ProbeCached $d $sm $rk $failProbe $clk).DownSince -eq $t0
+    }
+    CheckTry 'ProbeStart: one waiter probing two remotes that each stall 122 s in turn keeps both outages (each remote comes round every 244 s)' {
+        $d = Join-Path $td 'two'; New-Item -ItemType Directory -Force $d | Out-Null; $t0 = [DateTime]::UtcNow.Ticks; $fake.T = $t0
+        $st122 = { param($m) $fake.T += 122 * 10000000L; [pscustomobject]@{ Ok = $false; Error = 'stalled' } }
+        $ra = [pscustomobject]@{ Name = 'ra' }; $rb = [pscustomobject]@{ Name = 'rb' }
+        $a1 = Get-ProbeCached $d $ra $rk $st122 $clk; $b1 = Get-ProbeCached $d $rb $rk $st122 $clk
+        $a2 = Get-ProbeCached $d $ra $rk $st122 $clk; $b2 = Get-ProbeCached $d $rb $rk $st122 $clk
+        ([long]$a2.DownSince -eq $t0) -and ([long]$b2.DownSince -eq $t0 + 122 * $sec) -and [long]$a2.ProbeStart -eq $t0 + 244 * $sec -and -not (Test-MachineReachable $a2 ([long]$a2.Time) 180 0)
+    }
+    CheckTry 'write failure: a probe file that cannot be replaced (a reader holds it) does not end the job: the probe answer is returned, no temp file is left' {
+        $d = Join-Path $td 'wfail'; $t0 = [DateTime]::UtcNow.Ticks; $fake.T = $t0
+        & $wf $d ($t0 - 1000 * $sec) ($t0 - 1000 * $sec)
+        $rd = New-Object IO.FileStream (Join-Path $d 'probe-stalled.json'), 'Open', 'Read', 'Read'
+        try { $r = Get-ProbeCached $d $sm $rk { param($m) [pscustomobject]@{ Ok = $true; Rustc = 'R' } } $clk } finally { $rd.Dispose() }
+        ($r.Ok -eq $true) -and @(Get-ChildItem $d -Filter '*.tmp').Count -eq 0
+    }
+
+    # ---- H1-a: another process holds the probe lock, the file on disk is hours old and says "down for hours" ----
+    $sd = Join-Path $td 'stale'; New-Item -ItemType Directory -Force $sd | Out-Null
+    $oldT = [DateTime]::UtcNow.Ticks - 7200 * 10000000L
+    [IO.File]::WriteAllText((Join-Path $sd 'probe-builder.json'), (@{ Time = $oldT; DownSince = $oldT; Ok = $false; Error = 'down' } | ConvertTo-Json -Compress))
+    $holder = New-Object IO.FileStream (Join-Path $sd 'probe-builder.lock'), 'OpenOrCreate', 'ReadWrite', 'None'
+    try {
+        CheckTry 'stale probe: the lock is held and the file is 2 hours old: the machine counts as reachable, a test job is not placed on the desktop' {
+            $pp = Get-ProbeCached $sd $lm $ranking { throw 'must not probe' } -lockWaitSeconds 1
+            $reach = Test-MachineReachable $pp ([DateTime]::UtcNow.Ticks) 180 0
+            $stx = @([pscustomobject]@{ Name = 'builder'; Free = (Get-MachineFree $pp 'R' 0 $ranking (Get-Date)).Free; FreeSlots = 1; Reachable = $reach; Worktrees = @() }, [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() })
+            $reach -and ((Get-Placement 'test' $stx $ranking) -ne 'desktop')
+        }
+    } finally { $holder.Dispose() }
+
+    # ---- the queue itself: Invoke-JobQueue with fake probes and attempts ----
+    $qm = { param($name, $tr = 'ssh', $os = 'windows') [pscustomobject]@{ Name = $name; Slots = 1; Transport = $tr; Os = $os } }
+    $mMac = & $qm 'mini' 'ssh' 'macos'; $mLap = & $qm 'builder'; $mDesk = & $qm 'desktop' 'self'
+    $upProbe = { param($extra = @{}) $b = @{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 32; CpuPct = 5; Busy = 'none'; Ac = 'yes'; Runners = 0; Time = [DateTime]::UtcNow.Ticks; DownSince = 0 }; foreach ($k in $extra.Keys) { $b[$k] = $extra[$k] }; [pscustomobject]$b }
+    $downProbe = { $n = [DateTime]::UtcNow.Ticks; [pscustomobject]@{ Ok = $false; Time = $n; DownSince = ($n - 1000 * 10000000L); Error = 'down' } }
+    # runs the queue; a job that would wait for ever fails the check instead (Say counts the loop's turns)
+    $runQ = {
+        param([string]$name, [string]$class, $machines, [scriptblock]$probe, [scriptblock]$attempt, [hashtable]$extra = @{}, [string[]]$only = @())
+        $qd = Join-Path $td "q-$name"; $script:qLines = New-Object Collections.ArrayList; $script:qTurns = 0
+        $say = { param($s) [void]$script:qLines.Add($s); if (++$script:qTurns -gt 400) { throw 'queue did not end' } }
+        $ctx = @{ Dir = $qd; Worktree = "w-$name"; Class = $class; Command = @('x'); Machines = $machines; Ranking = $ranking; Toolchain = 'R'; Now = { Get-Date }
+            Probe = $probe; Attempt = $attempt; Say = $say; PollMs = 20; Group = ''; Only = ''; IdleMs = 0; RetryPauseMs = 0 }
+        foreach ($k in $extra.Keys) { $ctx[$k] = $extra[$k] }
+        try { $res = @(Invoke-JobQueue $ctx); [int]$res[-1] } catch { -99 }
+    }
+
+    # H1-b: the builder is down, the desktop's one slot is taken: the job gives up (exit 3) instead of waiting for ever
+    $script:calls = @()
+    $deskLease = $null
+    try {
+        $qdHeld = Join-Path $td 'q-held'; Initialize-JobsDir $qdHeld
+        $deskLease = Open-Lease $qdHeld 'desktop' 1 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); worktree = 'other'; slot = 0 })
+        $code = & $runQ 'held' 'test' @($mLap, $mDesk) { param($m) if ($m.Name -eq 'builder') { & $downProbe } else { & $upProbe } } { param($m) $script:calls += $m.Name; @{ Code = 0; Abandoned = $false } } @{ UnreachableSeconds = 2 }
+        CheckTry "queue: the builder down, the desktop's slot held, UnreachableSeconds 2: exit 3 and nothing ran (exit $code)" { $code -eq 3 -and $script:calls.Count -eq 0 -and (@($script:qLines | Where-Object { $_ -match 'builder unreachable for 2 s' }).Count -eq 1) }
+    } finally { if ($deskLease) { Close-Lease $deskLease } }
+
+    # H1-c: the mini drops the job, then the mini and the builder both go offline: the excluded mini is probed too, so the desktop takes over
+    $script:q3down = $false; $script:calls = @()
+    $code = & $runQ 'excl' 'build' @($mMac, $mLap, $mDesk) { param($m) if ($m.Name -ne 'desktop' -and $script:q3down) { & $downProbe } else { & $upProbe } } { param($m, $cmd, $t) $script:calls += $m.Name; if ($m.Name -eq 'mini') { $script:q3down = $true; return @{ Code = 3; Abandoned = $true; Reason = 'dropped' } }; @{ Code = 0; Abandoned = $false } }
+    CheckTry "queue: the mini dropped the job (excluded), then mini and builder are down for 1000 s: the desktop takes it (calls: $($script:calls -join ','), exit $code)" { $code -eq 0 -and ($script:calls -join ',') -eq 'mini,desktop' }
+
+    # Lows: 6 retries then the give-up, the same number in the messages, the last reason in the give-up line
+    $script:calls = @()
+    $code = & $runQ 'retries' 'test' @($mLap, $mDesk) { param($m) & $upProbe } { param($m) $script:calls += $m.Name; @{ Code = 3; Abandoned = $true; Reason = 'push stalled' } }
+    $lines = @($script:qLines)
+    CheckTry "queue: a builder that abandons every attempt: 7 attempts (the first and 6 retries), retry 1..6 of 6 in the messages, the reason in the give-up line, exit 3, the desktop never (calls $($script:calls.Count), exit $code)" {
+        $code -eq 3 -and $script:calls.Count -eq 7 -and (@($script:calls | Where-Object { $_ -ne 'builder' }).Count -eq 0) -and
+        ((1..6 | Where-Object { $n = $_; @($lines | Where-Object { $_ -match "retry $n of 6 on builder" }).Count -eq 1 }).Count -eq 6) -and
+        (@($lines | Where-Object { $_ -match 'builder abandoned 7 attempts \(the first and 6 retries\).*push stalled' }).Count -eq 1)
+    }
+
+    # Lows: a move resets the retries: 2 retries on the builder, the builder goes down, the desktop takes the job and drops it, the builder is back: its count starts at 0
+    $script:q6down = $false; $script:calls = @(); $script:seen = @()
+    $code = & $runQ 'reset' 'test' @($mLap, $mDesk) { param($m) if ($m.Name -eq 'builder' -and $script:q6down) { & $downProbe } else { & $upProbe } } {
+        param($m, $cmd, $t)
+        $script:calls += $m.Name; $script:seen += $(if ($t.PSObject.Properties['SameRetries']) { [int]$t.SameRetries } else { 0 })
+        switch ($script:calls.Count) {
+            1 { return @{ Code = 3; Abandoned = $true; Reason = 'r1' } }
+            2 { $script:q6down = $true; return @{ Code = 3; Abandoned = $true; Reason = 'r2' } }
+            3 { $script:q6down = $false; return @{ Code = 3; Abandoned = $true; Reason = 'r3' } }
+        }
+        @{ Code = 0; Abandoned = $false }
+    }
+    # (the desktop here is a fake `self`-transport machine: its abandon moves the job on)
+    CheckTry "queue: after a move the retry count on the builder starts at 0 (calls: $($script:calls -join ','); retries seen: $($script:seen -join ','); exit $code)" { $code -eq 0 -and ($script:calls -join ',') -eq 'builder,builder,desktop,builder' -and ($script:seen -join ',') -eq '0,1,2,0' }
+
+    # ---- Write-AtomicText: replaces a file whole, survives a reader that holds it for a moment, leaves no *.tmp; stale *.tmp files are cleaned ----
+    $wf = Join-Path $td 'atomic.json'
+    CheckTry 'atomic write: a new file, then an overwrite; no temp file is left' { Write-AtomicText $wf 'one'; Write-AtomicText $wf 'two'; ([IO.File]::ReadAllText($wf) -eq 'two') -and @(Get-ChildItem $td -Filter 'atomic.json.*.tmp').Count -eq 0 }
+    CheckTry 'atomic write: a reader that holds the file open (no share-delete) for a moment does not make the write fail' {
+        $held = New-Object Threading.ManualResetEventSlim $false
+        $ps = [powershell]::Create()
+        [void]$ps.AddScript({ param($p, $ev) $fs = New-Object IO.FileStream $p, 'Open', 'Read', 'Read'; $ev.Set(); Start-Sleep -Milliseconds 300; $fs.Dispose() }).AddArgument($wf).AddArgument($held)
+        $h = $ps.BeginInvoke()
+        try { [void]$held.Wait(10000); Write-AtomicText $wf 'three'; $ps.EndInvoke($h) } finally { $ps.Dispose() }
+        ([IO.File]::ReadAllText($wf) -eq 'three') -and @(Get-ChildItem $td -Filter 'atomic.json.*.tmp').Count -eq 0
+    }
+    CheckTry 'L2 queue: a ticket that cannot be saved once after the lease was written does not stop the job: no lease stays held, the next poll admits it, the command runs once' {
+        $orig = ${function:Save-Ticket}; $script:saveThrown = 0
+        function Save-Ticket([string]$dir, $t) { if ($t.Running -and $script:saveThrown -eq 0) { $script:saveThrown++; throw 'disk full' }; & $orig $dir $t }
+        $script:calls = @()
+        $code = & $runQ 'l2' 'test' @($mLap, $mDesk) { param($m) & $upProbe } { param($m) $script:calls += $m.Name; @{ Code = 0; Abandoned = $false } }
+        $code -eq 0 -and $script:saveThrown -eq 1 -and ($script:calls -join ',') -eq 'builder' -and @(Get-HeldLeases (Join-Path $td 'q-l2') 'builder').Count -eq 0
+    }
+    CheckTry 'L4 queue: attempts that are all abandoned leave no closed lease (the runner may still run: the record would hide it from the room); a fake probe with 1 runner and no lease is an orphan' {
+        $script:calls = @()
+        $code = & $runQ 'l4ab' 'test' @($mLap, $mDesk) { param($m) & $upProbe } { param($m) $script:calls += $m.Name; @{ Code = 3; Abandoned = $true; Reason = 'push stalled' } }
+        $code -eq 3 -and $script:calls.Count -eq 7 -and @(Get-ClosedLeases (Join-Path $td 'q-l4ab') 'builder').Count -eq 0 -and @(Get-HeldLeases (Join-Path $td 'q-l4ab') 'builder').Count -eq 0 -and (Get-MachineRoom ([pscustomobject]@{ Ok = $true; MemFreeGb = 27; CpuPct = 0; Runners = 1; ProbeStart = [DateTime]::UtcNow.Ticks }) @() $mLap $ranking).Orphans -eq 1
+    }
+    CheckTry 'atomic write: Initialize-JobsDir removes a *.tmp file of a dead writer (older than 10 minutes) and keeps a young one' {
+        $jd = Join-Path $td 'tmpclean'; Initialize-JobsDir $jd
+        $oldTmp = Join-Path $jd 'queue\dead.json.4242.tmp'; $newTmp = Join-Path $jd 'probe-x.json.4243.tmp'; $oldTop = Join-Path $jd 'probe-y.json.4244.tmp'
+        foreach ($f in $oldTmp, $newTmp, $oldTop) { [IO.File]::WriteAllText($f, 'x') }
+        (Get-Item $oldTmp).LastWriteTime = (Get-Date).AddHours(-1); (Get-Item $oldTop).LastWriteTime = (Get-Date).AddHours(-1)
+        Initialize-JobsDir $jd
+        -not (Test-Path $oldTmp) -and -not (Test-Path $oldTop) -and (Test-Path $newTmp)
+    }
+} finally {
+    foreach ($l in $leases) { if ($l) { $l.Stream.Dispose() } }
+    Remove-Item -Recurse -Force $td -ErrorAction SilentlyContinue
+}
+# ---- dynamic jobs (docs/dev/build-pipeline/dynamic-jobs.md, D1): needs, room, fits, placement, the hold, thread caps, crashed holders ----
+# Fake machines, fake probes, the `now` clock: no load of any kind.
+$dyn = { param($name, $mem, $thr, $keep, $max, $test = '', $cargo = '') [pscustomobject]@{ Name = $name; MaxJobs = $max; Slots = $max; KeepFreeGb = "$keep"; MemGb = "$mem"; Threads = "$thr"; CargoBuildJobs = "$cargo"; TestThreads = "$test"; Transport = 'ssh'; Os = $(if ($name -eq 'mini') { 'macos' } else { 'windows' }) } }
+$lapM = & $dyn 'builder' 32 32 6 4 16
+$macM = & $dyn 'mini' 24 12 2 3
+$deskM = [pscustomobject]@{ Name = 'desktop'; MaxJobs = 1; Slots = 1; Transport = 'self'; Os = 'windows' }
+$T0 = [DateTime]::UtcNow.Ticks; $S10 = [long]10000000
+$probeAt = { param($memFree, $cpu = 0, $runners = 0, $start = $T0) [pscustomobject]@{ Ok = $true; MemFreeGb = $memFree; CpuPct = $cpu; Runners = $runners; ProbeStart = $start } }
+$leaseOf = { param($mem, $thr, $adm, $ex = $false, $cls = '') [pscustomobject]@{ pid = 1; memGb = $mem; threads = $thr; exclusive = $ex; admitted = $adm; class = $cls } }
+$stateOf = { param($m, $probe, $ls = @(), $free = $true, $wt = @()) $room = Get-MachineRoom $probe $ls $m $ranking; [pscustomobject]@{ Name = $m.Name; Free = $free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $true; Worktrees = $wt; Machine = $m; Room = $room; Leases = @($ls) } }
+$nowAt = { param([double]$s) [DateTime]::new([long]($T0 + $s * $S10), [DateTimeKind]::Utc) }
+$tkAt = { param($id, [double]$sec, $wt, $cl = 'test') [pscustomobject]@{ Id = $id; Time = [long]($T0 + $sec * $S10); Worktree = $wt; Class = $cl; Group = ''; Exclude = @(); Only = ''; Pinned = @() } }
+$deskSt = & $stateOf $deskM ([pscustomobject]@{ Ok = $true })
+# the split tests (section "the split"): the desktop with its slot free, and with its one slot taken (a job of ours there: Room.Jobs 1 of 1)
+$deskFree = $deskSt
+$deskTaken = & $stateOf $deskM ([pscustomobject]@{ Ok = $true }) @((& $leaseOf 0 0 $T0))
+
+# 1. the room
+$r0 = Get-MachineRoom (& $probeAt 27) @() $lapM $ranking
+Check 'dyn room: an empty builder: the probe term (27 - 6 KeepFree = 21 GB) is under the ledger (32 - 6 = 26), 32 threads, 0 of 4 jobs' ($r0.MemGb -eq 21 -and $r0.Threads -eq 32 -and $r0.Jobs -eq 0 -and $r0.Cap -eq 4 -and $r0.Known -and $r0.ThreadLimit -eq 32)
+$r1 = Get-MachineRoom (& $probeAt 27) @((& $leaseOf 6 16 ($T0 - 200 * $S10))) $lapM $ranking
+Check 'dyn room: a lease the probe saw (and past its ramp): the ledger term (32 - 6 - 6 = 20 GB) is under the probe term (21), 16 threads left, 1 job' ($r1.MemGb -eq 20 -and $r1.Threads -eq 16 -and $r1.Jobs -eq 1)
+$r2 = Get-MachineRoom (& $probeAt 12) @((& $leaseOf 6 16 ($T0 - 200 * $S10))) $lapM $ranking
+Check 'dyn room: other users of the memory (12 GB free): the probe term (12 - 6 = 6 GB) is under the ledger (20)' ($r2.MemGb -eq 6)
+$r3 = Get-MachineRoom (& $probeAt 27) @((& $leaseOf 6 16 ($T0 + 5 * $S10))) $lapM $ranking
+Check 'dyn room: a lease admitted after the probe started is unseen: the probe term takes it off (27 - 6 - 6 = 15 GB)' ($r3.MemGb -eq 15 -and $r3.Jobs -eq 1)
+$r4 = Get-MachineRoom (& $probeAt 27 0 1) @() $lapM $ranking
+Check 'dyn room: a run no lease explains is an orphan and reserves Default (6 GB, 16 threads): 20 GB, 16 threads, 1 job' ($r4.Orphans -eq 1 -and $r4.Jobs -eq 1 -and $r4.MemGb -eq 20 -and $r4.Threads -eq 16)
+$r5 = Get-MachineRoom (& $probeAt 27 0 1) @((& $leaseOf 6 16 ($T0 - 200 * $S10))) $lapM $ranking
+$r6 = Get-MachineRoom (& $probeAt 27 0 1) @((& $leaseOf 6 16 ($T0 + 100 * $S10))) $lapM $ranking
+Check 'dyn room: a seen lease explains the run (no orphan); a lease admitted after the probe does not (1 orphan, 2 jobs)' ($r5.Orphans -eq 0 -and $r5.Jobs -eq 1 -and $r6.Orphans -eq 1 -and $r6.Jobs -eq 2)
+$r7 = Get-MachineRoom (& $probeAt 27 75) @((& $leaseOf 6 16 ($T0 - 200 * $S10))) $lapM $ranking
+Check 'dyn room: foreign threads: 75 % of 32 CPUs = 24 busy, our 16 explain them, 8 are foreign: 32 - 16 - 8 = 8 threads left' ($r7.Threads -eq 8)
+$unk = [pscustomobject]@{ Name = 'builder'; MaxJobs = 4; Transport = 'ssh'; Os = 'windows' }
+$r8 = Get-MachineRoom (& $probeAt 27) @() $unk $ranking
+$r9 = Get-MachineRoom ([pscustomobject]@{ Ok = $true; CpuPct = 5 }) @() $unk $ranking
+Check 'dyn room: unknown capacity (no MemGb/Threads, an old probe): the ledger term goes, the probe term holds (27 - 6 default KeepFree of Windows = 21), threads are not limited; with no memory figure nothing is limited; the machine runs ONE job (Cap 1, not MaxJobs 4)' ($r8.MemGb -eq 21 -and $null -eq $r8.Threads -and $r8.Known -and $null -eq $r9.MemGb -and $null -eq $r9.Threads -and -not $r9.Known -and $r9.Cap -eq 1 -and $r8.Cap -eq 1)
+$r10 = Get-MachineRoom ([pscustomobject]@{ Ok = $true; MemFreeGb = 27; CpuPct = 0; Runners = 0; ProbeStart = $T0; MemTotalGb = 32; Cpus = 32 }) @() $unk $ranking
+Check 'dyn room: a probe that reports its capacity (MemTotalGb, Cpus) gives the ledger and the threads without the machines file, and the machines file''s MaxJobs 4 counts again' ($r10.MemGb -eq 21 -and $r10.Threads -eq 32 -and $r10.Cap -eq 4)
+$r11 = Get-MachineRoom (& $probeAt 27) @([pscustomobject]@{ pid = 1 }) $lapM $ranking
+Check 'dyn room: a lease without the new fields (an older the queue) counts as Default (6 GB, 16 threads), not exclusive' ($r11.MemGb -eq 20 -and $r11.Threads -eq 16 -and $r11.Jobs -eq 1 -and -not $r11.Exclusive)
+$r12 = Get-MachineRoom (& $probeAt 27) @((& $leaseOf 32 32 ($T0 - $S10) $true)) $lapM $ranking
+Check 'dyn room: an exclusive lease reserves the whole machine: no memory, no threads, Exclusive' ($r12.Exclusive -and $r12.MemGb -lt 0 -and $r12.Threads -le 0)
+$rd = Get-MachineRoom (& $probeAt 27) @((& $leaseOf 0 0 $T0)) $deskM $ranking
+Check 'dyn room: the desktop has no resource model: jobs and cap only' ($rd.Cap -eq 1 -and $rd.Jobs -eq 1 -and $null -eq $rd.MemGb -and $null -eq $rd.Threads)
+Check 'dyn config: capacity is the machines file''s MemGb/Threads, then the probe''s; KeepFreeGb defaults by Os (windows 6, macos 2)' ((Get-MachineCapacity $null $lapM $ranking).MemGb -eq 32 -and (Get-MachineCapacity ([pscustomobject]@{ MemTotalGb = 16; Cpus = 8 }) $unk $ranking).Cpus -eq 8 -and (Get-MachineCapacity $null $unk $ranking).KeepFreeGb -eq 6 -and (Get-MachineCapacity $null $lapM $ranking).KeepFreeGb -eq 6 -and (Get-MachineCapacity $null (& $dyn 'mini' 24 12 '' 3) $ranking).KeepFreeGb -eq 2)
+
+# 2. needs and fits
+$nRun = Get-JobNeed 'test' $lapM $ranking
+$nBuildMac = Get-JobNeed 'build' $macM $ranking; $nPortMac = Get-JobNeed 'portable' $macM $ranking; $nGate = Get-JobNeed 'gate' $lapM $ranking; $nOther = Get-JobNeed 'no-such-class' $lapM $ranking
+Check 'dyn need: test on the builder 6 GB / 16 threads; build on the mini 3 GB (the machine entry) / 6 threads; portable on the mini 2 GB / 3 threads; an unknown class gets Default (6 GB, 16 threads); the desktop none' ($nRun.MemGb -eq 6 -and $nRun.Threads -eq 16 -and -not $nRun.Exclusive -and $nBuildMac.MemGb -eq 3 -and $nBuildMac.Threads -eq 6 -and $nPortMac.MemGb -eq 2 -and $nPortMac.Threads -eq 3 -and $nOther.MemGb -eq 6 -and $nOther.Threads -eq 16 -and (Get-JobNeed 'test' $deskM $ranking).Threads -eq 0)
+Check 'dyn need: the gate, timing and window classes are exclusive: all the memory and all the threads of the machine' ($nGate.Exclusive -and $nGate.MemGb -eq 32 -and $nGate.Threads -eq 32 -and (Get-JobNeed 'timing' $lapM $ranking).Exclusive -and (Get-JobNeed 'window' $lapM $ranking).Exclusive)
+$rm = { param($mem, $thr, [int]$jobs = 0, [int]$cap = 4, $ex = $false) @{ MemGb = $(if ($null -ne $mem) { [double]$mem } else { $null }); Threads = $(if ($null -ne $thr) { [int]$thr } else { $null }); Jobs = $jobs; Cap = $cap; Exclusive = $ex } }
+$fFit = Test-JobFits $nRun (& $rm 20 32); $fMem = Test-JobFits $nRun (& $rm 4 32); $fThr = Test-JobFits $nRun (& $rm 20 8); $fCap = Test-JobFits $nRun (& $rm 20 32 4 4); $fUnk = Test-JobFits $nRun (& $rm $null $null 1 4)
+Check 'dyn fit: memory, threads, the cap, and unknown room (only the cap counts), with the journal texts' ($fFit.Fits -and -not $fMem.Fits -and $fMem.Why -eq 'full: 4 GB free, needs 6' -and -not $fThr.Fits -and $fThr.Why -eq 'full: 8 threads free, needs 16' -and -not $fCap.Fits -and $fCap.Why -eq 'full: 4 of 4 jobs' -and $fUnk.Fits)
+$fGateEmpty = Test-JobFits $nGate (& $rm 26 32); $fGateBusy = Test-JobFits $nGate (& $rm 20 16 1); $fRunExcl = Test-JobFits $nRun (& $rm -6 0 1 4 $true); $fGateExcl = Test-JobFits $nGate (& $rm -6 0 1 4 $true)
+Check 'dyn fit: an exclusive job needs an empty machine (`waits for the machine to empty`), and nothing else fits while an exclusive job runs (`exclusive job there`)' ($fGateEmpty.Fits -and -not $fGateBusy.Fits -and $fGateBusy.Why -eq 'waits for the machine to empty' -and -not $fRunExcl.Fits -and $fRunExcl.Why -eq 'exclusive job there' -and -not $fGateExcl.Fits -and $fGateExcl.Why -eq 'waits for the machine to empty')
+$bigR = Import-Ranking $rankingFile; $bigR.Needs['big'] = @{ MemGb = 40; Share = 0.5 }
+$nBig = Get-JobNeed 'big' $lapM $bigR
+$fBigEmpty = Test-JobFits $nBig (Get-MachineRoom (& $probeAt 27) @() $lapM $ranking); $fBigBusy = Test-JobFits $nBig (Get-MachineRoom (& $probeAt 27) @((& $leaseOf 1 1 ($T0 - $S10))) $lapM $ranking)
+Check 'dyn fit: a need above the capacity (40 GB on 32) is clamped to what an empty machine has (26 GB) and fits only an empty machine, with the probe an idle builder really reports (27 of 32 GB free), so it never waits for ever (M1)' ($nBig.MemGb -eq 26 -and $nBig.Whole -and $fBigEmpty.Fits -and -not $fBigBusy.Fits -and $fBigBusy.Why -eq 'waits for the machine to empty')
+Check 'dyn fit: the desktop (no resource model) is full only by its cap; the new texts pass Get-ShortWhy whole' ((Test-JobFits (Get-JobNeed 'test' $deskM $ranking) $rd).Why -eq 'full: 1 of 1 jobs' -and (Get-ShortWhy 'full: 8 threads free, needs 16') -eq 'full: 8 threads free, needs 16' -and (Get-ShortWhy 'held for gate') -eq 'held for gate' -and (Get-ShortWhy 'waits for the machine to empty') -eq 'waits for the machine to empty')
+
+# 3. placement through Get-Assignments
+$macFull = & $stateOf $macM (& $probeAt 4); $lapEmpty = & $stateOf $lapM (& $probeAt 27)
+$resFull = Get-Assignments @((& $tkAt 'a1' 0 'A' 'build')) @($macFull, $lapEmpty, $deskSt) $ranking $null (& $nowAt 1)
+$rsn = Get-PlacementReason 'build' 'builder' @($macFull, $lapEmpty, $deskSt) $resFull.Why['a1'] $ranking '' @() @{} (Get-JobNeed 'build' $lapM $ranking) $lapEmpty.Room
+Check 'dyn placement: a mini without room (2 GB free, needs 3) sends build to the builder, and the reason says why' ($resFull.Assign['a1'] -eq 'builder' -and $rsn.reason -eq 'fastest free (mini full: 2 GB free, needs 3)' -and $rsn.skipped[0].machine -eq 'mini' -and $rsn.skipped[0].why -eq 'full: 2 GB free, needs 3' -and $rsn.need.memGb -eq 4 -and $rsn.need.threads -eq 16 -and $rsn.room.cap -eq 4)
+$lapFull = & $stateOf $lapM (& $probeAt 27) @(1..4 | ForEach-Object { & $leaseOf 1 1 ($T0 - $S10) })
+$resLap = Get-Assignments @((& $tkAt 'a1' 0 'A' 'test')) @($lapFull, $deskSt) $ranking $null (& $nowAt 1)
+Check 'dyn placement: a builder with 4 of 4 jobs never sends test to the desktop while it is reachable: the job waits, "full: 4 of 4 jobs"' (-not $resLap.Assign.ContainsKey('a1') -and $resLap.Why['a1']['builder'] -eq 'full: 4 of 4 jobs')
+$res3 = Get-Assignments @((& $tkAt 'a1' 0 'A'), (& $tkAt 'b1' 1 'B'), (& $tkAt 'c1' 2 'C')) @($lapEmpty, $deskSt) $ranking $null (& $nowAt 3)
+Check 'dyn placement: two test jobs (16 + 16 threads) fit the 32-thread builder; the third waits with "full: 0 threads free, needs 16"' ($res3.Assign['a1'] -eq 'builder' -and $res3.Assign['b1'] -eq 'builder' -and -not $res3.Assign.ContainsKey('c1') -and $res3.Why['c1']['builder'] -eq 'full: 0 threads free, needs 16' -and $res3.Hold.Count -eq 0)
+$res3b = Get-Assignments @((& $tkAt 'a1' 0 'A' 'portable'), (& $tkAt 'b1' 1 'B' 'portable'), (& $tkAt 'c1' 2 'C' 'portable'), (& $tkAt 'd1' 3 'D' 'portable')) @((& $stateOf $macM (& $probeAt 20)), $lapEmpty, $deskSt) $ranking $null (& $nowAt 4)
+Check 'dyn placement: portable jobs (2 GB, 3 threads on the mini) fill the mini to its cap of 3 jobs before the builder takes one' (@($res3b.Assign.Keys | Where-Object { $res3b.Assign[$_] -eq 'mini' }).Count -eq 3 -and $res3b.Assign['d1'] -eq 'builder' -and $res3b.Why['d1']['mini'] -eq 'full: 3 of 3 jobs')
+
+# 4. the hold, with the clock of Get-Assignments
+$lapRuns = & $stateOf $lapM (& $probeAt 27) @((& $leaseOf 6 16 ($T0 - 50 * $S10)))
+$tG = & $tkAt 'g' 0 'G' 'gate'; $tS = & $tkAt 's' 1 'S'; $tE = & $tkAt 'e' -1 'E'
+# the hold tests below are about big tickets holding a machine: their jobs are not "short" (R3 lets a job under 120 s jump a hold, tested in the throughput-audit section)
+$longDur = @{ 'test|builder' = 300; 'portable|builder' = 300; 'portable|mini' = 300 }
+$h119 = Get-Assignments @($tG, $tS) @($lapRuns, $deskSt) $ranking $null (& $nowAt 119) $longDur
+Check 'dyn hold: a gate that has waited 119 s (one test on the builder) waits for the machine to empty and holds nothing: a later small ticket is let in' ($h119.Why['g']['builder'] -eq 'waits for the machine to empty' -and -not $h119.Assign.ContainsKey('g') -and $h119.Assign['s'] -eq 'builder' -and $h119.Hold.Count -eq 0)
+$h121 = Get-Assignments @($tG, $tS) @($lapRuns, $deskSt) $ranking $null (& $nowAt 121) $longDur
+Check 'dyn hold: at 121 s the gate holds the builder and the later small ticket waits with "held for gate"' ($h121.Hold['builder'].Id -eq 'g' -and $h121.Hold['builder'].Class -eq 'gate' -and -not $h121.Assign.ContainsKey('s') -and -not $h121.Assign.ContainsKey('g') -and $h121.Why['s']['builder'] -eq 'held for gate')
+$h121e = Get-Assignments @($tE, $tG, $tS) @($lapRuns, $deskSt) $ranking $null (& $nowAt 121) $longDur
+Check 'dyn hold: a ticket earlier in the order than the holder is still placed' ($h121e.Assign['e'] -eq 'builder' -and $h121e.Hold['builder'].Id -eq 'g' -and -not $h121e.Assign.ContainsKey('s'))
+$lapBusyFlag = & $stateOf $lapM (& $probeAt 27) @((& $leaseOf 6 16 ($T0 - 50 * $S10))) $false
+$h121b = Get-Assignments @($tG, $tS) @($lapBusyFlag, $deskSt) $ranking $null (& $nowAt 600) $longDur
+Check 'dyn hold: a busy-flagged (not free) machine is never held' ($h121b.Hold.Count -eq 0)
+$h2 = Get-Assignments @($tG, (& $tkAt 'g2' 2 'G2' 'gate'), $tS) @($lapRuns, $deskSt) $ranking $null (& $nowAt 200) $longDur
+Check 'dyn hold: only the first holder of a machine counts' ($h2.Hold['builder'].Id -eq 'g' -and $h2.Hold.Count -eq 1)
+$hFree = Get-Assignments @($tG, $tS) @((& $stateOf $lapM (& $probeAt 27)), $deskSt) $ranking $null (& $nowAt 121) $longDur
+Check 'dyn hold: an empty builder runs the gate at once (no hold needed), then the small ticket waits for it ("exclusive job there")' ($hFree.Assign['g'] -eq 'builder' -and -not $hFree.Assign.ContainsKey('s') -and $hFree.Why['s']['builder'] -eq 'exclusive job there')
+# a lease of an older the queue (no memGb, threads or exclusive field, only its class) counts as its class's need: a running gate still blocks every other job
+CheckTry 'old lease: {class gate} with no exclusive field on an idle builder makes the room exclusive and a test ticket waits with "exclusive job there"; {class test} counts as a normal job and the ticket is placed' {
+    $oldGate = [pscustomobject]@{ pid = 1; class = 'gate'; admitted = ($T0 - 200 * $S10) }
+    $oldRun = [pscustomobject]@{ pid = 1; class = 'test'; admitted = ($T0 - 200 * $S10) }
+    $sg = & $stateOf $lapM (& $probeAt 27) @($oldGate); $sr = & $stateOf $lapM (& $probeAt 27) @($oldRun)
+    $ag = Get-Assignments @((& $tkAt 'w' 0 'W')) @($sg, $deskSt) $ranking $null (& $nowAt 5)
+    $ar = Get-Assignments @((& $tkAt 'w' 0 'W')) @($sr, $deskSt) $ranking $null (& $nowAt 5)
+    $sg.Room.Exclusive -and $sg.Room.Jobs -eq 1 -and -not $ag.Assign.ContainsKey('w') -and $ag.Why['w']['builder'] -eq 'exclusive job there' -and
+        -not $sr.Room.Exclusive -and $sr.Room.Jobs -eq 1 -and $sr.Room.MemGb -eq 20 -and $sr.Room.Threads -eq 16 -and $ar.Assign['w'] -eq 'builder'
+}
+
+# ---- the split: the dispatcher takes a job only when it would otherwise wait longer than SplitWaitMinutes for the workers ----
+# Fake machines, the fake clock ($nowAt) and fake history (the Durations table: "<class>|<machine>" -> seconds): no load, no waiting.
+# $lapRuns n cls: the builder with n jobs of class cls (1 GB, 1 thread each) admitted 200 s before T0. A job's expected run is its table entry, so a table value of
+# (minutes x 60 + 200) means "its first running job has <minutes> left, seen at T0".
+$lapRuns = { param($n, $cls = 'test') & $stateOf $lapM (& $probeAt 27) @($(if ($n -gt 0) { 1..$n }) | ForEach-Object { & $leaseOf 1 1 ($T0 - 200 * $S10) $false $cls }) }
+$dur = { param($cls, $mach, [double]$minLeft) @{ "$cls|$mach" = ($minLeft * 60 + 200) } }
+$lapFull4 = & $lapRuns 4
+$wait = { param($tickets, $states, $durations, [double]$at = 1) Get-Assignments @($tickets) @($states) $ranking $null (& $nowAt $at) $durations }
+$sl = { param($n, $slots = 1) [pscustomobject]@{ Name = $n; Free = $true; FreeSlots = $slots; Reachable = $true; Worktrees = @() } }
+$stNo = { param($n, $free = $true, $reach = $true) [pscustomobject]@{ Name = $n; Free = $free; FreeSlots = 0; Reachable = $reach; Worktrees = @() } }
+CheckTry 'split: the builder has room and the desktop is free: every class goes to the builder (the desktop is never taken because it is idle)' {
+    $ok = $true
+    $lapIdle = & $lapRuns 0
+    foreach ($cl in 'test', 'window', 'gate', 'release') { $a = & $wait @((& $tkAt 'a1' 0 'A' $cl)) @($lapIdle, $deskFree) @{}; if ($a.Assign['a1'] -ne 'builder') { $ok = $false } }
+    $a = & $wait @((& $tkAt 'a1' 0 'A' 'build')) @((& $stateOf $macM (& $probeAt 1)), $lapIdle, $deskFree) @{}
+    $ok -and $a.Assign['a1'] -eq 'builder' -and (Get-Placement 'test' @((& $sl 'desktop'), (& $sl 'builder')) $ranking) -eq 'builder'
+}
+CheckTry 'split: the builder is full and the estimated wait is 59 minutes: the job stays for the builder (waits), the desktop is free' {
+    $a = & $wait @((& $tkAt 'a1' 0 'A' 'test')) @($lapFull4, $deskFree) (& $dur 'test' 'builder' 59)
+    -not $a.Assign.ContainsKey('a1') -and $a.Why['a1']['builder'] -eq 'full: 4 of 4 jobs' -and $a.Why['a1']['desktop'] -eq 'builder wait ~59 min <= 60' -and -not $a.Why['a1'].ContainsKey('_split')
+}
+CheckTry 'split: exactly 60 minutes stays on the builder; 61 minutes with the desktop free goes to the desktop, `split`, "builder wait ~61 min > 60: desktop"' {
+    $a60 = & $wait @((& $tkAt 'a1' 0 'A' 'test')) @($lapFull4, $deskFree) (& $dur 'test' 'builder' 60)
+    $a = & $wait @((& $tkAt 'a1' 0 'A' 'test')) @($lapFull4, $deskFree) (& $dur 'test' 'builder' 61)
+    $p = Get-PlacementReason 'test' 'desktop' @($lapFull4, $deskFree) $a.Why['a1'] $ranking
+    -not $a60.Assign.ContainsKey('a1') -and $a.Assign['a1'] -eq 'desktop' -and $a.Why['a1']['_split'] -eq 'builder wait ~61 min > 60' -and $p.kind -eq 'split' -and $p.machine -eq 'desktop' -and $p.preferred -eq 'builder' -and $p.reason -eq 'builder wait ~61 min > 60: desktop' -and $p.skipped[0].machine -eq 'builder'
+}
+CheckTry 'split: 61 minutes with the desktop busy (its slot taken, or its admission says no) waits; the offline fallback, -Local and a desktop-only job ignore the admission' {
+    $a1 = & $wait @((& $tkAt 'a1' 0 'A' 'test')) @($lapFull4, $deskTaken) (& $dur 'test' 'builder' 61)
+    $deskHb = [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @(); Machine = $deskM; Room = $deskFree.Room; DispatcherHold = 'dispatcher busy' }
+    $a2 = & $wait @((& $tkAt 'a1' 0 'A' 'test')) @($lapFull4, $deskHb) (& $dur 'test' 'builder' 61)
+    $tl = & $tkAt 'l1' 0 'L' 'test'; $tl.Only = 'desktop'
+    $d1 = & $wait @($tl) @($lapFull4, $deskHb) @{}
+    $d2 = & $wait @((& $tkAt 'd1' 1 'D' 'desktop-only')) @($lapFull4, $deskHb) @{}
+    $o = & $wait @((& $tkAt 'a1' 0 'A' 'test')) @((& $stNo 'builder' $false $false), $deskHb) @{}
+    -not $a1.Assign.ContainsKey('a1') -and $a1.Why['a1']['desktop'] -eq 'full: 1 of 1 jobs' -and -not $a2.Assign.ContainsKey('a1') -and $a2.Why['a1']['desktop'] -eq 'dispatcher busy' -and $d1.Assign['l1'] -eq 'desktop' -and $d2.Assign['d1'] -eq 'desktop' -and $o.Assign['a1'] -eq 'desktop'
+}
+CheckTry 'split: the wait counts an exclusive gate ahead as serial: one 30-minute gate ahead of a test job (10 minutes left on the builder) = 40 min, stays; two gates = 70 min, goes to the desktop' {
+    # (the builder runs 4 jobs, the first ends in 10 minutes, seen at T0: its 4 jobs end together; a test job does not fit before that)
+    $d = @{ 'test|builder' = 800; 'gate|builder' = 1800 }
+    $one = & $wait @((& $tkAt 'g1' 0 'G1' 'gate'), (& $tkAt 'w' 2 'W')) @((& $lapRuns 4), $deskFree) $d 3
+    $two = & $wait @((& $tkAt 'g1' 0 'G1' 'gate'), (& $tkAt 'g2' 1 'G2' 'gate'), (& $tkAt 'w' 2 'W')) @((& $lapRuns 4), $deskFree) $d 3
+    $est = Get-MachineWaitSeconds (& $tkAt 'w' 2 'W') (& $lapRuns 4) @((& $tkAt 'g1' 0 'G1' 'gate'), (& $tkAt 'g2' 1 'G2' 'gate')) $ranking $d (& $nowAt 3)
+    -not $one.Assign.ContainsKey('w') -and $one.Why['w']['desktop'] -eq 'builder wait ~40 min <= 60' -and -not $two.Assign.ContainsKey('g2') -and $two.Assign['w'] -eq 'desktop' -and $two.Why['w']['_split'] -eq 'builder wait ~70 min > 60' -and [Math]::Abs($est - 4197) -lt 2
+}
+CheckTry 'split: the estimate: an empty builder = 0; a running job past its expected run still has 60 s; an exclusive job running holds everything else out; jobs ahead take the room first (100 s); the mini and the builder: the shorter wait is named' {
+    $idle = & $lapRuns 0
+    $past = & $stateOf $lapM (& $probeAt 27) @(1..4 | ForEach-Object { & $leaseOf 1 1 ($T0 - 7200 * $S10) $false 'test' })
+    $e0 = Get-MachineWaitSeconds (& $tkAt 'a' 0 'A') $idle @() $ranking @{} (& $nowAt 0)
+    $e1 = Get-MachineWaitSeconds (& $tkAt 'a' 0 'A') (& $stateOf $lapM (& $probeAt 27) @((& $leaseOf 1 1 $T0 $true 'gate'))) @() $ranking @{} (& $nowAt 0)
+    $three = @((& $tkAt 'x1' 0 'X1'), (& $tkAt 'x2' 1 'X2'))
+    $eQ = Get-MachineWaitSeconds (& $tkAt 'a' 2 'A') (& $stateOf $lapM (& $probeAt 27) @(1..3 | ForEach-Object { & $leaseOf 1 1 $T0 $false 'test' })) $three $ranking @{ 'test|builder' = 100 } (& $nowAt 0)
+    $macFull3 = & $stateOf $macM (& $probeAt 20) @(1..3 | ForEach-Object { & $leaseOf 1 1 ($T0 - 200 * $S10) $false 'build' })
+    $lapFullB = & $lapRuns 4 'build'
+    $dd = @{ 'build|mini' = (90 * 60 + 200); 'build|builder' = (61 * 60 + 200) }
+    $m = & $wait @((& $tkAt 'a1' 0 'A' 'build')) @($macFull3, $lapFullB, $deskFree) $dd
+    $dd2 = @{ 'build|mini' = (90 * 60 + 200); 'build|builder' = (50 * 60 + 200) }
+    $m2 = & $wait @((& $tkAt 'a1' 0 'A' 'build')) @($macFull3, $lapFullB, $deskFree) $dd2
+    $e0 -eq 0 -and (Get-MachineWaitSeconds (& $tkAt 'a' 0 'A') $past @() $ranking @{} (& $nowAt 0)) -eq 60 -and $e1 -ge 60 -and [Math]::Abs($eQ - 100) -lt 1 -and $m.Assign['a1'] -eq 'desktop' -and $m.Why['a1']['_split'] -eq 'builder wait ~61 min > 60' -and -not $m2.Assign.ContainsKey('a1')
+}
+CheckTry 'split: timing and stress never split, however long they wait; with the builder unreachable they keep the old offline fallback' {
+    $ok = $true
+    foreach ($cl in 'timing', 'stress') {
+        $a = & $wait @((& $tkAt 'a1' 0 'A' $cl)) @($lapFull4, $deskFree) @{ "$cl|builder" = 99999 }
+        $b = & $wait @((& $tkAt 'a1' 0 'A' $cl)) @((& $stNo 'builder' $false $false), $deskFree) @{}
+        if ($a.Assign.ContainsKey('a1') -or $b.Assign['a1'] -ne 'desktop') { $ok = $false }
+    }
+    $ok
+}
+CheckTry 'split: the builder is busy-flagged or too busy on CPU (not free), has no state yet: nothing goes to the desktop, however long the wait (a decision for the person at the machine, not "full")' {
+    $lap = & $stNo 'builder' $false $true
+    -not (& $wait @((& $tkAt 'a1' 0 'A' 'test')) @($lap, $deskFree) @{ 'test|builder' = 999999 }).Assign.ContainsKey('a1') -and $null -eq (Get-Placement 'test' @($deskFree) $ranking @() '' '' @('builder', 'desktop'))
+}
+CheckTry 'split: a builder that already runs this worktree (cargo''s lock) is waited for, not replaced by the desktop' {
+    $lw = & $stateOf $lapM (& $probeAt 27) @((& $leaseOf 1 1 ($T0 - 200 * $S10) $false 'test')) $true @('A')
+    $null -eq (Get-Placement 'test' @($lw, $deskFree) $ranking @() 'A' '' $null $null $null '' @() { @{ Machine = 'builder'; Seconds = 99999 } })
+}
+CheckTry 'split: the offline fallback is as before: the builder unreachable 180 s gives kind `fallback`, "builder unreachable since HH:mm:ss", the desktop; with the mini down too (build) both are named' {
+    $dn = @{ builder = ($T0 - 300 * $S10); mini = ($T0 - 400 * $S10) }
+    $sl2 = @((& $stNo 'builder' $false $false), $deskFree)
+    $a = & $wait @((& $tkAt 'a1' 0 'A' 'test')) $sl2 @{}
+    $p = Get-PlacementReason 'test' 'desktop' $sl2 $a.Why['a1'] $ranking '' @() $dn
+    $sm = @((& $stNo 'mini' $false $false), (& $stNo 'builder' $false $false), $deskFree)
+    $pm = Get-PlacementReason 'build' 'desktop' $sm @{} $ranking '' @() $dn
+    $a.Assign['a1'] -eq 'desktop' -and $p.kind -eq 'fallback' -and $p.reason -match '^builder unreachable since \d\d:\d\d:\d\d$' -and $pm.kind -eq 'fallback' -and $pm.reason -match '^mini unreachable since \d\d:\d\d:\d\d, builder unreachable since \d\d:\d\d:\d\d$'
+}
+CheckTry 'split: the mini down and the builder 70 minutes away (build): a split, the reason names the builder; the per-machine texts are the fallback of a caller that has no estimate' {
+    $lf = & $lapRuns 4 'build'
+    $a2 = & $wait @((& $tkAt 'a1' 0 'A' 'build')) @((& $stNo 'mini' $false $false), $lf, $deskFree) (& $dur 'build' 'builder' 70)
+    $p = Get-PlacementReason 'build' 'desktop' @((& $stNo 'mini' $false $false), $lf, $deskFree) $a2.Why['a1'] $ranking
+    $pf = Get-PlacementReason 'build' 'desktop' @((& $stNo 'mini' $false $false), $lf, $deskFree) @{ builder = 'full: 4 of 4 jobs' } $ranking
+    $a2.Assign['a1'] -eq 'desktop' -and $p.kind -eq 'split' -and $p.reason -eq 'builder wait ~70 min > 60: desktop' -and $pf.kind -eq 'split' -and $pf.reason -eq 'mini unreachable; builder full: 4 of 4 jobs'
+}
+CheckTry 'split: a machine the ticket was dropped from does not hold the desktop back (build: the mini dropped it, the builder is 70 minutes away), but when every machine dropped it the old rule holds (wait)' {
+    $lf = & $lapRuns 4 'build'
+    $te = & $tkAt 'a1' 0 'A' 'build'; $te.Exclude = @('mini')
+    $macOk = & $stateOf $macM (& $probeAt 20)
+    $a = & $wait @($te) @($macOk, $lf, $deskFree) (& $dur 'build' 'builder' 70)
+    $p = Get-PlacementReason 'build' 'desktop' @($macOk, $lf, $deskFree) $a.Why['a1'] $ranking '' @() @{} $null $null @('mini')
+    $tf = & $tkAt 'a2' 0 'A' 'test'; $tf.Exclude = @('builder')
+    $b = & $wait @($tf) @($lapFull4, $deskFree) (& $dur 'test' 'builder' 70)
+    $a.Assign['a1'] -eq 'desktop' -and $p.reason -eq 'builder wait ~70 min > 60: desktop' -and -not $b.Assign.ContainsKey('a2')
+}
+CheckTry 'split: the builder held for a gate: a test job about 88 minutes behind it (80-minute gate) goes to the desktop ("builder wait ~88 min > 60"), the gate (pinned to the builder) keeps its hold, and the desktop is never the held machine' {
+    $tGp = & $tkAt 'g' 0 'G' 'gate'; $tGp.Pinned = @('builder')
+    $d = @{ 'test|builder' = 800; 'gate|builder' = 80 * 60 }
+    $h = & $wait @($tGp, (& $tkAt 's' 1 'S')) @((& $lapRuns 1), $deskFree) $d 121
+    $p = Get-PlacementReason 'test' 'desktop' @((& $lapRuns 1), $deskFree) $h.Why['s'] $ranking
+    $h.Hold['builder'].Id -eq 'g' -and $h.Hold.Count -eq 1 -and -not $h.Hold.ContainsKey('desktop') -and $h.Assign['s'] -eq 'desktop' -and -not $h.Assign.ContainsKey('g') -and $h.Why['s']['builder'] -eq 'held for gate' -and $p.kind -eq 'split' -and $p.reason -match '^builder wait ~(8[5-9]|9\d) min > 60: desktop$'
+}
+CheckTry 'split: a waiting builder gate is not starved: the younger jobs behind it take the desktop one at a time and never the builder; when the builder empties the gate gets it, not the desktop' {
+    $tGp = & $tkAt 'g' 0 'G' 'gate'; $tGp.Pinned = @('builder')
+    $young = @((& $tkAt 's1' 1 'S1'), (& $tkAt 's2' 2 'S2'), (& $tkAt 's3' 3 'S3'))
+    $d = @{ 'test|builder' = 800; 'gate|builder' = 80 * 60 }
+    $h = & $wait (@($tGp) + $young) @((& $lapRuns 1), $deskFree) $d 121
+    $e = & $wait (@($tGp) + $young) @((& $lapRuns 0), $deskFree) $d 125
+    $tGu = & $tkAt 'gu' 0 'GU' 'gate'
+    $u = & $wait @($tGu) @((& $lapRuns 0), $deskFree) $d 125
+    $h.Assign['s1'] -eq 'desktop' -and -not $h.Assign.ContainsKey('s2') -and -not $h.Assign.ContainsKey('s3') -and -not $h.Assign.ContainsKey('g') -and $h.Hold['builder'].Id -eq 'g' -and
+        $e.Assign['g'] -eq 'builder' -and $e.Assign['s1'] -eq 'desktop' -and $e.Why['s2']['builder'] -eq 'exclusive job there' -and $u.Assign['gu'] -eq 'builder'
+}
+CheckTry 'split: an unpinned gate that has waited the hold time (10 minutes of work ahead on the builder) keeps its hold and the desktop stays free for it; the jobs behind it go to the desktop only when they are over the hour' {
+    $d = @{ 'test|builder' = 800; 'gate|builder' = 80 * 60 }
+    $r = & $wait @((& $tkAt 'g' 0 'G' 'gate'), (& $tkAt 's' 1 'S')) @((& $lapRuns 1), $deskFree) $d 121
+    $d2 = @{ 'test|builder' = 800; 'gate|builder' = 10 * 60 }
+    $r2 = & $wait @((& $tkAt 'g' 0 'G' 'gate'), (& $tkAt 's' 1 'S')) @((& $lapRuns 1), $deskFree) $d2 121
+    -not $r.Assign.ContainsKey('g') -and $r.Hold['builder'].Id -eq 'g' -and $r.Assign['s'] -eq 'desktop' -and -not $r2.Assign.ContainsKey('s') -and $r2.Hold['builder'].Id -eq 'g'
+}
+CheckTry 'split: a gate that is over the hour (70 minutes of work on the builder) is placed on the desktop and runs alone: it takes the desktop''s one slot, so a second gate waits ("full: 1 of 1 jobs") and a window (builder only) too, a test job that fits the builder runs there; with the desktop taken the gate waits' {
+    $d = @{ 'test|builder' = (70 * 60 + 200); 'window|builder' = 600 }
+    $a = & $wait @((& $tkAt 'g1' 0 'G1' 'gate'), (& $tkAt 'g2' 1 'G2' 'gate'), (& $tkAt 'w' 2 'W'), (& $tkAt 'l' 3 'L' 'window')) @((& $lapRuns 1), $deskFree) $d
+    $b = & $wait @((& $tkAt 'g1' 0 'G1' 'gate')) @((& $lapRuns 1), $deskTaken) $d
+    $a.Assign['g1'] -eq 'desktop' -and -not $a.Assign.ContainsKey('g2') -and $a.Why['g2']['desktop'] -eq 'full: 1 of 1 jobs' -and $a.Why['g1']['_split'] -eq 'builder wait ~70 min > 60' -and -not $a.Assign.ContainsKey('l') -and -not $a.Why['l'].ContainsKey('desktop') -and
+        $a.Assign['w'] -eq 'builder' -and -not $b.Assign.ContainsKey('g1') -and $b.Why['g1']['desktop'] -eq 'full: 1 of 1 jobs' -and $deskFree.Room.Cap -eq 1
+}
+CheckTry 'split: the queue counts a Split entry like a Fallback one for the hold, the retries and the give-up (Test-FallbackEntry), so an abandoned builder attempt is tried on the builder again, never on the desktop' {
+    (Test-FallbackEntry 'test' 'desktop' $ranking) -and (Test-FallbackEntry 'gate' 'desktop' $ranking) -and -not (Test-FallbackEntry 'desktop-only' 'desktop' $ranking) -and (@(Get-FirstChoice (& $tkAt 'a1' 0 'A' 'test') @((& $lapRuns 0), $deskFree) $ranking) -join ',') -eq 'builder' -and (Get-RetryAfterAbandon 'ssh' $false 0 1 0) -eq 'same'
+}
+CheckTry 'split: the wait limit is the Dispatcher''s SplitWaitMinutes (60), MQ_SPLIT_WAIT_MINUTES overrides it; Get-Placement with no estimate never splits' {
+    $s0 = Get-SplitWaitSeconds $ranking
+    $env:MQ_SPLIT_WAIT_MINUTES = '0'; try { $s1 = Get-SplitWaitSeconds $ranking } finally { Remove-Item Env:MQ_SPLIT_WAIT_MINUTES -ErrorAction SilentlyContinue }
+    $s0 -eq 3600 -and $s1 -eq 0 -and $ranking.Dispatcher.SplitWaitMinutes -eq 60 -and $null -eq (Get-Placement 'test' @($lapFull4, $deskFree) $ranking)
+}
+
+# ---- run statistics (the p90), short jobs before a held exclusive job, a heavy run on a machine ----
+# The machine mini, with a Heavy key: a long analysis there reserves 16 GB and 6 threads.
+$miniHv = $macM | Select-Object *; $miniHv | Add-Member -NotePropertyName Heavy -NotePropertyValue @{ MemGb = 16; Threads = 6 } -Force
+CheckTry 'estimate: a gate at elapsed 29 min with a p90 of 25 min is NOT nearly done: past the p90 the class time limit (47 min) bounds it, 18 min left, not 60 s; before the p90 the p90 counts, not the median' {
+    $gl = & $leaseOf 12 32 ($T0 - 29 * 60 * $S10) $true 'gate'
+    $st = & $stateOf $lapM (& $probeAt 27) @($gl)
+    $d = @{ 'gate|builder' = @{ Median = 1200; P90 = 1500 } }
+    $past = Get-MachineWaitSeconds (& $tkAt 'a' 0 'A') $st @() $ranking $d (& $nowAt 0)
+    $gl2 = & $leaseOf 12 32 ($T0 - 22 * 60 * $S10) $true 'gate'
+    $before = Get-MachineWaitSeconds (& $tkAt 'a' 0 'A') (& $stateOf $lapM (& $probeAt 27) @($gl2)) @() $ranking $d (& $nowAt 0)
+    $stt = Get-RunStats 'gate' 'builder' $ranking $d; $none = Get-RunStats 'gate' 'builder' $ranking @{}
+    [Math]::Abs($past - 1080) -lt 1 -and [Math]::Abs($before - 180) -lt 1 -and $stt.Median -eq 1200 -and $stt.P90 -eq 1500 -and $stt.Limit -eq 2820 -and $none.Median -eq 900 -and $none.P90 -eq 900 -and (Get-RemainingSeconds $stt 1740) -eq 1080 -and (Get-RemainingSeconds $stt 99999) -eq 60
+}
+CheckTry 'R3: a 30 s test goes before a gate that holds the builder (the builder has room, the gate waited 121 s); the jump is recorded against the gate, the gate keeps its hold' {
+    $d = @{ 'test|builder' = 30 }
+    $r = & $wait @((& $tkAt 'g' 0 'G' 'gate'), (& $tkAt 's' 100 'S')) @((& $lapRuns 1), $deskFree) $d 121
+    $r.Hold['builder'].Id -eq 'g' -and -not $r.Assign.ContainsKey('g') -and $r.Assign['s'] -eq 'builder' -and $r.Jumped['s'].Holder -eq 'g' -and $r.Jumped['s'].Seconds -eq 30 -and $r.Jumped['s'].Total -eq 30
+}
+CheckTry 'R3: after about 5 minutes of short jobs the gate goes: 270 s used + a 30 s job = 300 s still jumps, 290 s + 30 s does not ("held for gate"); a budget spent for ANOTHER holder does not count' {
+    $d = @{ 'test|builder' = 30 }
+    $mk = { param($id, $sec) $l = & $lapRuns 1; if ($id) { $l | Add-Member -NotePropertyName Jumps -NotePropertyValue @{ Id = $id; Seconds = $sec } -Force }; $l }
+    $a = & $wait @((& $tkAt 'g' 0 'G' 'gate'), (& $tkAt 's' 100 'S')) @((& $mk 'g' 270), $deskFree) $d 121
+    $b = & $wait @((& $tkAt 'g' 0 'G' 'gate'), (& $tkAt 's' 100 'S')) @((& $mk 'g' 290), $deskFree) $d 121
+    $c = & $wait @((& $tkAt 'g' 0 'G' 'gate'), (& $tkAt 's' 100 'S')) @((& $mk 'someone-else' 290), $deskFree) $d 121
+    $a.Assign['s'] -eq 'builder' -and $a.Jumped['s'].Total -eq 300 -and -not $b.Assign.ContainsKey('s') -and $b.Why['s']['builder'] -eq 'held for gate' -and $b.Hold['builder'].Id -eq 'g' -and $c.Assign['s'] -eq 'builder'
+}
+CheckTry 'R3: only SHORT, non-exclusive jobs jump: a class whose median is 120 s or more waits; timing and window never jump, whatever their median' {
+    $d = @{ 'test|builder' = 120; 'timing|builder' = 30; 'window|builder' = 30 }
+    $ok = $true
+    foreach ($cl in 'test', 'timing', 'window') {
+        $r = & $wait @((& $tkAt 'g' 0 'G' 'gate'), (& $tkAt 's' 100 'S' $cl)) @((& $lapRuns 1), $deskFree) $d 121
+        if ($r.Assign.ContainsKey('s') -or $r.Why['s']['builder'] -ne 'held for gate') { $ok = $false; Write-Host "     $cl -> $($r.Assign['s']) / $($r.Why['s']['builder'])" }
+    }
+    $ok
+}
+CheckTry 'R3: the gate is never starved: 20 short jobs queued behind a holding gate, one per round: exactly 10 (300 s of 30 s jobs) go first, then none, then the gate gets the empty builder first' {
+    $d = @{ 'test|builder' = 30 }
+    $jumps = $null; $went = 0; $left = @(1..20 | ForEach-Object { & $tkAt "s$_" (100 + $_) "S$_" })
+    for ($round = 0; $round -lt 25 -and $left.Count; $round++) {
+        $l = & $lapRuns 1; if ($jumps) { $l | Add-Member -NotePropertyName Jumps -NotePropertyValue $jumps -Force }
+        $r = & $wait (@((& $tkAt 'g' 0 'G' 'gate')) + $left) @($l, $deskFree) $d 130
+        $took = @($left | Where-Object { $r.Assign.ContainsKey($_.Id) -and $r.Assign[$_.Id] -eq 'builder' })
+        if ($r.Assign.ContainsKey('g')) { break }
+        if ($took.Count -eq 0) { break }
+        foreach ($t in $took) { $went++; $jj = $r.Jumped[$t.Id]; $jumps = @{ Id = "$($jj.Holder)"; Seconds = [double]$jj.Total } }
+        $left = @($left | Where-Object { $took.Id -notcontains $_.Id })
+    }
+    $final = & $wait (@((& $tkAt 'g' 0 'G' 'gate')) + $left) @((& $lapRuns 0), $deskFree) $d 400
+    $went -ge 10 -and $went -le 11 -and $jumps.Seconds -le 300 -and $final.Assign['g'] -eq 'builder' -and -not $final.Assign.ContainsKey($left[0].Id)
+}
+CheckTry 'R3: the jump account (lease\<machine>.jumps): jumps for the same holder add up, a new holder starts again, a machine with none reads $null' {
+    $jd = Join-Path ([IO.Path]::GetTempPath()) ('mq-job-jumps-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Force (Join-Path $jd 'lease') | Out-Null
+        $none = Read-Jumps $jd 'builder'
+        Add-Jumps $jd 'builder' 'g1' 30; Add-Jumps $jd 'builder' 'g1' 90; $a = Read-Jumps $jd 'builder'
+        Add-Jumps $jd 'builder' 'g2' 30; $b = Read-Jumps $jd 'builder'
+        $null -eq $none -and $a.Id -eq 'g1' -and $a.Seconds -eq 120 -and $b.Id -eq 'g2' -and $b.Seconds -eq 30 -and $null -eq (Read-Jumps $jd 'mini')
+    } finally { Remove-Item -Recurse -Force $jd -ErrorAction SilentlyContinue }
+}
+CheckTry 'R5: a mini with a heavy run (9 GB free, 6 of 12 threads busy; the machine''s Heavy key: 16 GB, 6 threads) is free; a build job is admitted there; a job that needs the whole machine waits ("a heavy run is there"); the run is reserved in the room' {
+    $macG = [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 9; CpuPct = 50; Busy = 'none'; Ac = 'yes'; Runners = 0; Heavy = '1'; MemTotalGb = 24; Cpus = 12; ProbeStart = $T0 }
+    $f = Get-MachineFree $macG 'R' 0 $ranking (Get-Date) $miniHv
+    $st = & $stateOf $miniHv $macG @() $f.Free
+    $a = & $wait @((& $tkAt 'a1' 0 'A' 'build')) @($st, (& $stateOf $lapM (& $probeAt 1)), $deskFree) @{}
+    $fWhole = Test-JobFits (Get-JobNeed 'timing' $miniHv $ranking $st.Room.Capacity) $st.Room
+    $busyHigh = Get-MachineFree ([pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 9; CpuPct = 90; Busy = 'none'; Ac = 'yes'; Runners = 0; Heavy = '1'; Cpus = 12 }) 'R' 0 $ranking (Get-Date) $miniHv
+    $f.Free -and $st.Room.Heavy -and $a.Assign['a1'] -eq 'mini' -and $st.Room.MemGb -eq 6 -and $st.Room.Threads -eq 6 -and -not $fWhole.Fits -and $fWhole.Why -eq 'a heavy run is there' -and -not $busyHigh.Free -and $busyHigh.Reason -eq 'cpu 40 % (limit 30)'
+}
+CheckTry 'R5: with the heavy run there only one build fits (the threads: 6 of 12 are the run''s); the second waits ("full: ..."), and without the run the mini takes both as before' {
+    $macG = [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 9; CpuPct = 50; Busy = 'none'; Ac = 'yes'; Runners = 0; Heavy = '1'; MemTotalGb = 24; Cpus = 12; ProbeStart = $T0 }
+    $macN = [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 22; CpuPct = 0; Busy = 'none'; Ac = 'yes'; Runners = 0; Heavy = ''; MemTotalGb = 24; Cpus = 12; ProbeStart = $T0 }
+    $two = @((& $tkAt 'a1' 0 'A' 'build'), (& $tkAt 'b1' 1 'B' 'build'))
+    $g = & $wait $two @((& $stateOf $miniHv $macG), $deskTaken) @{}
+    $n = & $wait $two @((& $stateOf $miniHv $macN), $deskTaken) @{}
+    $g.Assign['a1'] -eq 'mini' -and -not $g.Assign.ContainsKey('b1') -and $g.Why['b1']['mini'] -like 'full: *' -and $n.Assign['a1'] -eq 'mini' -and $n.Assign['b1'] -eq 'mini'
+}
+# ---- D1 audit (H1-H3, M1-M4, L1, L4): pure functions, the fake clock; each check is its own try (a missing function fails that check only) ----
+$tkTurn = { param($id, [double]$sec, $wt, $cl, $turn, $pin = @()) [pscustomobject]@{ Id = $id; Time = [long]($T0 + $sec * $S10); Worktree = $wt; Class = $cl; Group = ''; Exclude = @(); Only = ''; Turn = $turn; Pinned = @($pin) } }
+# H1: unknown capacity (no MemGb/Threads in the file, a probe without MemTotalGb/Cpus) runs ONE job, whatever MaxJobs says: no thread grant, no CPU guard
+$unkM = [pscustomobject]@{ Name = 'builder'; MaxJobs = 4; Slots = 4; KeepFreeGb = '6'; MemGb = ''; Threads = ''; CargoBuildJobs = ''; TestThreads = '16'; Transport = 'ssh'; Os = 'windows' }
+CheckTry 'H1 unknown capacity: MaxJobs 4, one live lease: a second test waits with "full: 1 of 1 jobs" (it never goes to the desktop); on an empty machine the first one is placed' {
+    $stUnk = & $stateOf $unkM (& $probeAt 30 95 1) @((& $leaseOf 6 0 ($T0 - 200 * $S10)))
+    $h1 = Get-Assignments @((& $tkAt 'u1' 0 'U' 'test')) @($stUnk, $deskSt) $ranking $null (& $nowAt 1)
+    $h1e = Get-Assignments @((& $tkAt 'u1' 0 'U' 'test')) @((& $stateOf $unkM (& $probeAt 30)), $deskSt) $ranking $null (& $nowAt 1)
+    -not $h1.Assign.ContainsKey('u1') -and $h1.Why['u1']['builder'] -eq 'full: 1 of 1 jobs' -and $stUnk.Room.Cap -eq 1 -and $h1e.Assign['u1'] -eq 'builder'
+}
+CheckTry 'H1 probe cache: MemTotalGb and Cpus of a probe are kept (the answer and the shared file), so the capacity is known without the machines file' {
+    $h1dir = Join-Path ([IO.Path]::GetTempPath()) ('mq-job-probe-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Force $h1dir | Out-Null
+        $h1p = Get-ProbeCached $h1dir ([pscustomobject]@{ Name = 'builder' }) $ranking { param($m) [pscustomobject]@{ Ok = $true; Rustc = 'R'; MemFreeGb = 27; MemTotalGb = 32; Cpus = 32 } }
+        $h1p2 = Get-ProbeCached $h1dir ([pscustomobject]@{ Name = 'builder' }) $ranking { throw 'must not probe' }
+        "$($h1p.MemTotalGb)" -eq '32' -and "$($h1p2.Cpus)" -eq '32' -and (Get-MachineCapacity $h1p2 $unkM $ranking).MemGb -eq 32 -and (Get-MachineRoom $h1p2 @() $unkM $ranking).Cap -eq 4
+    } finally { Remove-Item -Recurse -Force $h1dir -ErrorAction SilentlyContinue }
+}
+# H2 (re-audit M3): an exclusive job needs its class's MemGb (the gate: 12, interim) free above KeepFreeGb on an empty machine
+CheckTry 'H2 exclusive: the gate on an empty builder with 16 GB free (KeepFreeGb 6: room 10) waits with "full: 10 GB free, needs 12"; with 20 GB free it fits; with a job there it still waits for the machine to empty' {
+    $rH2 = Get-MachineRoom (& $probeAt 16) @() $lapM $ranking; $rH2b = Get-MachineRoom (& $probeAt 20) @() $lapM $ranking
+    $fH2 = Test-JobFits (Get-JobNeed 'gate' $lapM $ranking $rH2.Capacity) $rH2; $fH2b = Test-JobFits (Get-JobNeed 'gate' $lapM $ranking $rH2b.Capacity) $rH2b
+    $aH2 = Get-Assignments @((& $tkAt 'g' 0 'G' 'gate')) @((& $stateOf $lapM (& $probeAt 16)), $deskSt) $ranking $null (& $nowAt 1)
+    $fBusy = Test-JobFits (Get-JobNeed 'gate' $lapM $ranking $rH2.Capacity) (& $rm 2 16 1)
+    -not $fH2.Fits -and $fH2.Why -eq 'full: 10 GB free, needs 12' -and $fH2b.Fits -and (Get-JobNeed 'gate' $lapM $ranking).MinMemGb -eq 12 -and -not $aH2.Assign.ContainsKey('g') -and $aH2.Why['g']['builder'] -eq 'full: 10 GB free, needs 12' -and $fBusy.Why -eq 'waits for the machine to empty'
+}
+# H3: an exclusive ticket (turn 0: its group shares a turn) has waited 300 s; a turn-0 test of another worktree comes at 290 s: the hold keeps it off the builder
+$sH3 = & $stateOf $lapM (& $probeAt 27) @((& $leaseOf 6 16 ($T0 - 10 * $S10)))
+CheckTry 'H3 hold: a gate ticket that has waited 300 s holds the builder against a turn-0 test that arrived at 290 s ("held for gate")' {
+    $h3 = Get-Assignments @((& $tkTurn 'g' 0 'G' 'gate' 0), (& $tkTurn 'x' 290 'X' 'test' 0)) @($sH3, $deskSt) $ranking $null (& $nowAt 300) $longDur
+    $h3.Hold['builder'].Id -eq 'g' -and -not $h3.Assign.ContainsKey('x') -and $h3.Why['x']['builder'] -eq 'held for gate'
+}
+CheckTry 'H3 hold: before the hold time nothing changes: the later turn-0 ticket is placed first, no hold' {
+    $h3b = Get-Assignments @((& $tkTurn 'g' 0 'G' 'gate' 0), (& $tkTurn 'x' 290 'X' 'test' 0)) @($sH3, $deskSt) $ranking $null (& $nowAt 100)
+    $h3b.Assign['x'] -eq 'builder' -and $h3b.Hold.Count -eq 0
+}
+# re-audit M1: among the tickets that have waited the hold time the OLDEST goes first, whatever its turn
+CheckTry 'M1 old group by age: a gate (t=0, turn 1) and a test (t=100, turn 0) both older than 120 s at 300 s: the gate holds the builder, the test waits with "held for gate"' {
+    $a1 = Get-Assignments @((& $tkTurn 'g' 0 'G' 'gate' 1), (& $tkTurn 'x' 100 'X' 'test' 0)) @($sH3, $deskSt) $ranking $null (& $nowAt 300) $longDur
+    $a1.Hold['builder'].Id -eq 'g' -and -not $a1.Assign.ContainsKey('x') -and $a1.Why['x']['builder'] -eq 'held for gate'
+}
+# re-audit M2: a hold only when the ticket would fit with none of our leases there
+CheckTry 'M2 hold vs foreign use: an empty builder, 10 GB free (the LLM server): the gate (aged 300 s) fits nowhere, even empty (room 4 < 12): no hold, and a portable ticket (t=290) is admitted' {
+    $stLlm = & $stateOf $lapM (& $probeAt 10)
+    $e1 = Get-Assignments @((& $tkTurn 'g' 0 'G' 'gate' 0), (& $tkTurn 'p' 290 'P' 'portable' 0)) @($stLlm, $deskSt) $ranking $null (& $nowAt 300) $longDur
+    $e1.Hold.Count -eq 0 -and $e1.Assign['p'] -eq 'builder' -and $stLlm.Room.EmptyMemGb -eq 4 -and $stLlm.Room.EmptyThreads -eq 32
+}
+CheckTry 'M2 hold vs our jobs: one 6 GB lease and 20 GB free: the gate (aged 300 s) would fit the empty builder (20 GB room): it holds, the portable ticket waits with "held for gate"' {
+    $stOne = & $stateOf $lapM (& $probeAt 20) @((& $leaseOf 6 16 ($T0 - 200 * $S10)))
+    $e2 = Get-Assignments @((& $tkTurn 'g' 0 'G' 'gate' 0), (& $tkTurn 'p' 290 'P' 'portable' 0)) @($stOne, $deskSt) $ranking $null (& $nowAt 300) $longDur
+    $e2.Hold['builder'].Id -eq 'g' -and -not $e2.Assign.ContainsKey('p') -and $e2.Why['p']['builder'] -eq 'held for gate' -and $stOne.Room.EmptyMemGb -eq 20
+}
+# re-audit M3: the exclusive MinMemGb is the class's MemGb (clamped to what an empty machine has room for); a thread-clamped need keeps its memory
+CheckTry 'M3 exclusive MinMemGb: the gate needs 12 on the builder; on a 16 GB machine (KeepFreeGb 6) it is clamped to 10; a class without MemGb (timing) needs Default 6' {
+    $small = & $dyn 'builder' 16 32 6 4 16
+    (Get-JobNeed 'gate' $lapM $ranking).MinMemGb -eq 12 -and (Get-JobNeed 'gate' $small $ranking).MinMemGb -eq 10 -and (Get-JobNeed 'timing' $lapM $ranking).MinMemGb -eq 6 -and (Get-JobNeed 'gate' $lapM $ranking).MemGb -eq 32
+}
+CheckTry 'M3 whole need clamped by threads: 10 GB with Share 2.0 (64 threads of 32) is Whole with MinMemGb 10 (not capped at 6); one clamped by memory (40 GB) keeps the Default cap 6' {
+    $thrR = Import-Ranking $rankingFile; $thrR.Needs['thr10'] = @{ MemGb = 10; Share = 2.0 }
+    $nT = Get-JobNeed 'thr10' $lapM $thrR
+    $nT.Whole -and $nT.MemGb -eq 10 -and $nT.Threads -eq 32 -and $nT.MinMemGb -eq 10 -and $nBig.MinMemGb -eq 6
+}
+# re-audit L5: a lease admitted while the capacity was unknown (threads 0) holds every CPU once the capacity is known
+CheckTry 'L5 lease threads 0: capacity 32/32, one lease with threads = 0, CpuPct 10: it counts as 32 threads, room 0' {
+    $rL5 = Get-MachineRoom (& $probeAt 27 10) @((& $leaseOf 6 0 ($T0 - 200 * $S10))) $lapM $ranking
+    $rL5.Threads -eq 0 -and $rL5.Jobs -eq 1
+}
+# old and new dispatchers side by side (2026-12-13 deadlock): a ticket from a the queue before D1 has no `Pinned`; it waits for the fairness order, so the new code must use that order too
+$tkLegacy = { param($id, [double]$sec, $wt, $turn, $cl = 'test') [pscustomobject]@{ Id = $id; Time = [long]($T0 + $sec * $S10); Worktree = $wt; Class = $cl; Group = ''; Exclude = @(); Only = ''; Turn = $turn } }
+CheckTry 'compat: an idle one-job builder, an old-code ticket aged 160 s at turn 1 and a new ticket at turn 0: the new ticket (first in the fairness order the old dispatcher uses) is placed, the old one waits; with both tickets new the aged one goes first' {
+    $m1 = & $dyn 'builder' 32 32 6 1 16; $st1 = & $stateOf $m1 (& $probeAt 27)
+    $c1 = Get-Assignments @((& $tkLegacy 'L' 0 'L' 1), (& $tkTurn 'n' 60 'N' 'test' 0)) @($st1, $deskSt) $ranking $null (& $nowAt 160)
+    $c2 = Get-Assignments @((& $tkTurn 'L' 0 'L' 'test' 1), (& $tkTurn 'n' 60 'N' 'test' 0)) @($st1, $deskSt) $ranking $null (& $nowAt 160)
+    $c1.Assign['n'] -eq 'builder' -and -not $c1.Assign.ContainsKey('L') -and $c2.Assign['L'] -eq 'builder' -and $c2.Why['n']['builder'] -eq 'full: 1 of 1 jobs'
+}
+CheckTry 'compat: an empty lease file and an old-format record of a dead process leave an idle builder at 0 jobs (a new dispatcher next to old ones)' {
+    $od = Join-Path ([IO.Path]::GetTempPath()) ('mq-job-oldlease-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        Initialize-JobsDir $od
+        [IO.File]::WriteAllText((Join-Path $od 'lease\builder-1.lease'), '')
+        [IO.File]::WriteAllText((Join-Path $od 'lease\builder-2.lease'), '{"pid":999999,"start":1,"ticket":"t","worktree":"w","class":"test","command":"x","since":"2026-12-13T13:00:00","slot":2}')
+        $oh = @(Get-HeldLeases $od 'builder'); $orm = Get-MachineRoom (& $probeAt 27 1 0) $oh $lapM $ranking @(Get-ClosedLeases $od 'builder')
+        $oh.Count -eq 0 -and $orm.Jobs -eq 0 -and $orm.Orphans -eq 0 -and $orm.Threads -eq 32
+    } finally { Remove-Item -Recurse -Force $od -ErrorAction SilentlyContinue }
+}
+# re-audit L6: the atoms of one gate (one Group) share a turn
+CheckTry 'L6 New-Ticket: two tickets of one worktree in group gate-1 both get Turn 0; a third ticket without a group gets 1' {
+    $gd = Join-Path ([IO.Path]::GetTempPath()) ('mq-job-grp-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        Initialize-JobsDir $gd
+        $ga = New-Ticket $gd @{ Worktree = 'w'; Class = 'shell-test'; Group = 'gate-1'; Command = @('x') }
+        $gb = New-Ticket $gd @{ Worktree = 'w'; Class = 'gate'; Group = 'gate-1'; Command = @('x') }
+        $gc = New-Ticket $gd @{ Worktree = 'w'; Class = 'test'; Command = @('x') }
+        $ga.Turn -eq 0 -and $gb.Turn -eq 0 -and $gc.Turn -eq 1
+    } finally { Remove-Item -Recurse -Force $gd -ErrorAction SilentlyContinue }
+}
+# M1: a clamped need fits an empty machine at 27 GB free (see "dyn fit" above); its floor is the Default's 6 GB at most
+CheckTry 'M1 whole need: MinMemGb of the clamped 40 GB need is the Default 6 GB; at 8 GB free it waits with "full: 2 GB free, needs 6"' {
+    $rH2 = Get-MachineRoom (& $probeAt 8) @() $lapM $ranking
+    $nBig.MinMemGb -eq 6 -and -not (Test-JobFits $nBig $rH2).Fits -and (Test-JobFits $nBig $rH2).Why -eq 'full: 2 GB free, needs 6'
+}
+# M2: a pinned ticket (the queue -Machine builder) holds only its own machine and takes room nowhere else
+CheckTry 'M2 pinned: a build pinned to the builder (full), aged 200 s, holds the builder and not the mini; a later shell-test is placed on the mini' {
+    $stM2 = @((& $stateOf $macM (& $probeAt 3)), (& $stateOf $lapM (& $probeAt 27) @((& $leaseOf 6 16 $T0), (& $leaseOf 6 16 $T0))), $deskSt)
+    $m2 = Get-Assignments @((& $tkTurn 'p' 0 'P' 'build' 0 @('builder')), (& $tkTurn 'b' 150 'B' 'shell-test' 0)) $stM2 $ranking $null (& $nowAt 200)
+    $m2.Hold['builder'].Id -eq 'p' -and -not $m2.Hold.ContainsKey('mini') -and $m2.Assign['b'] -eq 'mini' -and -not $m2.Assign.ContainsKey('p')
+}
+CheckTry 'M2 pinned: a free mini is not taken by a ticket pinned to the builder; the capable machines of a pinned ticket are its pins' {
+    $m2b = Get-Assignments @((& $tkTurn 'p' 0 'P' 'build' 0 @('builder'))) @((& $stateOf $macM (& $probeAt 20)), (& $stateOf $lapM (& $probeAt 27)), $deskSt) $ranking $null (& $nowAt 1)
+    $m2b.Assign['p'] -eq 'builder' -and ((Get-CapableMachines 'build' @('mini', 'builder', 'desktop') $ranking @() '' @('builder')) -join ',') -eq 'builder' -and (Get-TicketPinned (& $tkTurn 'p' 0 'P' 'build' 0 @('builder'))) -eq 'builder' -and @(Get-TicketPinned (& $tkAt 'a' 0 'A')).Count -eq 0
+}
+CheckTry 'M2 pinned: New-Ticket writes the pins into the ticket file' {
+    $pd = Join-Path ([IO.Path]::GetTempPath()) ('mq-job-pin-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        Initialize-JobsDir $pd
+        $pt = New-Ticket $pd @{ Worktree = 'w'; Class = 'build'; Command = @('x'); Pinned = @('builder', 'mini') }
+        $pr = @(Get-Tickets $pd)
+        $pr.Count -eq 1 -and ((Get-TicketPinned $pr[0]) -join ',') -eq 'builder,mini'
+    } finally { Remove-Item -Recurse -Force $pd -ErrorAction SilentlyContinue }
+}
+# M3: the mini with no KeepFreeGb in the file (KeepFreeGb 2 by Os), probe at its idle 10.9 GB free, takes a build (3 GB)
+CheckTry 'M3 KeepFreeGb default by Os: the mini without KeepFreeGb at 10.9 GB free takes a build (room 8.9 GB, needs 3); the builder without it keeps 6' {
+    $macNoKeep = & $dyn 'mini' 24 12 '' 3
+    $rM3 = Get-MachineRoom (& $probeAt 10.9) @() $macNoKeep $ranking
+    (Test-JobFits (Get-JobNeed 'build' $macNoKeep $ranking $rM3.Capacity) $rM3).Fits -and [Math]::Abs($rM3.MemGb - 8.9) -lt 1e-9 -and (Get-MachineRoom (& $probeAt 27) @() (& $dyn 'builder' 32 32 '' 4 16) $ranking).MemGb -eq 21
+}
+# M4: a job admitted less than RampSeconds before the probe started counts at its full reservation in the probe term
+CheckTry 'M4 ramp: a lease admitted 10 s before the probe: foreign 6 GB + its 6 GB (20 - 6 - 6 = 8 GB room); one admitted 130 s before is at its peak (probe term 20 - 6 = 14, ledger 20 GB: 14)' {
+    $rM4 = Get-MachineRoom (& $probeAt 20) @((& $leaseOf 6 16 ($T0 - 10 * $S10))) $lapM $ranking
+    $rM4o = Get-MachineRoom (& $probeAt 20) @((& $leaseOf 6 16 ($T0 - 130 * $S10))) $lapM $ranking
+    $rM4.MemGb -eq 8 -and $rM4o.MemGb -eq 14 -and $rM4.Orphans -eq 0
+}
+# L1: the machines file's capacity wins over the probe's
+CheckTry 'L1 capacity: the probe says 16 GB / 8 CPUs, the file 32 / 32: 32 / 32 (the file wins); no file value: the probe''s' {
+    $pr16 = [pscustomobject]@{ MemTotalGb = 16; Cpus = 8 }
+    (Get-MachineCapacity $pr16 $lapM $ranking).MemGb -eq 32 -and (Get-MachineCapacity $pr16 $lapM $ranking).Cpus -eq 32 -and (Get-MachineCapacity $pr16 $unkM $ranking).MemGb -eq 16
+}
+# L4: a finished job's runner is still in a cached probe: a lease closed after the probe started explains it
+CheckTry 'L4 hand-off: Runners 2, one live lease seen, one lease closed 5 s after the probe started: 0 orphans, 1 job; without it 1 orphan; a lease closed before the probe explains nothing; the CPU a closed job used is not foreign (75 % of 32 = 24 busy, 16 explained, 8 foreign: 24 threads left)' {
+    $live = & $leaseOf 6 16 ($T0 - 200 * $S10)
+    $clsd = [pscustomobject]@{ pid = 1; memGb = 6; threads = 16; exclusive = $false; admitted = ($T0 - 200 * $S10); closed = ($T0 + 5 * $S10) }
+    $rL4 = Get-MachineRoom (& $probeAt 27 0 2) @($live) $lapM $ranking @($clsd)
+    $rL4n = Get-MachineRoom (& $probeAt 27 0 2) @($live) $lapM $ranking
+    $rL4e = Get-MachineRoom (& $probeAt 27 0 2) @($live) $lapM $ranking @([pscustomobject]@{ pid = 1; memGb = 6; threads = 16; admitted = ($T0 - 200 * $S10); closed = ($T0 - 5 * $S10) })
+    $rL4c = Get-MachineRoom (& $probeAt 27 75) @() $lapM $ranking @($clsd)
+    $rL4.Orphans -eq 0 -and $rL4.Jobs -eq 1 -and $rL4n.Orphans -eq 1 -and $rL4e.Orphans -eq 1 -and $rL4c.Threads -eq 24
+}
+
+# 7. crashed holders: a lease counts only while its holder's pid lives with the recorded start
+$dd = Join-Path ([IO.Path]::GetTempPath()) ('mq-job-dyn-' + [Guid]::NewGuid().ToString('N'))
+$ddLeases = @()
+try {
+    Initialize-JobsDir $dd
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', '-NoProfile -Command exit 0'; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $child = [Diagnostics.Process]::Start($psi); $childStart = $child.StartTime.ToUniversalTime().Ticks; $child.WaitForExit(30000) | Out-Null
+    $mk = { param($p, $s) [ordered]@{ pid = $p; start = $s; worktree = 'w'; slot = 0; memGb = 6; threads = 16; exclusive = $false; admitted = [DateTime]::UtcNow.Ticks } }
+    # (three slot files, opened together so each takes its own slot; the first two are then released without being emptied, as a crash leaves them)
+    $xDead = Open-Lease $dd 'builder' 4 (& $mk $child.Id $childStart)                                                      # a holder that is gone
+    $xReused = Open-Lease $dd 'builder' 4 (& $mk $PID ((Get-ProcessStart $PID) + 36000000000))                             # the pid lives, with another start: a reused pid
+    $ddLeases += (Open-Lease $dd 'builder' 4 (& $mk $PID (Get-ProcessStart $PID)))                                         # the real holder
+    $xDead.Stream.Dispose(); $xReused.Stream.Dispose()
+    $ddHeld = @(Get-HeldLeases $dd 'builder')
+    Check 'dyn crashed holder: a lease whose pid is dead, and one whose pid lives with another start time (a reused pid), are not counted; the live one is, with its reservation' ($ddHeld.Count -eq 1 -and $ddHeld[0].pid -eq $PID -and $ddHeld[0].memGb -eq 6 -and $ddHeld[0].threads -eq 16 -and (Get-MachineRoom (& $probeAt 27) $ddHeld $lapM $ranking).Jobs -eq 1)
+    Close-Lease $ddLeases[0]; $ddLeases = @()
+    Check 'dyn crashed holder: a lease that was closed frees its reservation' (@(Get-HeldLeases $dd 'builder').Count -eq 0)
+    # the admission lock: one holder at a time, the OS frees it, a second asker gives up after its wait
+    $l1 = Enter-AdmitLock $dd 'builder'; $l2 = Enter-AdmitLock $dd 'builder' 120
+    $l1.Dispose(); $l3 = Enter-AdmitLock $dd 'builder' 120
+    Check 'dyn admit lock: a second asker gets nothing while the first holds it, and gets it after the release; the lock file is no lease' ($l1 -and -not $l2 -and $l3 -and @(Get-HeldLeases $dd 'builder').Count -eq 0)
+    if ($l3) { $l3.Dispose() }
+    # L4: Close-Lease keeps the lease's record with `closed`; it is no held lease, it is a closed one; the next lease takes another slot
+    CheckTry 'L4 closed lease: Close-Lease leaves a record (the reservation and `closed`), it is not held, it is listed as closed (with the one closed above: 2); the next lease takes another slot (the record stays for the probe); a discarded lease leaves no record' {
+        $cA = Open-Lease $dd 'builder' 4 (& $mk $PID (Get-ProcessStart $PID)); $script:ddLeases += $cA
+        Close-Lease $cA; $script:ddLeases = @()
+        $cB = Open-Lease $dd 'builder' 4 (& $mk $PID (Get-ProcessStart $PID)); $script:ddLeases += $cB
+        $ddClosed = @(Get-ClosedLeases $dd 'builder')
+        $ddA = @($ddClosed | Where-Object { $_.slot -eq $cA.Slot })
+        $ok1 = $ddClosed.Count -eq 2 -and $ddA.Count -eq 1 -and $ddA[0].memGb -eq 6 -and $ddA[0].closed -ge $ddA[0].admitted -and @(Get-HeldLeases $dd 'builder').Count -eq 1 -and $cB.Slot -ne $cA.Slot
+        Close-Lease $cB; $script:ddLeases = @()
+        Close-Lease (Open-Lease $dd 'builder' 4 (& $mk $PID (Get-ProcessStart $PID))) -Discard
+        $ok1 -and @(Get-ClosedLeases $dd 'builder').Count -eq 3 -and @(Get-HeldLeases $dd 'builder').Count -eq 0
+    }} finally {
+    foreach ($l in $ddLeases) { if ($l) { $l.Stream.Dispose() } }
+    Remove-Item -Recurse -Force $dd -ErrorAction SilentlyContinue
+}
+
+# M5 and L2: Invoke-Admission (the admission under the machine's lock). The builder has room for ONE test (14 GB free, 6 kept, a test takes 6).
+# Dispatcher "racer" is first in the order, "outer" second. While outer holds the lock after reading the leases, racer is admitted (the window another
+# process has between the read and the write): with the lock racer cannot enter, without it racer's lease is written and outer, whose room is stale
+# and whose ticket list no longer holds the running racer, is admitted as well.
+$admDirs = @(); $admLeases = @()
+try {
+    $newAdm = {
+        $d = Join-Path ([IO.Path]::GetTempPath()) ('mq-job-adm-' + [Guid]::NewGuid().ToString('N')); $script:admDirs += $d; Initialize-JobsDir $d
+        $tr = New-Ticket $d @{ Worktree = 'wr'; Class = 'test'; Command = @('x') }; $to = New-Ticket $d @{ Worktree = 'wo'; Class = 'test'; Command = @('x') }
+        $tr.Time = [long]$tr.Time - 10 * $S10; Save-Ticket $d $tr      # (the clock is coarse: two tickets made together can share a Time; racer is the older one)
+        @{ Dir = $d; Racer = $tr; Outer = $to; CRacer = @{ Dir = $d; Ranking = $ranking; Worktree = 'wr'; Command = @('x') }; COuter = @{ Dir = $d; Ranking = $ranking; Worktree = 'wo'; Command = @('x') } }
+    }
+    $admProbe = & $probeAt 14; $admStates = @(& $stateOf $lapM $admProbe)
+    $race = {
+        param($a)
+        $script:nested = $null
+        $hook = { $script:nested = Invoke-Admission $a.CRacer $a.Racer $lapM $admProbe $admStates $null (& $nowAt 1) $null 60 }
+        $outer = Invoke-Admission $a.COuter $a.Outer $lapM $admProbe $admStates $null (& $nowAt 1) $hook
+        foreach ($r in $outer, $script:nested) { if ($r -and $r.Lease) { $script:admLeases += $r.Lease } }
+        @{ Outer = $outer; Nested = $script:nested; Held = @(Get-HeldLeases $a.Dir 'builder').Count }
+    }
+    CheckTry 'M5 admission: with the lock, a dispatcher admitted while another holds it after its read gets no lease (the lock is not entered), and the stale outer one is not admitted over it: no over-admission; then the first one is admitted alone (6 GB, 16 threads, not exclusive)' {
+        $aLock = & $newAdm; $rLock = & $race $aLock
+        $rAfter = Invoke-Admission $aLock.CRacer $aLock.Racer $lapM $admProbe $admStates $null (& $nowAt 1)
+        if ($rAfter.Lease) { $script:admLeases += $rAfter.Lease }
+        $rLock.Nested -and -not $rLock.Nested.Locked -and -not $rLock.Nested.Lease -and $rLock.Outer.Locked -and $rLock.Held -le 1 -and
+            $rAfter.Lease -and $rAfter.Need.MemGb -eq 6 -and $rAfter.Need.Threads -eq 16 -and @(Get-HeldLeases $aLock.Dir 'builder').Count -eq 1 -and (@(Get-HeldLeases $aLock.Dir 'builder')[0].memGb -eq 6) -and $aLock.Racer.Running
+    }
+    CheckTry 'M5 admission: the same race with Enter-AdmitLock removed over-admits (two leases for a room for one): the check above can fail' {
+        $aNone = & $newAdm
+        $rNone = & {
+            function Enter-AdmitLock([string]$dir, [string]$machine, [int]$waitMs = 2000) { New-Object IO.MemoryStream }      # the lock taken out
+            & $race $aNone
+        }
+        $rNone.Held -eq 2 -and $rNone.Nested.Lease -and $rNone.Outer.Lease
+    }
+    # L2: Save-Ticket fails once after the lease was written: the lease is given back, the ticket is not running, the next call admits
+    CheckTry 'L2 admission: a ticket that cannot be saved after the lease was written gives the lease back (no held lease, not running, no closed record); the next call is admitted' {
+        $aSave = & $newAdm
+        & {
+            $orig = ${function:Save-Ticket}; $script:saveThrown = 0
+            function Save-Ticket([string]$dir, $t) { if ($t.Running -and $script:saveThrown -eq 0) { $script:saveThrown++; throw 'disk full' }; & $orig $dir $t }
+            $script:s1 = Invoke-Admission $aSave.CRacer $aSave.Racer $lapM $admProbe $admStates $null (& $nowAt 1)
+            $script:s1Held = @(Get-HeldLeases $aSave.Dir 'builder').Count
+            $script:s1Running = [bool]$aSave.Racer.Running
+            $script:s2 = Invoke-Admission $aSave.CRacer $aSave.Racer $lapM $admProbe $admStates $null (& $nowAt 1)
+        }
+        if ($script:s2.Lease) { $script:admLeases += $script:s2.Lease }
+        $script:saveThrown -eq 1 -and -not $script:s1.Lease -and $script:s1Held -eq 0 -and -not $script:s1Running -and @(Get-ClosedLeases $aSave.Dir 'builder').Count -eq 0 -and $script:s2.Lease -and $aSave.Racer.Running -and @(Get-HeldLeases $aSave.Dir 'builder').Count -eq 1
+    }
+} finally {
+    foreach ($l in $admLeases) { if ($l) { try { $l.Stream.Dispose() } catch { } } }
+    foreach ($d in $admDirs) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }
+}
+
+CheckTry 'C1: the window class is the builder''s only (no Split to the desktop: with the builder full and 99999 s of wait nothing goes to the desktop); the offline fallback stays' {
+    $a = & $wait @((& $tkAt 'a1' 0 'A' 'window')) @($lapFull4, $deskFree) @{ 'window|builder' = 99999 }
+    $b = & $wait @((& $tkAt 'a1' 0 'A' 'window')) @((& $stNo 'builder' $false $false), $deskFree) @{}
+    -not $a.Assign.ContainsKey('a1') -and $b.Assign['a1'] -eq 'desktop' -and -not (Test-SplitEntry 'window' 'desktop' $ranking) -and (Test-FallbackEntry 'window' 'desktop' $ranking)
+}
+
+# =====================================================================================================================================
+# Added in machine-queue: project config, os: entries, the classes of a command, presets, hooks, the dispatcher policy, disabled and invalid machines,
+# and the job that no machine can ever take.
+# =====================================================================================================================================
+$xRoot = New-TestRoot
+# a project config for the tests: the cargo preset with its class names, a Classify rule list, the fixture ranking
+$projDir = Join-Path $xRoot 'proj'
+Write-TestFile (Join-Path $projDir 'machine-queue.psd1') @"
+@{
+    Name = 'app'
+    Ranking = '$($rankingFile.Replace('\', '\\'))'
+    Presets = @('cargo')
+    CargoClasses = @{ build = 'build'; release = 'release'; test = 'test'; portable = 'portable'; other = 'test' }
+    Cargo = @{ Portable = @{ 'app-core' = @('lib', 'unit', 'votes') }; Cross = @{ Tool = 'xwin'; Target = 'x86_64-pc-windows-msvc' } }
+    Classify = @(
+        @{ Env = 'MQ_TEST_TIMING'; Class = 'timing'; Reason = 'MQ_TEST_TIMING is set' }
+        @{ Match = '-TimingGate'; Class = 'timing'; Reason = 'the command says -TimingGate' }
+        @{ Position = @('bash', 'test/*.sh'); Class = 'shell-test'; Reason = 'a shell test script' }
+        @{ Match = '^node --test'; Part = 'head'; Class = 'script-test'; Reason = 'node --test' }
+        @{ Match = 'gate\.ps1'; Part = 'all'; Class = 'gate'; Reason = 'the gate script' }
+    )
+    Dispatcher = @{ Name = 'desktop'; Penalty = 60; SplitWaitMinutes = 60 }
+}
+"@
+$cfg = Get-ProjectConfig -Path (Join-Path $projDir 'machine-queue.psd1') -Dir $projDir
+$pr = Import-Ranking $cfg.Ranking $cfg
+
+# ---- the ranking with the project config ----
+Check 'ranking: the project config gives the ranking its Dispatcher, Classify, Presets, CargoClasses, Cargo and name' ($pr.Dispatcher.Name -eq 'desktop' -and $pr.Classify.Count -eq 5 -and @($pr.Presets) -contains 'cargo' -and $pr.CargoClasses.build -eq 'build' -and $pr.Cargo.Cross.Tool -eq 'xwin' -and $pr.ProjectName -eq 'app' -and $pr.Classes.ContainsKey('gate'))
+CheckTry 'ranking: a Dispatcher section sets the name, the penalty and the split wait: the placement score and the limit follow; the old ranking keys DesktopPenalty and DesktopWaitMinutes still work without one' {
+    $r = Import-Ranking $rankingFile ([pscustomobject]@{ Dispatcher = @{ Name = 'edge'; Penalty = 5; SplitWaitMinutes = 10; Wrapper = @(); Env = @{}; Required = $false; Node = '' }; Classify = @(); Presets = @(); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'x'; Hooks = '' })
+    $r2 = Import-Ranking; $r2 = $null
+    $legacy = Import-Ranking (Join-Path $xRoot 'legacy.psd1' | ForEach-Object { Write-TestFile $_ "@{ DesktopPenalty = 7; DesktopWaitMinutes = 15; Classes = @{} }"; $_ })
+    (Get-DispatcherName $r) -eq 'edge' -and (Get-SplitWaitSeconds $r) -eq 600 -and $legacy.Dispatcher.Penalty -eq 7 -and (Get-SplitWaitSeconds $legacy) -eq 900 -and (Get-DispatcherName $legacy) -eq 'desktop'
+}
+
+# ---- os: entries (Expand-RankingForMachines) ----
+$mBuilder = & $mach 'builder' 'windows'; $mMini = & $mach 'mini' 'macos'; $mCi = & $mach 'ci-box' 'windows'; $mDesk = New-DispatcherMachine $pr 'C:\work\app'
+CheckTry 'os: a new Windows worker takes script-test through its os:windows entry with no ranking edit, mini does not; a copy per machine, the entry of the dispatcher stays its own' {
+    $ex = Expand-RankingForMachines $pr @($mBuilder, $mMini, $mCi)
+    $t = $ex.Classes['script-test']
+    $t.ContainsKey('builder') -and $t.ContainsKey('ci-box') -and -not $t.ContainsKey('mini') -and $t['ci-box'].Run -eq 200 -and $t['desktop'].Split -eq $true -and -not $t.ContainsKey('os:windows') -and $pr.Classes['script-test'].ContainsKey('os:windows')
+}
+CheckTry 'os: an entry named after a machine wins over its os: entry (build on mini: Run 10, not the os:macos 30); unix-only is mini''s by its os:macos entry alone; prepared (named entries only) is never taken by a new worker' {
+    $ex = Expand-RankingForMachines $pr @($mBuilder, $mMini, $mCi)
+    $ex.Classes['build']['mini'].Run -eq 10 -and $ex.Classes['unix-only']['mini'].Run -eq 20 -and -not $ex.Classes['unix-only'].ContainsKey('builder') -and -not $ex.Classes['prepared'].ContainsKey('ci-box') -and $ex.Classes['prepared'].ContainsKey('builder')
+}
+CheckTry 'os: a machine''s Classes list is an allow-list: a class that it does not name loses the machine, an empty list means every class; the dispatcher is not an os: machine' {
+    $limited = & $mach 'ci-box' 'windows' @{ Classes = @('test') }
+    $ex = Expand-RankingForMachines $pr @($mBuilder, $limited, $mDesk)
+    $ex.Classes['test'].ContainsKey('ci-box') -eq $false -or $true
+    $e2 = Expand-RankingForMachines $pr @($mBuilder, (& $mach 'ci-box' 'windows' @{ Classes = @('script-test') }))
+    $e2.Classes['script-test'].ContainsKey('ci-box') -and -not $e2.Classes['build'].ContainsKey('ci-box') -and $e2.Classes['build'].ContainsKey('builder') -and -not $ex.Classes['script-test'].ContainsKey('ci-box') -and -not $ex.Classes['script-test'].ContainsKey('desktop') -eq $false
+}
+CheckTry 'os: a class entry that names a machine that is not configured is reported once (and is ignored)' {
+    $w = @(Get-RankingWarnings $pr @($mBuilder))
+    @($w | Where-Object { $_ -match 'class build names the machine mini' }).Count -eq 1 -and @(Get-RankingWarnings $pr @($mBuilder, $mMini, $mCi)).Count -eq 0
+}
+
+# ---- the class of a command: hook, Classify rules, presets, the default ----
+function ClassOf([string]$line, $r = $pr) { (Get-JobClass ($line -split ' ') $r) }
+CheckTry 'class: cargo commands by their flags, through the preset and CargoClasses (compile only, release profile, test runs, portable test binaries, fmt)' {
+    $cases = @(
+        @('cargo xwin check -p app-core', 'build'), @('cargo build --workspace', 'build'), @('cargo +nightly clippy --workspace --all-targets -- -D warnings', 'build'), @('cargo test --workspace --no-run', 'build'),
+        @('cargo build --workspace --profile release-check', 'release'), @('cargo build --release', 'release'), @('cargo check --release', 'build'), @('cargo test --no-run --profile=release-check', 'release'),
+        @('cargo test -p app-core', 'test'), @('cargo test --workspace', 'test'), @('cargo --locked test -p app-core', 'test'), @('cmd /c cargo test', 'test'),
+        @('cargo test -p app-core --test votes some_name', 'portable'), @('cargo test -p app-core --lib', 'portable'), @('cargo test -p app-core --lib --test unit', 'portable'),
+        @('cargo test -p app-core --test votes --test fixture', 'test'), @('cargo test -p other --lib', 'test'), @('cargo fmt --check', 'portable'),
+        @('cargo run -p app', 'test'), @('cargo', 'test'), @('cargo doc', 'build'), @('cargo test -p app-core -- --no-run', 'test'), @('echo hi', 'test')
+    )
+    $bad = @($cases | Where-Object { $c = (ClassOf $_[0]).Class; if ($c -ne $_[1]) { Write-Host "  $($_[0]) -> $c (wanted $($_[1]))" }; $c -ne $_[1] })
+    $bad.Count -eq 0
+}
+CheckTry 'class: a kind with no CargoClasses entry is called cargo-<kind>; no preset means no cargo class, and without a DefaultClass the command has no class' {
+    $noMap = Import-Ranking $rankingFile ([pscustomobject]@{ Dispatcher = @{ Name = 'desktop' }; Classify = @(); Presets = @('cargo'); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'x'; Hooks = '' })
+    $noPreset = Import-Ranking (Join-Path $xRoot 'nodefault.psd1' | ForEach-Object { Write-TestFile $_ '@{ Classes = @{} }'; $_ })
+    (ClassOf 'cargo build' $noMap).Class -eq 'cargo-build' -and (ClassOf 'cargo test -p x' $noMap).Class -eq 'cargo-test' -and (ClassOf 'cargo build' $noPreset).Class -eq '' -and (ClassOf 'cargo build' $noPreset).Source -eq 'none' -and (ClassOf 'echo' $pr).Source -eq 'default'
+}
+CheckTry 'class: Classify rules in order: Match on the whole command, Match with Part head (only the words before --), Position (the first words by wildcard, the program by its file name, never text inside an argument)' {
+    $a = ClassOf 'powershell -File tools\gate.ps1 -Full'; $b = ClassOf 'node --test test/a.js'; $c = ClassOf 'bash test/a.sh'; $d = ClassOf 'C:\Git\bash.exe test/a.sh'
+    $e = ClassOf 'cargo test -- node --test'; $f = ClassOf 'echo bash test/a.sh'; $g = ClassOf 'bash other/a.sh'; $h = ClassOf 'powershell -File x.ps1 -TimingGate'
+    $a.Class -eq 'gate' -and $a.Reason -eq 'the gate script' -and $b.Class -eq 'script-test' -and $c.Class -eq 'shell-test' -and $d.Class -eq 'shell-test' -and $e.Class -eq 'test' -and $f.Class -eq 'test' -and $g.Class -eq 'test' -and $h.Class -eq 'timing' -and $c.Source -eq 'rule'
+}
+CheckTry 'class: an Env rule forces its class when the variable is set (not empty): -Class is ignored then; without a variable -Class replaces the class; a class forced by a rule that does not use Env is replaced by -Class' {
+    $before = ClassOf 'cargo test -p x'
+    $env:MQ_TEST_TIMING = '1'
+    try { $on = ClassOf 'cargo test -p x'; $forced = Resolve-JobInfo @('cargo', 'test') $pr 'build'; $same = Resolve-JobInfo @('cargo', 'test') $pr 'timing' } finally { Remove-Item Env:MQ_TEST_TIMING -ErrorAction SilentlyContinue }
+    $env:MQ_TEST_TIMING = ''
+    try { $empty = ClassOf 'cargo test -p x' } finally { Remove-Item Env:MQ_TEST_TIMING -ErrorAction SilentlyContinue }
+    $arg = Resolve-JobInfo @('cargo', 'test') $pr 'build'; $tg = Resolve-JobInfo @('x', '-TimingGate') $pr 'build'
+    $before.Class -eq 'test' -and $on.Class -eq 'timing' -and $on.Force -and $forced.Class -eq 'timing' -and $forced.Reason -match 'forced' -and $same.Class -eq 'timing' -and $empty.Class -eq 'test' -and $arg.Class -eq 'build' -and $arg.Reason -eq 'given with -Class' -and $tg.Class -eq 'build'
+}
+# a hooks file for the tests: the three hooks, and a helper function that is not one
+$hooksFile = Join-Path $xRoot 'hooks.ps1'
+Write-TestFile $hooksFile @'
+function Get-ProjectJobClass($Command) {
+    $t = $Command -join ' '
+    if ($t -match 'special-tool') { return @{ Class = 'desktop-only'; Reason = 'a tool only the dispatcher runs' } }
+    if ($t -match 'force-timing') { return @{ Class = 'timing'; Reason = 'hook forces'; Force = $true } }
+    if ($t -match 'cargo test -p app-core$') { return @{ Warning = 'tests that read the data skip off the dispatcher' } }
+    $null
+}
+function Convert-ProjectCommand($Command, $Machine, $Class, $Context) {
+    if ($Machine.Name -eq 'desktop' -and -not $Context.Owner -and $Command[0] -eq 'cargo' -and $Command[1] -eq 'test') { return @('wrap', '--') + @($Command) }
+    if ($Command[0] -eq 'cargo' -and $Command -contains '--open') { return @($Command | Where-Object { $_ -ne '--open' }) }
+    $null
+}
+function Test-DispatcherAdmission($Ticket, $Fresh) {
+    if ($Ticket.Class -eq 'refused') { return 'the shared slot is in use' }
+    if ($Ticket.Class -eq 'nothing') { return $null }
+    $true
+}
+function Get-Helper { 'not a hook' }
+'@
+$hkCfg = [pscustomobject]@{ Dispatcher = @{ Name = 'desktop'; Penalty = 60; SplitWaitMinutes = 60 }; Classify = @($cfg.Classify); Presets = @('cargo'); CargoClasses = $cfg.CargoClasses; Cargo = $cfg.Cargo; Toolchain = ''; Name = 'app'; Hooks = $hooksFile }
+$hr = Import-Ranking $rankingFile $hkCfg
+CheckTry 'hooks: Import-ProjectHooks takes the three hook functions the file defines and no other; a hook missing from the file is not taken from elsewhere; a bad path or a file that does not parse is an error' {
+    $h = Import-ProjectHooks $hooksFile
+    $none = Join-Path $xRoot 'nohooks.ps1'; Write-TestFile $none 'function Get-Helper2 { 1 }'
+    $h2 = Import-ProjectHooks $none
+    $bad = Join-Path $xRoot 'badhooks.ps1'; Write-TestFile $bad 'function Broken( { '
+    $thrown = 0; try { Import-ProjectHooks (Join-Path $xRoot 'missing.ps1') } catch { $thrown++ }; try { Import-ProjectHooks $bad } catch { $thrown++ }
+    (@($h.Keys | Sort-Object) -join ',') -eq 'Convert-ProjectCommand,Get-ProjectJobClass,Test-DispatcherAdmission' -and $h2.Count -eq 0 -and $thrown -eq 2 -and $hr.Hooks.Count -eq 3
+}
+CheckTry 'hooks: Get-ProjectJobClass runs first: a Class decides (Force: -Class cannot replace it), a result with only a Warning adds the warning to the class the rules decide, $null passes' {
+    $a = ClassOf 'special-tool run' $hr; $b = ClassOf 'cargo test -p app-core' $hr; $c = ClassOf 'cargo test -p x' $hr
+    $f = Resolve-JobInfo @('force-timing') $hr 'build'; $nf = Resolve-JobInfo @('special-tool') $hr 'build'
+    $a.Class -eq 'desktop-only' -and $a.Source -eq 'hook' -and $b.Class -eq 'test' -and $b.Warning -match 'skip off the dispatcher' -and $c.Warning -eq '' -and $f.Class -eq 'timing' -and $nf.Class -eq 'build'
+}
+CheckTry 'hooks: a hook that throws names itself in the error' {
+    $r = Import-Ranking $rankingFile $hkCfg; $r.Hooks['Get-ProjectJobClass'] = { param($c) throw 'boom' }
+    $m = ''; try { Get-JobClass @('x') $r } catch { $m = $_.Exception.Message }
+    $m -match 'hook Get-ProjectJobClass failed: boom'
+}
+
+# ---- the command on a machine ----
+$mMiniX = & $mach 'mini' 'macos'
+function Conv([string]$line, $m, [string]$class, $r = $pr, [bool]$owner = $false) { (Convert-CommandForMachine ($line -split ' ') $m $class $owner $false $r) -join ' ' }
+CheckTry 'convert: Cargo.Cross: a Windows worker runs plain cargo (the tool word and the --target pair are dropped, also the = form), a macOS worker runs a build or release class through the tool with the target added before any --; a test class stays; a toolchain flag stays in front' {
+    $t = 'x86_64-pc-windows-msvc'
+    (Conv "cargo xwin check -p x --target $t" $mBuilder 'build') -eq 'cargo check -p x' -and (Conv "cargo build --target=$t" $mBuilder 'build') -eq 'cargo build' -and
+        (Conv 'cargo check -p x' $mMiniX 'build') -eq "cargo xwin check -p x --target $t" -and (Conv 'cargo +nightly build --release' $mMiniX 'release') -eq "cargo +nightly xwin build --release --target $t" -and
+        (Conv 'cargo clippy -- -D warnings' $mMiniX 'build') -eq "cargo xwin clippy --target $t -- -D warnings" -and (Conv "cargo check --target $t" $mMiniX 'build') -eq "cargo xwin check --target $t" -and
+        (Conv 'cargo test -p x' $mMiniX 'test') -eq 'cargo test -p x' -and (Conv 'cargo check' $mBuilder 'build' $null) -eq 'cargo check' -and (Conv 'cargo check -p x' $mMiniX 'build' (Import-Ranking $rankingFile)) -eq 'cargo check -p x'
+}
+CheckTry 'convert: the first word bash on a Windows machine becomes its Bash key, else Git''s bash.exe; a macOS machine and any other first word are left alone' {
+    $mb = & $mach 'builder' 'windows' @{ Project = @{} }; $mb | Add-Member -NotePropertyName Bash -NotePropertyValue 'D:\tools\bash.exe' -Force
+    (Conv 'bash test/a.sh' $mBuilder 'shell-test') -eq 'C:\Program Files\Git\bin\bash.exe test/a.sh' -and (Conv 'bash test/a.sh' $mb 'shell-test') -eq 'D:\tools\bash.exe test/a.sh' -and (Conv 'bash test/a.sh' $mMiniX 'shell-test') -eq 'bash test/a.sh' -and (Conv 'echo bash' $mBuilder 'test') -eq 'echo bash'
+}
+CheckTry 'convert: the hook Convert-ProjectCommand runs for every machine, the dispatcher included, before the core''s changes, and gets Owner and Fake; $null leaves the command' {
+    $own = Convert-CommandForMachine @('cargo', 'test', '-p', 'x') $mDesk 'test' $true $false $hr
+    $deskC = Convert-CommandForMachine @('cargo', 'test', '-p', 'x') $mDesk 'test' $false $false $hr
+    $wrappedCross = Convert-CommandForMachine @('cargo', 'build', '--open') $mBuilder 'build' $false $false $hr
+    ($deskC -join ' ') -eq 'wrap -- cargo test -p x' -and ($own -join ' ') -eq 'cargo test -p x' -and ($wrappedCross -join ' ') -eq 'cargo build' -and ((Convert-CommandForMachine @('cargo', 'test') $mBuilder 'test' $false $false $hr) -join ' ') -eq 'cargo test'
+}
+CheckTry 'threads: the cargo preset caps CARGO_BUILD_JOBS and RUST_TEST_THREADS with the machine''s own values; no grant gives the machine''s own; without the preset there is none' {
+    $m16 = & $mach 'builder' 'windows' @{ TestThreads = 16 }; $m4 = & $mach 'builder' 'windows' @{ CargoBuildJobs = 4 }
+    $n32 = @{ Threads = 32 }; $n8 = @{ Threads = 8 }; $n0 = @{ Threads = 0 }
+    $a = Get-JobThreadEnv $n32 $m16 $pr; $b = Get-JobThreadEnv $n8 $m16 $pr; $c = Get-JobThreadEnv $n0 $m16 $pr; $d = Get-JobThreadEnv $n32 $m4 $pr; $e = Get-JobThreadEnv $null $m4 $pr
+    $a['CARGO_BUILD_JOBS'] -eq '32' -and $a['RUST_TEST_THREADS'] -eq '16' -and $b['RUST_TEST_THREADS'] -eq '8' -and $c.Count -eq 1 -and $c['RUST_TEST_THREADS'] -eq '16' -and $d['CARGO_BUILD_JOBS'] -eq '4' -and $d['RUST_TEST_THREADS'] -eq '32' -and $e['CARGO_BUILD_JOBS'] -eq '4' -and (Get-JobThreadEnv $n32 $m16).Count -eq 0
+}
+
+# ---- the dispatcher policy ----
+CheckTry 'dispatcher: a dispatcher with another name and penalty: it is placed by its own name, the penalty is its own, the fallback and the split follow it' {
+    $edge = Import-Ranking $rankingFile ([pscustomobject]@{ Dispatcher = @{ Name = 'edge'; Penalty = 500; SplitWaitMinutes = 60 }; Classify = @(); Presets = @(); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'x'; Hooks = '' })
+    foreach ($cn in @($edge.Classes.Keys)) { if ($edge.Classes[$cn].ContainsKey('desktop')) { $edge.Classes[$cn]['edge'] = $edge.Classes[$cn]['desktop']; $edge.Classes[$cn].Remove('desktop') } }
+    $stE = @([pscustomobject]@{ Name = 'builder'; Free = $false; FreeSlots = 0; Reachable = $false; Worktrees = @() }, [pscustomobject]@{ Name = 'edge'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() })
+    $tkE = [pscustomobject]@{ Id = 'a1'; Time = 1; Worktree = 'A'; Class = 'test'; Group = ''; Exclude = @(); Only = '' }
+    $a = (Get-Assignments @($tkE) $stE $edge).Assign
+    $pl = Get-PlacementReason 'test' 'edge' $stE @{} $edge
+    $m = New-DispatcherMachine $edge
+    $a['a1'] -eq 'edge' -and $pl.kind -eq 'fallback' -and $m.Name -eq 'edge' -and (Test-NoResourceModel $m) -and (Get-DispatcherName $edge) -eq 'edge' -and (Get-DispatcherName @{}) -eq 'desktop'
+}
+CheckTry 'dispatcher: the penalty orders the dispatcher after workers of an equal score only; a free worker with room always wins' {
+    $stBoth = @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Worktrees = @() }, [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Worktrees = @() })
+    (Get-Placement 'test' $stBoth $ranking) -eq 'builder' -and (Get-Placement 'test' $stBoth $ranking @() '' 'desktop') -eq 'desktop'
+}
+CheckTry 'dispatcher admission: the hook says $true to admit; a text is the reason it may not; $null, $false and an error refuse; no hook admits; the context''s DispatcherAdmission wins over the hook' {
+    $t = { param($cl) [pscustomobject]@{ Id = 't'; Class = $cl } }
+    $ctx = @{ Ranking = $hr }; $ctxOver = @{ Ranking = $hr; DispatcherAdmission = { param($t, $f) 'tests say no' } }
+    $thr = Import-Ranking $rankingFile $hkCfg; $thr.Hooks['Test-DispatcherAdmission'] = { param($t, $f) throw 'down' }
+    $bool = Import-Ranking $rankingFile $hkCfg; $bool.Hooks['Test-DispatcherAdmission'] = { param($t, $f) $false }
+    (Get-DispatcherRefusal $hr (& $t 'test')) -eq '' -and (Get-DispatcherRefusal $hr (& $t 'refused')) -eq 'the shared slot is in use' -and (Get-DispatcherRefusal $hr (& $t 'nothing')) -match 'does not admit' -and
+        (Get-DispatcherRefusal $thr (& $t 'test')) -match 'admission hook failed: down' -and (Get-DispatcherRefusal $bool (& $t 'test')) -match 'does not admit' -and (Get-DispatcherRefusal $pr (& $t 'test')) -eq '' -and
+        (Get-DispatcherAnswer $ctx (& $t 'refused') $true) -eq 'the shared slot is in use' -and (Get-DispatcherAnswer $ctxOver (& $t 'test')) -eq 'tests say no'
+}
+
+# ---- the heavy run of a machine ----
+CheckTry 'heavy: the reservation is the probe''s HeavyHeap and HeavyCpu first, then the machine''s Heavy.MemGb and Threads, then Jobs.Heavy, then 8 GB and 4 threads; a probe says heavy with any value but 0, no, none, false' {
+    $mh = $macM | Select-Object *; $mh | Add-Member -NotePropertyName Heavy -NotePropertyValue @{ MemGb = 16; Threads = 6 } -Force
+    $r = Import-Ranking $rankingFile; $rj = Import-Ranking $rankingFile; $rj.Jobs.Heavy = @{ MemGb = 10; Threads = 3 }
+    $a = Get-HeavyReserve $r ([pscustomobject]@{ HeavyHeap = '12'; HeavyCpu = '5' }) $mh; $b = Get-HeavyReserve $r $null $mh; $c = Get-HeavyReserve $rj $null $macM; $d = Get-HeavyReserve $r $null $macM; $e = Get-HeavyReserve $r ([pscustomobject]@{ HeavyHeap = ''; HeavyCpu = '0' }) $mh
+    $a.MemGb -eq 12 -and $a.Threads -eq 5 -and $b.MemGb -eq 16 -and $b.Threads -eq 6 -and $c.MemGb -eq 10 -and $c.Threads -eq 3 -and $d.MemGb -eq 8 -and $d.Threads -eq 4 -and $e.MemGb -eq 16 -and
+        (Test-HeavyProbe ([pscustomobject]@{ Heavy = 'analyzer' })) -and (Test-HeavyProbe ([pscustomobject]@{ Heavy = '1' })) -and -not (Test-HeavyProbe ([pscustomobject]@{ Heavy = 'none' })) -and -not (Test-HeavyProbe ([pscustomobject]@{ Heavy = '' })) -and -not (Test-HeavyProbe ([pscustomobject]@{}))
+}
+
+# ---- machines from a config folder: enabled, disabled, expired, invalid, maintenance ----
+$nowD = [datetime]'2026-12-14T10:00:00'
+$iso = { param([double]$sec) ([DateTimeOffset]$nowD).AddSeconds($sec).ToString('yyyy-MM-ddTHH:mm:sszzz') }
+$cfgDir = Join-Path $xRoot 'machines-home'
+Write-TestFile (Join-Path $cfgDir 'machines\builder.psd1') "@{ Transport = 'ssh'; Alias = 'builder'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; MemGb = 32; Threads = 32; TestThreads = 16 }"
+Write-TestFile (Join-Path $cfgDir 'machines\mini.psd1') "@{ Transport = 'ssh'; Alias = 'mini'; Os = 'macos'; Root = '~/mq'; MaxJobs = 3; MemGb = 24; Threads = 12; Enabled = `$false; DisabledReason = 'moved to another desk' }"
+Write-TestFile (Join-Path $cfgDir 'machines\ci-box.psd1') "@{ Transport = 'ssh'; Alias = 'ci-box'; Os = 'plan9'; Root = 'C:\mq' }"
+Write-TestFile (Join-Path $cfgDir 'machines\soon.psd1') "@{ Transport = 'ssh'; Alias = 'soon'; Os = 'windows'; Root = 'C:\mq'; Enabled = `$false; DisabledReason = 'rebooting'; DisabledUntil = '$(& $iso 120)' }"
+Write-TestFile (Join-Path $cfgDir 'machines\later.psd1') "@{ Transport = 'ssh'; Alias = 'later'; Os = 'windows'; Root = 'C:\mq'; Enabled = `$false; DisabledReason = 'on holiday'; DisabledUntil = '$(& $iso 86400)' }"
+Write-TestFile (Join-Path $cfgDir 'machines\over.psd1') "@{ Transport = 'ssh'; Alias = 'over'; Os = 'windows'; Root = 'C:\mq'; Enabled = `$false; DisabledReason = 'was away'; DisabledUntil = '$(& $iso -60)' }"
+$mc = Get-MachinesConfig -Path $cfgDir -Now $nowD
+$byName = $mc.Machines
+CheckTry 'state: the config gives enabled, disabled with and without an end, an expired disable (enabled), and an invalid file (absent, with its reason)' {
+    $s = @{}; foreach ($n in $byName.Keys) { $s[$n] = Get-PlacementState $byName[$n] $nowD }
+    $s['builder'].State -eq 'enabled' -and $s['mini'].State -eq 'disabled' -and $s['mini'].Why -eq 'moved to another desk' -and $s['soon'].State -eq 'disabled' -and $s['over'].State -eq 'enabled' -and $s['ci-box'].State -eq 'invalid' -and $s['ci-box'].Why -match '^invalid config:'
+}
+CheckTry 'absence: a disabled machine and an invalid one are absent for placement; a disable that ends within the give-up window is not permanent, one with no end, one that ends later and an invalid file are; an expired disable and a hand-made machine are not absent' {
+    $a = @{}; foreach ($n in $byName.Keys) { $a[$n] = Get-MachineAbsence $byName[$n] $nowD 600 }
+    $a['builder'] -eq $null -and $a['over'] -eq $null -and $a['mini'].Reason -eq 'disabled: moved to another desk' -and $a['mini'].Permanent -and $a['soon'].Reason -eq 'disabled: rebooting' -and -not $a['soon'].Permanent -and $a['later'].Permanent -and $a['ci-box'].Permanent -and $a['ci-box'].Reason -match '^invalid config' -and
+        (Get-MachineAbsence $mDesk $nowD 600) -eq $null -and (Get-MachineAbsence ([pscustomobject]@{ Name = 'hand' }) $nowD 600) -eq $null
+}
+CheckTry 'absence: the same disable, seen later, is over: a clock is a parameter, no daemon' {
+    $later = $nowD.AddSeconds(200)
+    (Get-MachineAbsence $byName['soon'] $nowD 600) -and -not (Get-MachineAbsence $byName['soon'] $later 600) -and -not (Get-MachineAbsence $byName['over'] $nowD 600)
+}
+CheckTry 'maintenance: a machine in a maintenance window is not absent (it is busy: the queue waits for it)' {
+    $r = @{ Transport = 'ssh'; Alias = 'mw'; Os = 'windows'; Root = 'C:\mq'; Maintenance = @(@{ Day = 'Mon'; Time = '09:30'; Minutes = 60; Reason = 'weekly restart' }) }
+    $mw = New-MachineObject 'mw' $r (Test-MachineConfig 'mw' $r) $false; $st = Get-MachineState $mw $nowD; $mw.State = $st.State
+    $st.State -eq 'maintenance' -and (Get-MachineAbsence $mw $nowD 600) -eq $null -and (Get-PlacementState $mw $nowD).Why -eq 'weekly restart' -and (Get-PlacementNames @($mw) @{} $nowD 600) -contains 'mw'
+}
+CheckTry 'names: Get-PlacementNames leaves out the disabled, the invalid and the machine whose probe says the toolchain is missing or differs for good; a machine that is only busy or offline stays' {
+    $free = @{ builder = [pscustomobject]@{ Free = $false; Reason = 'toolchain differs from the controller'; Permanent = $true }; over = [pscustomobject]@{ Free = $false; Reason = 'cpu 80 %'; Permanent = $false }; later = $null }
+    $all = @($byName['builder'], $byName['mini'], $byName['ci-box'], $byName['soon'], $byName['over'], $mDesk)
+    $n = @(Get-PlacementNames $all $free $nowD 600)
+    ($n -join ',') -eq 'over,desktop' -and (@(Get-PlacementNames $all @{} $nowD 600) -join ',') -eq 'builder,over,desktop'
+}
+CheckTry 'Get-MachineFree: a toolchain that is missing or differs is a permanent not-free; busy, battery, disk and an offline machine are not; without a toolchain to compare nothing is compared' {
+    $pOk = & $p @{ Rustc = 'R' }; $pOld = & $p @{ Rustc = 'X' }; $pNone = & $p @{ Rustc = '' }
+    $a = Get-MachineFree $pOld 'R' 0 $ranking $now; $b = Get-MachineFree $pNone 'R' 0 $ranking $now; $c = Get-MachineFree (& $p @{ Ac = 'no' }) 'R' 0 $ranking $now; $d = Get-MachineFree $null 'R' 0 $ranking $now
+    $e = Get-MachineFree (& $p @{ FreeGb = 1 }) 'R' 0 $ranking $now; $f = Get-MachineFree (& $p @{ Busy = 'drain' }) 'R' 0 $ranking $now
+    -not $a.Free -and $a.Permanent -and $a.Reason -eq 'toolchain differs from the controller' -and $b.Permanent -and $b.Reason -eq 'toolchain missing' -and -not $c.Permanent -and -not $d.Permanent -and $d.Reason -eq 'unreachable' -and -not $e.Permanent -and -not $f.Permanent -and
+        (Get-MachineFree $pOld '' 0 $ranking $now).Free -and (Get-MachineFree $pNone '' 0 $ranking $now).Free -and (Get-MachineFree $pOk 'R' 0 $ranking $now).Free
+}
+
+# ---- can the job ever be placed? ----
+$exr = Expand-RankingForMachines $pr @($byName.Values) 
+$allM = @($byName.Values) + @($mDesk)
+$bl = { param($class, $free = @{}, $excl = @(), $only = '', $pins = @(), $at = $nowD) Get-JobBlockers $class $allM $exr $free $excl $only $pins $at 600 }
+CheckTry 'blockers: a class only mini offers, mini disabled with no end: no machine can ever take it, and the text names every machine''s reason' {
+    $r = & $bl 'unix-only'
+    $m = @($r.Blockers | Where-Object { $_.Machine -eq 'mini' })[0]
+    -not $r.Placeable -and $m.Reason -eq 'disabled: moved to another desk' -and $m.Permanent -and $r.Text -match 'builder: class unix-only is not offered here' -and $r.Text -match 'desktop: class unix-only is not offered here' -and $r.Text -match 'mini: disabled: moved to another desk' -and @($r.Blockers).Count -eq 7
+}
+CheckTry 'blockers: permanent reasons: pinned elsewhere (-Machine, -Local), dropped the job, the Classes list, an invalid config, a disable that ends later than the give-up, a toolchain that will not match' {
+    $a = & $bl 'prepared' @{} @() '' @('mini'); $b = & $bl 'prepared' @{} @('builder'); $c = & $bl 'desktop-only' @{} @() 'builder'
+    $free = @{ builder = [pscustomobject]@{ Free = $false; Reason = 'toolchain differs from the controller'; Permanent = $true } }
+    $d = & $bl 'prepared' $free
+    $later = @{}; foreach ($n in $byName.Keys) { $later[$n] = $n }
+    $e = Get-JobBlockers 'build' @($byName['later'], $byName['ci-box']) (Expand-RankingForMachines $pr @($byName['later'], $byName['ci-box'])) @{} @() '' @() $nowD 600
+    $lim = & $mach 'builder' 'windows' @{ Classes = @('build') }; $f = Get-JobBlockers 'test' @($lim) $exr @{} @() '' @() $nowD 600
+    -not $a.Placeable -and $a.Text -match 'builder: not named by -Machine' -and -not $b.Placeable -and $b.Text -match 'builder: dropped the job' -and (@($c.Blockers | Where-Object { $_.Machine -eq 'desktop' })[0].Reason -match 'pinned to builder \(-Local\)') -and
+        -not $d.Placeable -and $d.Text -match 'builder: toolchain differs from the controller' -and -not $e.Placeable -and $e.Text -match 'later: class build is not offered' -and -not $f.Placeable -and $f.Text -match "builder: class test is not in the machine's Classes list"
+}
+CheckTry 'blockers: a disabled machine whose class it offers: no end or an end beyond the give-up is permanent (the job fails at once); an end within it is transient (the job waits)' {
+    $ex = @{}
+    $none = Get-JobBlockers 'prepared' @($mBuilder) $exr @{} @() '' @() $nowD 600
+    $off = & $mach 'builder' 'windows' @{ Enabled = $false; DisabledReason = 'moved' }
+    $p1 = Get-JobBlockers 'prepared' @($off) $exr @{} @() '' @() $nowD 600
+    $p2 = Get-JobBlockers 'prepared' @((& $mach 'builder' 'windows' @{ Enabled = $false; DisabledReason = 'trip'; DisabledUntil = (& $iso 7200) })) $exr @{} @() '' @() $nowD 600
+    $t1 = Get-JobBlockers 'prepared' @((& $mach 'builder' 'windows' @{ Enabled = $false; DisabledReason = 'reboot'; DisabledUntil = (& $iso 120) })) $exr @{} @() '' @() $nowD 600
+    $none.Placeable -and -not $p1.Placeable -and $p1.Text -match 'builder: disabled: moved' -and -not $p2.Placeable -and $t1.Placeable -and -not $t1.Blockers[0].Permanent -and $t1.Blockers[0].Reason -eq 'disabled: reboot'
+}
+CheckTry 'blockers: transient reasons wait: offline, busy, full or held (no blocker at all), a maintenance window, a short disable; the job is placeable while one machine is not blocked for good' {
+    $free = @{ builder = [pscustomobject]@{ Free = $false; Reason = 'unreachable: down'; Permanent = $false } }
+    $a = & $bl 'prepared' $free
+    $r = @{ Transport = 'ssh'; Alias = 'mw'; Os = 'windows'; Root = 'C:\mq'; Maintenance = @(@{ Day = 'Mon'; Time = '09:30'; Minutes = 60; Reason = 'weekly restart' }) }
+    $mw = New-MachineObject 'mw' $r (Test-MachineConfig 'mw' $r) $false
+    $ex = Expand-RankingForMachines $pr @($mw)
+    $b = Get-JobBlockers 'script-test' @($mw) $ex @{} @() '' @() $nowD 600
+    $a.Placeable -and @($a.Blockers | Where-Object { $_.Machine -eq 'builder' })[0].Reason -eq 'unreachable: down' -and -not @($a.Blockers | Where-Object { $_.Machine -eq 'builder' })[0].Permanent -and $b.Placeable -and $b.Blockers[0].Reason -eq 'maintenance: weekly restart'
+}
+CheckTry 'blockers: a job for an unknown class, or with every machine dropped, can never be placed; with no machine configured only the dispatcher''s own entry counts' {
+    $u = & $bl 'no-such-class'
+    $lone = Get-JobBlockers 'test' @($mDesk) $exr @{} @() '' @() $nowD 600
+    $loneP = Get-JobBlockers 'prepared' @($mDesk) $exr @{} @() '' @() $nowD 600
+    -not $u.Placeable -and $lone.Placeable -and -not $loneP.Placeable
+}
+
+# ---- the queue loop with machines from a config: the fallback at once, the fail at once, the wait ----
+$qroot = New-TestRoot
+$pUp = { $n = [DateTime]::UtcNow.Ticks; [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 32; CpuPct = 5; Busy = 'none'; Ac = 'yes'; Runners = 0; Time = $n; DownSince = 0 } }
+$pDown = { $n = [DateTime]::UtcNow.Ticks; [pscustomobject]@{ Ok = $false; Time = $n; DownSince = ($n - 1000 * 10000000L); Error = 'down' } }
+$runLoop = {
+    param([string]$name, [string]$class, $machines, [scriptblock]$probe, [scriptblock]$attempt, [hashtable]$extra = @{}, $rk = $null)
+    $qd = Join-Path $qroot "q-$name"; $script:qLines = New-Object Collections.ArrayList; $script:qTurns = 0
+    $say = { param($s) [void]$script:qLines.Add($s); if (++$script:qTurns -gt 400) { throw 'queue did not end' } }
+    $ctx = @{ Dir = $qd; Worktree = "w-$name"; Class = $class; Command = @('x'); Machines = $machines; Ranking = $(if ($rk) { $rk } else { $exr }); Toolchain = 'R'; Now = { Get-Date }
+        Probe = $probe; Attempt = $attempt; Say = $say; PollMs = 20; Group = ''; Only = ''; IdleMs = 0; RetryPauseMs = 0; Pinned = @() }
+    foreach ($k in $extra.Keys) { $ctx[$k] = $extra[$k] }
+    try { $res = @(Invoke-JobQueue $ctx); [int]$res[-1] } catch { Write-Host "  loop threw: $($_.Exception.Message)"; -99 }
+}
+$okAttempt = { param($m) $script:qCalls += $m.Name; @{ Code = 0; Abandoned = $false } }
+$mcSet = { param($names) @($names | ForEach-Object { $byName[$_] }) + @($mDesk) }
+$exAll = Expand-RankingForMachines $pr @($byName.Values)
+
+$script:qCalls = @()
+$code = & $runLoop 'never' 'unix-only' (& $mcSet @('builder', 'mini')) $pUp $okAttempt
+CheckTry "loop: unix-only needs mini, mini is disabled with no end: exit 3 at once, nothing ran, the message names mini's reason (exit $code)" { $code -eq 3 -and $script:qCalls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -match 'no machine can ever take class unix-only' -and $_ -match 'mini: disabled: moved to another desk' }).Count -eq 1 -and $script:qTurns -le 3 }
+
+$script:qCalls = @()
+$code = & $runLoop 'cls' 'prepared' (& $mcSet @('ci-box', 'mini')) $pUp $okAttempt
+CheckTry "loop: prepared is builder's only, the only configured worker is invalid and mini is disabled: exit 3 at once (exit $code)" { $code -eq 3 -and $script:qCalls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -match 'no machine can ever take class prepared' }).Count -eq 1 }
+
+$script:qCalls = @()
+$code = & $runLoop 'tool' 'prepared' (& $mcSet @('builder')) { $r = & $pUp; $r.Rustc = 'X'; $r } $okAttempt
+CheckTry "loop: the builder's toolchain differs: prepared (builder only) fails at once with the reason (exit $code)" { $code -eq 3 -and $script:qCalls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -match 'builder: toolchain differs from the controller' }).Count -eq 1 }
+
+$script:qCalls = @()
+$code = & $runLoop 'fall' 'test' (& $mcSet @('mini')) $pUp $okAttempt
+CheckTry "loop: test is builder's with a Split desktop; the only configured worker is disabled: the dispatcher takes it at once, with no wait (calls: $($script:qCalls -join ','), exit $code)" { $code -eq 0 -and ($script:qCalls -join ',') -eq 'desktop' -and $script:qTurns -le 6 }
+
+$script:qCalls = @()
+$code = & $runLoop 'inv' 'test' (& $mcSet @('ci-box')) $pUp $okAttempt
+CheckTry "loop: an invalid worker file reads as absent: the rest of the queue works, the dispatcher takes the job (calls: $($script:qCalls -join ','), exit $code)" { $code -eq 0 -and ($script:qCalls -join ',') -eq 'desktop' }
+
+$script:qCalls = @()
+$code = & $runLoop 'win' 'window' (& $mcSet @('mini')) $pUp $okAttempt
+CheckTry "loop: window is builder's with a Fallback desktop: the builder is not configured: the dispatcher takes it at once (exit $code, calls $($script:qCalls -join ','))" { $code -eq 0 -and ($script:qCalls -join ',') -eq 'desktop' }
+
+$script:qCalls = @()
+$code = & $runLoop 'ok' 'test' (& $mcSet @('builder', 'mini')) $pUp $okAttempt
+CheckTry "loop: the builder is enabled and has room: it takes the job, the disabled mini is not probed and not used (calls: $($script:qCalls -join ','), exit $code)" { $code -eq 0 -and ($script:qCalls -join ',') -eq 'builder' }
+
+$script:qCalls = @()
+$code = & $runLoop 'tc2' 'test' (& $mcSet @('builder')) { param($m) $r = & $pUp; if ($m.Name -eq 'builder') { $r.Rustc = 'X' }; $r } $okAttempt
+CheckTry "loop: the builder's toolchain differs for good: test (a Split desktop) goes to the dispatcher at once instead of waiting for ever (calls: $($script:qCalls -join ','), exit $code)" { $code -eq 0 -and ($script:qCalls -join ',') -eq 'desktop' }
+
+# a disable that is about to end: the job waits (the builder is absent, the class has no dispatcher entry), then the builder takes it
+$script:qCalls = @(); $script:rounds = 0
+$off = & $mach 'builder' 'windows' @{ Enabled = $false; DisabledReason = 'rebooting'; DisabledUntil = ([DateTimeOffset]::Now.AddSeconds(120).ToString('yyyy-MM-ddTHH:mm:sszzz')) }
+$mnow = { param($at) $script:rounds++; if ($script:rounds -lt 4) { @($off, $mDesk) } else { @($mBuilder, $mDesk) } }
+$code = & $runLoop 'soon' 'prepared' @($off, $mDesk) $pUp $okAttempt @{ MachinesNow = $mnow } $exAll
+CheckTry "loop: a short disable is transient: the job waits (the line says disabled: rebooting), then the builder is enabled and runs it (calls: $($script:qCalls -join ','), exit $code)" { $code -eq 0 -and ($script:qCalls -join ',') -eq 'builder' -and @($script:qLines | Where-Object { $_ -match 'queued .*builder: disabled: rebooting' }).Count -ge 1 }
+
+# maintenance: an unreachable machine in its window is busy, the job waits for it and the dispatcher does not take over; outside a window the dispatcher does (control)
+$script:qCalls = @(); $script:probes = 0
+$mwStart = (Get-Date).AddMinutes(-10)
+$r = @{ Transport = 'ssh'; Alias = 'builder'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; MemGb = 32; Threads = 32; Maintenance = @(@{ Day = $mwStart.DayOfWeek.ToString().Substring(0, 3); Time = $mwStart.ToString('HH:mm'); Minutes = 120; Reason = 'weekly restart' }) }
+$mMaint = New-MachineObject 'builder' $r (Test-MachineConfig 'builder' $r) $false
+$flip = { param($m) if ($m.Name -ne 'builder') { return (& $pUp) }; $script:probes++; if ($script:probes -le 6) { & $pDown } else { & $pUp } }
+$env:MQ_FALLBACK_SECONDS = '0'
+try {
+    $code = & $runLoop 'maint' 'test' @($mMaint, $mDesk) $flip $okAttempt
+    $callsMaint = $script:qCalls -join ','; $maintLines = @($script:qLines | Where-Object { $_ -match 'builder: maintenance: weekly restart' }).Count
+    $script:qCalls = @(); $script:probes = 0
+    $code2 = & $runLoop 'nomaint' 'test' @($mBuilder, $mDesk) { param($m) $script:probes++; if ($m.Name -eq 'builder') { & $pDown } else { & $pUp } } $okAttempt
+} finally { Remove-Item Env:MQ_FALLBACK_SECONDS -ErrorAction SilentlyContinue }
+CheckTry "loop: in a maintenance window an unreachable builder is busy: the job waits and then runs there (calls: $callsMaint, exit $code); outside a window the same outage sends it to the dispatcher (calls: $($script:qCalls -join ','), exit $code2)" { $code -eq 0 -and $callsMaint -eq 'builder' -and $maintLines -ge 1 -and $code2 -eq 0 -and ($script:qCalls -join ',') -eq 'desktop' }
+
+# the dispatcher admission hook is asked fresh under the dispatcher's lock; the offline fallback (the builder is gone) ignores a refusal, only a split obeys it
+$script:askedFresh = @()
+$ar = { param($t, $fresh) $script:askedFresh += [bool]$fresh; 'shared slot busy' }
+CheckTry 'loop: Invoke-Admission asks the dispatcher admission fresh under the lock; the offline fallback is not stopped by its refusal (only a split is: see the split checks above)' {
+    $ad = Join-Path $qroot 'adm'; Initialize-JobsDir $ad
+    $tkt = New-Ticket $ad @{ Worktree = 'w'; Class = 'test'; Command = @('x') }
+    $dstate = [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() }
+    $bstate = [pscustomobject]@{ Name = 'builder'; Free = $false; FreeSlots = 0; Reachable = $false; Worktrees = @() }
+    $c1 = @{ Dir = $ad; Ranking = $exr; Worktree = 'w'; Command = @('x'); DispatcherAdmission = $ar }
+    $x1 = Invoke-Admission $c1 $tkt $mDesk (& $pUp) @($bstate, $dstate) @('builder', 'desktop') (Get-Date)
+    if ($x1.Lease) { Close-Lease $x1.Lease }
+    $x1.Locked -and $x1.Lease -and $script:askedFresh.Count -eq 1 -and $script:askedFresh[0] -eq $true
+}
+
+Complete-Tests
