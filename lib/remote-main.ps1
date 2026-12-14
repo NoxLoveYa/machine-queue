@@ -5,6 +5,8 @@
 #   mq remote -Stop <run id> [-Machine m] [-Internal]            # end a run by hand (its exit is 130); -Internal: the queue's own stop (its exit is 3, infrastructure)
 #   mq remote -DryRun -Machine builder,mini -- <command>         # sync commit + the plan per machine; no network
 #   -IgnoreBusy: run although the machine's busy flag file (<root>\busy) exists.  -Poll <s>: poll interval (default 5).
+#   --force: run on a machine that is disabled (docs/config.md): without it a run on a disabled machine is refused (exit 1) with the reason and the end of the disable, and a warning line
+#   says it was forced. An invalid machine is never run on, --force or not. -Probe, -Attach, -Stop and -DryRun work on a disabled machine.
 #   -ResultFile <path>: write {code, infra, reason, runId, machine, peakMemMb} there when done (the queue reads it: exit 3 alone is ambiguous).
 #   -Limit <s>: stop the run after that many seconds of RUNNING (the clock starts when the runner's state is `running`, not while it waits
 #   for a slot or syncs) and end with 124 (a failure, not infrastructure); the runner ends the command itself at that time, this poller only 60 s later (a backstop
@@ -49,7 +51,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
     $Probe = $false; $DryRun = $false; $IgnoreBusy = $false
     $MachineNames = @(); $Command = @(); $Attach = ''; $StopId = ''; $PollSeconds = 5
     $RunIdArg = ''; $JournalId = ''; $ResultFile = ''; $Limit = 0; $NoProgress = 300; $Allow = @(); $Interactive = $false; $Lost = 60; $EnvPairs = [ordered]@{}; $Threads = 0
-    $IdleLimit = 600; $IdleCpu = 2.0; $Internal = $false; $ProbeItems = ''
+    $IdleLimit = 600; $IdleCpu = 2.0; $Internal = $false; $ProbeItems = ''; $Force = $false
     for ($i = 0; $i -lt $a.Count; $i++) {
         switch -Regex ("$($a[$i])") {
             '^-Env$' { $i++; $kv = "$($a[$i])"; $eq = $kv.IndexOf('='); if ($eq -lt 1 -or $kv.Substring(0, $eq) -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { Write-Host "remote: -Env wants NAME=VALUE, got '$kv'"; return 1 }; $EnvPairs[$kv.Substring(0, $eq)] = $kv.Substring($eq + 1) }
@@ -71,6 +73,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             '^-NoProgress$' { $i++; $NoProgress = [int]"$($a[$i])" }
             '^-IdleLimit$' { $i++; $IdleLimit = [int]"$($a[$i])" }
             '^-Internal$' { $Internal = $true }
+            '^(--force|-Force)$' { $Force = $true }
             '^-IdleCpu$' { $i++; $IdleCpu = [double]::Parse("$($a[$i])", [Globalization.CultureInfo]::InvariantCulture) }
             '^-AllowUntracked$' { $i++; $Allow += "$($a[$i])" }
             '^--$' { $Command = @($a | Select-Object -Skip ($i + 1) | ForEach-Object { "$_" }); $i = $a.Count }
@@ -119,6 +122,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
         try { $setup = Get-MqSetup -Dir $top } catch { Fail $_.Exception.Message }
         $project = $setup.Project; $cfg = $setup.Machines
         Set-RemotePrefix $project.Prefix
+        if ($journaling) { $script:JournalOriginName = "$($project.Dispatcher.Name)" }
         foreach ($w in @($cfg.Warnings)) { if ($w -notlike 'no machines folder*') { Write-Host "remote: warning: $w" } }
         function Get-Machine([string]$name) { Resolve-Machine $cfg $name }
 
@@ -222,6 +226,15 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
 
         # ---- the command ----
         if ($Command.Count -eq 0) { Fail 'nothing to run: mq remote -- <command>, -Probe, -Attach or -Stop' }
+        # A run goes only to a machine that may take jobs: a disabled one is refused with its reason and the end of the disable (--force overrides, with a warning line), an invalid one always.
+        if (-not $DryRun) {
+            foreach ($m in $machines) {
+                $cm = $cfg.Machines[$m.Name]
+                $ref = if ($cm) { Get-MachineRefusal $cm $Force } else { $null }
+                if ($ref -and $ref.Refuse) { Fail $ref.Text 1 }
+                if ($ref) { Write-Host "remote: $($ref.Text)" }
+            }
+        }
 
         # ---- 1. the sync commit: HEAD + every change, built in a temporary index ----
         # Untracked files that are not ignored travel with it: those that must not (programs, secrets, the project's own deny list, big blobs) stop it
@@ -257,10 +270,12 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
         }
 
         # ---- the job journal: a direct run, one nobody gave a -Journal id, owns an entry; the queue's runs are its entries ----
-        $jClass = ''
+        $jClass = ''; $jRank = $null
         if ($journaling -and -not $JournalId) {
             [void](Invoke-JournalSweep)
-            try { $jClass = (Get-JobClass $Command (Import-Ranking)).Class } catch { }
+            # the project's class table (os: entries expanded for the machines) gives the entry its class and its preferred machine; a ranking that cannot be read leaves both empty
+            try { $jRank = Expand-RankingForMachines (Import-Ranking $project.Ranking $project) @($cfg.Machines.Keys | ForEach-Object { $cfg.Machines[$_] }) } catch { $jRank = $null }
+            try { if ($jRank) { $jClass = (Get-JobClass $Command $jRank).Class; if ($jRank.Kinds -is [hashtable]) { $script:JournalKinds = $jRank.Kinds } } } catch { }
             $st.Entry = New-JournalEntry @{ Class = $jClass; Command = $Command; Project = $project.Name; Worktree = (Split-Path $top -Leaf) }
         }
 
@@ -316,7 +331,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             if (-not $chosen) { Fail 'no machine took the job (unreachable, busy, push or start failed)' 3 }
             $st.Machine = $chosen.Name
             if ($st.Entry) {
-                $jPref = $chosen.Name; try { $jPref = (Get-PlacementReason $jClass $chosen.Name @() @{} (Import-Ranking) '' @()).preferred } catch { }
+                $jPref = $chosen.Name; try { if ($jRank) { $jPref = (Get-PlacementReason $jClass $chosen.Name @() @{} $jRank '' @()).preferred } } catch { }
                 Set-JournalPlacement $st.Entry ([ordered]@{ kind = 'direct'; machine = $chosen.Name; preferred = $jPref; reason = $(if ($MachineGiven) { "-Machine $($MachineNames -join ',') given" } else { "machines config default $($chosen.Name)" }); skipped = @() })
                 Add-JournalAttempt $st.Entry $chosen.Name $runId (Join-Path (Get-RemoteLogDir) "$($chosen.Name)-$runId.log") @($runId)
             }

@@ -16,7 +16,7 @@ controller.
 4. **Config and search paths.** Project config, machines file, ranking file, hooks, `MQ_*` environment variables.
 5. **Classes and fallback.** How a command gets a class, how the ranking places it, fairness, limits, fallback.
 6. **Busy flag.** What marks a machine as taken by someone else.
-7. **Journal.** The job journal writers (the schema is documented in machine-monitor).
+7. **Journal.** The job journal writers and `mq job -History` ([docs/journal.md](docs/journal.md); the schema is also documented in machine-monitor).
 8. **Gate runner.** `Invoke-GateRun`: the checks a commit has to pass on the workers.
 9. **Security notes.** What is synced, what is never synced, what runs on a worker.
 10. **Platforms.** Controller: Windows (PowerShell 5.1 or 7, git, OpenSSH client, Node 22). Workers: Windows or macOS.

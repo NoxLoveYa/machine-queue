@@ -453,3 +453,16 @@ function Invoke-MachineMain([string[]]$ArgList = @(), [string]$Dir = '.', [datet
         }
     }
 }
+
+# ---- a machine a command is pinned to (mq job -Machine x, mq remote -Machine x) ----
+# $null when the machine may be used. Otherwise @{ Refuse; Text }: a machine of an invalid file is always refused (`--force` does not override that);
+# a disabled one is refused with its reason and the end of the disable, unless $Force: then Refuse is $false and Text is the warning line to print.
+# $m is a machine object of Get-MachinesConfig (its State, Why and Until).
+function Get-MachineRefusal($m, [bool]$Force = $false) {
+    if ($m.State -eq 'invalid') { return @{ Refuse = $true; Text = "machine '$($m.Name)' is invalid: $(@($m.Errors) -join '; ')" } }
+    if ($m.State -ne 'disabled') { return $null }
+    $until = if ($m.Until) { "until $(([DateTimeOffset]$m.Until).ToLocalTime().ToString('yyyy-MM-dd HH:mm zzz', $script:Invariant))" } else { 'until it is enabled' }
+    $what = "machine '$($m.Name)' is disabled: $($m.Why) ($until)"
+    if ($Force) { return @{ Refuse = $false; Text = "warning: $what; running there because of --force" } }
+    @{ Refuse = $true; Text = "$what; --force runs it there anyway" }
+}

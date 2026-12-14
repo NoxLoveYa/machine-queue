@@ -1,7 +1,7 @@
 # The queue: classes, placement, the dispatcher, reasons
 
-How `lib/job-lib.ps1` (pure functions), `lib/job-queue.ps1` (files and the wait loop) and `lib/presets/cargo.ps1` decide where a job runs. The CLI that calls
-them (`mq job`) arrives in a later release; the functions and their arguments are listed at the end. Machines are
+How `lib/job-lib.ps1` (pure functions), `lib/job-queue.ps1` (files and the wait loop) and `lib/presets/cargo.ps1` decide where a job runs, and how the CLI that calls
+them, `mq job` (`lib/job-main.ps1`), starts a job. The functions and their arguments are listed at the end. Machines are
 [`docs/config.md`](config.md)'s; names here are invented: workers `builder` (Windows) and `mini` (macOS), the dispatcher `desktop`.
 
 ## The model
@@ -47,7 +47,7 @@ them (`mq job`) arrives in a later release; the functions and their arguments ar
 
 ## The ranking file
 
-`examples/ranking.example.psd1` has every key. In short: `Classes` (class -> machine -> entry), `Needs`, `Jobs`, `Free`, `Limit`, `First`, `DefaultClass`, `FallbackSeconds`.
+`examples/ranking.example.psd1` has every key. In short: `Classes` (class -> machine -> entry), `Needs`, `Jobs`, `Free`, `Limit`, `First`, `DefaultClass`, `FallbackSeconds`, and `Kinds` (class -> `test`, `build` or `run`: the journal's job kind for a class whose name does not say it, [journal.md](journal.md)).
 `Import-Ranking $path $projectConfig` fills the keys a file lacks and adds the project config's `Dispatcher`, `Classify`, `Presets`, `CargoClasses`, `Cargo`, `Toolchain`, `Hooks`.
 The old keys `DesktopPenalty` and `DesktopWaitMinutes` are read when no project config is given.
 
@@ -136,8 +136,48 @@ for `UnreachableSeconds` (600) also ends with exit 3.
   lookup is one function so a limits file can replace it later.
 - An abandoned attempt: `Get-RetryAfterAbandon` says `same` (the machine again, up to 6 times when only a Fallback machine is left, else 2), `move` (the next capable machine) or `giveup` (exit 3).
 - Files in the jobs dir: `queue/<id>.json`, `lease/<machine>-<n>.lease`, `lease/<machine>.admit` (lock), `lease/<machine>.jumps`, `probe-<machine>.json` (+ `.lock`; shared by all sessions, 30 s).
-- Environment: `MQ_UNREACHABLE_SECONDS`, `MQ_FALLBACK_SECONDS`, `MQ_HOLD_SECONDS`, `MQ_SHORT_SECONDS`, `MQ_SPLIT_WAIT_MINUTES`, `MQ_ADMIT_DELAY_MS` (a test hook), `MQ_REMOTE_RUN` (set by the runners; the self test reads it).
+- Environment: `MQ_UNREACHABLE_SECONDS`, `MQ_FALLBACK_SECONDS`, `MQ_HOLD_SECONDS`, `MQ_SHORT_SECONDS`, `MQ_SPLIT_WAIT_MINUTES`, `MQ_ADMIT_DELAY_MS` (a test hook), `MQ_REMOTE_RUN` (set by the runners; the self test reads it), `MQ_JOB_START_DELAY_MS` (a test hook: holds a dispatcher run before its exit code is read), `MQ_SELFTEST_THROW` (a test hook: the self test throws, to show an error ends it as a failure).
 
+## The CLI: `mq job`
+
+```
+mq job [-Class c] [-Local] [-Machine a,b] [--force] [-Limit s] [-Group g] [-Parent id] [-FailFirst] [-Poll ms] -- <command>
+mq job -Plan -- <command>       class, machines (can / cannot, absent and why) and the command each would get; nothing runs
+mq job -Status                  machines (state, probe, jobs and room, a hold), the leases held, the queue
+mq job -Prune [-Apply]          remote worktree folders whose worktree is gone, and the disk budget (a dry run unless -Apply)
+mq job -History [-Needs] ...    the job journal ([journal.md](journal.md))
+mq job -SelfTest                a queue with fake machines (below)
+```
+
+The switches come before `--` (or before the first word that is not a switch); the command's own `-p` stays the command's. **Exit code:** the command's; 124 (the time limit ran
+out or the command was hung: a failure, never retried); 130 (stopped by hand with `mq remote -Stop`, never retried); 3 (infrastructure: every capable machine dropped the job,
+no machine can ever take it, the machine it is pinned to stayed unreachable for 10 minutes, or an attempt returned no usable result); 1 (refused or bad use); 2 (`-SelfTest` refused). A
+command that exits 3 by itself is a result (its attempt ended with `infra = false`).
+
+- **A job pinned to a machine** (`-Machine`, or `-Local` for the dispatcher) goes only there. Pinned to a machine that is **disabled**, it is refused with exit 1 and a line that names the
+  reason and the end of the disable (`job: machine 'mini' is disabled: moved to another desk (until 2030-01-31 14:00 +01:00); --force runs it there anyway`); `--force` runs it
+  there with a warning line. A machine whose file is **invalid** is refused whatever `--force` says. `-Plan`, `-Status` and `-History` are never refused. The refusal applies to
+  `mq remote` the same way ([transport.md](transport.md)); the attempts the queue starts itself carry `--force`, so a machine disabled after the queue admitted a job is draining it, not refusing it.
+- **The machines list is re-read** every 5 s while a job waits (`MachinesNow`), so `mq machine disable` is seen. The job sees the dispatcher as the last machine.
+- **Limits.** `-Limit`, else the class's row of the project's limits file (`Limits`), else `max(3 x the class median + 120 s, 2 x the cold build)` from the ranking; the hang rule
+  (`Idle`) goes to every remote attempt as `-IdleLimit` / `-IdleCpu`, and `-NoProgress` only while that rule is off. On the dispatcher only a split or fallback run has the default
+  limit; a `-Local` run and a class of the dispatcher alone have none unless `-Limit` is given (a live run may take as long as it needs).
+- **A job on the dispatcher** runs `<Wrapper...> <Node> lib/hidden-run.js [--journal <id>] --local "<reason>" <command>`; the wrapper's words may hold `{label}` (`<prefix> job <class>
+  <worktree>`); without a wrapper it is `<Node> lib/hidden-run.js ...`. `Dispatcher.Env` is set for the run (the name's case kept) and put back after it. A wrapper or program that is
+  not found abandons the attempt (exit 3 when no machine is left); with `Dispatcher.Required` and no wrapper the job is refused at once (exit 1). A run that is ended at its limit
+  has its whole process tree ended by pid.
+- **A split job** takes the dispatcher only while the admission hook says yes, asked fresh just before the run; a no gives the attempt back (journal `abandoned`, `requeued: <why>`).
+- **The queue never fails on its journal and never reads an unreadable result as success.** Every journal call of the loop is guarded; an attempt that returns nothing, a table
+  with no exit code, or an exception is infrastructure: exit 3, the attempt and the job closed as `infra` with the reason `the attempt on <machine> returned no result`. Stray
+  output ahead of a result is skipped.
+
+### The self test and fake machines
+
+`mq job -SelfTest` builds a fake root (workers `builder` and `mini` with `Transport = 'fake'`, the dispatcher `desktop`, invented classes `build`, `test`, `gate`, `window`, `portable`,
+`desktop-only`), then runs real `mq job -Fake <root>` processes against it: placement, fairness, drops, busy flags, leases, the split and its admission, the dispatcher wrapper, disabled and
+invalid machines, the admission lock, exclusive drains, short-job jumps, thread caps, the journal entries. It starts real processes, so it is **refused on the dispatcher machine** (exit 2) unless
+`-Local` is given or a runner set `MQ_REMOTE_RUN` (the run id every runner exports): run it on a worker with `mq job -Machine <worker> -- powershell -NoProfile -File bin\mq.ps1 job -SelfTest`. It prints
+`job self test: N checks, M failed` and exits with M. `-Fake <dir>` alone runs one job against such a root (the layout is in the header of `lib/job-selftest.ps1`).
 ## Hooks
 
 `Import-ProjectHooks` dot-sources the project's hooks file and keeps the three functions it defines (`Get-ProjectJobClass`, `Convert-ProjectCommand`, `Test-DispatcherAdmission`); a function of the
@@ -155,7 +195,7 @@ Get-JobNeed class m ranking [cap]                Test-JobFits need room         
 Get-Assignments tickets states ranking [names now durations estCache freshFor]                     Get-PlacementReason class chosen states why ranking [only pinned down need room exclude]
 Get-PlacementNames machines [free now giveUp]    Get-JobBlockers class machines ranking [free exclude only pinned now giveUp]                    Get-MachineAbsence m [now giveUp]
 Get-AttemptLimit | NoProgress | Lost | Interactive | Env class machine ranking                       Get-RetryAfterAbandon transport isFallback realLeft fallbackLeft retriesDone
-Invoke-JobQueue ctx                              Invoke-Admission ctx ticket m probe states names now [afterRead lockWaitMs]
+Invoke-JobMain args                              Invoke-JobQueue ctx                              Invoke-Admission ctx ticket m probe states names now [afterRead lockWaitMs]
 Initialize-JobsDir dir   New-Ticket dir fields   Get-Tickets dir   Open-Lease dir machine slots info   Close-Lease lease   Get-HeldLeases dir machine   Get-ProbeCached dir m ranking probeFn
 ```
 

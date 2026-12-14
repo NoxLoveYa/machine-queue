@@ -90,7 +90,7 @@ programs installed on this controller. A wrong value is ignored with a warning; 
 
 ## Project config
 
-Every key is optional; paths are absolute or relative to the config file.
+Every key is optional; paths are absolute or relative to the config file. The repository's own `machine-queue.psd1` is an example (its tests go through its own queue).
 
 | Key | Meaning |
 |---|---|
@@ -102,7 +102,7 @@ Every key is optional; paths are absolute or relative to the config file.
 | `CargoClasses`, `Cargo` | settings of the `cargo` preset |
 | `Toolchain` | the toolchain a worker must match; unset means not compared |
 | `SyncDenyPath`, `SyncMaxMb` | paths never synced to a worker, and the size limit of a sync |
-| `Dispatcher` | the controller as a machine: `Name` (default `desktop`), `Penalty` (60), `SplitWaitMinutes` (60), `Wrapper`, `Node`, `Env`, `Required` |
+| `Dispatcher` | the controller as a machine: `Name` (default `desktop`), `Penalty` (60), `SplitWaitMinutes` (60), `Wrapper` (a program and its leading arguments that hold the controller's one slot; `{label}` in a word is replaced by `<prefix> job <class> <worktree>`), `Node` (the program that runs `lib/hidden-run.js`, default `node`), `Env` (variables set for a run on the dispatcher), `Required` (no wrapper = a job that could run there is refused, exit 1) |
 | `MachineDefaults` | keys every machine file gets when it does not set them. Never `Transport`, `Alias`, `Os`, `Root` or the state keys |
 
 A key of the wrong type stops the command with a message that names it. An unknown key is a warning. Which of these keys a
@@ -135,10 +135,24 @@ rename; a failure is a warning). The monitor reads it.
 | `mq machine list [--json]` | one line per machine: name (`*` marks the default), transport and alias, OS, capacity, classes, probe, state. `--json` prints one JSON document, warnings included |
 | `mq machine probe [<name>...] [--json]` | checks the config of each machine (works on disabled machines); exit 1 when one is invalid or a name is unknown. The agent probe arrives with the transport |
 | `add`, `remove`, `disable`, `enable`, `import` | not built yet: they print that and exit 1 |
-| `mq job` | not built yet |
-| `mq remote` | `Invoke-RemoteMain` in `lib/remote-main.ps1` ([transport.md](transport.md)); wired into `bin/mq.ps1` with the job CLI |
+| `mq job [switches] -- <command>` | `Invoke-JobMain` in `lib/job-main.ps1`: run a command on a free machine; also `-Plan`, `-Status`, `-Prune`, `-History`, `-SelfTest` ([scheduler.md](scheduler.md)) |
+| `mq remote [switches] -- <command>` | `Invoke-RemoteMain` in `lib/remote-main.ps1`: run or follow a command on one machine ([transport.md](transport.md)) |
 
-Exit codes: 0 done, 1 bad use or failed validation, or a failure message of `mq`.
+Exit codes: 0 done, 1 bad use or failed validation, or a failure message of `mq`. `mq job` and `mq remote` add 124 (the time limit ran out or the command was hung), 130 (stopped by hand), 3 (infrastructure)
+and pass the command's own exit code through.
+
+### A machine a command is pinned to
+
+`mq job -Machine x` and `mq remote -Machine x` (and `mq remote` with no `-Machine`, which goes to the config's `Default`) only run on a machine that may take jobs:
+
+| The machine is | A run is | `--force` |
+|---|---|---|
+| enabled, or in a maintenance window | accepted | none needed |
+| **disabled** | **refused, exit 1**, with the reason and the end of the disable: `machine 'mini' is disabled: moved to another desk (until 2030-01-31 14:00 +01:00); --force runs it there anyway` (`until it is enabled` when the disable has no end) | runs it there, with a warning line `warning: machine 'mini' is disabled: ...; running there because of --force` |
+| **invalid** (its file fails validation) | **refused, exit 1**: `machine 'broken' is invalid: <errors>` | does not override it |
+
+`mq job -Plan`, `-Status`, `-History`, and `mq remote -Probe`, `-Attach`, `-Stop` and `-DryRun` start nothing and are never refused: they work on a disabled machine. A job with no `-Machine` never
+goes to a disabled machine at all (it is absent for placement, [scheduler.md](scheduler.md)).
 
 ## Environment variables
 
@@ -148,7 +162,9 @@ Exit codes: 0 done, 1 bad use or failed validation, or a failure message of `mq`
 | `MQ_PROJECT_CONFIG` | project config file |
 | `MQ_JOBS_DIR` | jobs dir |
 | `MQ_UNREACHABLE_SECONDS`, `MQ_FALLBACK_SECONDS`, `MQ_HOLD_SECONDS`, `MQ_SHORT_SECONDS`, `MQ_SPLIT_WAIT_MINUTES` | queue timings (seconds; the split wait in minutes): [scheduler.md](scheduler.md) |
-| `MQ_ADMIT_DELAY_MS`, `MQ_REMOTE_RUN` | a test hook of the admission lock; the run id the runners set |
+| `MQ_ADMIT_DELAY_MS`, `MQ_REMOTE_RUN` | a test hook of the admission lock; the run id the runners set (`mq job -SelfTest` is allowed on a worker because of it) |
+| `MQ_JOURNAL_DIR`, `MQ_JOURNAL_SWEEP_SECONDS` | the job journal's folder and the age at which a dead dispatcher's entry is swept ([journal.md](journal.md)) |
+| `MQ_JOB_START_DELAY_MS`, `MQ_SELFTEST_THROW` | test hooks of `mq job`: hold a dispatcher run before its exit code is read; make the self test throw |
 | `MQ_LIMITS` | the limits file, when no project config names one |
 | `MQ_REMOTE_POLL_LIMIT`, `MQ_REMOTE_SLOT_LIMIT`, `MQ_REMOTE_TEST_<NAME>` | transport waits and test hooks ([transport.md](transport.md)) |
 | `MQ_TEST_ROOT` | base folder of the local-transport test's per-run folders |
