@@ -2,7 +2,8 @@
 # (the dispatcher's wrapper, the `mq remote` of an attempt) are put in it, so
 #   - when `mq job` dies, however it dies (a taskkill, a closed console, a crash), the OS closes the handle and ends every process in it: a command it started never outlives it;
 #   - the CPU the processes of the run used is one number (CpuMs), which the hang rule of a dispatcher run reads;
-#   - ending a run's whole tree is one call (Stop-JobHoldProcesses), also a grandchild that left its parent.
+#   - ending a run's whole tree is one call (Stop-JobHoldProcesses), also a grandchild that left its parent; it closes the job's handle, and the next start makes a fresh job (a
+#     job that was just terminated can refuse an assignment, error 5, for about 100 ms: Start-JobHoldProcess also retries that error, 40 x 50 ms).
 # A process is started SUSPENDED, put in the job and only then resumed (Start-JobHoldProcess): nothing it forks is ever outside, and the type is compiled before the first process
 # starts. Its children are inside (membership is inherited). The same Win32 calls as MqJob in remote/runner.ps1, which cannot share its text: the runner ships to the worker as one file.
 # Where the type cannot be compiled (Constrained PowerShell) or a job object cannot be made, nothing is held: the callers end a tree with taskkill /T instead. Where the job
@@ -10,6 +11,7 @@
 # an unheld process would be called hung by the hang rule (the job's CPU is 0) and would outlive `mq job`.
 # Dot-source it from lib/job-main.ps1.
 $script:JobHoldReady = $null
+$script:JobHoldRetries = 0      # starts retried after a refusal with error 5 (the tests read it)
 function Initialize-JobHold {
     if ($null -ne $script:JobHoldReady) { return $script:JobHoldReady }
     $script:JobHoldReady = $false
@@ -32,6 +34,8 @@ public static class MqJobHold {
 
     static IntPtr job = IntPtr.Zero;
     static readonly object lk = new object();
+    // test hook: the next N assignments are refused with error 5, as a job that was just terminated does (the process was started; it is the caller's to end)
+    public static int TestRefuseNext = 0;
 
     // One job object for this process's life; KILL_ON_JOB_CLOSE (0x2000): when this process ends, so does everything in it.
     public static bool Create() {
@@ -74,7 +78,9 @@ public static class MqJobHold {
             } finally { Marshal.FreeHGlobal(mem); }
         }
     }
-    public static void Terminate() { lock (lk) { if (job != IntPtr.Zero) TerminateJobObject(job, 3); } }
+    // Ends every process in the job and CLOSES its handle: the next start makes a fresh job (StartSuspended). A job that was just terminated can refuse an assignment (error 5)
+    // for up to about 100 ms after TerminateJobObject (2 starts in 840 refused in the audit's repro); a fresh one does not. The job's counters (CpuMs, Active) read -1 afterwards.
+    public static void Terminate() { lock (lk) { if (job != IntPtr.Zero) { TerminateJobObject(job, 3); CloseHandle(job); job = IntPtr.Zero; } } }
 
     [StructLayout(LayoutKind.Sequential)] struct SA { public int Length; public IntPtr Descriptor; public int Inherit; }
     [StructLayout(LayoutKind.Sequential)] struct STARTUPINFO { public int cb; public IntPtr Reserved; public IntPtr Desktop; public IntPtr Title; public int X; public int Y; public int XSize; public int YSize; public int XChars; public int YChars; public int Fill; public int Flags; public short ShowWindow; public short Reserved2; public IntPtr Reserved2p; public IntPtr StdIn; public IntPtr StdOut; public IntPtr StdErr; }
@@ -149,8 +155,12 @@ public static class MqJobHold {
         hProcess = pi.hProcess; hThread = pi.hThread;
         assignError = 0;
         lock (lk) {
-            inJob = job != IntPtr.Zero && AssignProcessToJobObject(job, pi.hProcess);
-            if (!inJob) assignError = job == IntPtr.Zero ? 0 : Marshal.GetLastWin32Error();
+            if (job == IntPtr.Zero) Create();                                     // (after a Terminate: a fresh job)
+            if (TestRefuseNext > 0) { TestRefuseNext--; inJob = false; assignError = 5; }
+            else {
+                inJob = job != IntPtr.Zero && AssignProcessToJobObject(job, pi.hProcess);
+                if (!inJob) assignError = job == IntPtr.Zero ? 0 : Marshal.GetLastWin32Error();
+            }
         }
         return pi.dwProcessId;
     }
@@ -181,24 +191,33 @@ function Start-JobHoldProcess([string]$exe, [string]$argLine, [hashtable]$vars =
     foreach ($k in $vars.Keys) { $envMap["$k"] = "$($vars[$k])" }
     $block = ((@($envMap.Keys | ForEach-Object { "$_=$($envMap[$_])" }) -join "`0") + "`0")
     $name = if ($exe.StartsWith('"')) { $exe } else { '"' + $exe + '"' }
-    $hp = [IntPtr]::Zero; $ht = [IntPtr]::Zero; $inJob = $false; $assignErr = 0
     # The process exists, suspended, from StartSuspended on, so the call is INSIDE the try: whatever ends this function before the handles are given to Resume (a refused
     # assignment, a failed GetProcessById, Ctrl+C, an exception) ends the process too. A process outside the job would run unheld: the hang rule would read the job's CPU (0) and
     # call a busy build hung, and the tree would outlive a dead `mq job`. ($hp stays zero when StartSuspended did not return: nothing to end then.)
-    $handedOn = $false
-    try {
-        $procId = [MqJobHold]::StartSuspended("$name $argLine", $block, [ref]$hp, [ref]$ht, [ref]$inJob, [ref]$assignErr)
-        if (-not $inJob) {
-            $why = if ($assignErr) { "AssignProcessToJobObject failed: $assignErr" } else { 'AssignProcessToJobObject failed: no job object' }
-            throw (New-Object ComponentModel.Win32Exception ([int]$assignErr), $why)
-        }
-        # (.NET opens a Process's handle on first use, not in GetProcessById: `.Handle` opens it NOW, while the process still exists and cannot end, so its exit code stays readable
-        # however soon the program ends once it is resumed)
-        $p = [Diagnostics.Process]::GetProcessById($procId); [void]$p.Handle
-        $handedOn = $true     # (Resume closes the handles itself, also when it fails)
-        [MqJobHold]::Resume($hp, $ht)
-    } finally { if (-not $handedOn -and $hp -ne [IntPtr]::Zero) { [MqJobHold]::Abort($hp, $ht) } }
-    $p
+    # A refusal with error 5 (access denied) is retried up to 40 times, 50 ms apart, the refused process ended first each time: a job object that was just terminated can refuse
+    # for about 100 ms (see MqJobHold.Terminate); a job that refuses for good (a parent job that does not nest) still ends the start with that error after 2 s.
+    for ($try = 1; ; $try++) {
+        $hp = [IntPtr]::Zero; $ht = [IntPtr]::Zero; $inJob = $false; $assignErr = 0
+        $handedOn = $false; $p = $null; $retry = $false
+        try {
+            $procId = [MqJobHold]::StartSuspended("$name $argLine", $block, [ref]$hp, [ref]$ht, [ref]$inJob, [ref]$assignErr)
+            if (-not $inJob) {
+                if ($assignErr -eq 5 -and $try -lt 40) { $retry = $true; $script:JobHoldRetries++ }
+                else {
+                    $why = if ($assignErr) { "AssignProcessToJobObject failed: $assignErr" } else { 'AssignProcessToJobObject failed: no job object' }
+                    throw (New-Object ComponentModel.Win32Exception ([int]$assignErr), $why)
+                }
+            } else {
+                # (.NET opens a Process's handle on first use, not in GetProcessById: `.Handle` opens it NOW, while the process still exists and cannot end, so its exit code stays readable
+                # however soon the program ends once it is resumed)
+                $p = [Diagnostics.Process]::GetProcessById($procId); [void]$p.Handle
+                $handedOn = $true     # (Resume closes the handles itself, also when it fails)
+                [MqJobHold]::Resume($hp, $ht)
+            }
+        } finally { if (-not $handedOn -and $hp -ne [IntPtr]::Zero) { [MqJobHold]::Abort($hp, $ht) } }
+        if (-not $retry) { return $p }
+        Start-Sleep -Milliseconds 50
+    }
 }
 # The CPU milliseconds of everything that was in the held job (-1 = not held or not readable).
 function Get-JobHoldCpuMs { if ($script:JobHoldReady) { try { [long][MqJobHold]::CpuMs() } catch { -1 } } else { -1 } }

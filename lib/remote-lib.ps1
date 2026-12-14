@@ -93,7 +93,7 @@ function Resolve-Machine($cfg, [string]$name) {
         KeepFreeGb = (& $num (& $f 'KeepFreeGb'))
         MemGb = (& $pos (& $f 'MemGb')); Threads = (& $pos (& $f 'Threads'))
         CargoBuildJobs = (& $pos (& $f 'CargoBuildJobs'))
-        TestThreads = (& $pos (& $f 'TestThreads'))
+        TestThreads = (& $pos (& $f 'TestThreads')); SyncLimit = (& $pos (& $f 'SyncLimit'))
         Classes = @(& $f 'Classes' | Where-Object { $_ }); Transport = $(if ($transport) { $transport } else { 'ssh' })
         Autocrlf = $(if ($os -eq 'windows') { 'true' } else { 'input' })
         Env = $envMap; PathAppend = @(@(& $f 'PathAppend') | Where-Object { $_ }); Heavy = $heavy
@@ -138,12 +138,16 @@ function New-Prelude([string]$os, [System.Collections.IDictionary]$vars) {
 # field of the job file). Never set outside the tests.
 $script:AgentHooks = [ordered]@{
     TestCimUnreadable = 'CIM_UNREADABLE'; TestPruneWaitFile = 'PRUNE_WAIT_FILE'; TestStaleShortSec = 'STALE_SHORT_SEC'; TestStaleLongSec = 'STALE_LONG_SEC'; TestBootCmd = 'BOOT_CMD'
-    TestHeavyUnreadable = 'HEAVY_UNREADABLE'
+    TestHeavyUnreadable = 'HEAVY_UNREADABLE'; TestUsageHold = 'USAGE_HOLD'
 }
 $script:RunnerHooks = [ordered]@{
     testDelayBeforeRunMs = 'DELAY_BEFORE_RUN_MS'; testDelayAfterStartMs = 'DELAY_AFTER_START_MS'; testStartUnreadable = 'START_UNREADABLE'
     testDelayAfterRunMs = 'DELAY_AFTER_RUN_MS'; testTypeLoadFail = 'TYPE_LOAD_FAIL'; testJobCreateFail = 'JOB_CREATE_FAIL'; testForceSuspended = 'FORCE_SUSPENDED'
     testDelayBeforePidMs = 'DELAY_BEFORE_PID_MS'; testDiskFull = 'DISK_FULL'
+    testDelayInSyncMs = 'DELAY_IN_SYNC_MS'; testStopHeartbeat = 'STOP_HEARTBEAT'; testWatchdogThrow = 'WATCHDOG_THROW'; testWatchdogExit = 'WATCHDOG_EXIT'
+    testHoldTick = 'HOLD_TICK'; testHoldFinalUsage = 'HOLD_FINAL_USAGE'; testUsageReplaceFails = 'USAGE_REPLACE_FAILS'
+    testSyncChild = 'SYNC_CHILD'; testSyncCaptureChild = 'SYNC_CAPTURE_CHILD'
+    testDelayInTickMs = 'DELAY_IN_TICK_MS'; testDelayInSpawnMs = 'DELAY_IN_SPAWN_MS'; testSamplePsFail = 'SAMPLE_PS_FAIL'; testNoPerl = 'NO_PERL'
 }
 function Get-TestHook([string]$suffix) { [Environment]::GetEnvironmentVariable("MQ_REMOTE_TEST_$suffix") }
 function Get-AgentScript($m, [string]$action, [System.Collections.IDictionary]$vars) {
@@ -188,7 +192,7 @@ function Get-ThreadCaps($m, [int]$grant) {
 }
 # Job file the runner reads: JSON on Windows, a sourced sh file on Unix (bash has no JSON parser). $j.Threads (optional): the queue's thread grant
 # (`mq remote -Threads`): cargoBuildJobs and testThreads carry it, capped by the machine's own values (Get-ThreadCaps); `slots` is MaxJobs.
-# Every variable of the command travels as `env` (Windows JSON) or `export NAME=value` lines (macOS), later winning: the machine's `Env`, then the
+# Every variable of the command travels as `env` (Windows JSON) or `JOB_ENV+=(NAME=value)` lines (macOS: applied to the command alone), later winning: the machine's `Env`, then the
 # thread grant (CARGO_BUILD_JOBS and RUST_TEST_THREADS, or the names of $j.ThreadEnv = @{ Build = '...'; Test = '...' }), then the job's own `-Env` pairs.
 # The machine's `PathAppend` goes into `pathAppend` / JOB_PATH_APPEND; the project's prefix into `prefix` / JOB_PREFIX (docs/transport.md).
 function New-JobFile($m, [System.Collections.IDictionary]$j) {
@@ -214,6 +218,8 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     if ($caps.TestThreads) { $envMap["$($te.Test)"] = "$($caps.TestThreads)" }
     if ($j.Contains('Env') -and $j.Env) { foreach ($k in $j.Env.Keys) { $envMap["$k"] = "$($j.Env[$k])" } }
     $pathAppend = @(@($m.PathAppend) | Where-Object { $_ } | ForEach-Object { "$_" })
+    # (a backstop: `mq remote -Env` and the machine files refuse these names long before, with a result file)
+    foreach ($k in $envMap.Keys) { if (Test-ReservedEnvName "$k") { throw ('remote: ' + (Get-ReservedEnvMessage "$k" 'the variable')) } }
     if ($m.Os -eq 'windows') {
         $o = [ordered]@{
             runId = $j.RunId; root = $m.Root; worktree = $j.Worktree; ref = $j.Ref; slots = $maxJobs
@@ -237,7 +243,14 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     )
     if ($pathAppend.Count) { $lines += "JOB_PATH_APPEND=$(QSh ($pathAppend -join ':'))" }
     foreach ($k in $script:RunnerHooks.Keys) { $h = Get-TestHook $script:RunnerHooks[$k]; if ($h) { $lines += ('JOB_' + ($k -creplace '([a-z])([A-Z])', '$1_$2').ToUpperInvariant() + '=' + [int]$h) } }
-    foreach ($k in $envMap.Keys) { if ("$k" -cmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $lines += "export $k=$(QSh "$($envMap[$k])")" } }
+    # macOS: the variables are `JOB_ENV+=(NAME=value)` lines, which the runner hands to `env` for the command alone (an `export` line would also change the runner's own
+    # `ps` start times, limits and folders: TZ, LC_ALL, JOB_LIMIT, RUNDIR ...). JOB_* and MQ_* (the runner's own names) were refused above, on both systems.
+    foreach ($k in $envMap.Keys) {
+        if ("$k" -cmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $lines += "JOB_ENV+=($k=$(QSh "$($envMap[$k])"))" }
+    }
+    # The runner starts the command through `env -- ...`: a first word with `=` would be read as a variable (`FOO=1 make` runs make with FOO), not run as a program. Refused with the way out.
+    $firstWord = "$(@($j.Command)[0])"
+    if ($firstWord.Contains('=')) { throw "remote: the command's first word '$firstWord' contains '=': a macOS worker would read it as a variable, not a program (give the variable with -Env NAME=value, or start the command with env or bash -c)" }
     $lines += "JOB_CMD=($(($j.Command | ForEach-Object { QSh "$_" }) -join ' '))"
     ($lines -join "`n") + "`n"
 }

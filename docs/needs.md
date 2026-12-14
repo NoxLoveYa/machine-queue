@@ -66,7 +66,8 @@ the exact key with 1 usable sample, then the family with 2, then the class table
 - **Which samples count.** A measured peak, `sec` (the command's own seconds from the runner: a result with none, from an older worker, leaves no sample, because the
   attempt's stopwatch includes the sync and the wait for a slot) of 2 or more, and an outcome that counts: `ok` always;
   `failed` and `limit` only when their peak is above every one the entry holds (a test that fails in 6 s must not drag the figures of the 2-minute run down);
-  `infra` and `stopped` never. A stored sample whose fields are not numbers (`"peakMemMb":"abc"`) or that has no time or no peak is dropped when its entry is written or
+  `infra` and `stopped` never. A peak above **2 x the machine's `MemGb`** (when the machines file or the attempt knows it) is a measuring error and is dropped with one warning
+  line, so a junk 64 GB cannot make a command wait for an empty machine. A stored sample whose fields are not numbers (`"peakMemMb":"abc"`) or that has no time or no peak is dropped when its entry is written or
   swept; it never stops a write.
 - **Limits.** An entry keeps at most `Window` (10) samples, none older than `MaxAgeDays` (30); an entry with none left goes. The store keeps at most `MaxEntries` (1000)
   entries, the least recently used first out (`used` is the last sample written to the entry), and **at most `MaxBytes` (256 KB)**: a write that would pass it measures each

@@ -566,7 +566,7 @@ $needEnv = @{ MQ_JOURNAL_DIR = $needDir; MQ_MACHINES = $needHome; MQ_PROJECT_CON
     [void]$started.Add($hn.P); [void]$hn.P.WaitForExit(120000)
     $no = $hn.Out.Result
     if ($no -notmatch '(?m)^build\s+mini\s+rss\s+5\s+1\.5\s+2\.0\s+2\.0\s+3\s+Classes\.build\.mini\.MemGb\s+ok\s*$') { Write-Host "     the table printed (exit $($hn.P.ExitCode)): $no $($hn.Err.Result)" }
-    Check 'mq job -History -Needs: test on the builder: 10 runs, metric commit, p90 8.9 GB over the table''s 6 GB (Needs.test.MemGb): "raise Needs.test.MemGb to 9 GB"' ($hn.P.ExitCode -eq 0 -and $no -match '(?m)^test\s+builder\s+commit\s+10\s+4\.6\s+8\.9\s+9\.2\s+6\s+Needs\.test\.MemGb\s+raise Needs\.test\.MemGb to 9 GB\s*$')
+    Check 'mq job -History -Needs: test on the builder: 10 runs, metric commit, max 9.2 GB over the table''s 6 GB (Needs.test.MemGb): "raise Needs.test.MemGb to 10 GB" (the suggestion follows the max, not the p90 of 8.9)' ($hn.P.ExitCode -eq 0 -and $no -match '(?m)^test\s+builder\s+commit\s+10\s+4\.6\s+8\.9\s+9\.2\s+6\s+Needs\.test\.MemGb\s+raise Needs\.test\.MemGb to 10 GB\s*$')
     Check 'mq job -History -Needs: build on the mini: metric rss, p90 2.0 GB under its 3 GB machine entry (Classes.build.mini.MemGb): ok; a machine the config does not know has no table value' ($no -match '(?m)^build\s+mini\s+rss\s+5\s+1\.5\s+2\.0\s+2\.0\s+3\s+Classes\.build\.mini\.MemGb\s+ok\s*$' -and $no -match '(?m)^portable\s+ghost\s+-\s+1\s.*-\s+-\s+machine not in the machines config: no table value\s*$')
     # the table value is the RAW one with its key: an override of the machine, a clamped class (more than the machine has), an Exclusive class (whole machine), a class with no entry
     $fxM = @{ mini = (& $mach 'mini' 'macos' @{ MemGb = 24; Threads = 12; KeepFreeGb = 2 }); builder = (& $mach 'builder' 'windows' @{ MemGb = 32; Threads = 32; KeepFreeGb = 6 }) }
@@ -575,7 +575,7 @@ $needEnv = @{ MQ_JOURNAL_DIR = $needDir; MQ_MACHINES = $needHome; MQ_PROJECT_CON
         Classes = @{ 'c-over' = @{ mini = @{ MemGb = 2 } }; 'c-excl' = @{}; 'c-big' = @{}; 'c-bare' = @{} } }
     $fxRows = @(
         [pscustomobject]@{ Class = 'c-over'; Machine = 'mini'; Runs = 5; P50Gb = 3.0; P90Gb = 4.6; MaxGb = 5.0 }
-        [pscustomobject]@{ Class = 'c-over'; Machine = 'builder'; Runs = 5; P50Gb = 3.0; P90Gb = 4.5; MaxGb = 5.0 }
+        [pscustomobject]@{ Class = 'c-over'; Machine = 'builder'; Runs = 5; P50Gb = 3.0; P90Gb = 4.5; MaxGb = 4.7 }
         [pscustomobject]@{ Class = 'c-excl'; Machine = 'mini'; Runs = 5; P50Gb = 9.0; P90Gb = 10.0; MaxGb = 11.0 }
         [pscustomobject]@{ Class = 'c-big'; Machine = 'mini'; Runs = 5; P50Gb = 9.0; P90Gb = 10.0; MaxGb = 11.0 }
         [pscustomobject]@{ Class = 'c-bare'; Machine = 'builder'; Runs = 5; P50Gb = 7.0; P90Gb = 8.2; MaxGb = 9.0 })
@@ -583,7 +583,9 @@ $needEnv = @{ MQ_JOURNAL_DIR = $needDir; MQ_MACHINES = $needHome; MQ_PROJECT_CON
     CheckTry 'needs table: the machine override is printed with its key, the metric is rss on the mini and the suggestion names the key' {
         $fxText -match '(?m)^c-over\s+mini\s+rss\s+5\s+3\.0\s+4\.6\s+5\.0\s+2\s+Classes\.c-over\.mini\.MemGb\s+raise Classes\.c-over\.mini\.MemGb to 5 GB\s*$'
     }
-    CheckTry 'needs table: the class entry on the builder (commit), under the 20 % margin: ok' { $fxText -match '(?m)^c-over\s+builder\s+commit\s+5\s+3\.0\s+4\.5\s+5\.0\s+4\s+Needs\.c-over\.MemGb\s+ok\s*$' }
+    CheckTry 'needs table: the class entry on the builder (commit), under the 20 % margin: ok' { $fxText -match '(?m)^c-over\s+builder\s+commit\s+5\s+3\.0\s+4\.5\s+4\.7\s+4\s+Needs\.c-over\.MemGb\s+ok\s*$' }
+    $maxRows = @([pscustomobject]@{ Class = 'c-over'; Machine = 'builder'; Runs = 5; P50Gb = 3.0; P90Gb = 4.5; MaxGb = 5.0 })      # p90 under the 20 % margin (4.8), max over it
+    CheckTry 'needs table: the suggestion and its ok threshold use the max, not the p90 (p90 4.5 and max 5.0 over a 4 GB table: raise to 5 GB)' { ((Format-JournalNeeds $maxRows { param($c, $mn) Get-NeedTableEntry $c $fxM[$mn] $fxRank } '' '') -join "`n") -match '(?m)^c-over\s+builder\s+commit\s+5\s+3\.0\s+4\.5\s+5\.0\s+4\s+Needs\.c-over\.MemGb\s+raise Needs\.c-over\.MemGb to 5 GB\s*$' }
     CheckTry 'needs table: an Exclusive class prints "whole machine" and no value (not Get-JobNeed''s floor), and nothing to raise' { $fxText -match '(?m)^c-excl\s+mini\s+rss\s+5\s+9\.0\s+10\.0\s+11\.0\s+-\s+whole machine\s+whole machine: nothing to raise\s*$' }
     CheckTry 'needs table: a class bigger than the machine prints its raw value (40), not the clamped one, with its key' { $fxText -match '(?m)^c-big\s+mini\s+rss\s+5\s+9\.0\s+10\.0\s+11\.0\s+40\s+Needs\.c-big\.MemGb\s+ok\s*$' }
     CheckTry 'needs table: a class with no entry shows Jobs.Default.MemGb and is told to get a Needs entry of its own' { $fxText -match '(?m)^c-bare\s+builder\s+commit\s+5\s+7\.0\s+8\.2\s+9\.0\s+6\s+Jobs\.Default\.MemGb\s+give Needs\.c-bare MemGb 9 GB\s*$' }

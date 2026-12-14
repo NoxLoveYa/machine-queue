@@ -327,8 +327,13 @@ $mBuilderOff = & $mach 'builder' 'windows' @{ Enabled = $false; DisabledReason =
 $script:offNow = $false; $script:reloads = @()
 $machinesNowT = { param($now, $force = $false) $script:reloads += [bool]$force; if ($script:offNow) { @($mBuilderOff, $mDesk) } else { @($mBuilder, $mDesk) } }
 $stopNowAttempt = { param($m, $command, $ticket, $runId, $need, $placement)
+    $t0 = [DateTime]::UtcNow.Ticks      # (the lease was admitted at or before this tick)
     $script:calls += $m.Name; $script:seen += [pscustomobject]@{ Exclude = @($ticket.Exclude).Count; Retries = [bool]$ticket.PSObject.Properties['SameRetries'] }
     if ($m.Name -eq 'builder' -and $script:calls.Count -eq 1) {
+        # The marker counts only when it is NEWER than the lease's `admitted` (Get-StopNowAfter, strictly): on a clock whose tick is 15 ms an attempt that stops at once would write the very
+        # tick of the admission and the stop would read as an ordinary abandon (3 checks failed once in a full run). Wait on the clock itself, not on a pause: until it is past the entry tick.
+        $clk = [Diagnostics.Stopwatch]::StartNew()
+        while ([DateTime]::UtcNow.Ticks -le $t0 -and $clk.Elapsed.TotalSeconds -lt 5) { [Threading.Thread]::Yield() | Out-Null }
         $script:offNow = $true
         [void](Request-MachineStopNow $script:qDir 'builder' 'moved desk')
         return @{ Code = 3; Abandoned = $true; Reason = 'stopped by the queue' }

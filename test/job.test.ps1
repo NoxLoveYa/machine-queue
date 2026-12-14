@@ -1057,7 +1057,12 @@ CheckTry 'os: a machine''s Classes list is an allow-list: a class that it does n
 }
 CheckTry 'os: a class entry that names a machine that is not configured is reported once (and is ignored)' {
     $w = @(Get-RankingWarnings $pr @($mBuilder))
-    @($w | Where-Object { $_ -match 'class build names the machine mini' }).Count -eq 1 -and @(Get-RankingWarnings $pr @($mBuilder, $mMini, $mCi)).Count -eq 0
+    @($w | Where-Object { $_ -match 'class build names the machine mini' }).Count -eq 1 -and @(Get-RankingWarnings $pr @($mBuilder, $mMini, $mCi) | Where-Object { $_ -match 'names the machine' }).Count -eq 0
+}
+CheckTry 'env: a class entry whose Env names a JOB_ or MQ_ variable is named by Get-RankingWarnings (mq remote refuses every run of it); a clean Env does not warn' {
+    $rk = $pr.Clone(); $rk.Classes = @{ build = @{ builder = @{ Env = @{ MQ_X = '1'; OK_VAR = '2' } } }; 'script-test' = @{ builder = @{ Env = @{ OK_VAR = '2' } } } }
+    $w = @(Get-RankingWarnings $rk @($mBuilder) | Where-Object { $_ -match 'Env' })
+    $w.Count -eq 1 -and $w[0] -match "class build, entry builder: Env 'MQ_X' starts with JOB_ or MQ_"
 }
 
 # ---- the class of a command: hook, Classify rules, presets, the default ----
@@ -1695,6 +1700,30 @@ CheckTry 'threads: the built-in Jobs.Default (and a Default with no thread key) 
     $x = Get-JobNeed 'x' $mBuilder $dr $c32; $w = Get-JobNeed 'w' $mBuilder $dr $c8
     $nm.MemGb -eq 6 -and $nm.Threads -eq 2 -and $nm12.Threads -eq 2 -and $nm.From -eq 'default' -and $oc.MemGb -eq 6 -and $oc.Threads -eq 2 -and $noThr.MemGb -eq 3 -and $noThr.Threads -eq 2 -and
         $x.Exclusive -and $x.Threads -eq 32 -and $x.MemGb -eq 64 -and $x.MinMemGb -eq 12 -and -not $w.Exclusive -and $w.Threads -eq 8 -and -not $w.Whole -and $w.MinMemGb -eq 4 -and $w.MemGb -eq 4
+}
+CheckTry 'threads (QH M2): a class with no Needs entry reserves AND is granted Jobs.Default''s 2 threads (Get-NeedGrant), and with the cargo preset Get-RankingWarnings says so; a Needs entry or a thread setting of the class''s own does not warn; no preset, no warning' {
+    $c32 = @{ Cpus = 32; MemGb = 64; KeepFreeGb = 2 }
+    $rk = @{ Presets = @('cargo'); Jobs = @{}; Free = @{ MinFreeMemGb = 8 }; Needs = @{ sized = @{ MemGb = 1; Threads = 4 } }; Classes = @{ sized = @{}; bare = @{}; own = @{ builder = @{ Threads = 3 } } } }
+    $bare = Get-JobNeed 'bare' $mBuilder $rk $c32; $sized = Get-JobNeed 'sized' $mBuilder $rk $c32
+    $w = @(Get-RankingWarnings $rk @($mBuilder)); $rk2 = $rk.Clone(); $rk2.Presets = @(); $wNo = @(Get-RankingWarnings $rk2 @($mBuilder))
+    $rs = @{ Presets = @('cargo'); Jobs = @{ Default = @{ MemGb = 6; Share = 0.5 } }; Free = @{ MinFreeMemGb = 8 }; Needs = @{}; Classes = @{ bare = @{} } }
+    $wSh = @(Get-RankingWarnings $rs @($mBuilder))
+    $bare.Threads -eq 2 -and (Get-NeedGrant $bare) -eq 2 -and $bare.From -eq 'default' -and (Get-NeedGrant $sized) -eq 4 -and
+        $w.Count -eq 1 -and $w[0] -match 'class bare has no Needs entry: it reserves and is granted Jobs\.Default \(2 threads\)' -and $wNo.Count -eq 0 -and
+        $wSh.Count -eq 1 -and $wSh[0] -match 'Jobs\.Default \(Share 0\.5 of the CPUs\)'
+}
+CheckTry 'threads (QH): a Threads or Share that is no number is named by Get-RankingWarnings and ignored by Get-JobNeed (it does not throw; the setting below it stands)' {
+    $c32 = @{ Cpus = 32; MemGb = 64; KeepFreeGb = 2 }
+    $rk = @{ Jobs = @{ Default = @{ MemGb = 6; Threads = 'many' } }; Free = @{ MinFreeMemGb = 8 }
+        Needs = @{ bad = @{ MemGb = 1; Threads = 'abc' }; badshare = @{ MemGb = 1; Share = 'half' }; good = @{ MemGb = 1; Threads = 'abc'; Share = 0.25 } }
+        Classes = @{ bad = @{ builder = @{ Share = 'x' } }; badshare = @{}; good = @{} } }
+    $threw = $false; $n = @{}
+    try { foreach ($c in 'bad', 'badshare', 'good', 'none') { $n[$c] = Get-JobNeed $c $mBuilder $rk $c32 } } catch { $threw = $true }
+    $w = @(Get-RankingWarnings $rk @($mBuilder))
+    -not $threw -and $n.bad.Threads -eq 2 -and $n.badshare.Threads -eq 2 -and $n.good.Threads -eq 8 -and $n.none.Threads -eq 2 -and (Get-NeedGrant $n.good) -eq 8 -and
+        @($w | Where-Object { $_ -match 'Jobs\.Default\.Threads = ''many'' is not a number' }).Count -eq 1 -and @($w | Where-Object { $_ -match 'Needs\.bad\.Threads = ''abc'' is not a number' }).Count -eq 1 -and
+        @($w | Where-Object { $_ -match 'Needs\.badshare\.Share = ''half'' is not a number' }).Count -eq 1 -and @($w | Where-Object { $_ -match 'Classes\.bad\.builder\.Share = ''x'' is not a number' }).Count -eq 1 -and
+        @($w | Where-Object { $_ -match 'Needs\.good\.Threads = ''abc'' is not a number' }).Count -eq 1
 }
 CheckTry 'journal text: the need and the room as the journal keeps them: rounded to 0.1, an unknown value left out, no threads for a need without a grant' {
     $n = ConvertTo-JournalNeed @{ MemGb = 6.04; Threads = 16; Exclusive = $false }; $n0 = ConvertTo-JournalNeed @{ MemGb = $null; Threads = 0; Exclusive = $true }

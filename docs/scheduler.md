@@ -83,7 +83,7 @@ no entry for any enabled machine fails at once with exit 3 ([Jobs that can never
   and, with none of our jobs there, the CPU under `Free.CpuIdle`. "Free" is binary.
 - `Get-MachineRoom` + `Test-JobFits`: memory and threads. A job's **need** (`Get-JobNeed`) is `Needs[class]` (or `Jobs.Default`), the class entry of the machine overriding `MemGb`, `Share` or `Threads`;
   `Exclusive` takes the whole machine. The threads are `Threads` (an absolute count, at most the machine's CPUs) or `Share` (`max(1, floor(Share x CPUs))`); `Threads` wins when both are given, and a later layer
-  (Default, `Needs`, the machine's entry) replaces an earlier one. The built-in `Jobs.Default` is `MemGb = 6; Threads = 2`: a class with no `Needs` entry, and an orphan with no usage sample, reserve 6 GB and 2 threads
+  (Default, `Needs`, the machine's entry) replaces an earlier one. A `Threads` or `Share` that is no number is ignored (the layer below it stands) and `mq job -Status` names it. The built-in `Jobs.Default` is `MemGb = 6; Threads = 2`: a class with no `Needs` entry, and an orphan with no usage sample, reserve 6 GB and 2 threads
   (L2's correction raises a heavier one at the first probe that sees it). A ranking that sets `Jobs.Default.Share` keeps its old meaning. A light `DefaultClass` is a class with `Threads = 2` in `Needs`. The room is the smaller of the ledger (capacity less KeepFree less every lease at its reservation) and the probe (what is free now, counting the jobs
   admitted after the probe started). Unknown capacity means one job at a time. `MaxJobs` caps the jobs.
 - **Heavy.** A machine's `Heavy` key (`Match`, `Ignore`, `MemGb`, `Threads`, `StateGlob`) names a long run the queue leaves room for. The probe's `heavy` field says it is there (any value but empty, `0`, `no`,
@@ -102,7 +102,9 @@ The class table is the **first-run guess**. After a command has run on a machine
   the window (10 runs, 30 days). A failed or limit run counts only when it raised the peak (the store keeps it only then). A sample dated more than a day ahead of now (a clock that stepped
   forward) and one with a field that is no number are skipped, here and by the writer.
 - Threads: `ceil(p75(avgCores) x (1 + CoresMarginPct))`, at least 1, over the samples that measured cores. The **grant** (what `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` are set to) is not learned: it
-  stays the class's `Share`. The lease's `threads` is the reservation; `grant` is the grant (a lease without it, an older queue version's, grants its `threads`).
+  stays the class's own setting (`Share` or `Threads`; a class with no `Needs` entry has `Jobs.Default`'s: **2 threads unless the ranking says otherwise, and that count is the grant as well as the
+  reservation**). With the cargo preset `mq job -Status` warns for such a class: `class X has no Needs entry: it reserves and is granted Jobs.Default (2 threads)`; give the class a `Needs` entry to
+  size it. The lease's `threads` is the reservation; `grant` is the grant (a lease without it, an older queue version's, grants its `threads`).
 - A learned value may exceed the class table. A need above what an empty machine has room for is clamped to it and becomes `Whole`, as before. An exclusive class skips all of this: the whole
   machine, and its start floor (`MinMemGb`) stays the table's.
 - The ticket carries the learning key (`NeedKey`, `Get-TicketNeedKeys`), so every dispatcher that reads it looks the same history up; `Get-TicketNeed` is `Get-JobNeed` with the estimate of that key
@@ -161,9 +163,15 @@ drops the commit term and the memory pressure gate. `RampSeconds` and `ThreadOve
 **Rollback to the decisions before the learning briefs** (no code change):
 `Jobs = @{ ...; Learn = @{ Enabled = $false; Live = $false; ProbeTerms = $false; AdmitPerProbe = 0; CpuFullPct = 0 } }`: the class table only, no live correction, no commit term, no pressure gate, no
 per-probe limit, no CPU gate. The room then equals the old formulas whatever the probe carries (`test/job.test.ps1`, "rollback (M1)"). `Enabled = $false` alone keeps the live correction and the gates.
+To get the default of a job of unknown size from before the 2-thread rule (half the machine) add `Default = @{ MemGb = 6; Share = 0.5 }` to `Jobs`: `Jobs = @{ Default = @{ MemGb = 6; Share = 0.5 }; Learn = @{ ... } }`.
 
 `mq job -History -Needs -Seed` imports the journal's peaks as samples (memory only), so history counts on day one, in one locked write. It skips an attempt the runner measured (it has `cpuSec` or
-`avgCores`: its sample was stored when it ended) and one whose exact entry already holds a sample of the same peak within 10 minutes of its end; a second import adds nothing.
+`avgCores`: its sample was stored when it ended) and one whose exact entry in the store already holds a sample of the same peak that ended within 5 s of it; a second import adds nothing.
+Attempts of one import never count against each other (two runs with the same peak minutes apart are two runs).
+
+**A key with no `ok` run never lowers the table.** The estimate carries `OkRuns`, the usable samples whose outcome is `ok`. With none (a first run that failed in 3 s with 50 MB, or only
+`limit` runs), `Get-JobNeed` reserves the larger of the class table's memory and the estimate's, and keeps the table's threads: a failed run says what it used, not what the next (maybe
+cold) run needs.
 
 The self test's learned scenarios run alone with `mq job -SelfTest -Name learned`; its fake machines have no run id unless `MQ_FAKE_LEASE_RUN` is set (the scenarios set it, so a scripted probe can name the run of a lease).
 
@@ -243,7 +251,7 @@ to place the next job within these bounds, with the cause in the job journal and
 | a job blocked only by reasons that are not load (every machine it could use unreachable, disk below `Free.MinFreeGb`, a busy flag with an end, on battery, maintenance) | 1800 s, then exit 3 naming each machine's reason; the count starts over when a machine is free or blocked by load | `Jobs.BlockedSeconds`, `MQ_BLOCKED_SECONDS` (the older `MQ_UNREACHABLE_SECONDS` is read too) |
 | a job that has waited in all (not counting its attempts; checked at the top of every round, so attempts that are given back for ever do not skip it) | 21600 s, then exit 3 with every machine's reason | `Jobs.MaxWaitSeconds`, `Needs.<class>.MaxWaitSeconds`, `MQ_MAX_WAIT_SECONDS` |
 | a busy flag with no `until=`, a disable with no end | no wait: the job that needs only that machine fails at once; a `Fallback` class falls back | |
-| a run on the dispatcher | its limit (`-Limit`, the class's row of the limits file, the formula for the dispatcher's entry, else the limits file's `Dispatcher`, 3600 s), and the hang rule (no CPU in the run's job for the class's `Idle` window): exit 124 | `Limits` file: `Dispatcher`, `Classes.<c>.Limit`, `Idle` |
+| a run on the dispatcher | its limit (`-Limit`, a matching rule, the larger of the class's row of the limits file and the formula for the dispatcher's entry, else the limits file's `Dispatcher`, 3600 s), and the hang rule (no CPU in the run's job for the class's `Idle` window): exit 124 | `Limits` file: `Dispatcher`, `Classes.<c>.Limit`, `Idle` |
 | the `mq remote` of an attempt | the attempt's limit (6 h when it has none) + 1800 s of waits and sync + `-Lost` + 120 s: its tree is ended, the run is stopped on the machine (`-Stop -Internal`), the attempt is abandoned | |
 | `git push` of the sync | 300 s per try (three tries) | `MQ_PUSH_LIMIT_SECONDS` |
 | a call to a machine | its timeout, the write of the script included | |
@@ -285,7 +293,7 @@ command that exits 3 by itself is a result (its attempt ended with `infra = fals
   `mq remote` the same way ([transport.md](transport.md)); the attempts the queue starts itself carry `--force`, so a machine disabled after the queue admitted a job is draining it, not refusing it.
 - **The machines list is re-read** every 5 s while a job waits (`MachinesNow`), so `mq machine disable` is seen. The job sees the dispatcher as the last machine.
 - **Limits.** `-Limit`, else the class's row of the project's limits file (`Limits`), else `max(3 x the class median + 120 s, 2 x the cold build)` from the ranking; the hang rule
-  (`Idle`) goes to every remote attempt as `-IdleLimit` / `-IdleCpu`, and `-NoProgress` only while that rule is off. A run on the dispatcher has one too (`-Limit`, the class's row, the formula for the dispatcher's
+  (`Idle`) goes to every remote attempt as `-IdleLimit` / `-IdleCpu`, and `-NoProgress` only while that rule is off. A run on the dispatcher has one too (`-Limit`, a matching rule, the larger of the class's row and the formula for the dispatcher's
   entry, else the limits file's `Dispatcher`, 3600 s; a `Limit` of 0 in a rule or class row is skipped, not "no limit") and the hang rule: its tree used no CPU for the class's `Idle`
   window (exit 124, `hung: no CPU for N s`). Under a dispatcher **wrapper** the hang rule is off until the wrapper's command starts: `mq job` sets `MQ_STARTED_FILE` and `lib/hidden-run.js`
   writes that file when the wrapper has given it its turn, so the wrapper's wait for a shared slot is no hang. A wrapper that does not pass the environment on (or does not run

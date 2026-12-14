@@ -5,11 +5,66 @@
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REMOTE_DIR="$SELF_DIR/../remote"
 ROOT_TMP="$(mktemp -d)"
-# Every process the test starts has its pid appended to $ROOT_TMP/pids; the EXIT trap ends them by pid, never by name (other sessions' processes
-# share the names). After a run that was killed (no trap): `ps -p` each pid in that file, then end it.
-track() { local p; for p in "$@"; do [ -n "$p" ] && echo "$p" >> "$ROOT_TMP/pids"; done; return 0; }
-cleanup() { local p; for p in $(cat "$ROOT_TMP/pids" 2>/dev/null); do kill -9 "$p" 2>/dev/null; done; rm -rf "$ROOT_TMP"; }
+# The markers of the commands this test starts end in $TAG, which is this run's own: two copies of the test at once (two worktrees) never see each other's processes.
+TAG="$$-$RANDOM-t"
+T0="$(date +%s)"      # the test began: a process of a recorded group that started later is ours
+# Every process the test starts has `<pid> <start>` appended to $ROOT_TMP/pids, and its process group id to $ROOT_TMP/pgids (the test's own group left out); the end (the EXIT trap, and
+# before the last check) ends them by pid AND start, never by name and never a pid that now belongs to somebody else (other sessions' processes share the names): TERM first (a stub's
+# trap ends its own child), a bounded wait, then KILL; a tracked process that leads a group of its own gets the signal for its whole group. The last check (group_left) finds what a
+# command left in those groups. After a run that was killed (no trap): `ps -p` each pid in that file, then end it.
+pstart_of() { /usr/bin/env -u TZ LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed -E 's/^ +//; s/ +$//; s/ +/ /g'; }
+pgid_of() { ps -o pgid= -p "$1" 2>/dev/null | tr -d ' '; }
+MYPG="$(pgid_of $$)"
+track() {
+  local p s g
+  for p in "$@"; do
+    [ -n "$p" ] || continue; s="$(pstart_of "$p")"; [ -n "$s" ] || continue
+    echo "$p $s" >> "$ROOT_TMP/pids"
+    g="$(pgid_of "$p")"; [ -n "$g" ] && [ "$g" != "$MYPG" ] && echo "$g" >> "$ROOT_TMP/pgids"
+  done
+  return 0
+}
+# 0 when $1 is a process this test tracked and it is still the one it recorded (not a stranger that was given its pid)
+ours() { local s; s="$(awk -v p="$1" '$1 == p { s = $0; sub(/^[0-9]+ /, "", s) } END { print s }' "$ROOT_TMP/pids" 2>/dev/null)"; [ -n "$s" ] && [ "$(pstart_of "$1")" = "$s" ]; }
+tracked_alive() { local p s; while read -r p s; do [ -n "$p" ] && [ "$(pstart_of "$p")" = "$s" ] && return 0; done < "$ROOT_TMP/pids" 2>/dev/null; return 1; }
+reap_tracked() {
+  local p s sig i
+  [ -f "$ROOT_TMP/pids" ] || return 0
+  for sig in TERM KILL; do
+    while read -r p s; do
+      [ -n "$p" ] && [ "$(pstart_of "$p")" = "$s" ] || continue
+      [ "$(pgid_of "$p")" = "$p" ] && kill "-$sig" -- "-$p" 2>/dev/null
+      kill "-$sig" "$p" 2>/dev/null
+    done < "$ROOT_TMP/pids"
+    [ "$sig" = TERM ] || break
+    i=0; while tracked_alive && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
+    tracked_alive || return 0
+  done
+}
+cleanup() { reap_tracked; rm -rf "$ROOT_TMP"; }
 trap cleanup EXIT
+# Processes of this test's own process group that outlived it: its descendants (a leftover `sleep 300` is one) and orphans that went to launchd, never its ancestors
+# (the harness that runs it), the check's own `ps` and `awk`, or processes of the harness that have a live parent of their own. Prints them; 0 = none.
+strays() {
+  local pg anc x
+  pg="$(pgid_of $$)"; anc=" "; x=$$
+  while [ -n "$x" ] && [ "$x" -gt 1 ]; do anc="$anc$x "; x="$(ps -o ppid= -p "$x" 2>/dev/null | tr -d ' ')"; done
+  ps -axo pid=,ppid=,pgid=,command= 2>/dev/null | awk -v me="$$" -v pg="$pg" -v anc="$anc" -v mycmd="$(ps -o command= -p $$ 2>/dev/null)" '
+    { pid[NR] = $1; ppid[NR] = $2; pgd[NR] = $3; cmd[NR] = $0; sub(/^ *[0-9]+ +[0-9]+ +[0-9]+ +/, "", cmd[NR]); n = NR }
+    END {
+      d[me] = 1; grew = 1
+      while (grew) { grew = 0; for (i = 1; i <= n; i++) if (!(pid[i] in d) && (ppid[i] in d)) { d[pid[i]] = 1; grew = 1 } }
+      for (i = 1; i <= n; i++) {
+        if (pgd[i] != pg || pid[i] == me || index(anc, " " pid[i] " ")) continue
+        if (cmd[i] ~ /^(\/bin\/)?ps -axo / || cmd[i] ~ /^(\/usr\/bin\/)?awk -v me/ || cmd[i] ~ /^\(.*\)$/) continue
+        if (ppid[i] == me && cmd[i] == mycmd) continue
+        if (ppid[i] == 1 || (pid[i] in d)) { found = 1; print pid[i] " " cmd[i] }
+      }
+      exit found ? 1 : 0
+    }'
+}
+# 0 when nothing is left of this test's group, waiting (bounded) for a process that is on its way out
+no_strays() { local i=0 out; while :; do out="$(strays)" && return 0; [ $i -ge 50 ] && { echo "$out" >&2; return 1; }; sleep 0.2; i=$((i + 1)); done; }
 PASS=0; FAIL=0
 check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL: $name"; fi; }
 alive() { kill -0 "$1" 2>/dev/null; }
@@ -34,7 +89,10 @@ check "etime_sec: dd-hh:mm:ss" [ "$(etime_sec 2-01:02:03)" = 176523 ]
 
 # ---- 1. the watchdog ends the call at its limit, its child, and leaves a runner alone ----
 T="$ROOT_TMP/dog"; mkdir -p "$T/bin"
-printf '#!/bin/bash\nsleep 300\n' > "$T/bin/runner.sh"
+# A fake runner (its command line names bin/runner.sh) that ends its own child: the TERM trap kills the sleep and records nothing else; the sleep's pid is in <root>/runner.kid
+# (never a `pkill -P` after the parent is gone: the child would be reparented and live on).
+write_stub_runner() { printf '#!/bin/bash\ntrap '"'"'kill "$k" 2>/dev/null; exit 0'"'"' TERM INT HUP\nsleep 300 & k=$!\necho "$k" > "${0%%/bin/runner.sh}/runner.kid"\nwait "$k"\n' > "$1"; }
+write_stub_runner "$T/bin/runner.sh"
 {
   dog 3
   cat <<EOS
@@ -45,15 +103,16 @@ EOS
 } > "$T/call.sh"
 bash -s < "$T/call.sh" > "$T/call.out" 2>&1 &
 CALL=$!; track "$CALL"; disown "$CALL"
-wait_for "$T/sleep.pid" '^[0-9]+$' 100; wait_for "$T/runner.pid" '^[0-9]+$' 100
-SLEEP="$(cat "$T/sleep.pid" 2>/dev/null)"; RUNNER="$(cat "$T/runner.pid" 2>/dev/null)"; track "$SLEEP" "$RUNNER"
+wait_for "$T/sleep.pid" '^[0-9]+$' 100; wait_for "$T/runner.pid" '^[0-9]+$' 100; wait_for "$T/runner.kid" '^[0-9]+$' 100
+SLEEP="$(cat "$T/sleep.pid" 2>/dev/null)"; RUNNER="$(cat "$T/runner.pid" 2>/dev/null)"; RKID="$(cat "$T/runner.kid" 2>/dev/null)"; track "$SLEEP" "$RUNNER" "$RKID"
 gone_pid() { [ -n "$1" ] && ! kill -0 "$1" 2>/dev/null; }
 live_pid() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
 wait_gone "$CALL" 100
 check "watchdog: the call ended at its limit (3 s + 2 s grace)" dead "$CALL"
 check "watchdog: its foreground sleep is gone" gone_pid "$SLEEP"
 check "watchdog: the runner it started with nohup lives" live_pid "$RUNNER"
-kill "$RUNNER" 2>/dev/null; pkill -P "$RUNNER" 2>/dev/null
+kill "$RUNNER" 2>/dev/null; wait_gone "$RUNNER" 30; wait_gone "$RKID" 30
+check "watchdog: the fake runner ended its own child when the test ended it (nothing of section 1 is left)" gone_pid "$RKID"
 
 # ---- 2. a call that ends on its own leaves no watchdog and no orphan sleep ----
 SEC=$((4000 + RANDOM % 1000))
@@ -71,7 +130,7 @@ check "normal call: no orphan sleep of the watchdog is left" lacks <(ps -axo com
 # matches another session's live call). It starts a sleep (must die) and a fake runner (bin/runner.sh, must live), then blocks in `wait`.
 C="$ROOT_TMP/clean"; mkdir -p "$C/root/bin"
 MARK="mq-test-$$-$RANDOM"
-printf '#!/bin/bash\nsleep 300\n' > "$C/root/bin/runner.sh"
+write_stub_runner "$C/root/bin/runner.sh"
 mkfifo "$C/in1" "$C/in2"
 bash -s "$MARK" < "$C/in1" > /dev/null 2>&1 &
 LEFT=$!; track "$LEFT"
@@ -81,8 +140,8 @@ DECOY=$!; track "$DECOY"
 exec 7> "$C/in1" 8> "$C/in2"       # the scripts arrive, their stdin stays open (the client has died, sshd keeps the pipe)
 printf 'sleep 301 &\necho $! > "%s/kid.pid"\nnohup bash "%s/root/bin/runner.sh" </dev/null >/dev/null 2>&1 &\necho $! > "%s/runner.pid"\nwait\n' "$C" "$C" "$C" >&7
 printf 'wait\n' >&8
-wait_for "$C/kid.pid" '^[0-9]+$' 100; wait_for "$C/runner.pid" '^[0-9]+$' 100
-KID="$(cat "$C/kid.pid" 2>/dev/null)"; CRUNNER="$(cat "$C/runner.pid" 2>/dev/null)"; track "$KID" "$CRUNNER"
+wait_for "$C/kid.pid" '^[0-9]+$' 100; wait_for "$C/runner.pid" '^[0-9]+$' 100; wait_for "$C/root/runner.kid" '^[0-9]+$' 100
+KID="$(cat "$C/kid.pid" 2>/dev/null)"; CRUNNER="$(cat "$C/runner.pid" 2>/dev/null)"; CRKID="$(cat "$C/root/runner.kid" 2>/dev/null)"; track "$KID" "$CRUNNER" "$CRKID"
 agent() { # action, then VAR=value pairs for the environment of the agent
   local act=$1; shift
   env ACTION="$act" ROOT="$C/root" BOOT_CMD='bash -s' STALE_LONG_SEC=2400 "$@" bash "$REMOTE_DIR/agent.sh"
@@ -107,7 +166,8 @@ check "cleanup: and the runner still lives" live_pid "$CRUNNER"
 check "cleanup: probe still answers" has "$C/p3.out" '^host='
 agent probe TEST_BOOT_CMD="bash -s $MARK" TEST_STALE_LONG_SEC=1 > "$C/p4.out" 2>&1
 lacks_p4() { lacks "$C/p4.out" 'mq-cleanup'; }; check "cleanup: and finds nothing more to stop" lacks_p4
-kill "$CRUNNER" 2>/dev/null; pkill -P "$CRUNNER" 2>/dev/null
+kill "$CRUNNER" 2>/dev/null; wait_gone "$CRUNNER" 30; wait_gone "$CRKID" 30
+check "cleanup: the fake runner and its sleep are gone when the test ended it" gone_pid "$CRKID"
 exec 7>&- 8>&-
 
 # ---- 4. the probe's capacity and the machine's `Heavy` section (a heavy job is busy; a process the section ignores, such as a server, is not) ----
@@ -132,7 +192,7 @@ start_stub() {    # $1: the class word (analyze.Run or another), then the argume
   done
   track "$STUBKID"; ALLKIDS="$ALLKIDS $STUBKID"
 }
-stop_stub() { pkill -KILL -P "$1" 2>/dev/null; kill -KILL "$1" 2>/dev/null; }
+stop_stub() { ours "$1" || return 0; pkill -KILL -P "$1" 2>/dev/null; kill -KILL "$1" 2>/dev/null; }
 HEAVY_IGN='(^|[ "])--serve($|[ "])'
 heavy_probe() { agent probe TEST_BOOT_CMD="bash -s $MARK-d2" HEAVY_MATCH="$HP.*analyze" HEAVY_IGNORE="$HEAVY_IGN" HEAVY_STATE_GLOB="$C/root/projects/*.state" HEAVY_NAME=analysis "$@" > "$C/$HP_OUT" 2>&1; }
 HP_OUT=p6.out
@@ -202,7 +262,7 @@ JOB_POLL_LIMIT=300
 JOB_SLOT_LIMIT=60
 JOB_PREFIX='zz'
 JOB_PATH_APPEND='~/mq-test-bin:/mq-test-abs'
-export MQ_TEST_ENV='from-job-file'
+JOB_ENV+=(MQ_TEST_ENV='from-job-file')
 JOB_CMD=(bash -c 'i=0; while [ ! -f "\$1/peak" ] && [ \$i -lt 150 ]; do sleep 0.2; i=\$((i + 1)); done; echo "rr=\$MQ_REMOTE_RUN"; echo "env=\$MQ_TEST_ENV"; echo "path=\$PATH"' x '$RD5')
 EOS
 bash "$REMOTE_DIR/runner.sh" "$RD5" </dev/null >/dev/null 2>&1 &
@@ -210,7 +270,7 @@ RUN5=$!; track "$RUN5"
 wait_for "$RD5/exit" '^[0-9]+$' 300
 check "peak: the run ended with exit 0" has "$RD5/exit" '^0$'
 check "peak: the command saw MQ_REMOTE_RUN" has "$RD5/log" '^rr=20261213-120000-abcd$'
-check "job file: an export line reaches the command" has "$RD5/log" '^env=from-job-file$'
+check "job file: a JOB_ENV line reaches the command" has "$RD5/log" '^env=from-job-file$'
 check "job file: PathAppend is appended to PATH, a leading ~/ meaning HOME" bash -c "grep '^path=' '$RD5/log' | grep -qF ':$HOME/mq-test-bin:/mq-test-abs'"
 check "job file: the prefix names the owner marker (.zz-owner, not .mq-owner)" bash -c "[ -f '$K/root/wt/t/.zz-owner' ] && [ ! -e '$K/root/wt/t/.mq-owner' ]"
 peak_ok() { local v; v="$(cat "$RD5/peak" 2>/dev/null)"; case "$v" in ''|*[!0-9]*) return 1 ;; esac; [ "$v" -ge 1 ] && [ "$v" -lt 2048 ]; }
@@ -221,15 +281,16 @@ check "peak: the poll line carries it as its 8th field" poll_peak
 check "peak: no temp file is left in the run folder" lacks <(ls "$RD5") '^peak\.tmp$'
 
 # ---- 5b. the usage of a run (docs/transport.md, "Usage"), with the hang rule off (JOB_IDLE_SECONDS unset): the sampler runs all the same ----
-# The stub commits 200 MB and holds one core for 4 s (perl), and its grandchild (a subshell's perl) uses 0.5 CPU-seconds and is gone in under a second: no tick can see it, `times`
-# counts it. Run A is gated by a go file so the probe can look at it; run B is only the short grandchild.
+# The stub commits 200 MB and burns 4 CPU-seconds (perl loops until its OWN user + system time reaches 4 s: a fixed amount of work, whatever the load, never a wall-clock
+# span), and its grandchild (a subshell's perl) uses 0.5 CPU-seconds and is gone in under a second: no tick can see it, `times` counts it. Run A is gated by a go file so the
+# probe can look at it; run B is only the short grandchild.
 M="$ROOT_TMP/usage"; mkdir -p "$M/root/run/20261214-120000-abcd" "$M/root/run/20261214-120001-abcd" "$M/src"
 git init -q "$M/src" && git -C "$M/src" -c user.name=t -c user.email=t@t commit -q --allow-empty -m x \
   && git init -q --bare "$M/root/repo.git" && git -C "$M/src" push -q "$M/root/repo.git" HEAD:refs/heads/wip/t
 cat > "$M/stub.sh" <<'EOS'
 #!/bin/bash
 # $1 = the file to make once the 200 MB are committed, $2 = a go file to wait for (at most 30 s) after the work
-perl -e '$s = "x" x (200 * 1024 * 1024); open F, ">", $ARGV[0]; print F "up"; close F; $e = time + 4; 1 while time < $e;' "$1" &
+perl -e '$s = "x" x (200 * 1024 * 1024); open F, ">", $ARGV[0]; print F "up"; close F; 1 while (times)[0] + (times)[1] < 4;' "$1" &
 ( perl -e '$x = 0; $x++ while (times)[0] < 0.5;' )
 wait
 i=0; while [ -n "$2" ] && [ ! -f "$2" ] && [ $i -lt 150 ]; do sleep 0.2; i=$((i + 1)); done
@@ -263,8 +324,8 @@ RDA="$M/root/run/20261214-120000-abcd"
 write_usage_job 20261214-120000-abcd bash "'$M/stub.sh'" "'$M/up'" "'$M/go'"
 bash "$REMOTE_DIR/runner.sh" "$RDA" </dev/null >/dev/null 2>&1 &
 track "$!"
-wait_for "$M/up" '.' 300
-wait_for "$RDA/usage" '^v=1 run_sec=[0-9]+ mem_mb=[0-9]+ mem_max60_mb=[0-9]+ peak_mb=[2-9][0-9][0-9] ' 300
+wait_for "$M/up" '.' 900
+wait_for "$RDA/usage" '^v=1 run_sec=[0-9]+ mem_mb=[0-9]+ mem_max60_mb=[0-9]+ peak_mb=[2-9][0-9][0-9] ' 900
 check "usage: a tick writes one whole line of key=value tokens (v=1, no final yet) with the peak at 200 MB or more" has "$RDA/usage" '^v=1 run_sec=[0-9]+ mem_mb=[0-9]+ mem_max60_mb=[0-9]+ peak_mb=[0-9]+ cores30=[0-9.]+ peak_cores=[0-9.]+ cpu_sec=[0-9.]+$'
 check "usage: the live tick has no final=1 and its peak_mb is 200 or more" bash -c "! grep -q final=1 '$RDA/usage' && [ \"\$(sed -n 's/.* peak_mb=\\([0-9]*\\) .*/\\1/p' '$RDA/usage')\" -ge 200 ]"
 env ACTION=probe ROOT="$M/root" bash "$REMOTE_DIR/agent.sh" > "$M/probe.out" 2>&1
@@ -272,13 +333,13 @@ check "probe: a run= line for the live run with mem_mb, mem_max60_mb, peak_mb (2
 check "probe: mem_pressure is 1, 2 or 4" has "$M/probe.out" '^mem_pressure=(1|2|4)$'
 check "probe: runners counts the live run" has "$M/probe.out" '^runners=1$'
 : > "$M/go"
-wait_for "$RDA/exit" '^[0-9]+$' 300
+wait_for "$RDA/exit" '^[0-9]+$' 900
 check "usage: the run ended with exit 0" has "$RDA/exit" '^0$'
 check "usage: the final line (before the exit file) says final=1 and carries avg_cores" has "$RDA/usage" '^v=1 final=1 run_sec=[0-9]+ mem_mb=[0-9]+ mem_max60_mb=[0-9]+ peak_mb=[0-9]+ cores30=[0-9.]+ peak_cores=[0-9.]+ cpu_sec=[0-9.]+ avg_cores=[0-9.]+$'
-check "usage: cpu_sec is 3 to 5 (4 s of one core, the grandchild's 0.5 s included)" ubetween "$(ufig "$RDA/usage" cpu_sec)" 3 5
+check "usage: cpu_sec is 4 or more (the stub's own 4 CPU-seconds, the grandchild's 0.5 s on top), with room above for the load's overhead" ubetween "$(ufig "$RDA/usage" cpu_sec)" 4 8
 check "usage: peak_mb is 200 or more" ubetween "$(ufig "$RDA/usage" peak_mb)" 200 100000
-check "usage: peak_cores is at least avg_cores" bash -c "awk -v a='$(ufig "$RDA/usage" avg_cores)' -v p='$(ufig "$RDA/usage" peak_cores)' 'BEGIN { exit !(a > 0 && p >= a) }'"
-check "usage: no temp or lock folder is left in the run folder" lacks <(ls "$RDA") '^(usage\.tmp|ulock|times\.[01])$'
+check "usage: avg_cores is above 0 and peak_cores at least avg_cores" bash -c "awk -v a='$(ufig "$RDA/usage" avg_cores)' -v p='$(ufig "$RDA/usage" peak_cores)' 'BEGIN { exit !(a > 0 && p >= a) }'"
+check "usage: no temp or lock folder is left in the run folder" lacks <(ls "$RDA") '^(usage\.tmp|usage\.tick\.tmp|ulock|times\.[01])$'
 env ACTION=poll ROOT="$M/root" RUN_ID=20261214-120000-abcd OFFSET=0 bash "$REMOTE_DIR/agent.sh" > "$M/poll.out" 2>&1
 check "poll: the 9th field is the final tokens joined by commas, the 8th is still the peak" bash -c "grep '^RC|' '$M/poll.out' | tail -1 | awk -F'|' 'NF == 9 && \$9 ~ /^v=1,final=1,run_sec=[0-9]+,.*,cpu_sec=[0-9.]+,avg_cores=[0-9.]+\$/ && \$8 ~ /^[0-9]+\$/ { ok = 1 } END { exit !ok }'"
 # B: only the short grandchild (under a second, between two ticks): its CPU is in cpu_sec all the same, and the sampler never saw it
@@ -286,7 +347,7 @@ RDB="$M/root/run/20261214-120001-abcd"
 write_usage_job 20261214-120001-abcd bash "'$M/grandchild.sh'"
 bash "$REMOTE_DIR/runner.sh" "$RDB" </dev/null >/dev/null 2>&1 &
 track "$!"
-wait_for "$RDB/exit" '^[0-9]+$' 300
+wait_for "$RDB/exit" '^[0-9]+$' 900
 check "grandchild: the run ended with exit 0" has "$RDB/exit" '^0$'
 check "grandchild: a grandchild that lived under 1 s still counts in cpu_sec (0.4 to 2)" ubetween "$(ufig "$RDB/usage" cpu_sec)" 0.4 2
 check "grandchild: the final line is there although no tick ran" has "$RDB/usage" '^v=1 final=1 '
@@ -301,10 +362,11 @@ git init -q "$W/src" && git -C "$W/src" -c user.name=t -c user.email=t@t commit 
 b64() { base64 < "$1" | tr -d '\n'; }
 WAITLINE="$(grep -n '^wait "\$CHILD"$' "$REMOTE_DIR/runner.sh" | head -1 | cut -d: -f1)"
 { head -n "$WAITLINE" "$REMOTE_DIR/runner.sh"; printf 'log "SECOND-RUNNER-TAIL"\nfinish 42\n'; } > "$W/runner-b.sh"
+CUR_ROOT=      # the root the helpers below use; empty = $W/root (one block of the QH-M tests has a root of its own)
 write_job() {     # $1 run id, $2 worktree, $3 the command (bash words), to $W/job-$1.sh
   cat > "$W/job-$1.sh" <<EOS
 JOB_RUN_ID='$1'
-JOB_ROOT='$W/root'
+JOB_ROOT='${CUR_ROOT:-$W/root}'
 JOB_WORKTREE='$2'
 JOB_REF='wip/t'
 JOB_SLOTS=2
@@ -320,7 +382,8 @@ EOS
 RA=20261213-130000-aaaa; RB=20261213-130001-bbbb
 write_job "$RA" a "bash -c 'i=0; while [ ! -f \"\$1\" ] && [ \$i -lt 300 ]; do sleep 0.2; i=\$((i + 1)); done' x '$W/flagA'"
 write_job "$RB" b "true"
-start_run() { env ACTION=start ROOT="$W/root" RUN_ID="$1" RUNNER_B64="$(b64 "$2")" JOB_B64="$(b64 "$W/job-$1.sh")" bash "$REMOTE_DIR/agent.sh"; }
+# START_PATH (a folder of stubs, set around one start): the runner and everything it starts inherit it in front of PATH (the job's `Env` reaches the command only, never the runner)
+start_run() { ( [ -z "$START_PATH" ] || export PATH="$START_PATH:$PATH"; env ACTION=start ROOT="${CUR_ROOT:-$W/root}" RUN_ID="$1" RUNNER_B64="$(b64 "$2")" JOB_B64="$(b64 "$W/job-$1.sh")" bash "$REMOTE_DIR/agent.sh" ); }
 start_run "$RA" "$REMOTE_DIR/runner.sh" > "$W/startA.out" 2>&1
 track "$(sed -n 's/^RC-STARTED //p' "$W/startA.out")"
 wait_for "$W/root/run/$RA/child" '^[0-9]+( |$)' 300
@@ -417,9 +480,33 @@ start_with() {     # $1 run id, $2 worktree, $3 the command (bash words), $4 the
   track "$(sed -n 's/^RC-STARTED //p' "$W/start-$1.out")"
 }
 val() { cat "$1" 2>/dev/null; }
-marked() { pgrep -f "$1" 2>/dev/null | grep -v "^$$\$" | head -1; }
+# The first process whose command line holds $1 AND that is this test's own: it names $ROOT_TMP, descends from the test, or has an ancestor that names $ROOT_TMP (a runner's
+# command line holds its run folder). $2 = `orphans`: also a process that went to launchd (its runner is gone: a leftover of a run of this test, for `unmarked`), never for `track`,
+# which signals what it finds. The markers carry $TAG, so a process of another copy of the test never matches by name either.
+marked() {
+  ps -axo pid=,ppid=,command= 2>/dev/null | awk -v pat="$1" -v me="$$" -v root="$ROOT_TMP" -v orph="$2" '
+    { pid[NR] = $1; pp[NR] = $2; c = $0; sub(/^ *[0-9]+ +[0-9]+ +/, "", c); cmd[NR] = c; at[$1] = NR; n = NR }
+    END {
+      for (i = 1; i <= n; i++) {
+        if (!index(cmd[i], pat) || pid[i] == me || cmd[i] ~ /^(\/usr\/bin\/)?awk /) continue
+        ok = index(cmd[i], root) > 0
+        x = pp[i]; k = 0
+        while (!ok && x > 1 && k++ < 64) {
+          if (x == me) ok = 1
+          else if ((x in at) && index(cmd[at[x]], root)) ok = 1
+          if (!(x in at)) break
+          x = pp[at[x]]
+        }
+        if (!ok && orph != "" && pp[i] == 1) ok = 1
+        if (ok) { print pid[i]; exit }
+      }
+    }'
+}
+# the processes of a command's group are gone: the runner ends the group (TERM, then KILL after 5 s) and writes the exit file when the leader has gone, so a straggler of the group
+# may still be on its way out when the exit file appears (under load): wait, bounded, on the event (nothing with the marker left)
+unmarked() { local i=0; while [ -n "$(marked "$1" orphans)" ] && [ $i -lt 150 ]; do sleep 0.2; i=$((i + 1)); done; [ -z "$(marked "$1" orphans)" ]; }
 RH=20261213-160000-aaa1; RDH="$W/root/run/$RH"
-start_with "$RH" h1 "bash -c 'while :; do echo beat; sleep 1; done # hungmark-aaa1'" "$(printf 'JOB_IDLE_SECONDS=6\nJOB_IDLE_CPU=1')"
+start_with "$RH" h1 "bash -c 'while :; do echo beat; sleep 1; done # hungmark-aaa1-$TAG'" "$(printf 'JOB_IDLE_SECONDS=6\nJOB_IDLE_CPU=1')"
 wait_for "$RDH/child" '^[0-9]+( |$)' 150
 track "$(cpid "$RDH/child")"
 wait_for "$RDH/exit" '^[0-9]+$' 300
@@ -428,18 +515,19 @@ check "hung: the reason is in infra: 'hung: no CPU for N s (tree: ...)' with a p
 check "hung: a hung file, and no stop was involved" [ -f "$RDH/hung" -a ! -f "$RDH/stop" ]
 check "hung: its output kept coming (the log has beats): output is not progress" has "$RDH/log" '^beat$'
 check "hung: the log says why" has "$RDH/log" '^remote: stopped: hung: no CPU for '
-check "hung: the whole process group was ended (nothing with the command's word is left) and the lock is freed" [ -z "$(marked hungmark-aaa1)" -a ! -d "$W/root/lock/h1" ]
+hung_gone() { unmarked hungmark-aaa1-$TAG && [ ! -d "$W/root/lock/h1" ]; }
+check "hung: the whole process group was ended (nothing with the command's word is left) and the lock is freed" hung_gone
 PL="$(env ACTION=poll ROOT="$W/root" RUN_ID="$RH" OFFSET=0 bash "$REMOTE_DIR/agent.sh" | grep '^RC|' | tail -1 | awk -F'|' '{print $3 "|" $7}')"
 check "hung: the poll line carries exit 124 and the reason (what the follower reads)" bash -c "case '$PL' in '124|hung: no CPU for '*) exit 0 ;; *) exit 1 ;; esac"
 
 RL=20261213-160001-aaa2; RDL="$W/root/run/$RL"
-start_with "$RL" l1 "bash -c 'while :; do echo x; sleep 1; done # limitmark-aaa2'" "$(printf 'JOB_LIMIT=5\nJOB_IDLE_SECONDS=0')"
+start_with "$RL" l1 "bash -c 'while :; do echo x; sleep 1; done # limitmark-aaa2-$TAG'" "$(printf 'JOB_LIMIT=5\nJOB_IDLE_SECONDS=0')"
 wait_for "$RDL/child" '^[0-9]+( |$)' 150
 track "$(cpid "$RDL/child")"
 wait_for "$RDL/exit" '^[0-9]+$' 300
 check "limit: the runner ends the command itself at JOB_LIMIT: exit 124" [ "$(val "$RDL/exit")" = 124 ]
 check "limit: the reason is 'time limit 5 s', a limit file, no stop file" [ "$(val "$RDL/infra")" = 'time limit 5 s' -a -f "$RDL/limit" -a ! -f "$RDL/stop" ]
-check "limit: its process group is gone" [ -z "$(marked limitmark-aaa2)" ]
+check "limit: its process group is gone" unmarked limitmark-aaa2-$TAG
 
 # an active command is left alone: it spins (a count of turns, no time: it stops at once when the go file appears, and at 5,000,000 turns whatever happens) while the
 # test watches a whole window (4 s) and two ticks (2 s each) go by with no hung file and no exit; only then the test makes the go file and the command ends
@@ -478,16 +566,16 @@ check "busy child outside the group: exit 0 and its output" rb3_ok
 
 # a stop by hand (WHY=hand) is exit 130 with its own reason; a stop of any other kind stays exit 3, infrastructure
 RS=20261213-160003-aaa4; RDS="$W/root/run/$RS"
-start_with "$RS" s1 "bash -c 'sleep 120 # handmark-aaa4'" "JOB_IDLE_SECONDS=0"
+start_with "$RS" s1 "bash -c 'sleep 120 # handmark-aaa4-$TAG'" "JOB_IDLE_SECONDS=0"
 wait_for "$RDS/child" '^[0-9]+( |$)' 150
 track "$(cpid "$RDS/child")"
 env ACTION=stop ROOT="$W/root" RUN_ID="$RS" WHY=hand bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RS.out" 2>&1
 wait_for "$RDS/exit" '^[0-9]+$' 100
 check "stop by hand: exit 130" [ "$(val "$RDS/exit")" = 130 ]
 check "stop by hand: the reason 'stopped by hand: -Stop' and the stop file says hand" [ "$(val "$RDS/infra")" = 'stopped by hand: -Stop' -a "$(val "$RDS/stop")" = hand ]
-check "stop by hand: its process group is gone" [ -z "$(marked handmark-aaa4)" ]
+check "stop by hand: its process group is gone" unmarked handmark-aaa4-$TAG
 RS2=20261213-160004-aaa5; RDS2="$W/root/run/$RS2"
-start_with "$RS2" s2 "bash -c 'sleep 120 # plainmark-aaa5'" "JOB_IDLE_SECONDS=0"
+start_with "$RS2" s2 "bash -c 'sleep 120 # plainmark-aaa5-$TAG'" "JOB_IDLE_SECONDS=0"
 wait_for "$RDS2/child" '^[0-9]+( |$)' 150
 track "$(cpid "$RDS2/child")"
 env ACTION=stop ROOT="$W/root" RUN_ID="$RS2" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RS2.out" 2>&1
@@ -495,10 +583,9 @@ wait_for "$RDS2/exit" '^[0-9]+$' 100
 check "stop (any other kind): exit 3 and 'stopped by -Stop' as before (the follower's own limit stop, an internal stop)" [ "$(val "$RDS2/exit")" = 3 -a "$(val "$RDS2/infra")" = 'stopped by -Stop' ]
 
 # ---- 11. Q7 round 0: a runner that dies takes its command with it (H3), a run whose runner is gone is closed (M6), a full disk still ends the run (M5) ----
-pstart_of() { ps -o lstart= -p "$1" 2>/dev/null | sed -E 's/^ +//; s/ +$//; s/ +/ /g'; }
 # H3: kill -9 of the runner (no trap runs): its command, in a process group of its own, must not go on with no limit and no watchdog
 RK=20261214-170000-aaa1; RDK="$W/root/run/$RK"
-start_with "$RK" k1 "bash -c 'sleep 120 # killmark-aaa1'" "JOB_IDLE_SECONDS=0"
+start_with "$RK" k1 "bash -c 'sleep 120 # killmark-aaa1-$TAG'" "JOB_IDLE_SECONDS=0"
 wait_for "$RDK/child" '^[0-9]+( |$)' 150
 KC="$(cpid "$RDK/child")"; KR="$(cut -d' ' -f1 "$RDK/pid")"; track "$KC" "$KR"
 check "runner killed: the child file is '<pid> <start>' (the start is what lets anyone end the command later without hitting a stranger)" has "$RDK/child" '^[0-9]+ [A-Z][a-z][a-z] '
@@ -510,7 +597,7 @@ check "runner killed: the run ends: exit 3, the reason 'runner died', state done
 check "runner killed: the log says the command was ended, and the worktree lock of the dead runner is freed" bash -c "grep -q 'the runner died; its command (pid $KC) was ended' '$RDK/log' && [ ! -d '$W/root/lock/k1' ]"
 # the same with a stop by hand written first (agent stop kills a runner that does not answer): the run ends as that stop does, exit 130
 RK2=20261214-170002-aaa3; RDK2="$W/root/run/$RK2"
-start_with "$RK2" k2 "bash -c 'sleep 120 # killmark-aaa3'" "JOB_IDLE_SECONDS=0"
+start_with "$RK2" k2 "bash -c 'sleep 120 # killmark-aaa3-$TAG'" "JOB_IDLE_SECONDS=0"
 wait_for "$RDK2/child" '^[0-9]+( |$)' 150
 KC2="$(cpid "$RDK2/child")"; KR2="$(cut -d' ' -f1 "$RDK2/pid")"; track "$KC2" "$KR2"
 echo hand > "$RDK2/stop"; kill -9 "$KR2"
@@ -534,7 +621,8 @@ sleep 300 & ORPH2=$!; track "$ORPH2"
 mkrun "$RM2" "$DEADPID 123" 100 "$ORPH2 $(pstart_of "$ORPH2")"
 sleep 300 & ORPH3=$!; track "$ORPH3"
 # a runner that lives: a process whose command line names its run folder, with its start recorded
-bash -c 'sleep 300; : "$0"' "$W/root/run/$RM3/bin/runner.sh" & LIVER=$!; track "$LIVER"
+bash -c 'trap "kill \$k 2>/dev/null; exit 0" TERM INT HUP; sleep 300 & k=$!; echo "$k" > "$1"; wait "$k"' "$W/root/run/$RM3/bin/runner.sh" "$W/liver.kid" & LIVER=$!; track "$LIVER"
+wait_for "$W/liver.kid" '^[0-9]+$' 100; track "$(cat "$W/liver.kid" 2>/dev/null)"
 mkrun "$RM3" "$LIVER $(pstart_of "$LIVER")" 2000 "$ORPH3 $(pstart_of "$ORPH3")"
 env ACTION=prepare ROOT="$W/root" bash "$REMOTE_DIR/agent.sh" > "$W/prepare6.out" 2>&1
 check "prepare (M6): a run with a dead runner and an old heartbeat is closed: exit 3, 'runner gone ...', the log says so" bash -c "[ \"\$(cat '$W/root/run/$RM1/exit')\" = 3 ] && grep -q '^runner gone (machine restarted or runner killed)' '$W/root/run/$RM1/infra' && grep -q 'runner is gone' '$W/root/run/$RM1/log'"
@@ -597,6 +685,311 @@ env ACTION=stop ROOT="$W/root" RUN_ID="$RY2" bash "$REMOTE_DIR/agent.sh" > "$W/s
 wait_for "$RDY2/exit" '^[0-9]+$' 100
 wait_gone "$SYP" 30; wait_gone "$SLP" 30
 check "sync stopped (Q7F1): a -Stop in the middle of the fetch ends git fetch and its upload-pack too, exit 3, the lock is freed" bash -c "[ -n '$SYP' ] && [ -n '$SLP' ] && [ \"\$(cat '$RDY2/exit')\" = 3 ] && ! kill -0 $SYP 2>/dev/null && ! kill -0 $SLP 2>/dev/null && [ ! -d '$W/root/lock/sy2' ] && [ ! -f '$RDY2/sync' ]"
+
+# ---- 12. QH: the hang guard and the L1 audit's findings on the macOS runner ----
+# 12a. a `ps` that fails (or returns no row of the command's group) is not "nothing used any CPU": the sample gives no figure, so no verdict (as the Windows watch does for a process
+# list it cannot read). The hook JOB_TEST_SAMPLE_PS_FAIL makes the watchdog's sample (its one `ps` call) fail; the command is idle, so the old code would have ended it as hung
+# after the 4 s window. (The job's `Env` no longer reaches the runner, so a stub `ps` in the job's PATH is no way to fail the runner's own `ps`.)
+QA=20261214-180000-ddd1; RDQA="$W/root/run/$QA"
+start_with "$QA" qa1 "bash -c 'sleep 14; echo done-failps # failpsmark-ddd1-$TAG'" "$(printf 'JOB_IDLE_SECONDS=4\nJOB_IDLE_CPU=1\nJOB_TEST_SAMPLE_PS_FAIL=1')"
+wait_for "$RDQA/child" '^[0-9]+( |$)' 150
+track "$(cpid "$RDQA/child")"
+wait_for "$RDQA/exit" '^[0-9]+$' 300
+check "ps failure: an idle command whose process list cannot be read is not ended as hung (no hung file)" [ ! -f "$RDQA/hung" ]
+check "ps failure: it ran to its own end (exit 0, its output)" bash -c "[ \"\$(cat '$RDQA/exit')\" = 0 ] && grep -q '^done-failps\$' '$RDQA/log'"
+
+# 12b. `syncing` (a git fetch or checkout that hangs) has no bound in the runner: the poller (`mq remote`) stops a run that stays in it for over 600 s. A stop must end a runner that
+# sits in `syncing`: exit 3 as infrastructure, its lock and slot freed, the command never started. The hook makes the runner's sync a `sleep` of 60 s (a sync call: its own `sync`
+# file and group).
+QS=20261214-180001-ddd2; RDQS="$W/root/run/$QS"
+start_with "$QS" qs1 "bash -c 'echo ran > $W/sync-ran'" "JOB_TEST_DELAY_IN_SYNC_MS=60000"
+wait_for "$RDQS/sync" '^[0-9]+ [A-Z][a-z][a-z] ' 150
+SLQ="$(cpid "$RDQS/sync")"; track "$SLQ" "$(cut -d' ' -f1 "$RDQS/pid")"
+check "sync bound: the run sits in syncing (the hook's sleep is its sync call)" bash -c "[ \"\$(cat '$RDQS/state')\" = syncing ] && [ -n '$SLQ' ] && kill -0 $SLQ"
+env ACTION=stop ROOT="$W/root" RUN_ID="$QS" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$QS.out" 2>&1
+wait_for "$RDQS/exit" '^[0-9]+$' 100
+check "sync bound: a stop ends a run that hangs in syncing: exit 3, no command ran, the hook's sleep is gone" bash -c "[ \"\$(cat '$RDQS/exit')\" = 3 ] && [ ! -e '$W/sync-ran' ] && ! kill -0 $SLQ 2>/dev/null"
+check "sync bound: its reason is infrastructure ('stopped by -Stop ...'), and its worktree lock is freed" bash -c "grep -q '^stopped by -Stop' '$RDQS/infra' && [ ! -d '$W/root/lock/qs1' ]"
+
+# 12c. (L7) a stop (TERM to the runner) ends the command, reaps it and writes the usage's final line, as a command that ended by itself: a stopped run reports what it used.
+QL=20261214-180002-ddd3; RDQL="$W/root/run/$QL"
+start_with "$QL" ql1 "bash -c 'sleep 120 # l7mark-ddd3'" "JOB_IDLE_SECONDS=0"
+wait_for "$RDQL/child" '^[0-9]+( |$)' 150
+track "$(cpid "$RDQL/child")"
+env ACTION=stop ROOT="$W/root" RUN_ID="$QL" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$QL.out" 2>&1
+wait_for "$RDQL/exit" '^[0-9]+$' 100
+check "stop (L7): the run ended as a stop (exit 3, 'stopped by -Stop')" [ "$(val "$RDQL/exit")" = 3 -a "$(val "$RDQL/infra")" = 'stopped by -Stop' ]
+check "stop (L7): the final usage line is there (final=1, cpu_sec, avg_cores), written after the command was ended" has "$RDQL/usage" '^v=1 final=1 run_sec=[0-9]+ mem_mb=[0-9]+ mem_max60_mb=[0-9]+ peak_mb=[0-9]+ cores30=[0-9.]+ peak_cores=[0-9.]+ cpu_sec=[0-9.]+ avg_cores=[0-9.]+$'
+check "stop (L7): no child, lock or temp file is left in the run folder" lacks <(ls "$RDQL") '^(child|ulock|usage\.tmp|times\.[01])$'
+
+# 12d. (L6) the command's seconds are two readings around the command itself: the hook's 5 s delay before the fork is not its time (bash's $SECONDS counted it)
+QR=20261214-180003-ddd4; RDQR="$W/root/run/$QR"
+start_with "$QR" qr1 "bash -c 'echo quick-qr'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_TEST_DELAY_BEFORE_RUN_MS=5000')"
+wait_for "$RDQR/exit" '^[0-9]+$' 300
+run_sec_small() { local n; n="$(ufig "$RDQR/usage" run_sec)"; [ -n "$n" ] && [ "$n" -lt 4 ] && grep -qE '^remote: command took [0-3] s, exit 0$' "$RDQR/log"; }
+check "run seconds (L6): the 5 s delay before the fork is not the command's time (run_sec and 'command took' are under 4)" run_sec_small
+
+# 12e. (L3) <run>/peak is the usage's peak_mb (the sampler's figure), and the tick makes no second `ps` call for it (a stub `ps` counts every call and logs the ones that ask for a group)
+mkdir -p "$W/stubps3"
+cat > "$W/stubps3/ps" <<EOS
+#!/bin/bash
+echo "\$*" >> "$W/ps3.all"
+case "\$*" in *"rss= -g"*) echo "\$*" >> "$W/ps3.group" ;; esac
+exec /bin/ps "\$@"
+EOS
+chmod +x "$W/stubps3/ps"
+QP=20261214-180004-ddd5; RDQP="$W/root/run/$QP"; GOP="$W/go-qp"
+START_PATH="$W/stubps3"      # the stub is in front of PATH for this runner (and the command): the runner's own `ps` calls are the ones counted
+start_with "$QP" qp1 "bash -c 'i=0; while [ ! -f \"\$1\" ] && [ \$i -lt 300 ]; do sleep 0.2; i=\$((i + 1)); done' x '$GOP'" "JOB_IDLE_SECONDS=0"
+START_PATH=
+wait_for "$RDQP/peak" '^[0-9]+$' 300
+: > "$GOP"
+wait_for "$RDQP/exit" '^[0-9]+$' 300
+peak_is_usage() { local pk; pk="$(ufig "$RDQP/usage" peak_mb)"; [ -n "$pk" ] && [ "$pk" -ge 1 ] && [ "$pk" = "$(cat "$RDQP/peak")" ]; }
+check "peak (L3): <run>/peak is the usage's peak_mb (1 MB or more)" peak_is_usage
+check "peak (L3): the stub ps saw the sampler's calls and none that asks for the group's rss (-g): one ps per tick" bash -c "[ -s '$W/ps3.all' ] && [ ! -e '$W/ps3.group' ]"
+
+# 12f. (M4) the final line against the last tick: the first tick stalls (test hook, 9 s) while it holds the usage lock, and the command ends meanwhile (it waits for that lock to
+# appear). The final line waits for the tick (it used to give up after 5 s and be overwritten when the tick woke); the tick that wakes late writes nothing over it.
+QM=20261214-180005-ddd6; RDQM="$W/root/run/$QM"
+start_with "$QM" qm1 "bash -c 'i=0; while [ ! -d \"\$1/ulock\" ] && [ \$i -lt 300 ]; do sleep 0.1; i=\$((i + 1)); done' x '$RDQM'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_TEST_DELAY_IN_TICK_MS=9000')"
+wait_for "$RDQM/exit" '^[0-9]+$' 600
+wait_for "$RDQM/tickdone" '.' 300      # the stalled tick (a final line that did not wait for it is overwritten by it) has finished: the hook says so
+check "final line vs the last tick (M4): the run ended with exit 0 and the usage's last word is the final line (final=1), nothing left over" bash -c "[ \"\$(cat '$RDQM/exit')\" = 0 ] && grep -q '^v=1 final=1 ' '$RDQM/usage' && [ ! -e '$RDQM/ulock' ] && [ ! -e '$RDQM/usage.tmp' ]"
+
+# 12g. peak_cores counts only from a full 10 s window: every usage line of a run younger than 10 s has peak_cores 0.00 although the command burns CPU, and an older one has it above 0
+QW=20261214-180006-ddd7; RDQW="$W/root/run/$QW"; GOW="$W/go-qw"
+start_with "$QW" qw1 "perl -e '\$e = time + 150; 1 while !-e \$ARGV[0] && time < \$e;' '$GOW'" "JOB_IDLE_SECONDS=0"
+wait_for "$RDQW/child" '^[0-9]+( |$)' 150
+track "$(cpid "$RDQW/child")"
+pkseen=; w=0
+while [ "$w" -lt 600 ]; do
+  u="$(cat "$RDQW/usage" 2>/dev/null)"
+  if [ -n "$u" ] && [ "$u" != "$pkseen" ]; then pkseen="$u"; echo "$u" >> "$W/qw.lines"; fi
+  rs="$(ufig "$RDQW/usage" run_sec)"; [ "${rs:-0}" -ge 12 ] && break
+  sleep 0.2; w=$((w + 1))
+done
+: > "$GOW"
+wait_for "$RDQW/exit" '^[0-9]+$' 300
+qw_early_zero() { awk '{ for (i = 1; i <= NF; i++) { split($i, a, "="); v[a[1]] = a[2] } if (v["run_sec"] < 10 && v["peak_cores"] + 0 > 0) bad = 1 } END { exit bad }' "$W/qw.lines"; }
+qw_early_busy() { awk '{ for (i = 1; i <= NF; i++) { split($i, a, "="); v[a[1]] = a[2] } if (v["run_sec"] < 10 && v["cpu_sec"] + 0 > 0) ok = 1 } END { exit !ok }' "$W/qw.lines"; }
+qw_late_up() { awk '{ for (i = 1; i <= NF; i++) { split($i, a, "="); v[a[1]] = a[2] } if (v["run_sec"] >= 12) { seen = 1; if (v["peak_cores"] + 0 > 0) up = 1 } } END { exit !(seen && up) }' "$W/qw.lines"; }
+check "peak_cores: a run younger than 10 s shows 0.00 in every line (a window of 2 s is a burst, not the 10 s average)" qw_early_zero
+check "peak_cores: and that run did use CPU in those lines (the check is not empty)" qw_early_busy
+check "peak_cores: a line from a run of 12 s or more has it above 0 (the full window counts)" qw_late_up
+
+# 12h. a process that holds the leader's pid under another start is not the command's: the sample does not adopt it, and nothing ends it. The `child` file of a running command is
+# rewritten to name a stranger (an idle `sleep`) with a start that is not its own, as a leader pid that was given away; the hang rule is on (4 s). The old walk adopted the
+# stranger by its pid, saw it idle and ended it as hung. The wait is on the runner's own clock: its heartbeat (one tick per 2 s) advances by 10 s, or `hung` appears.
+QX=20261214-180007-ddd8; RDQX="$W/root/run/$QX"; GOX="$W/go-qx"
+start_with "$QX" qx1 "bash -c 'i=0; while [ ! -f \"\$1\" ] && [ \$i -lt 600 ]; do sleep 0.2; i=\$((i + 1)); done; echo ended-qx' x '$GOX'" "$(printf 'JOB_IDLE_SECONDS=4\nJOB_IDLE_CPU=1')"
+wait_for "$RDQX/child" '^[0-9]+ [A-Z][a-z][a-z] ' 150
+QXC="$(cpid "$RDQX/child")"; track "$QXC"
+sleep 300 & STX=$!; track "$STX"
+printf '%s Mon Jan  1 00:00:00 2001' "$STX" > "$RDQX/child.tmp" && mv -f "$RDQX/child.tmp" "$RDQX/child"
+hb0="$(date +%s)"; i=0
+while :; do
+  hbn="$(cat "$RDQX/heartbeat" 2>/dev/null)"; case "$hbn" in ''|*[!0-9]*) hbn=0 ;; esac
+  [ "$hbn" -ge $((hb0 + 10)) ] || [ -f "$RDQX/hung" ] || [ $i -ge 400 ] && break
+  sleep 0.2; i=$((i + 1))
+done
+check "leader pid reuse: the stranger that holds the leader's pid under another start is not adopted: no hung file, and it lives" bash -c "[ ! -f '$RDQX/hung' ] && kill -0 $STX"
+: > "$GOX"
+wait_for "$RDQX/exit" '^[0-9]+$' 300
+check "leader pid reuse: the real command ran on and ended by itself (exit 0, its output)" bash -c "[ \"\$(cat '$RDQX/exit')\" = 0 ] && grep -q '^ended-qx\$' '$RDQX/log'"
+kill "$STX" 2>/dev/null
+# the runner's tree kill (its own functions, taken from runner.sh): it ends the process it is told the start of, with its tree, and a stranger that holds the pid (another start)
+# with its tree is left alone; the old kill went by the pid alone
+eval "$(sed -n '/^lps() /p;/^pstart() /p;/^tree_pids() /p;/^tree_procs()/,/^}/p;/^signal_procs()/,/^}/p;/^procs_alive()/,/^}/p;/^killtree()/,/^}/p' "$REMOTE_DIR/runner.sh")"
+bash -c 'sleep 300 & echo $! > "$1"; wait' x "$W/qk-kid.pid" & QKL=$!; track "$QKL"
+wait_for "$W/qk-kid.pid" '^[0-9]+$' 100; QKK="$(cat "$W/qk-kid.pid")"; track "$QKK"
+killtree "$QKL" "Mon Jan  1 00:00:00 2001"
+check "tree kill (pid reuse): a process with another start than the one named, and its child, are left alone" bash -c "kill -0 $QKL && kill -0 $QKK"
+killtree "$QKL" "$(pstart_of "$QKL")"
+wait_gone "$QKL" 30; wait_gone "$QKK" 30
+check "tree kill: with its own start the process and its child are ended" bash -c "! kill -0 $QKL 2>/dev/null && ! kill -0 $QKK 2>/dev/null"
+
+# 12i. `prepare` and `stop` end the git sync of a run whose runner is gone, from its `sync` file (`<pid> <start>`, as `child`): the call and its child, never a stranger that has the pid
+SYNCA="$W/qsy-a.pid"
+sleep 300 & QY1=$!; track "$QY1"
+bash -c 'sleep 300 & echo $! > "$1"; wait' x "$SYNCA" & QY2=$!; track "$QY2"
+wait_for "$SYNCA" '^[0-9]+$' 100; QY2K="$(cat "$SYNCA")"; track "$QY2K"
+sleep 300 & QY3=$!; track "$QY3"
+sleep 300 & QY4=$!; track "$QY4"
+RQ1=20261214-180010-eee1; RQ2=20261214-180011-eee2; RQ3=20261214-180012-eee3; RQ4=20261214-180013-eee4
+mkrun "$RQ1" "$DEADPID 123" 2000 ""; printf '%s %s' "$QY1" "$(pstart_of "$QY1")" > "$W/root/run/$RQ1/sync"
+mkrun "$RQ2" "$DEADPID 123" 2000 ""; printf '%s %s' "$QY2" "$(pstart_of "$QY2")" > "$W/root/run/$RQ2/sync"
+mkrun "$RQ3" "$DEADPID 123" 2000 ""; printf '%s Mon Jan  1 00:00:00 2001' "$QY3" > "$W/root/run/$RQ3/sync"
+env ACTION=prepare ROOT="$W/root" bash "$REMOTE_DIR/agent.sh" > "$W/prepare12.out" 2>&1
+wait_gone "$QY1" 30; wait_gone "$QY2" 30; wait_gone "$QY2K" 30
+check "prepare (sync): a dead runner's git call is ended, the run is closed (exit 3), the log says so, the sync file is gone" bash -c "! kill -0 $QY1 2>/dev/null && [ \"\$(cat '$W/root/run/$RQ1/exit')\" = 3 ] && grep -q 'its git sync (pid $QY1) was ended' '$W/root/run/$RQ1/log' && [ ! -e '$W/root/run/$RQ1/sync' ]"
+check "prepare (sync): the git call's own child is ended with it" bash -c "! kill -0 $QY2 2>/dev/null && ! kill -0 $QY2K 2>/dev/null"
+check "prepare (sync): a sync file whose start is not the process's (a stranger with a reused pid) ends nothing: the run is closed, the process lives" bash -c "[ \"\$(cat '$W/root/run/$RQ3/exit')\" = 3 ] && kill -0 $QY3"
+mkrun "$RQ4" "$DEADPID 123" 10 ""; printf '%s %s' "$QY4" "$(pstart_of "$QY4")" > "$W/root/run/$RQ4/sync"
+env ACTION=stop ROOT="$W/root" RUN_ID="$RQ4" bash "$REMOTE_DIR/agent.sh" > "$W/stop12.out" 2>&1
+wait_gone "$QY4" 30
+check "stop (sync): a run whose runner is gone: the stop ends its git call and closes the run (exit 3)" bash -c "! kill -0 $QY4 2>/dev/null && [ \"\$(cat '$W/root/run/$RQ4/exit')\" = 3 ] && [ ! -e '$W/root/run/$RQ4/sync' ]"
+kill "$QY3" 2>/dev/null
+
+# ---- 13. QH-M: the macOS runner's audit (the job's Env, a bound on the blind watchdog, the sync fork, stop times, an empty start) ----
+wait_dir() { local i=0; while [ ! -d "$1" ] && [ $i -lt "${2:-150}" ]; do sleep 0.2; i=$((i + 1)); done; [ -d "$1" ]; }
+# 13a. (H1) the job's `Env` reaches the command ONLY: JOB_ENV lines are applied by `env` to the command. With the old `export` lines a TZ or LC_* of the job changed the text of
+# `ps -o lstart` for the runner: the second run found the first one's worktree lock owner "gone" and took the lock (the probe counted no runner). A root of its own, so that the probe's
+# runner count is exact. TZ is a zone far from any local one (+14 h).
+H="$ROOT_TMP/h1"; mkdir -p "$H/root/run" "$H/src"
+git init -q "$H/src" && git -C "$H/src" -c user.name=t -c user.email=t@t commit -q --allow-empty -m x \
+  && git init -q --bare "$H/root/repo.git" && git -C "$H/src" push -q "$H/root/repo.git" HEAD:refs/heads/wip/t
+CUR_ROOT="$H/root"
+R13A=20261215-100000-bbb1; RD13A="$H/root/run/$R13A"; GO13A="$W/go-13a"
+start_with "$R13A" tz1 "bash -c 'echo tz=\$TZ; i=0; while [ ! -f \"\$1\" ] && [ \$i -lt 300 ]; do sleep 0.2; i=\$((i + 1)); done' x '$GO13A'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_ENV+=(TZ=Pacific/Kiritimati)')"
+wait_for "$RD13A/child" '^[0-9]+ [A-Z][a-z][a-z] ' 150
+track "$(cpid "$RD13A/child")"
+env ACTION=probe ROOT="$H/root" bash "$REMOTE_DIR/agent.sh" > "$H/probe.out" 2>&1
+check "Env TZ (H1): the probe counts the live run: runners=1 (the runner's start is read in its own zone, whatever the job's TZ)" has "$H/probe.out" '^runners=1$'
+check "Env TZ (H1): the command itself saw the job's TZ" has "$RD13A/log" '^tz=Pacific/Kiritimati$'
+R13B=20261215-100001-bbb2; RD13B="$H/root/run/$R13B"
+start_with "$R13B" tz1 "true" "JOB_IDLE_SECONDS=0"
+wait_for "$RD13B/state" '^waiting-worktree$' 150
+w=0; while [ $w -lt 16 ] && [ "$(val "$RD13B/state")" = waiting-worktree ] && [ ! -f "$RD13B/exit" ]; do sleep 0.5; w=$((w + 1)); done
+check "Env TZ (H1): a second run on the same worktree stays waiting-worktree for 8 s (4 lock polls): the first run's lock owner is alive" [ "$(val "$RD13B/state")" = waiting-worktree -a ! -f "$RD13B/exit" ]
+check "Env TZ (H1): the worktree lock still names the first run's runner" [ "$(cat "$H/root/lock/tz1/pid" 2>/dev/null)" = "$(cat "$RD13A/pid")" ]
+: > "$GO13A"
+wait_for "$RD13A/exit" '^[0-9]+$' 300; wait_for "$RD13B/exit" '^[0-9]+$' 300
+check "Env TZ (H1): the first run ends with exit 0, then the second takes the lock and ends with exit 0" [ "$(val "$RD13A/exit")" = 0 -a "$(val "$RD13B/exit")" = 0 ]
+CUR_ROOT=
+# a busy command under a locale whose `lstart` has other words than the C locale's (ja_JP has 4, ko_KR 7): its CPU is counted all the same (the old sample read NF >= 11 and saw none)
+R13C=20261215-100002-bbb3; RD13C="$W/root/run/$R13C"
+start_with "$R13C" lc1 "perl -e '\$e = time + 9; 1 while time < \$e;'" "$(printf 'JOB_IDLE_SECONDS=4\nJOB_IDLE_CPU=1\nJOB_ENV+=(LC_ALL=ja_JP.UTF-8)')"
+wait_for "$RD13C/exit" '^[0-9]+$' 300
+check "Env LC_ALL=ja_JP.UTF-8 (H1): a command that is busy for 9 s with a 4 s idle window ends with exit 0, no hung file" [ "$(val "$RD13C/exit")" = 0 -a ! -f "$RD13C/hung" ]
+# a child outside the command's group under ko_KR: a stop ends it too (the tree walk reads the start in the C locale)
+cat > "$W/spinko.sh" <<'EOS'
+#!/bin/bash
+set -m
+perl -e '$e = time + 60; 1 while time < $e;' "$1" &
+wait
+EOS
+R13D=20261215-100003-bbb4; RD13D="$W/root/run/$R13D"
+start_with "$R13D" ko1 "bash $W/spinko.sh spinmark-ko13-$TAG" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_ENV+=(LC_ALL=ko_KR.UTF-8)')"
+wait_for "$RD13D/child" '^[0-9]+( |$)' 150
+track "$(cpid "$RD13D/child")"
+i=0; while [ -z "$(marked spinmark-ko13-$TAG)" ] && [ $i -lt 100 ]; do sleep 0.2; i=$((i + 1)); done
+track "$(marked spinmark-ko13-$TAG)"
+env ACTION=stop ROOT="$W/root" RUN_ID="$R13D" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$R13D.out" 2>&1
+wait_for "$RD13D/exit" '^[0-9]+$' 100
+check "Env LC_ALL=ko_KR.UTF-8 (H1): a stop ends a spinning child that left the command's group (nothing with its marker is left)" unmarked spinmark-ko13-$TAG
+# the runner's own variables are not the Env's: JOB_LIMIT, JOB_IDLE_SECONDS and RUNDIR as Env names reach the command and nothing else
+R13E=20261215-100004-bbb5; RD13E="$W/root/run/$R13E"
+start_with "$R13E" lm1 "bash -c 'echo lim=\$JOB_LIMIT rd=\$RUNDIR; while :; do sleep 1; done # envlimitmark13-$TAG'" "$(printf 'JOB_LIMIT=5\nJOB_IDLE_SECONDS=0\nJOB_ENV+=(JOB_LIMIT=0)\nJOB_ENV+=(RUNDIR=/nonexistent)')"
+wait_for "$RD13E/exit" '^[0-9]+$' 300
+check "Env JOB_LIMIT / RUNDIR (H1): the runner kept its own limit (exit 124, 'time limit 5 s') and its run folder; the command saw the Env's values" bash -c "[ \"\$(cat '$RD13E/exit')\" = 124 ] && [ \"\$(cat '$RD13E/infra')\" = 'time limit 5 s' ] && grep -q '^lim=0 rd=/nonexistent\$' '$RD13E/log'"
+check "Env JOB_LIMIT (H1): its process group is gone" unmarked envlimitmark13-$TAG
+
+# a `PATH=` in the Env is the command's PATH alone, built as the runner's own is: brew in front of it, the machine's PathAppend at its end (it replaced the whole path once)
+R13K=20261215-100010-bbc1; RD13K="$W/root/run/$R13K"
+start_with "$R13K" pa1 "/bin/bash -c 'echo path=\$PATH'" "$(printf "JOB_PATH_APPEND='/mq-pa-$TAG'\nJOB_ENV+=(PATH=/custom/bin:/usr/bin:/bin)")"
+wait_for "$RD13K/exit" '^[0-9]+$' 300
+EXP_PATH="/custom/bin:/usr/bin:/bin:/mq-pa-$TAG"
+BREW_PFX="$(/opt/homebrew/bin/brew --prefix 2>/dev/null)"; [ -n "$BREW_PFX" ] && EXP_PATH="$BREW_PFX/bin:$BREW_PFX/sbin:$EXP_PATH"
+check "Env PATH: the command's PATH is the Env's value with brew in front and PathAppend at the end ($EXP_PATH)" bash -c "[ \"\$(cat '$RD13K/exit')\" = 0 ] && grep -qxF 'path=$EXP_PATH' '$RD13K/log'"
+# a command whose first word starts with `-` is the command, not an option of env (nothing in the Env: env gets the command straight after its `--`)
+mkdir -p "$W/dashbin"; printf '#!/bin/bash\necho dash-ok\n' > "$W/dashbin/-mq-dash"; chmod +x "$W/dashbin/-mq-dash"
+R13L=20261215-100011-bbc2; RD13L="$W/root/run/$R13L"
+start_with "$R13L" da1 "-mq-dash" "JOB_PATH_APPEND='$W/dashbin'"
+wait_for "$RD13L/exit" '^[0-9]+$' 300
+check "Env (empty): a command whose first word starts with - runs (env reads no option from it)" bash -c "[ \"\$(cat '$RD13L/exit')\" = 0 ] && grep -qxF 'dash-ok' '$RD13L/log'"
+# a heartbeat dated in the future (the clock stepped back) is age 0 in the poll, never a negative number the poller reads as `no heartbeat`; no heartbeat file stays -1
+HB="$W/hbroot/run/20261215-100012-bbc3"; mkdir -p "$HB"; printf running > "$HB/state"; touch -t 203701010000 "$HB/heartbeat"
+env ACTION=poll ROOT="$W/hbroot" RUN_ID=20261215-100012-bbc3 OFFSET=0 bash "$REMOTE_DIR/agent.sh" 2>&1 | grep '^RC|' | tail -1 | awk -F'|' '{print $4}' > "$W/hb-future.age"
+check "poll: a heartbeat dated in the future gives age 0, not a negative number" [ "$(cat "$W/hb-future.age")" = 0 ]
+rm -f "$HB/heartbeat"
+env ACTION=poll ROOT="$W/hbroot" RUN_ID=20261215-100012-bbc3 OFFSET=0 bash "$REMOTE_DIR/agent.sh" 2>&1 | grep '^RC|' | tail -1 | awk -F'|' '{print $4}' > "$W/hb-none.age"
+check "poll: no heartbeat file is still age -1" [ "$(cat "$W/hb-none.age")" = -1 ]
+
+# 13b. (M1) a sample that fails for ever ends the command: exit 3 after max(5 x JOB_IDLE_SECONDS, 60) s, with the reason (the hook makes the watchdog's `ps` fail)
+R13F=20261215-100005-bbb6; RD13F="$W/root/run/$R13F"
+start_with "$R13F" bl1 "bash -c 'sleep 90 # blindmark13-$TAG'" "$(printf 'JOB_IDLE_SECONDS=4\nJOB_IDLE_CPU=1\nJOB_TEST_SAMPLE_PS_FAIL=1')"
+wait_for "$RD13F/child" '^[0-9]+( |$)' 150
+track "$(cpid "$RD13F/child")"
+wait_for "$RD13F/exit" '^[0-9]+$' 450
+blind_ok() { local n; [ "$(val "$RD13F/exit")" = 3 ] && [ ! -f "$RD13F/hung" ] || return 1; n="$(sed -n 's/^watchdog: the process list cannot be read for \([0-9][0-9]*\) s$/\1/p' "$RD13F/infra")"; [ -n "$n" ] && [ "$n" -ge 60 ] && [ "$n" -lt 80 ]; }
+check "blind watchdog (M1): ps failing on every tick ends the run with exit 3 and 'watchdog: the process list cannot be read for N s' (60 <= N < 80), no hung file" blind_ok
+check "blind watchdog (M1): its command is gone" unmarked blindmark13-$TAG
+
+# 13c. (L1) a stop in the window between the sync call's fork and its record leaves no git behind: the hook delays the call's own registration by 3 s and the sync is a unique sleep
+R13G=20261215-100006-bbb7; RD13G="$W/root/run/$R13G"
+# the sleep's length is this run's own (61.001 .. 61.998 s: never a whole number), so no other copy of the test and no stranger's `sleep` has it
+SYNC_MS=$((61001 + $$ % 998)); SYNC_SLEEP="sleep $(awk -v ms="$SYNC_MS" 'BEGIN { print ms / 1000 }')"
+start_with "$R13G" sp1 "bash -c 'echo ran > $W/sp-ran'" "$(printf 'JOB_TEST_DELAY_IN_SYNC_MS=%s\nJOB_TEST_DELAY_IN_SPAWN_MS=3000' "$SYNC_MS")"
+wait_for "$RD13G/state" '^syncing$' 150
+# the sync call's pid (the runner records it right after the fork; the process becomes the sleep when the 3 s are over, with the same pid and start) is tracked BEFORE the stop: a call that
+# lived on is ended by pid at the end, whatever its parent is
+wait_for "$RD13G/sync" '^[0-9]+ [A-Z][a-z][a-z] ' 150
+track "$(cut -d' ' -f1 "$RD13G/pid")" "$(cpid "$RD13G/sync")"
+env ACTION=stop ROOT="$W/root" RUN_ID="$R13G" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$R13G.out" 2>&1
+wait_for "$RD13G/exit" '^[0-9]+$' 100
+w=0; while [ -z "$(marked "$SYNC_SLEEP" orphans)" ] && [ $w -lt 12 ]; do sleep 0.5; w=$((w + 1)); done      # the delay is 3 s: a registration that was lost shows as the sleep by then
+check "sync fork (L1): a stop right after the fork ends the run (exit 3, 'stopped by -Stop'), no command ran" [ "$(val "$RD13G/exit")" = 3 -a "$(val "$RD13G/infra")" = 'stopped by -Stop' -a ! -e "$W/sp-ran" ]
+sync_gone() { [ -z "$(marked "$SYNC_SLEEP" orphans)" ] && [ ! -e "$RD13G/sync" ] && [ ! -d "$W/root/lock/sp1" ]; }
+check "sync fork (L1): and the sync call did not live on (no '$SYNC_SLEEP' 6 s later, no sync file, the lock is freed)" sync_gone
+
+# 13d. (L2) the sync file stays until the call is gone: a git that ignores TERM, a runner killed by pid, and a -Stop that comes while the watchdog is ending the call. The stop waits for the
+# call too (it used to find no sync file, free the lock and answer while git still ran)
+mkdir -p "$W/stubgit"; REALGIT="$(command -v git)"
+cat > "$W/stubgit/git" <<EOS
+#!/bin/bash
+case " \$* " in *" fetch "*) trap '' TERM; echo \$\$ > "$W/stubgit.pid"; sleep 40 & wait ;; esac
+exec "$REALGIT" "\$@"
+EOS
+chmod +x "$W/stubgit/git"
+R13H=20261215-100007-bbb8; RD13H="$W/root/run/$R13H"
+START_PATH="$W/stubgit"; start_with "$R13H" gt1 "bash -c 'sleep 60 # neverrun-gt1'" "JOB_IDLE_SECONDS=0"; START_PATH=
+wait_for "$W/stubgit.pid" '^[0-9]+$' 150; wait_for "$RD13H/sync" '^[0-9]+ [A-Z][a-z][a-z] ' 150
+GSTUB="$(cat "$W/stubgit.pid" 2>/dev/null)"; track "$GSTUB" "$(cut -d' ' -f1 "$RD13H/pid")" "$(cpid "$RD13H/sync")"
+kill -9 "$(cut -d' ' -f1 "$RD13H/pid")"
+wait_for "$RD13H/log" 'the runner died' 100
+env ACTION=stop ROOT="$W/root" RUN_ID="$R13H" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$R13H.out" 2>&1
+check "sync file (L2): when the stop answers, the git that ignores TERM is gone (the lock is freed only after it)" gone_pid "$GSTUB"
+check "sync file (L2): the run is closed (exit 3), no sync file, the worktree lock is freed" bash -c "[ \"\$(cat '$RD13H/exit')\" = 3 ] && [ ! -e '$RD13H/sync' ] && [ ! -d '$W/root/lock/gt1' ]"
+
+# 13e. (L3) a stop outlasts the old 12 s: the command ignores TERM (5 s until KILL) and the first usage tick stalls (14 s) holding the usage lock. The runner waits 2 s for that lock, not
+# 10 s, and writes the final line; the agent waits for it: 'stopped by -Stop', not 'the runner was killed by pid'. The late tick writes nothing over the final line.
+R13I=20261215-100008-bbb9; RD13I="$W/root/run/$R13I"
+start_with "$R13I" st1 "bash -c 'trap \"\" TERM; sleep 120 # termignmark13-$TAG'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_TEST_DELAY_IN_TICK_MS=14000')"
+wait_for "$RD13I/child" '^[0-9]+( |$)' 150
+track "$(cpid "$RD13I/child")"
+wait_dir "$RD13I/ulock" 150
+env ACTION=stop ROOT="$W/root" RUN_ID="$R13I" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$R13I.out" 2>&1
+wait_for "$RD13I/exit" '^[0-9]+$' 100
+check "slow stop (L3): the runner ended it by itself in time: exit 3, 'stopped by -Stop' (not killed by pid), the command is gone" bash -c "[ \"\$(cat '$RD13I/exit')\" = 3 ] && [ \"\$(cat '$RD13I/infra')\" = 'stopped by -Stop' ] && ! grep -q 'killed by pid' '$RD13I/log'"
+check "slow stop (L3): the final usage line is there" has "$RD13I/usage" '^v=1 final=1 '
+wait_for "$RD13I/tickdone" '.' 300
+check "slow stop (L3): the stalled tick that woke later wrote nothing over it, and left no temp file" bash -c "grep -q '^v=1 final=1 ' '$RD13I/usage' && [ ! -e '$RD13I/usage.tick.tmp' ] && [ ! -e '$RD13I/usage.tmp' ] && [ ! -e '$RD13I/ulock' ]"
+check "slow stop (L3): its command is gone" unmarked termignmark13-$TAG
+
+# 13f. (L4) a command whose own registration cannot read its start (a `ps` that fails for the registering process only) still has a `child` with a start: the runner writes it,
+# and a runner killed by pid takes the command with it. The stub `ps` is first in the runner's PATH and fails the one call whose parent is named `mq-run` (the registration).
+mkdir -p "$W/stubps4"
+cat > "$W/stubps4/ps" <<'EOS'
+#!/bin/bash
+case "$*" in *lstart=*-p*) case "$(/bin/ps -o command= -p $PPID 2>/dev/null)" in *mq-run*) exit 1 ;; esac ;; esac
+exec /bin/ps "$@"
+EOS
+chmod +x "$W/stubps4/ps"
+R13J=20261215-100009-bbba; RD13J="$W/root/run/$R13J"
+START_PATH="$W/stubps4"; start_with "$R13J" sr1 "bash -c 'sleep 120 # spawnmark13-$TAG'" "JOB_IDLE_SECONDS=0"; START_PATH=
+wait_for "$RD13J/child" '^[0-9]+ [A-Z][a-z][a-z] ' 100
+KC13="$(cpid "$RD13J/child")"; KR13="$(cut -d' ' -f1 "$RD13J/pid")"; track "$KC13" "$KR13"
+check "empty start (L4): the child file holds '<pid> <start>' although the command could not read its own start" has "$RD13J/child" '^[0-9]+ [A-Z][a-z][a-z] [A-Z][a-z][a-z] +[0-9]+ [0-9:]+ [0-9]{4}$'
+kill -9 "$KR13"
+wait_gone "$KC13" 30; wait_for "$RD13J/exit" '^[0-9]+$' 50
+check "empty start (L4): a runner killed by pid ends the command (it used to find a start-less record and leave it running), exit 3" bash -c "! kill -0 '$KC13' 2>/dev/null && [ \"\$(cat '$RD13J/exit')\" = 3 ]"
+
+# 13g. (N2) the `date` fallback of the command's seconds (no perl): the run still ends with its usage line, run_sec a whole number
+R13K=20261215-100010-bbbb; RD13K="$W/root/run/$R13K"
+start_with "$R13K" np1 "bash -c 'echo hi-noperl'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_TEST_NO_PERL=1')"
+wait_for "$RD13K/exit" '^[0-9]+$' 300
+check "no perl (N2): the run ends with exit 0, run_sec in the usage line and in 'command took' are whole numbers" bash -c "[ \"\$(cat '$RD13K/exit')\" = 0 ] && grep -qE '^v=1 final=1 run_sec=[0-9]+ ' '$RD13K/usage' && grep -qE '^remote: command took [0-9]+ s, exit 0\$' '$RD13K/log'"
 
 # ---- 7. submodules: the runner builds each one from repo.git (refs wipsub/<worktree>/<key of its path>), nested ones too, never from the URL ----
 # The repositories are made by hand the way the controller's sync leaves them: the parent's commit has the gitlinks, the submodule's commit has the nested
@@ -667,6 +1060,35 @@ bash "$REMOTE_DIR/runner.sh" "$RM3" </dev/null >/dev/null 2>&1 &
 track "$!"
 wait_for "$RM3/exit" '^[0-9]+$' 300
 check "submodules: a gitlink whose commit was never pushed is not synced and the run goes on (the command runs)" bash -c "grep -q '^0\$' '$RM3/exit' && grep -q 'submodule libs/sub not synced' '$RM3/log'"
+
+# ---- the end: nothing this test started outlives it ----
+# every tracked process is ended (TERM, a bounded wait, KILL), then: no tracked pid lives, no process of this test's own process group is left (its descendants and orphans: a `sleep 300`
+# of a stub runner is one), and no process names this test's own folder or markers.
+reap_tracked
+none_tracked() { ! tracked_alive; }
+names_nothing() { ps -axo command= 2>/dev/null | awk -v a="$ROOT_TMP" -v pid="$$" -v tag="$TAG" '$0 !~ /^(\/usr\/bin\/)?awk / && (index($0, a) || index($0, tag) || (index($0, "mq-test-") && index($0, "-" pid "-"))) { f = 1; print } END { exit f ? 1 : 0 }'; }
+# the commands the runner starts lead groups of their own (`set -m`), which `strays` (the test's own group) does not see: no live process may hold a group id that `track` recorded
+# and have started at or after the test began (a process of that group that is older is a stranger's, a pid number that came round). Prints them; 0 = none.
+group_left() {
+  [ -s "$ROOT_TMP/pgids" ] || return 0
+  local gl p g s t found=0
+  gl="$(sort -u "$ROOT_TMP/pgids" | tr '\n' ' ')"
+  /usr/bin/env -u TZ LC_ALL=C ps -axo pid=,pgid=,lstart= 2>/dev/null | awk -v gl="$gl" 'BEGIN { n = split(gl, a, " "); for (i = 1; i <= n; i++) g[a[i]] = 1 } $2 in g' > "$ROOT_TMP/groups.txt"
+  while read -r p g s; do
+    [ -n "$p" ] || continue
+    t="$(/usr/bin/env -u TZ LC_ALL=C date -j -f '%a %b %e %T %Y' "$s" +%s 2>/dev/null)"
+    if [ -n "$t" ] && [ "$t" -ge "$T0" ]; then echo "$p (group $g, started $s): $(ps -o command= -p "$p" 2>/dev/null)"; found=1; fi
+  done < "$ROOT_TMP/groups.txt"
+  [ "$found" = 0 ]
+}
+no_group_left() { local i=0 out; while :; do out="$(group_left)" && return 0; [ $i -ge 50 ] && { echo "$out" >&2; return 1; }; sleep 0.2; i=$((i + 1)); done; }
+check "end: no tracked process is alive" none_tracked
+check "end: no process of the test's own process group is left (no leftover sleep, no orphan)" no_strays
+check "end: no process holds a process group that a tracked process led or joined (the commands' own groups)" no_group_left
+check "end: no process names the test's folder or its mq-test markers" names_nothing
+if ! no_strays 2>"$ROOT_TMP/strays.txt"; then echo "left over in the test's process group:"; cat "$ROOT_TMP/strays.txt"; fi
+if ! no_group_left 2>"$ROOT_TMP/groups-left.txt"; then echo "left over in the commands' own groups:"; cat "$ROOT_TMP/groups-left.txt"; fi
+names_nothing || true
 
 echo "remote-mac: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

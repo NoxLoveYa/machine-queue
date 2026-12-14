@@ -44,6 +44,22 @@
 
 . (Join-Path $PSScriptRoot 'remote-lib.ps1')
 
+# Seconds a run may stay in `syncing` before the poller stops it: the machine's own `SyncLimit` (machine file), else the class's (the limits file's `Classes` row), else
+# MQ_REMOTE_SYNC_LIMIT, else 600. A value that is not a whole number of at least 1 is skipped (0 would stop every run at its first poll).
+function Get-SyncLimitSeconds($machine, [string]$class = '', $limits = $null) {
+    $cands = @()
+    if ($machine) { $cands += $machine.SyncLimit }
+    if ($class) {
+        try {
+            if (-not $limits -and (Get-Command Import-JobLimits -ErrorAction SilentlyContinue)) { $limits = Import-JobLimits }
+            if ($limits -and $limits.Classes -and $limits.Classes.ContainsKey($class) -and $limits.Classes[$class] -is [hashtable]) { $cands += $limits.Classes[$class].SyncLimit }
+        } catch { }
+    }
+    $cands += $env:MQ_REMOTE_SYNC_LIMIT
+    foreach ($c in $cands) { if ("$c" -match '^[1-9]\d*$') { return [int]"$c" } }
+    600
+}
+
 # Returns the exit code. Every way out goes through Exit-With, which writes the result file and closes the journal entry first.
 function Invoke-RemoteMain([string[]]$ArgList = @()) {
     $ErrorActionPreference = 'Continue'
@@ -51,10 +67,16 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
     $Probe = $false; $DryRun = $false; $IgnoreBusy = $false
     $MachineNames = @(); $Command = @(); $Attach = ''; $StopId = ''; $PollSeconds = 5
     $RunIdArg = ''; $JournalId = ''; $ResultFile = ''; $Limit = 0; $NoProgress = 300; $Allow = @(); $Interactive = $false; $Lost = 60; $EnvPairs = [ordered]@{}; $Threads = 0
-    $IdleLimit = 600; $IdleCpu = 2.0; $Internal = $false; $ProbeItems = ''; $Force = $false
+    $IdleLimit = 600; $IdleCpu = 2.0; $Internal = $false; $ProbeItems = ''; $Force = $false; $EnvRefusal = ''
     for ($i = 0; $i -lt $a.Count; $i++) {
         switch -Regex ("$($a[$i])") {
-            '^-Env$' { $i++; $kv = "$($a[$i])"; $eq = $kv.IndexOf('='); if ($eq -lt 1 -or $kv.Substring(0, $eq) -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { Write-Host "remote: -Env wants NAME=VALUE, got '$kv'"; return 1 }; $EnvPairs[$kv.Substring(0, $eq)] = $kv.Substring($eq + 1) }
+            '^-Env$' {
+                $i++; $kv = "$($a[$i])"; $eq = $kv.IndexOf('=')
+                if ($eq -lt 1 -or $kv.Substring(0, $eq) -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { Write-Host "remote: -Env wants NAME=VALUE, got '$kv'"; return 1 }
+                # JOB_* and MQ_* are the runner's own names (either system): refused here, once, before anything is prepared or pushed (the refusal is made below, where the result file is written)
+                if (Test-ReservedEnvName $kv.Substring(0, $eq)) { if (-not $EnvRefusal) { $EnvRefusal = Get-ReservedEnvMessage $kv.Substring(0, $eq) '-Env' } }
+                else { $EnvPairs[$kv.Substring(0, $eq)] = $kv.Substring($eq + 1) }
+            }
             '^-(Probe|Doctor)$' { $Probe = $true }
             '^-ProbeItems$' { $i++; $ProbeItems = "$($a[$i])" }
             '^-DryRun$' { $DryRun = $true }
@@ -114,6 +136,8 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
     function Fail([string]$m, [int]$code = 1) { Write-Host "remote: $m"; Exit-With $code ($code -eq 3) $m }
 
     try {
+        # a refused -Env name: exit 1 (the command's own fault, never retried elsewhere) with the result file written, before anything else happens
+        if ($EnvRefusal) { Fail $EnvRefusal 1 }
         # The journal's libraries (they hold the class table, the queue's file writer and the journal) only where a run or an attach needs them: not for -Probe,
         # -Stop or -DryRun (a probe or a stop is a call of a second or two, and the queue's probe cache reads none of this). A checkout without them runs unjournaled.
         $journaling = $false
@@ -174,6 +198,11 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             $runSw = $null; $lastGrow = [Diagnostics.Stopwatch]::StartNew(); $limited = $false; $limitWhy = ''
             $followLimit = if ($Limit -gt 0) { $Limit + 60 } else { 0 }      # (the runner has the limit too and ends the command at $Limit: this one is for a runner that is gone)
             $dec = $utf8.GetDecoder()
+            # A run whose runner cannot bound itself (a hung git fetch or checkout, a hung process list while it syncs; a dead heartbeat thread, which is also its watchdog) is stopped from
+            # here: `stop` kills the runner by pid, and the Job Objects (or process group) it holds take the command's tree, or the sync's git calls, with it. The tests shorten both numbers.
+            $syncLimit = Get-SyncLimitSeconds $m $(if ((Test-Path variable:jClass) -and $jClass) { $jClass } else { '' })
+            $staleSec = if ($env:MQ_REMOTE_STALE_SECONDS -match '^[1-9]\d*$') { [int]$env:MQ_REMOTE_STALE_SECONDS } else { 30 }
+            $syncSw = $null; $staleSw = $null
             $res = { param($c, $i, $why, $peak = 0, $poll = $null) [pscustomobject]@{ Code = $c; Infra = [bool]$i; Reason = "$why"; PeakMb = [long]$peak; Usage = $(if ($poll) { [pscustomobject]@{ PeakCores = $poll.PeakCores; AvgCores = $poll.AvgCores; CpuSec = $poll.CpuSec; RunSec = $poll.RunSec } } else { $null }) } }
             while ($true) {
                 $r = Invoke-Agent $m 'poll' ([ordered]@{ RunId = $runId; Offset = "$offset" }) 30
@@ -183,6 +212,12 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                     $lastOk.Restart()
                     # the limits count from the moment the command runs, not from the wait for a slot or the sync
                     if ($s.State -eq 'running' -and -not $runSw) { $runSw = [Diagnostics.Stopwatch]::StartNew(); $lastGrow.Restart() }
+                    if ($s.State -eq 'syncing') { if (-not $syncSw) { $syncSw = [Diagnostics.Stopwatch]::StartNew() } } else { $syncSw = $null }
+                    if ($syncSw -and $null -eq $s.Exit -and $syncSw.Elapsed.TotalSeconds -ge $syncLimit) {
+                        Write-Host "remote: run $runId has been syncing on $($m.Name) for over $syncLimit s (a git fetch or checkout that hangs?): stopping it"
+                        [void](Invoke-Agent $m 'stop' @{ RunId = $runId } 60)
+                        return (& $res 3 $true "run $runId stayed in syncing on $($m.Name) for over $syncLimit s")
+                    }
                     $more = $false
                     if ($s.Bytes.Length -gt 0) {
                         $lastGrow.Restart()
@@ -209,9 +244,20 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                         Write-Host "remote: exit $($s.Exit)$(if ($s.Infra) { " (infrastructure: $($s.Infra))" })  (log: $local)"
                         return (& $res $s.Exit ([bool]$s.Infra) $s.Infra $s.PeakMb $s)
                     }
-                    $stale = if ($s.Age -ge 0) { $s.Age -gt 30 } else { $started.Elapsed.TotalSeconds -gt 60 }
+                    # The heartbeat's age is the machine's wall clock against the file's stamp: a step of that clock (the daylight-saving change, a time sync) makes one reading wrong, and a healthy run
+                    # must never be killed for it. So the run is given up only when two polls at least $staleSec apart (this poller's own Stopwatch) both see a stale heartbeat; a reading that is not
+                    # stale (or a negative one, a clock set back) starts the count again. -1 alone means "no file yet": the run has 60 s to write one.
+                    $stale = $false
+                    if ($s.Age -eq -1) { $staleSw = $null; $stale = $started.Elapsed.TotalSeconds -gt 60 }
+                    elseif ($s.Age -gt $staleSec) {
+                        if (-not $staleSw) { $staleSw = [Diagnostics.Stopwatch]::StartNew() }
+                        elseif ($staleSw.Elapsed.TotalSeconds -ge $staleSec) { $stale = $true }
+                    } else { $staleSw = $null }
                     if ($stale) {
-                        Write-Host "remote: runner heartbeat lost on $($m.Name) (state $($s.State), age $($s.Age) s); run $runId may be dead. -Attach $runId looks again; -Stop $runId closes it (it kills only a runner it can prove is this run's)"
+                        # the runner's heartbeat thread is also its watchdog (limit, hang rule, busy flag, no poller): a runner that lost it bounds nothing, and this poller is about to give the
+                        # run up for a retry elsewhere. So the run is stopped first (a runner that is really gone: `stop` only closes the run), else two would run.
+                        Write-Host "remote: runner heartbeat lost on $($m.Name) (state $($s.State), age $($s.Age) s); stopping run $runId (it kills only a runner it can prove is this run's; -Attach $runId looks again)"
+                        [void](Invoke-Agent $m 'stop' @{ RunId = $runId } 60)
                         return (& $res 3 $true "runner heartbeat lost on $($m.Name) (age $($s.Age) s)")
                     }
                     if ($more) { continue }
@@ -243,6 +289,8 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
 
         # ---- the command ----
         if ($Command.Count -eq 0) { Fail 'nothing to run: mq remote -- <command>, -Probe, -Attach or -Stop' }
+        # a macOS worker reads a first word with `=` as a variable (the job file refuses it too, but only after the push): refused here, once
+        if ("$($Command[0])".Contains('=') -and @($machines | Where-Object { $_.Os -eq 'macos' }).Count) { Fail "the command's first word '$($Command[0])' contains '=': a macOS worker would read it as a variable, not a program (give the variable with -Env NAME=value, or start the command with env or bash -c)" 1 }
         # A run goes only to a machine that may take jobs: a disabled one is refused with its reason and the end of the disable (--force overrides, with a warning line), an invalid one always.
         if (-not $DryRun) {
             foreach ($m in $machines) {
@@ -328,7 +376,8 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                     if (-not $pushed -and $pushTry -lt 3) { Start-Sleep -Seconds 3 }
                 }
                 if (-not $pushed) { continue }
-                $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $name; Ref = $ref; Command = $Command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone; Interactive = ($Interactive -and $m.Os -eq 'windows'); PollLimit = [Math]::Max(300, $Lost + 120); Env = $EnvPairs; Threads = $Threads; Limit = $Limit; IdleSeconds = $IdleLimit; IdleCpu = $IdleCpu })
+                # (a backstop: a job file that cannot be made is a refusal with a result file, never an exception that leaves none)
+                try { $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $name; Ref = $ref; Command = $Command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone; Interactive = ($Interactive -and $m.Os -eq 'windows'); PollLimit = [Math]::Max(300, $Lost + 120); Env = $EnvPairs; Threads = $Threads; Limit = $Limit; IdleSeconds = $IdleLimit; IdleCpu = $IdleCpu }) } catch { Fail $_.Exception.Message 1 }
                 $b64 = { param($t) [Convert]::ToBase64String($utf8.GetBytes($t)) }
                 $startVars = [ordered]@{ RunId = $runId; JobB64 = (& $b64 $job); RunnerB64 = (& $b64 (Get-RunnerText $m)); Interactive = $(if ($Interactive -and $m.Os -eq 'windows') { 1 } else { 0 }) }
                 # the biggest call (the job and the runner travel in it): SSH stalls on it now and then, so it is asked up to three times (the agent answers a run it started already)
@@ -357,7 +406,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 Add-JournalAttempt $st.Entry $chosen.Name $runId (Join-Path (Get-RemoteLogDir) "$($chosen.Name)-$runId.log") @($runId)
                 # what the sample of a direct run needs (Exit-With adds the outcome and the figures): only a run with a class, on the machine it ran on
                 if ($jClass -and (Get-Command Add-NeedSample -ErrorAction SilentlyContinue)) {
-                    $st.Need = @{ Machine = $chosen.Name; Os = "$($chosen.Os)"; Class = $jClass; Command = $Command; Worktree = $top; Config = (Get-NeedKeyConfig $project) }
+                    $st.Need = @{ Machine = $chosen.Name; Os = "$($chosen.Os)"; MemGb = $(if ($chosen.PSObject.Properties['MemGb']) { $chosen.MemGb }); Class = $jClass; Command = $Command; Worktree = $top; Config = (Get-NeedKeyConfig $project) }
                 }
             }
 

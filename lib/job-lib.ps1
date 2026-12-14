@@ -94,6 +94,32 @@ function Get-RankingWarnings($Ranking, [object[]]$Machines) {
         $tbl = $Ranking.Classes[$cn]
         if ($tbl -isnot [hashtable]) { continue }
         foreach ($k in ($tbl.Keys | Sort-Object)) { if ("$k" -notlike 'os:*' -and $known -notcontains "$k") { $w += "ranking: class $cn names the machine $k, which is not configured: ignored" } }
+        # an Env name that belongs to the runner (JOB_*, MQ_*): `mq remote` refuses the run with it, so the entry cannot work
+        foreach ($k in ($tbl.Keys | Sort-Object)) {
+            if ($tbl[$k] -is [hashtable] -and $tbl[$k].Env -is [hashtable]) { foreach ($en in ($tbl[$k].Env.Keys | Sort-Object)) { if (Test-ReservedEnvName "$en") { $w += "ranking: class $cn, entry ${k}: Env '$en' starts with JOB_ or MQ_ (the runner's own names): every run of it is refused (rename it)" } } }
+        }
+    }
+    # a Threads or Share that is no number (Jobs.Default, a Needs entry, a class's machine entry) is ignored by the thread setting: named here
+    $places = @()
+    if ($Ranking.Jobs -and $Ranking.Jobs.Default -is [hashtable]) { $places += ,@('Jobs.Default', $Ranking.Jobs.Default) }
+    if ($Ranking.Needs -is [hashtable]) { foreach ($cn in ($Ranking.Needs.Keys | Sort-Object)) { if ($Ranking.Needs[$cn] -is [hashtable]) { $places += ,@("Needs.$cn", $Ranking.Needs[$cn]) } } }
+    foreach ($cn in ($Ranking.Classes.Keys | Sort-Object)) { if ($Ranking.Classes[$cn] -is [hashtable]) { foreach ($k in ($Ranking.Classes[$cn].Keys | Sort-Object)) { if ($Ranking.Classes[$cn][$k] -is [hashtable]) { $places += ,@("Classes.$cn.$k", $Ranking.Classes[$cn][$k]) } } } }
+    foreach ($p in $places) {
+        foreach ($k in 'Threads', 'Share') {
+            if ($p[1].ContainsKey($k) -and $null -ne $p[1][$k] -and $null -eq (ConvertTo-ThreadNumber $p[1][$k])) { $w += "ranking: $($p[0]).$k = '$($p[1][$k])' is not a number: ignored (the thread setting below it, else Jobs.Default, applies)" }
+        }
+    }
+    # With the cargo preset the thread count a job reserves is also the one it is GRANTED (CARGO_BUILD_JOBS, RUST_TEST_THREADS): a class with no Needs entry (and no thread setting of its own
+    # in a machine entry) gets Jobs.Default's, 2 threads unless the ranking says otherwise.
+    if (Test-PresetOn $Ranking 'cargo') {
+        $dt = Get-DefaultThreadSpec $Ranking
+        $what = if ($null -ne $dt.Threads) { "$([int][Math]::Floor([double]$dt.Threads + 1e-9)) threads" } else { "Share $($dt.Share) of the CPUs" }
+        foreach ($cn in ($Ranking.Classes.Keys | Sort-Object)) {
+            if ($Ranking.Needs -is [hashtable] -and $Ranking.Needs.ContainsKey($cn)) { continue }
+            $own = $false
+            if ($Ranking.Classes[$cn] -is [hashtable]) { foreach ($e in $Ranking.Classes[$cn].Values) { if ($e -is [hashtable] -and ($null -ne (ConvertTo-ThreadNumber $e.Threads) -or $null -ne (ConvertTo-ThreadNumber $e.Share))) { $own = $true } } }
+            if (-not $own) { $w += "ranking: class $cn has no Needs entry: it reserves and is granted Jobs.Default ($what)" }
+        }
     }
     $w
 }
@@ -506,9 +532,11 @@ function Get-ThreadShare([double]$share, $cap, $threads = $null) {
 }
 # The thread setting of a table entry layered on $spec (@{ Share; Threads }, one of them $null): the entry's Threads (an absolute count) wins over its Share, either
 # replaces what $spec held, an entry with neither leaves $spec as it was.
+# A Threads or Share that is not a finite number is ignored here (the setting below it stands) and named by Get-RankingWarnings: a typo in the ranking never throws in the queue.
+function ConvertTo-ThreadNumber($v) { $d = ConvertTo-OptionalNumber $v; if ($null -ne $d -and ([double]::IsNaN($d) -or [double]::IsInfinity($d))) { return $null }; $d }
 function Update-ThreadSpec($spec, $entry) {
     if (-not $entry) { return $spec }
-    $t = $entry.Threads; $s = $entry.Share
+    $t = ConvertTo-ThreadNumber $entry.Threads; $s = ConvertTo-ThreadNumber $entry.Share
     if ($null -ne $t) { return @{ Share = $null; Threads = [double]$t } }
     if ($null -ne $s) { return @{ Share = [double]$s; Threads = $null } }
     $spec
@@ -539,7 +567,8 @@ function Get-DefaultThreadSpec($Ranking) {
 # KeepFreeGb), else Jobs.Default.MemGb. Whole: the wanted MemGb when it fits an empty machine (a clamp by the threads only), else, when the memory forced
 # the clamp, at most Jobs.Default.MemGb (a probe under the capacity could not satisfy more, so the job would wait for ever). Not Whole: MinMemGb is MemGb.
 # $cap: the machine's capacity (Get-MachineCapacity), else the machines file's.
-# $Estimate (Get-NeedEstimate's: From 'history', Match, Runs, MemGb, Cores; Get-TicketNeed gives the ticket's): what the command used before. Its MemGb replaces the table's (then the same clamp),
+# $Estimate (Get-NeedEstimate's: From 'history', Match, Runs, OkRuns, MemGb, Cores; Get-TicketNeed gives the ticket's): what the command used before. Its MemGb replaces the table's (then the same clamp;
+# with OkRuns 0 it only raises it),
 # its Cores set the thread RESERVATION (Threads, at most the grant). Also returned: Grant (the threads the job is told to use: the class's share, never learned), From (history, class: the table
 # names the class or the machine; default: Jobs.Default), Runs and Match (of the estimate). An Exclusive class ignores the estimate.
 function Get-JobNeed([string]$class, $m, $Ranking, $cap = $null, $Estimate = $null) {
@@ -562,8 +591,13 @@ function Get-JobNeed([string]$class, $m, $Ranking, $cap = $null, $Estimate = $nu
     $threads = Get-SpecThreads $spec $cap
     # What the command used before (Get-NeedEstimate; the caller's, per ticket): its memory replaces the table's (it may be above it: reserving less than a job has used is how a
     # machine runs out of memory), its cores shrink the thread RESERVATION. The thread GRANT (CARGO_BUILD_JOBS, RUST_TEST_THREADS) is not learned: it stays the class's share.
+    # An estimate with no `ok` run (OkRuns 0: only failed or limit runs are stored) never lowers the table: the memory and the threads are the larger of the table's and the estimate's.
     $learned = $false; $cores = 0
-    if ($Estimate -and (Get-LearnConfig $Ranking).Enabled -and "$(Get-Field $Estimate 'From')" -eq 'history' -and [double](Get-Field $Estimate 'MemGb') -gt 0) { $mem = [double]$Estimate.MemGb; $cores = [int](Get-Field $Estimate 'Cores'); $learned = $true }
+    if ($Estimate -and (Get-LearnConfig $Ranking).Enabled -and "$(Get-Field $Estimate 'From')" -eq 'history' -and [double](Get-Field $Estimate 'MemGb') -gt 0) {
+        $okRuns = Get-Field $Estimate 'OkRuns'
+        if ($null -ne $okRuns -and [int]$okRuns -eq 0) { if ([double]$Estimate.MemGb -gt $mem) { $mem = [double]$Estimate.MemGb; $learned = $true } }      # (the threads stay the table's: the learned cores never exceed the grant)
+        else { $mem = [double]$Estimate.MemGb; $cores = [int](Get-Field $Estimate 'Cores'); $learned = $true }
+    }
     $whole = $false; $wanted = $mem; $memClamped = $false
     if ($cap.MemGb) { $empty = [Math]::Max(0.0, [double]$cap.MemGb - [double]$cap.KeepFreeGb); if ($mem -gt $empty + 1e-9) { $mem = $empty; $whole = $true; $memClamped = $true } }
     if ($cap.Cpus) { $lim = Get-ThreadLimit $cap $Ranking; if ($threads -gt $lim) { $threads = $lim; $whole = $true } }

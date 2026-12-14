@@ -40,8 +40,9 @@ machine's file or loses your comments.
 | `KeepFreeGb` | memory left for the OS and the user, 0 or more, below `MemGb` |
 | `BudgetGb`, `MinFreeGb` | disk budget of the build root, and the free disk below which the machine takes no job |
 | `CargoBuildJobs`, `TestThreads` | caps on the thread count handed to a job |
+| `SyncLimit` | seconds a run may stay in `syncing` on this machine before the poller stops it (a whole number, 1 or more; default 600; wins over a class row's `SyncLimit` and `MQ_REMOTE_SYNC_LIMIT`) |
 | `Classes` | optional allow-list of class names, any project; empty means every class the project's ranking gives this machine |
-| `Env`, `PathAppend` | variables the runner sets for every command, and folders it adds to `PATH` |
+| `Env`, `PathAppend` | variables the runner sets for every command (a name starting `JOB_` or `MQ_` belongs to the runner: the machine is invalid with it), and folders it adds to `PATH` |
 | `Heavy` | `Match`, `Ignore` (regular expressions on a process command line), `MemGb`, `Threads`, `StateGlob`: a long analysis the queue leaves room for |
 | `Maintenance` | weekly windows `@{ Day = 'Mon'; Time = '05:00'; Minutes = 90; Reason = '...' }`, in the controller's local time; `Day` is `Mon`..`Sun`, `Minutes` 1 to 720 |
 | `Enabled`, `DisabledUntil`, `DisabledReason` | the state, below |
@@ -168,7 +169,7 @@ goes to a disabled machine at all (it is absent for placement, [scheduler.md](sc
 | `MQ_JOURNAL_DIR`, `MQ_JOURNAL_SWEEP_SECONDS` | the job journal's folder and the age at which a dead dispatcher's entry is swept ([journal.md](journal.md)) |
 | `MQ_JOB_START_DELAY_MS`, `MQ_SELFTEST_THROW` | test hooks of `mq job`: hold a dispatcher run before its exit code is read; make the self test throw |
 | `MQ_LIMITS` | the limits file, when no project config names one |
-| `MQ_REMOTE_POLL_LIMIT`, `MQ_REMOTE_SLOT_LIMIT`, `MQ_REMOTE_TEST_<NAME>` | transport waits and test hooks ([transport.md](transport.md)) |
+| `MQ_REMOTE_POLL_LIMIT`, `MQ_REMOTE_SLOT_LIMIT`, `MQ_REMOTE_STALE_SECONDS`, `MQ_REMOTE_SYNC_LIMIT`, `MQ_REMOTE_TEST_<NAME>` | transport waits and test hooks ([transport.md](transport.md)) |
 | `MQ_TEST_ROOT` | base folder of the local-transport test's per-run folders |
 | `MQ_PROJECT`, `MQ_DISPATCHER`, `MQ_JOURNALING_SCRIPTS` | read by `lib/hidden-run.js`: project name, the dispatcher's name, extra wrapper script names |
 
