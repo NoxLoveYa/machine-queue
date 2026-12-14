@@ -94,6 +94,10 @@ function Get-RankingWarnings($Ranking, [object[]]$Machines) {
         $tbl = $Ranking.Classes[$cn]
         if ($tbl -isnot [hashtable]) { continue }
         foreach ($k in ($tbl.Keys | Sort-Object)) { if ("$k" -notlike 'os:*' -and $known -notcontains "$k") { $w += "ranking: class $cn names the machine $k, which is not configured: ignored" } }
+        # an Env name that belongs to the runner (JOB_*, MQ_*): `mq remote` refuses the run with it, so the entry cannot work
+        foreach ($k in ($tbl.Keys | Sort-Object)) {
+            if ($tbl[$k] -is [hashtable] -and $tbl[$k].Env -is [hashtable]) { foreach ($en in ($tbl[$k].Env.Keys | Sort-Object)) { if (Test-ReservedEnvName "$en") { $w += "ranking: class $cn, entry ${k}: Env '$en' starts with JOB_ or MQ_ (the runner's own names): every run of it is refused (rename it)" } } }
+        }
     }
     # a Threads or Share that is no number (Jobs.Default, a Needs entry, a class's machine entry) is ignored by the thread setting: named here
     $places = @()

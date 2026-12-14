@@ -50,14 +50,14 @@ if ($bash) {
 # ---- the machines: a machines folder, a legacy file, a hand-made table ----
 $mdir = Join-Path $work 'machines-home'
 Write-TestFile (Join-Path $mdir 'config.psd1') "@{ Default = 'a' }"
-Write-TestFile (Join-Path $mdir 'machines\a.psd1') "@{ Alias = 'bld-a'; Os = 'Windows'; Root = 'C:\mq\'; MaxJobs = 2; CargoBuildJobs = 8; Classes = @('win'); Env = @{ MQ_T = '1' }; PathAppend = @('%USERPROFILE%\.tools\bin') }"
+Write-TestFile (Join-Path $mdir 'machines\a.psd1') "@{ Alias = 'bld-a'; Os = 'Windows'; Root = 'C:\mq\'; MaxJobs = 2; CargoBuildJobs = 8; Classes = @('win'); Env = @{ RC_T = '1' }; PathAppend = @('%USERPROFILE%\.tools\bin') }"
 Write-TestFile (Join-Path $mdir 'machines\b.psd1') "@{ Alias = 'bld-b'; Os = 'macos'; Root = '~/mq' }"
 Write-TestFile (Join-Path $mdir 'machines\c.psd1') "@{ Alias = 'bld-c'; Os = 'beos'; Root = '/x' }"
 $cfg = Import-Machines $mdir
 $a = Resolve-Machine $cfg ''
 $b = Resolve-Machine $cfg 'b'
 Check 'machines: default machine, lowercased OS, trailing slash trimmed' ($a.Name -eq 'a' -and $a.Os -eq 'windows' -and $a.Root -eq 'C:\mq')
-Check 'machines: slots, jobs, classes, autocrlf per OS, Env and PathAppend carried' ($a.Slots -eq 2 -and $a.CargoBuildJobs -eq '8' -and $a.Classes -contains 'win' -and $a.Autocrlf -eq 'true' -and $b.Slots -eq 1 -and $b.Autocrlf -eq 'input' -and $a.Env['MQ_T'] -eq '1' -and $a.PathAppend.Count -eq 1 -and $b.Classes.Count -eq 0)
+Check 'machines: slots, jobs, classes, autocrlf per OS, Env and PathAppend carried' ($a.Slots -eq 2 -and $a.CargoBuildJobs -eq '8' -and $a.Classes -contains 'win' -and $a.Autocrlf -eq 'true' -and $b.Slots -eq 1 -and $b.Autocrlf -eq 'input' -and $a.Env['RC_T'] -eq '1' -and $a.PathAppend.Count -eq 1 -and $b.Classes.Count -eq 0)
 function Refused($c, $name) { try { [void](Resolve-Machine $c $name); $false } catch { $true } }
 Check 'machines: an unknown machine and an invalid one (bad OS) are refused' ((Refused $cfg 'zz') -and (Refused $cfg 'c'))
 Check 'paths: Windows joins with backslash, macOS keeps ~/' ((Join-RemotePath $a 'wt', 'x') -eq 'C:\mq\wt\x' -and (Join-RemotePath $b 'wt', 'x') -eq '~/mq/wt/x')
@@ -162,16 +162,19 @@ Check 'prefix: the agent and the runner name the task, the marker and the cleanu
     ([IO.File]::ReadAllText((Join-Path $repo 'remote\agent.ps1')) -match '\$MQ_PREFIX-run-' -and [IO.File]::ReadAllText((Join-Path $repo 'remote\agent.ps1')) -match '\$MQ_PREFIX-cleanup:' -and [IO.File]::ReadAllText((Join-Path $repo 'remote\runner.ps1')) -match '\.\$prefix-owner'))
 
 # ---- Env and PathAppend ----
-$jv = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ MQ_T = '2'; EXTRA = 'e' } })) | ConvertFrom-Json
+$jv = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ RC_T = '2'; EXTRA = 'e' } })) | ConvertFrom-Json
 $jvm = New-JobFile ($cfg.Machines['b']) ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ EXTRA = "it's" } })
-Check 'job file (Windows): the machine''s Env first, the job''s own pairs after it and winning; PathAppend as a list' ($jv.env.MQ_T -eq '2' -and $jv.env.EXTRA -eq 'e' -and @($jv.pathAppend).Count -eq 1 -and $jv.pathAppend[0] -eq '%USERPROFILE%\.tools\bin' -and $jhm -notmatch 'JOB_PATH_APPEND')
+Check 'job file (Windows): the machine''s Env first, the job''s own pairs after it and winning; PathAppend as a list' ($jv.env.RC_T -eq '2' -and $jv.env.EXTRA -eq 'e' -and @($jv.pathAppend).Count -eq 1 -and $jv.pathAppend[0] -eq '%USERPROFILE%\.tools\bin' -and $jhm -notmatch 'JOB_PATH_APPEND')
 $mEnv = [pscustomobject]@{ Name = 'e'; Alias = 'x'; Os = 'macos'; Root = '~/mq'; MaxJobs = 1; Transport = 'ssh'; Env = [ordered]@{ A = '1'; B = 'two words' }; PathAppend = @('~/tools/bin', '/opt/x/bin'); Heavy = @{} }
 $jem = New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ A = '9' } })
 Check 'job file (macOS): JOB_ENV+=(NAME=value) lines for the machine Env and the job pairs (one line per name, the job''s value wins, no export line), JOB_PATH_APPEND colon-separated' (
     $jem -match "(?m)^JOB_ENV\+=\(A='9'\)$" -and $jem -match "(?m)^JOB_ENV\+=\(B='two words'\)$" -and $jem -notmatch "(?m)^JOB_ENV\+=\(A='1'\)$" -and $jem -notmatch '(?m)^export ' -and $jem -match "(?m)^JOB_PATH_APPEND='~/tools/bin:/opt/x/bin'$" -and $jvm -match "(?m)^JOB_ENV\+=\(EXTRA='it'\\''s'\)$")
+# (a backstop: mq remote -Env and the machine files refuse these names long before the job file is made; the job file refuses them on both systems)
 foreach ($bad in 'JOB_LIMIT', 'MQ_REMOTE_RUN', 'JOB_TEST_DISK_FULL') {
-    $msg = ''; try { [void](New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ $bad = '0' } })) } catch { $msg = $_.Exception.Message }
-    Check "job file (macOS): the Env name $bad (JOB_* / MQ_*, the runner's own) is refused with a clear error" ($msg -match "'$bad' cannot be set.*JOB_ or MQ_")
+    foreach ($mm in @(@('macOS', $mEnv), @('Windows', $a))) {
+        $msg = ''; try { [void](New-JobFile $mm[1] ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ $bad = '0' } })) } catch { $msg = $_.Exception.Message }
+        Check "job file ($($mm[0])): the Env name $bad (JOB_* / MQ_*, the runner's own) is refused with a clear error" ($msg -match "'$bad' cannot be set.*JOB_ or MQ_")
+    }
 }
 # the runner starts the command as `env -- ...`: a first word with `=` would be read as a variable, so macOS refuses it; a first word that starts with `-` is fine (`--`)
 $msgEq = ''; try { [void](New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('FOO=1', 'make') })) } catch { $msgEq = $_.Exception.Message }
@@ -179,9 +182,17 @@ Check 'job file (macOS): a first command word with = is refused with a clear err
 $msgEq2 = ''; try { [void](New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('bash', '-c', 'echo a=b') })) } catch { $msgEq2 = $_.Exception.Message }
 $jdash = New-JobFile $mEnv ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('-x', 'a=b') })
 Check 'job file (macOS): an = in a later word is fine, and a first word starting with - is written as it is (the runner passes --)' ($msgEq2 -eq '' -and $jdash -match "(?m)^JOB_CMD=\('-x' 'a=b'\)$")
-$jwin = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Env = [ordered]@{ JOB_X = '1' } })) | ConvertFrom-Json
 Check 'job file (Windows): a first word with = is fine there' ((New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('FOO=1') })) -match 'FOO=1')
-Check 'job file (Windows): the same name is fine there (the runner sets it in the command''s own environment)' ($jwin.env.JOB_X -eq '1')
+# a machine file whose Env names a JOB_ or MQ_ variable is invalid on either system (the machine is refused with the reason, in mq machine list and -Status too)
+$mdirBad = Join-Path $work 'machines-badenv'
+Write-TestFile (Join-Path $mdirBad 'machines\w-badenv.psd1') "@{ Alias = 'bld-w'; Os = 'windows'; Root = 'C:\mq'; Env = @{ MQ_X = '1'; OK_VAR = '2' } }"
+Write-TestFile (Join-Path $mdirBad 'machines\m-badenv.psd1') "@{ Alias = 'bld-m'; Os = 'macos'; Root = '~/mq'; Env = @{ JOB_X = '1' } }"
+$cfgBad = Import-Machines $mdirBad
+foreach ($bn in 'w-badenv', 'm-badenv') {
+    $bm = $cfgBad.Machines[$bn]; $bmsg = ''; try { [void](Resolve-Machine $cfgBad $bn) } catch { $bmsg = $_.Exception.Message }
+    Check "machine config: $bn (Env with a JOB_/MQ_ name) is invalid, with the reason, and Resolve-Machine refuses it ($bmsg)" ($bm.State -eq 'invalid' -and (@($bm.Errors) -join ';') -match "Env: '(MQ|JOB)_X' cannot be set.*JOB_ or MQ_" -and $bmsg -match 'is invalid' -and (Format-MachineState $bm) -match 'invalid: .*cannot be set')
+}
+Check 'machine config: a machine file with a clean Env stays valid (the early refusal is only for the runner''s names)' ($cfg.Machines['a'].State -eq 'enabled')
 if ($bash) {
     $jf3 = Join-Path $work 'job3.sh'; [IO.File]::WriteAllText($jf3, $jem, (New-Object Text.UTF8Encoding $false))
     $r = Invoke-Bash @('-c', ". '$($jf3.Replace('\', '/'))'; printf '%s|%s|%s|%s' `"`${JOB_ENV[0]}`" `"`${JOB_ENV[1]}`" `"`$JOB_PATH_APPEND`" `"`${A-unset}`"")

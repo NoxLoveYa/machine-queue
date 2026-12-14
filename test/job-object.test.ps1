@@ -108,6 +108,35 @@ try {
     Assert-True ($r.Out -match '(?m)^START2 ok\s*$' -and $r.Out -match '(?m)^AFTER_START handle True active True\s*$') 'fresh job: the next start made a new job and was taken by it'
 } finally { Stop-MarkedProcesses $marker }
 
+# ---- a refusal with error 5 is retried: the start succeeds, the retries equal the refusals, no refused (suspended) process is left ----
+# (MqJobHold.TestRefuseNext = N: the next N assignments are refused with error 5, as a job that was just terminated does)
+$marker = 'MQRETRY' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+$retry = @'
+. '@@REPO@@\lib\job-main.ps1'
+[void](Initialize-JobHold)
+$m = $env:MQ_TEST_MARKER
+[MqJobHold]::TestRefuseNext = 3
+$p = $null
+try { $p = Start-HeldProcess 'cmd.exe' "/c echo ${m}R & ping -n 60 127.0.0.1 > nul"; Write-Output "START ok pid $($p.Id)" } catch { Write-Output "START REFUSED: $($_.Exception.Message)" }
+Write-Output "RETRIES $script:JobHoldRetries"
+# (TerminateProcess does not wait for the process to be gone: poll until at most the started one is left, 10 s at most)
+$n = -1
+for ($i = 0; $i -lt 100; $i++) {
+    $n = @(Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" | Where-Object { $_.CommandLine -like "*${m}R*" }).Count
+    if ($n -le 1) { break }
+    Start-Sleep -Milliseconds 100
+}
+Write-Output "MARKED $n"
+Write-Output "REFUSE_LEFT $([MqJobHold]::TestRefuseNext)"
+if ($p) { Stop-JobHoldProcesses $p }
+'@
+try {
+    $r = Invoke-Scenario 'retry' $retry @{ MQ_TEST_MARKER = $marker }
+    Assert-True ($r.Out -match '(?m)^START ok pid \d+\s*$') "refused 3 times with error 5: the start succeeds ($($r.Out.Trim() -replace '\s+', ' ') $($r.Err.Trim()))"
+    Assert-True ($r.Out -match '(?m)^RETRIES 3\s*$' -and $r.Out -match '(?m)^REFUSE_LEFT 0\s*$') 'refused 3 times with error 5: the start was retried 3 times, no more'
+    Assert-True ($r.Out -match '(?m)^MARKED 1\s*$') 'refused 3 times with error 5: no refused (suspended) process is left, only the one that started'
+} finally { Stop-MarkedProcesses $marker }
+
 # ---- a start after Stop-JobHoldProcesses is never refused (the audit's loop: 2 in about 840 cycles got error 5 for ~100 ms with one job for the whole process) ----
 # 300 cycles of start, wait for the tree, Stop-JobHoldProcesses; every start after a stop counts. A refusal that Start-JobHoldProcess had to retry is counted too (reported, not failed).
 $marker = 'MQSTRESS' + [guid]::NewGuid().ToString('N').Substring(0, 10)

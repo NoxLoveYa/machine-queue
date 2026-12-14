@@ -1059,6 +1059,11 @@ CheckTry 'os: a class entry that names a machine that is not configured is repor
     $w = @(Get-RankingWarnings $pr @($mBuilder))
     @($w | Where-Object { $_ -match 'class build names the machine mini' }).Count -eq 1 -and @(Get-RankingWarnings $pr @($mBuilder, $mMini, $mCi) | Where-Object { $_ -match 'names the machine' }).Count -eq 0
 }
+CheckTry 'env: a class entry whose Env names a JOB_ or MQ_ variable is named by Get-RankingWarnings (mq remote refuses every run of it); a clean Env does not warn' {
+    $rk = $pr.Clone(); $rk.Classes = @{ build = @{ builder = @{ Env = @{ MQ_X = '1'; OK_VAR = '2' } } }; 'script-test' = @{ builder = @{ Env = @{ OK_VAR = '2' } } } }
+    $w = @(Get-RankingWarnings $rk @($mBuilder) | Where-Object { $_ -match 'Env' })
+    $w.Count -eq 1 -and $w[0] -match "class build, entry builder: Env 'MQ_X' starts with JOB_ or MQ_"
+}
 
 # ---- the class of a command: hook, Classify rules, presets, the default ----
 function ClassOf([string]$line, $r = $pr) { (Get-JobClass ($line -split ' ') $r) }

@@ -67,10 +67,16 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
     $Probe = $false; $DryRun = $false; $IgnoreBusy = $false
     $MachineNames = @(); $Command = @(); $Attach = ''; $StopId = ''; $PollSeconds = 5
     $RunIdArg = ''; $JournalId = ''; $ResultFile = ''; $Limit = 0; $NoProgress = 300; $Allow = @(); $Interactive = $false; $Lost = 60; $EnvPairs = [ordered]@{}; $Threads = 0
-    $IdleLimit = 600; $IdleCpu = 2.0; $Internal = $false; $ProbeItems = ''; $Force = $false
+    $IdleLimit = 600; $IdleCpu = 2.0; $Internal = $false; $ProbeItems = ''; $Force = $false; $EnvRefusal = ''
     for ($i = 0; $i -lt $a.Count; $i++) {
         switch -Regex ("$($a[$i])") {
-            '^-Env$' { $i++; $kv = "$($a[$i])"; $eq = $kv.IndexOf('='); if ($eq -lt 1 -or $kv.Substring(0, $eq) -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { Write-Host "remote: -Env wants NAME=VALUE, got '$kv'"; return 1 }; $EnvPairs[$kv.Substring(0, $eq)] = $kv.Substring($eq + 1) }
+            '^-Env$' {
+                $i++; $kv = "$($a[$i])"; $eq = $kv.IndexOf('=')
+                if ($eq -lt 1 -or $kv.Substring(0, $eq) -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { Write-Host "remote: -Env wants NAME=VALUE, got '$kv'"; return 1 }
+                # JOB_* and MQ_* are the runner's own names (either system): refused here, once, before anything is prepared or pushed (the refusal is made below, where the result file is written)
+                if (Test-ReservedEnvName $kv.Substring(0, $eq)) { if (-not $EnvRefusal) { $EnvRefusal = Get-ReservedEnvMessage $kv.Substring(0, $eq) '-Env' } }
+                else { $EnvPairs[$kv.Substring(0, $eq)] = $kv.Substring($eq + 1) }
+            }
             '^-(Probe|Doctor)$' { $Probe = $true }
             '^-ProbeItems$' { $i++; $ProbeItems = "$($a[$i])" }
             '^-DryRun$' { $DryRun = $true }
@@ -130,6 +136,8 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
     function Fail([string]$m, [int]$code = 1) { Write-Host "remote: $m"; Exit-With $code ($code -eq 3) $m }
 
     try {
+        # a refused -Env name: exit 1 (the command's own fault, never retried elsewhere) with the result file written, before anything else happens
+        if ($EnvRefusal) { Fail $EnvRefusal 1 }
         # The journal's libraries (they hold the class table, the queue's file writer and the journal) only where a run or an attach needs them: not for -Probe,
         # -Stop or -DryRun (a probe or a stop is a call of a second or two, and the queue's probe cache reads none of this). A checkout without them runs unjournaled.
         $journaling = $false
@@ -281,6 +289,8 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
 
         # ---- the command ----
         if ($Command.Count -eq 0) { Fail 'nothing to run: mq remote -- <command>, -Probe, -Attach or -Stop' }
+        # a macOS worker reads a first word with `=` as a variable (the job file refuses it too, but only after the push): refused here, once
+        if ("$($Command[0])".Contains('=') -and @($machines | Where-Object { $_.Os -eq 'macos' }).Count) { Fail "the command's first word '$($Command[0])' contains '=': a macOS worker would read it as a variable, not a program (give the variable with -Env NAME=value, or start the command with env or bash -c)" 1 }
         # A run goes only to a machine that may take jobs: a disabled one is refused with its reason and the end of the disable (--force overrides, with a warning line), an invalid one always.
         if (-not $DryRun) {
             foreach ($m in $machines) {
@@ -366,7 +376,8 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                     if (-not $pushed -and $pushTry -lt 3) { Start-Sleep -Seconds 3 }
                 }
                 if (-not $pushed) { continue }
-                $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $name; Ref = $ref; Command = $Command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone; Interactive = ($Interactive -and $m.Os -eq 'windows'); PollLimit = [Math]::Max(300, $Lost + 120); Env = $EnvPairs; Threads = $Threads; Limit = $Limit; IdleSeconds = $IdleLimit; IdleCpu = $IdleCpu })
+                # (a backstop: a job file that cannot be made is a refusal with a result file, never an exception that leaves none)
+                try { $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $name; Ref = $ref; Command = $Command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone; Interactive = ($Interactive -and $m.Os -eq 'windows'); PollLimit = [Math]::Max(300, $Lost + 120); Env = $EnvPairs; Threads = $Threads; Limit = $Limit; IdleSeconds = $IdleLimit; IdleCpu = $IdleCpu }) } catch { Fail $_.Exception.Message 1 }
                 $b64 = { param($t) [Convert]::ToBase64String($utf8.GetBytes($t)) }
                 $startVars = [ordered]@{ RunId = $runId; JobB64 = (& $b64 $job); RunnerB64 = (& $b64 (Get-RunnerText $m)); Interactive = $(if ($Interactive -and $m.Os -eq 'windows') { 1 } else { 0 }) }
                 # the biggest call (the job and the runner travel in it): SSH stalls on it now and then, so it is asked up to three times (the agent answers a run it started already)

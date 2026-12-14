@@ -34,6 +34,8 @@ public static class MqJobHold {
 
     static IntPtr job = IntPtr.Zero;
     static readonly object lk = new object();
+    // test hook: the next N assignments are refused with error 5, as a job that was just terminated does (the process was started; it is the caller's to end)
+    public static int TestRefuseNext = 0;
 
     // One job object for this process's life; KILL_ON_JOB_CLOSE (0x2000): when this process ends, so does everything in it.
     public static bool Create() {
@@ -154,8 +156,11 @@ public static class MqJobHold {
         assignError = 0;
         lock (lk) {
             if (job == IntPtr.Zero) Create();                                     // (after a Terminate: a fresh job)
-            inJob = job != IntPtr.Zero && AssignProcessToJobObject(job, pi.hProcess);
-            if (!inJob) assignError = job == IntPtr.Zero ? 0 : Marshal.GetLastWin32Error();
+            if (TestRefuseNext > 0) { TestRefuseNext--; inJob = false; assignError = 5; }
+            else {
+                inJob = job != IntPtr.Zero && AssignProcessToJobObject(job, pi.hProcess);
+                if (!inJob) assignError = job == IntPtr.Zero ? 0 : Marshal.GetLastWin32Error();
+            }
         }
         return pi.dwProcessId;
     }

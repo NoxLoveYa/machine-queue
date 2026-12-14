@@ -611,10 +611,38 @@ try {
     $srd = & $watch
     Check "sync child: the hook's ping ran during the sync ($sync1) and the poller gave the run up as infrastructure after the sync limit (exit $($r.Code))" ($sync1 -and $r.Code -eq 3 -and $r.Out -match 'syncing on .* for over 8 s')
     Check 'sync child: the stop took the runner AND its child: no ping of the case is left, the command never ran' ((Wait-Until { (Get-Pings $mk10).Count -eq 0 } 15) -and (Get-Pings $mk9).Count -eq 0 -and $srd -and (Test-Path "$($srd.FullName)\stop"))
+    # A lock that a live git MAY hold stays (any live git.exe with no `-C`, whose working folder is unknown, keeps it: test\runner-index-lock.test.ps1 has every case); the sync then fails as
+    # infrastructure and is retried. Here a git of anyone else on this machine can be alive for a moment, so the run is repeated (6 at most) until the lock is gone.
     $stale = "$root\wt\$wtName\.git\index.lock"
     Set-Content $stale 'left by a killed git'
-    $r = Wait-Remote (Start-Remote @('-IdleLimit', '0', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"'))
-    Check "stale index.lock: the next sync of the worktree removes it and the run goes through (exit $($r.Code))" ($r.Code -eq 0 -and -not (Test-Path $stale))
+    $staleTries = 0
+    do { $staleTries++; $r = Wait-Remote (Start-Remote @('-IdleLimit', '0', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"')) } while (($r.Code -ne 0 -or (Test-Path $stale)) -and $staleTries -lt 6)
+    Check "stale index.lock: the next sync of the worktree removes it and the run goes through (exit $($r.Code), $staleTries run(s))" ($r.Code -eq 0 -and -not (Test-Path $stale))
+
+    # H-A 8, third case: the sync's calls whose stdout the runner reads (ls-files, rev-parse in Sync-Submodules) run in the sync job too (MqJob.RunSyncCapture). The hook starts a hung child through the
+    # same function; the stop by pid must take it with the runner.
+    $rf = Join-Path $work 'res-sync-capture.json'
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('-IdleLimit', '0', '-ResultFile', "`"$rf`"", '--', 'ping.exe', '-n', '5', '-l', "$mk9", '127.0.0.1') $repo @{ MQ_REMOTE_TEST_SYNC_CAPTURE_CHILD = $mk10; MQ_REMOTE_SYNC_LIMIT = 8 }
+    $cap1 = Wait-Until { @(Get-Pings $mk10).Count -ge 1 } 30
+    $r = Wait-Remote $poller 90
+    $srd = & $watch
+    Check "sync capture: the hook's captured ping ran during the sync ($cap1) and the poller gave the run up as infrastructure after the sync limit (exit $($r.Code))" ($cap1 -and $r.Code -eq 3 -and $r.Out -match 'syncing on .* for over 8 s')
+    Check 'sync capture: the stop took the runner AND the captured child (no ping of the case is left), the command never ran' ((Wait-Until { (Get-Pings $mk10).Count -eq 0 } 15) -and (Get-Pings $mk9).Count -eq 0 -and $srd -and (Test-Path "$($srd.FullName)\stop"))
+
+    # The watchdog's own part in `syncing`: the busy flag (or a stop, or nobody polling) ends the sync's hung call at once instead of leaving it to the poller's sync limit (600 s here: the
+    # run's default); the runner's next call then ends the run (exit 3, infrastructure, preempted).
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('-IdleLimit', '0', '--', 'ping.exe', '-n', '5', '-l', "$mk9", '127.0.0.1') $repo @{ MQ_REMOTE_TEST_SYNC_CHILD = $mk10 }
+    $syb = Wait-Until { @(Get-Pings $mk10).Count -ge 1 } 30
+    $t0 = Get-Date
+    Set-Content "$root\busy" 'now'
+    $r = Wait-Remote $poller 60
+    $secs = ((Get-Date) - $t0).TotalSeconds
+    Remove-Item "$root\busy" -ErrorAction SilentlyContinue
+    $srd = & $watch
+    Check ("busy while syncing: the watchdog ended the hung call, the run ends with exit 3 (infrastructure, preempted) in {0:N1} s, the command never ran (hung call seen $syb, exit $($r.Code))" -f $secs) ($syb -and $r.Code -eq 3 -and $secs -lt 40 -and $srd -and (Read-File "$($srd.FullName)\infra") -match 'preempted' -and (Get-Pings $mk9).Count -eq 0)
+    Check 'busy while syncing: the hung call is gone' ((Wait-Until { (Get-Pings $mk10).Count -eq 0 } 15))
 
     # The runner's watchdog health: an error inside one pass of the watchdog loop is one WARNING line in the run's log and the thread goes on (the run is fine); a thread that
     # ENDS is not the run's good result: before the command starts the command does not start, and during it the result is given up (exit 3, infrastructure) with a loud line.
@@ -672,8 +700,16 @@ try {
     Check ("busy while waiting: exit 3 within 10 s ({0:N1} s), infra says preempted, no command started" -f $secs) ($r.Code -eq 3 -and $secs -lt 10 -and (Read-File "$((& $watch).FullName)\infra") -match 'preempted' -and @(Get-MarkedPings).Count -eq 0)
 
     # 14. -Env: the job's own variables reach the command (the runner sets them before it starts it)
-    $r = Wait-Remote (Start-Remote @('-Env', 'MQ_TEST_VAR=hello-env', '-Env', 'MQ_TEST_TWO=a=b', '--', 'powershell', '-NoProfile', '-Command', '"Write-Output (''v1='' + $env:MQ_TEST_VAR); Write-Output (''v2='' + $env:MQ_TEST_TWO)"'))
+    $r = Wait-Remote (Start-Remote @('-Env', 'RC_TEST_VAR=hello-env', '-Env', 'RC_TEST_TWO=a=b', '--', 'powershell', '-NoProfile', '-Command', '"Write-Output (''v1='' + $env:RC_TEST_VAR); Write-Output (''v2='' + $env:RC_TEST_TWO)"'))
     Check 'env: -Env NAME=VALUE (twice, a value with an = in it) is set for the command' ($r.Code -eq 0 -and $r.Out -match 'v1=hello-env' -and $r.Out -match 'v2=a=b')
+    # JOB_* and MQ_* are the runner's own names, on both systems: refused once, early (before anything is prepared or pushed), with the result file written and exit 1 (not infrastructure)
+    foreach ($bad in 'JOB_LIMIT', 'MQ_REMOTE_RUN') {
+        $rf = Join-Path $work "res-env-$bad.json"
+        $watch = New-RunDirWatcher
+        $r = Wait-Remote (Start-Remote @('-ResultFile', "`"$rf`"", '-Env', "$bad=x", '--', 'powershell', '-NoProfile', '-Command', '"exit 0"'))
+        $j = if (Test-Path $rf) { Get-Content $rf -Raw | ConvertFrom-Json } else { [pscustomobject]@{ code = -9; infra = $true; reason = '(no result file)' } }
+        Check "env: -Env $bad is refused at once, exit 1, not infrastructure, with the result file and the reason; no run was made (exit $($r.Code), $($j.reason))" ($r.Code -eq 1 -and $j.code -eq 1 -and $j.infra -eq $false -and $j.reason -match "'$bad' cannot be set.*JOB_ or MQ_" -and $r.Out -match "'$bad' cannot be set" -and -not (& $watch))
+    }
 
     # 15. a retried `start` (its first call is still waiting for the runner's pid; a test hook delays that pid by 5 s): one runner, one pid for both
     # answers (the agent claims the run id with an exclusive file, and the runner holds runner.lock for its life)
@@ -707,6 +743,17 @@ Write-Output ("CODE=$($r.Code) OUT=$($r.Out.Trim()) ERR=$($r.Err.Trim())")
     [void](Wait-Until { Test-Path "$claimRd\exit" } 60)
     $runLines = @((Read-File "$claimRd\log") -split "`n" | Where-Object { $_ -match "^remote: run $claimId on " })
     Check "claim: one runner only for the run id (log lines `"run $claimId on`": $($runLines.Count))" ($runLines.Count -eq 1)
+    # MQ_REMOTE_RUN is the runner's own: a job file whose `env` names it (an old controller, a hand-made file; the controller refuses the name now) does not overwrite it. The ref is one the earlier runs pushed.
+    $envRunId = New-RunId; $envRd = "$root\run\$envRunId"
+    $realRef = @(& git --git-dir "$root\repo.git" for-each-ref --format='%(refname:short)' refs/heads/)[0]
+    $jt = New-JobFile $m ([ordered]@{ RunId = $envRunId; Worktree = "envrun-$envRunId"; Ref = $realRef; Command = @('powershell', '-NoProfile', '-Command', 'Write-Output ("RRUN=" + $env:MQ_REMOTE_RUN)'); RepoId = ''; OwnerPath = ''; Clone = '' })
+    $jo = $jt | ConvertFrom-Json
+    $jo | Add-Member -NotePropertyName env -NotePropertyValue ([pscustomobject]@{ MQ_REMOTE_RUN = 'not-the-run-id' }) -Force
+    $envVars = Join-Path $work "start-vars-$envRunId.xml"
+    Export-Clixml -Path $envVars -InputObject ([ordered]@{ RunId = $envRunId; JobB64 = (& $b64 ($jo | ConvertTo-Json -Depth 4)); RunnerB64 = (& $b64 (Get-RunnerText $m)); Interactive = 0 })
+    $o3 = (Wait-Remote (Start-Ps $agentStart "`"$envVars`"" $repo @{ MQ_TEST_REPO = $repo }) 90).Out
+    $envEnded = Wait-Until { Test-Path "$envRd\exit" } 90
+    Check "MQ_REMOTE_RUN: a job file's env that names it does not win: the command sees its own run id (ref $realRef, ended $envEnded, start: $($o3.Trim()))" ($envEnded -and (Read-File "$envRd\log") -match "(?m)^RRUN=$([regex]::Escape($envRunId))\s*$" -and (Read-File "$envRd\log") -notmatch 'not-the-run-id')
     # two runs started close together, the first one's runner 5 s from writing its pid: each has its own copy of runner.ps1 (a shared file that every
     # start rewrites meets a sharing violation while another runner's powershell.exe reads it), and both runs end with exit 0
     $twoA = New-RunId; $twoB = New-RunId; $twoRdA = "$root\run\$twoA"; $twoRdB = "$root\run\$twoB"
@@ -895,9 +942,9 @@ Start-Sleep -Seconds 600
     #     -Env wins), `SyncDenyPath` and `SyncMaxMb` extend the sync guard
     $pc = Join-Path $work 'project.psd1'
     Write-TestFile $pc "@{ Name = 'tp'; Prefix = 'zz'; SyncDenyPath = @('*secret*'); SyncMaxMb = 2 }"
-    Write-TestFile (Join-Path $mhome 'machines\local.psd1') "@{ Alias = 'local'; Os = 'windows'; Root = '$root'; MaxJobs = 1; Transport = 'local'; Env = @{ MQ_MACHINE_VAR = 'from-machine'; MQ_BOTH = 'machine' }; PathAppend = @('%TEMP%\mq-path-test') }"
+    Write-TestFile (Join-Path $mhome 'machines\local.psd1') "@{ Alias = 'local'; Os = 'windows'; Root = '$root'; MaxJobs = 1; Transport = 'local'; Env = @{ RC_MACHINE_VAR = 'from-machine'; RC_BOTH = 'machine' }; PathAppend = @('%TEMP%\mq-path-test') }"
     $pv = @{ MQ_PROJECT_CONFIG = $pc }
-    $r = Wait-Remote (Start-Remote @('-Env', 'MQ_BOTH=job', '--', 'powershell', '-NoProfile', '-Command', '"Write-Output (''mv='' + $env:MQ_MACHINE_VAR); Write-Output (''both='' + $env:MQ_BOTH); Write-Output (''path='' + ($env:PATH -split '';'' | Select-Object -Last 1))"') $repo $pv)
+    $r = Wait-Remote (Start-Remote @('-Env', 'RC_BOTH=job', '--', 'powershell', '-NoProfile', '-Command', '"Write-Output (''mv='' + $env:RC_MACHINE_VAR); Write-Output (''both='' + $env:RC_BOTH); Write-Output (''path='' + ($env:PATH -split '';'' | Select-Object -Last 1))"') $repo $pv)
     Check "machine config: the machine's Env reaches the command, the job's own -Env wins over it (got: $($r.Out -replace "`r?`n", ' / '))" ($r.Code -eq 0 -and $r.Out -match 'mv=from-machine' -and $r.Out -match 'both=job')
     Check 'machine config: PathAppend is appended to PATH on the machine, %TEMP% expanded there' ($r.Out -match [regex]::Escape("path=$env:TEMP\mq-path-test"))
     Check 'prefix: the project''s Prefix names the owner marker the runner writes (.zz-owner)' ((Read-File "$root\wt\$wtName\.zz-owner") -match "repo=$repoId" -and (Read-File "$root\wt\$wtName\.zz-owner") -match "(?m)^name=$([regex]::Escape($wtName))$")

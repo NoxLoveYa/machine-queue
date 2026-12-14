@@ -146,7 +146,7 @@ $script:RunnerHooks = [ordered]@{
     testDelayBeforePidMs = 'DELAY_BEFORE_PID_MS'; testDiskFull = 'DISK_FULL'
     testDelayInSyncMs = 'DELAY_IN_SYNC_MS'; testStopHeartbeat = 'STOP_HEARTBEAT'; testWatchdogThrow = 'WATCHDOG_THROW'; testWatchdogExit = 'WATCHDOG_EXIT'
     testHoldTick = 'HOLD_TICK'; testHoldFinalUsage = 'HOLD_FINAL_USAGE'; testUsageReplaceFails = 'USAGE_REPLACE_FAILS'
-    testSyncChild = 'SYNC_CHILD'
+    testSyncChild = 'SYNC_CHILD'; testSyncCaptureChild = 'SYNC_CAPTURE_CHILD'
     testDelayInTickMs = 'DELAY_IN_TICK_MS'; testDelayInSpawnMs = 'DELAY_IN_SPAWN_MS'; testSamplePsFail = 'SAMPLE_PS_FAIL'; testNoPerl = 'NO_PERL'
 }
 function Get-TestHook([string]$suffix) { [Environment]::GetEnvironmentVariable("MQ_REMOTE_TEST_$suffix") }
@@ -218,6 +218,8 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     if ($caps.TestThreads) { $envMap["$($te.Test)"] = "$($caps.TestThreads)" }
     if ($j.Contains('Env') -and $j.Env) { foreach ($k in $j.Env.Keys) { $envMap["$k"] = "$($j.Env[$k])" } }
     $pathAppend = @(@($m.PathAppend) | Where-Object { $_ } | ForEach-Object { "$_" })
+    # (a backstop: `mq remote -Env` and the machine files refuse these names long before, with a result file)
+    foreach ($k in $envMap.Keys) { if (Test-ReservedEnvName "$k") { throw ('remote: ' + (Get-ReservedEnvMessage "$k" 'the variable')) } }
     if ($m.Os -eq 'windows') {
         $o = [ordered]@{
             runId = $j.RunId; root = $m.Root; worktree = $j.Worktree; ref = $j.Ref; slots = $maxJobs
@@ -242,9 +244,8 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     if ($pathAppend.Count) { $lines += "JOB_PATH_APPEND=$(QSh ($pathAppend -join ':'))" }
     foreach ($k in $script:RunnerHooks.Keys) { $h = Get-TestHook $script:RunnerHooks[$k]; if ($h) { $lines += ('JOB_' + ($k -creplace '([a-z])([A-Z])', '$1_$2').ToUpperInvariant() + '=' + [int]$h) } }
     # macOS: the variables are `JOB_ENV+=(NAME=value)` lines, which the runner hands to `env` for the command alone (an `export` line would also change the runner's own
-    # `ps` start times, limits and folders: TZ, LC_ALL, JOB_LIMIT, RUNDIR ...). JOB_* and MQ_* are the runner's own names: refused here, with the reason.
+    # `ps` start times, limits and folders: TZ, LC_ALL, JOB_LIMIT, RUNDIR ...). JOB_* and MQ_* (the runner's own names) were refused above, on both systems.
     foreach ($k in $envMap.Keys) {
-        if ("$k" -cmatch '^(JOB_|MQ_)') { throw "remote: the variable '$k' cannot be set for a command on a macOS worker: names starting with JOB_ or MQ_ belong to the runner (rename it)" }
         if ("$k" -cmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $lines += "JOB_ENV+=($k=$(QSh "$($envMap[$k])"))" }
     }
     # The runner starts the command through `env -- ...`: a first word with `=` would be read as a variable (`FOO=1 make` runs make with FOO), not run as a program. Refused with the way out.
