@@ -10,10 +10,17 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $PSScriptRoot 'assert.ps1')
 $remote = Join-Path $repo 'lib\remote-main.ps1'
 $base = if ($env:MQ_TEST_ROOT) { $env:MQ_TEST_ROOT } else { 'C:\mq-test' }
-# $mk .. $mk7 are used, one per case below.
-$root = Join-Path $base "$PID-$([Guid]::NewGuid().ToString('N').Substring(0, 6))"
-$mk = Get-Random -Minimum 1000 -Maximum 58000
-$mk1 = $mk + 1; $mk2 = $mk + 2; $mk3 = $mk + 3; $mk4 = $mk + 4; $mk5 = $mk + 5; $mk6 = $mk + 6; $mk7 = $mk + 7
+# $mk .. $mk10 are used, one per case below.
+$runTag = [Guid]::NewGuid().ToString('N').Substring(0, 6)
+$root = Join-Path $base "$PID-$runTag"
+# (a size that a ping of anyone else carries right now is not taken: eleven in a row, $mk .. $mk + 10; at most 50 tries, then the test stops)
+$mkTries = 0
+do {
+    if (++$mkTries -gt 50) { throw 'no free block of 11 ping packet sizes after 50 tries (does something else flood this machine with pings?)' }
+    $mk = Get-Random -Minimum 1000 -Maximum 58000
+    $mkTaken = @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match " -l ($(($mk..($mk + 10)) -join '|')) 127\.0\.0\.1" }).Count
+} while ($mkTaken -gt 0)
+$mk1 = $mk + 1; $mk2 = $mk + 2; $mk3 = $mk + 3; $mk4 = $mk + 4; $mk5 = $mk + 5; $mk6 = $mk + 6; $mk7 = $mk + 7; $mk8 = $mk + 8; $mk9 = $mk + 9; $mk10 = $mk + 10
 $work = New-TestRoot
 . (Join-Path $repo 'lib\remote-lib.ps1')
 $wtName = Get-WorktreeKey $repo        # the remote folder of this worktree: leaf name + a short hash of the path
@@ -64,7 +71,15 @@ function Get-MarkedPings { @(Get-CimInstance Win32_Process -Filter "Name='ping.e
 # (shared open: the runner keeps its log open for writing)
 function Read-File([string]$p) { try { $f = New-Object IO.FileStream($p, 'Open', 'Read', 'ReadWrite,Delete'); try { (New-Object IO.StreamReader($f)).ReadToEnd().Trim() } finally { $f.Dispose() } } catch { '' } }
 function Wait-Remote($r, [int]$sec = 90) {
-    if (-not $r.P.WaitForExit($sec * 1000)) { try { $r.P.Kill() } catch { }; return @{ Code = -1; Out = 'TIMEOUT' } }
+    if (-not $r.P.WaitForExit($sec * 1000)) {
+        # a hang of the test (not of the thing under test): the process is ended, and what it printed until then is kept (the reason of a hang is in it)
+        try { $r.P.Kill() } catch { }
+        [void]$r.P.WaitForExit(5000)
+        $got = ''
+        if ($r.Out.Wait(5000)) { $got += $r.Out.Result }
+        if ($r.Err.Wait(1000)) { $got += $r.Err.Result }
+        return @{ Code = -1; Out = "TIMEOUT after $sec s; it printed until then:`n$got" }
+    }
     $r.P.WaitForExit(); @{ Code = $r.P.ExitCode; Out = $r.Out.Result + $r.Err.Result }
 }
 function New-RunDirWatcher { $before = @(Get-ChildItem "$root\run" -Directory -ErrorAction SilentlyContinue | ForEach-Object Name); { Get-ChildItem "$root\run" -Directory | Where-Object { $before -notcontains $_.Name } | Select-Object -First 1 }.GetNewClosure() }
@@ -251,7 +266,10 @@ try {
     Check 'no poller: the run is running' (Wait-Until { $d = & $watch; $d -and ((Get-Content "$($d.FullName)\state" -ErrorAction SilentlyContinue) -eq 'running') })
     $dir = (& $watch).FullName
     $runner = [int]((Get-Content "$dir\pid") -split ' ')[0]
-    $child = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$runner" | Where-Object { $_.Name -eq 'powershell.exe' } | ForEach-Object ProcessId)
+    # `running` is written BEFORE the runner starts the command: on a loaded machine the command's process does not exist yet when the state shows. Wait for it (an event), not for a time.
+    $child = @()
+    [void](Wait-Until { $script:child = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$runner" | Where-Object { $_.Name -eq 'powershell.exe' } | ForEach-Object ProcessId); $script:child.Count -ge 1 } 60)
+    $child = @($script:child)
     $m = Resolve-Machine (Import-Machines $mhome) 'local'
     $pr = Invoke-Agent $m 'probe' @{ Channel = 'stable' } 90
     $kv = @{}; foreach ($l in ($pr.Out -split "`r?`n")) { if ($l -match '^(\w+)=(.*)$') { $kv[$Matches[1]] = $Matches[2].Trim() } }
@@ -260,10 +278,12 @@ try {
     # The machine's Heavy section: a process whose command line matches Heavy.Match and not Heavy.Ignore is a long job and a busy machine: `heavy=yes`
     # (the machine's own name for it is HeavyName). The stubs are copies of cmd.exe under a name of this test's own, each a pid we hold, ended by pid below.
     $stubExe = Join-Path $work 'mq-test-heavy.exe'; Copy-Item "$env:SystemRoot\System32\cmd.exe" $stubExe
-    $hv = @{ Match = 'mq-test-heavy-job'; Ignore = '--serve'; StateGlob = 'projects\*.state' }
+    # (the marker carries this run's tag: another session's run of this test has stubs of its own, and a shared marker made its `-import` stub heavy here)
+    $heavyMark = "mq-test-heavy-job-$runTag"
+    $hv = @{ Match = $heavyMark; Ignore = '--serve'; StateGlob = 'projects\*.state' }
     $mh = Resolve-Machine @{ Default = 'local'; Machines = @{ local = @{ Alias = 'local'; Os = 'windows'; Root = $root; Transport = 'local'; Heavy = $hv } } } 'local'
     function Start-Stub([string]$tail) {
-        $psi = New-Object Diagnostics.ProcessStartInfo $stubExe, "/c `"ping -n 30 -l $mk 127.0.0.1 >nul & rem mq-test-heavy-job $tail`""
+        $psi = New-Object Diagnostics.ProcessStartInfo $stubExe, "/c `"ping -n 30 -l $mk 127.0.0.1 >nul & rem $heavyMark $tail`""
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
         $sp = [Diagnostics.Process]::Start($psi); [void]$started.Add($sp); $sp
     }
@@ -555,6 +575,62 @@ try {
     Check "stop by hand: remote.ps1 -Stop ends it and the follower reads exit 130, not infrastructure, reason 'stopped by hand: -Stop' (follower exit $($r.Code), -Stop exit $($st.Code))" ($st.Code -eq 0 -and $r.Code -eq 130 -and $j.code -eq 130 -and $j.infra -eq $false -and $j.reason -eq 'stopped by hand: -Stop' -and (Read-File "$hrd\stop") -eq 'hand')
 
     Check 'stop by hand: the ping is gone' (Wait-Until { (Get-Pings $mk5).Count -eq 0 } 15)
+
+    # H-A 7: a runner that lost its heartbeat thread (also its watchdog: limit, hang rule, busy flag, nobody polling) bounds nothing. The poller that sees the heartbeat go
+    # stale (5 s here, 30 s in production) stops the run before it gives it up for a retry elsewhere: `stop` kills the runner by pid and its Job Object takes the command's tree
+    # with it. The hook ends the heartbeat thread once the command runs.
+    $rf = Join-Path $work 'res-lost-heartbeat.json'
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('-IdleLimit', '0', '-ResultFile', "`"$rf`"", '--', 'ping.exe', '-n', '120', '-l', "$mk8", '127.0.0.1') $repo @{ MQ_REMOTE_TEST_STOP_HEARTBEAT = 1; MQ_REMOTE_STALE_SECONDS = 5 }
+    $lhd = Wait-Running $watch $mk8
+    Check 'lost heartbeat: the command runs' ([bool]$lhd)
+    [void](Wait-Until { @(Get-Pings $mk8).Count -ge 1 } 20); $pingBefore = @(Get-Pings $mk8).Count
+    $r = Wait-Remote $poller 90
+    $j = if (Test-Path $rf) { Get-Content $rf -Raw | ConvertFrom-Json } else { [pscustomobject]@{ infra = $false; reason = '(no result file)' } }
+    Check "lost heartbeat: the poller gives the run up as infrastructure (exit 3, reason 'runner heartbeat lost') and says it stops the run (exit $($r.Code))" ($r.Code -eq 3 -and $j.infra -eq $true -and $j.reason -match 'runner heartbeat lost' -and $r.Out -match 'stopping run')
+    Check "lost heartbeat: the command's ping was running before ($pingBefore) and is gone after the poller returned (the run was stopped, not left to run for 120 s)" ($pingBefore -ge 1 -and (Wait-Until { (Get-Pings $mk8).Count -eq 0 } 15))
+    Check 'lost heartbeat: the run folder has the stop file and an exit' ((Test-Path "$lhd\stop") -and (Wait-Until { Test-Path "$lhd\exit" } 15))
+
+    # H-A 8: `syncing` has no bound of its own (a hung git fetch or checkout, a hung process list in the leftover cleanup): a poller that sees the run stay in it for over the
+    # sync limit (600 s; 4 s here) stops it and gives it up as infrastructure. The hook makes the runner sleep in `syncing`; the command must never start.
+    $rf = Join-Path $work 'res-sync.json'
+    $watch = New-RunDirWatcher
+    $r = Wait-Remote (Start-Remote @('-IdleLimit', '0', '-ResultFile', "`"$rf`"", '--', 'ping.exe', '-n', '5', '-l', "$mk9", '127.0.0.1') $repo @{ MQ_REMOTE_TEST_DELAY_IN_SYNC_MS = 120000; MQ_REMOTE_SYNC_LIMIT = 4 }) 90
+    $j = if (Test-Path $rf) { Get-Content $rf -Raw | ConvertFrom-Json } else { [pscustomobject]@{ infra = $false; reason = '(no result file)' } }
+    $srd = & $watch
+    Check "sync bound: a run that stays in syncing past the limit is stopped and given up as infrastructure (exit 3, reason names 'syncing') (exit $($r.Code))" ($r.Code -eq 3 -and $j.infra -eq $true -and $j.reason -match 'stayed in syncing' -and $r.Out -match 'syncing on .* for over 4 s')
+    Check 'sync bound: the runner was stopped (a stop file, an exit file 3), no lock or slot is left and the command never ran' ($srd -and (Test-Path "$($srd.FullName)\stop") -and (Wait-Until { (Read-File "$($srd.FullName)\exit") -eq '3' } 15) -and (Wait-Until { @(Get-ChildItem "$root\lock", "$root\slot" -ErrorAction SilentlyContinue).Count -eq 0 } 15) -and (Get-Pings $mk9).Count -eq 0)
+
+    # H-A 8, second case: the hook starts a child during the sync (a ping, run like a sync's git call, in the runner's sync job object), as a hung git would. The stop by pid ends the runner and
+    # the job object takes the child with it: before, only the runner went and a hung git stayed (with its `index.lock`). Then the next run of the worktree removes a stale index.lock.
+    $rf = Join-Path $work 'res-sync-child.json'
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('-IdleLimit', '0', '-ResultFile', "`"$rf`"", '--', 'ping.exe', '-n', '5', '-l', "$mk9", '127.0.0.1') $repo @{ MQ_REMOTE_TEST_SYNC_CHILD = $mk10; MQ_REMOTE_SYNC_LIMIT = 8 }
+    $sync1 = Wait-Until { @(Get-Pings $mk10).Count -ge 1 } 30
+    $r = Wait-Remote $poller 90
+    $srd = & $watch
+    Check "sync child: the hook's ping ran during the sync ($sync1) and the poller gave the run up as infrastructure after the sync limit (exit $($r.Code))" ($sync1 -and $r.Code -eq 3 -and $r.Out -match 'syncing on .* for over 8 s')
+    Check 'sync child: the stop took the runner AND its child: no ping of the case is left, the command never ran' ((Wait-Until { (Get-Pings $mk10).Count -eq 0 } 15) -and (Get-Pings $mk9).Count -eq 0 -and $srd -and (Test-Path "$($srd.FullName)\stop"))
+    $stale = "$root\wt\$wtName\.git\index.lock"
+    Set-Content $stale 'left by a killed git'
+    $r = Wait-Remote (Start-Remote @('-IdleLimit', '0', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"'))
+    Check "stale index.lock: the next sync of the worktree removes it and the run goes through (exit $($r.Code))" ($r.Code -eq 0 -and -not (Test-Path $stale))
+
+    # The runner's watchdog health: an error inside one pass of the watchdog loop is one WARNING line in the run's log and the thread goes on (the run is fine); a thread that
+    # ENDS is not the run's good result: before the command starts the command does not start, and during it the result is given up (exit 3, infrastructure) with a loud line.
+    $sleep6 = '"Start-Sleep -Seconds 6"'
+    $rf = Join-Path $work 'res-wd-throw.json'
+    $r = Wait-Remote (Start-Remote @('-IdleLimit', '0', '-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', $sleep6) $repo @{ MQ_REMOTE_TEST_WATCHDOG_THROW = 1 }) 90
+    Check "watchdog health: an error in one pass is one WARNING in the log and the run goes on to its own exit 0 (exit $($r.Code))" ($r.Code -eq 0 -and ([regex]::Matches($r.Out, 'WARNING: the watchdog failed \(it goes on\): test hook: one error inside the watchdog loop')).Count -eq 1)
+    $rf = Join-Path $work 'res-wd-during.json'
+    $r = Wait-Remote (Start-Remote @('-IdleLimit', '0', '-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', $sleep6) $repo @{ MQ_REMOTE_TEST_WATCHDOG_EXIT = 2 }) 90
+    $j = if (Test-Path $rf) { Get-Content $rf -Raw | ConvertFrom-Json } else { [pscustomobject]@{ infra = $false; reason = '(no result file)' } }
+    Check "watchdog health: a thread that ended during the command fails the run loudly (exit 3, infrastructure, 'the watchdog thread stopped'), not exit 0 (exit $($r.Code))" ($r.Code -eq 3 -and $j.infra -eq $true -and $j.reason -match 'the watchdog thread stopped: .*test hook' -and $r.Out -match 'result is not trusted')
+    $rf = Join-Path $work 'res-wd-before.json'; $wdMark = Join-Path $work 'wd-before-ran'
+    Remove-Item $wdMark -ErrorAction SilentlyContinue
+    $r = Wait-Remote (Start-Remote @('-IdleLimit', '0', '-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', "`"Set-Content '$wdMark' x`"") $repo @{ MQ_REMOTE_TEST_WATCHDOG_EXIT = 1 }) 90
+    $j = if (Test-Path $rf) { Get-Content $rf -Raw | ConvertFrom-Json } else { [pscustomobject]@{ infra = $false; reason = '(no result file)' } }
+    Check "watchdog health: a thread that ended before the command started stops the run there (exit 3, infrastructure) and the command never ran (exit $($r.Code))" ($r.Code -eq 3 -and $j.infra -eq $true -and $j.reason -match 'watchdog thread stopped before the command started' -and -not (Test-Path $wdMark))
 
 
     # 21. runner lows. The runner is held for 6 s after the command ended (hook), so what the end of the command did can be looked at.
@@ -941,11 +1017,12 @@ Start-Sleep -Seconds 600
     $r = Wait-Remote (Start-Remote $okRun $par4) 120
     Check "uninitialised submodule: not synced, said so, and the run is fine (exit $($r.Code))" ($r.Code -eq 0 -and $r.Out -match 'submodule libs/sub has no checkout here' -and (Test-Path "$root\wt\$key4\libs\sub") -and -not (Test-Path "$root\wt\$key4\libs\sub\.git") -and (Read-File "$root\wt\$key4\p.txt") -eq 'p1')
 
-    # 24. the usage of a run (docs/transport.md, "Usage"). The stub commits 200 MB and holds one core for 4 s (and, given a go file, until it exists).
+    # 24. the usage of a run (docs/transport.md, "Usage"). The stub commits 200 MB and burns 4 CPU-seconds of its own (its process time, not 4 s of the clock: on a loaded machine
+    # it takes longer than 4 s and still burns the same CPU), and given a go file goes on until it exists.
     # `<run>\usage` is rewritten every tick; its final line (cpu_sec exact, peak_mb, avg_cores) is written before `exit`; the poll carries it as the 9th field, the result file
     # as peakCores, avgCores, cpuSec and runSec, the journal entry as attempts[].peakCores, avgCores, cpuSec; the probe has a `run=` line while it runs and `commit_free_gb`.
     $burn = Join-Path $work 'burn.ps1'
-    Set-Content $burn '$b = New-Object byte[] (200MB); for ($i = 0; $i -lt $b.Length; $i += 4096) { $b[$i] = 1 }; [IO.File]::WriteAllText($args[0], "up"); $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt 4 -or ($args[1] -and -not [IO.File]::Exists($args[1]))) { $x = 1 + 1 }; Write-Output burned'
+    Set-Content $burn '$b = New-Object byte[] (200MB); for ($i = 0; $i -lt $b.Length; $i += 4096) { $b[$i] = 1 }; [IO.File]::WriteAllText($args[0], "up"); $me = [Diagnostics.Process]::GetCurrentProcess(); $n = 0; while ($true) { $x = 1 + 1; if (++$n % 20000 -eq 0) { $me.Refresh(); if ($me.TotalProcessorTime.TotalSeconds -ge 4 -and -not ($args[1] -and -not [IO.File]::Exists($args[1]))) { break } } }; Write-Output burned'
     function Get-UsageFig([string]$line, [string]$key) { if ($line -match "(^|\s)$key=([0-9.]+)") { [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture) } else { -1 } }
     # A: the hang rule on (the default), held by a go file so the probe can look at the live run
     $up = Join-Path $work 'burn-up'; $go = Join-Path $work 'burn-go'
@@ -967,16 +1044,16 @@ Start-Sleep -Seconds 600
     $r = Wait-Remote $ua 90
     $j = Get-Content $rf -Raw | ConvertFrom-Json
     $fin = Read-File "$udir\usage"
-    Check "usage: the final line says final=1, the exact CPU seconds (3 or more), 200 MB or more of peak, and an average of about one core ($fin)" ($r.Code -eq 0 -and $fin -match '^v=1 final=1 ' -and (Get-UsageFig $fin 'cpu_sec') -ge 3 -and (Get-UsageFig $fin 'peak_mb') -ge 200 -and (Get-UsageFig $fin 'avg_cores') -ge 0.5 -and (Get-UsageFig $fin 'avg_cores') -le 1.3 -and (Get-UsageFig $fin 'peak_cores') -ge (Get-UsageFig $fin 'avg_cores') -and (Get-UsageFig $fin 'run_sec') -ge 4)
-    Check "usage: the result file carries peakMemMb, peakCores, avgCores, cpuSec and runSec ($($j.peakMemMb) MB, $($j.cpuSec) CPU s over $($j.runSec) s)" ([long]$j.peakMemMb -ge 200 -and [double]$j.cpuSec -ge 3 -and [double]$j.avgCores -ge 0.5 -and [double]$j.peakCores -ge [double]$j.avgCores -and [double]$j.runSec -ge 4)
+    Check "usage: the final line says final=1, the exact CPU seconds (4 or more, the stub burns 4 of its own), 200 MB or more of peak, and an average above 0 cores ($fin)" ($r.Code -eq 0 -and $fin -match '^v=1 final=1 ' -and (Get-UsageFig $fin 'cpu_sec') -ge 4 -and (Get-UsageFig $fin 'cpu_sec') -le 12 -and (Get-UsageFig $fin 'peak_mb') -ge 200 -and (Get-UsageFig $fin 'avg_cores') -gt 0 -and (Get-UsageFig $fin 'peak_cores') -ge (Get-UsageFig $fin 'avg_cores') -and (Get-UsageFig $fin 'run_sec') -ge 3)
+    Check "usage: the result file carries peakMemMb, peakCores, avgCores, cpuSec and runSec ($($j.peakMemMb) MB, $($j.cpuSec) CPU s over $($j.runSec) s)" ([long]$j.peakMemMb -ge 200 -and [double]$j.cpuSec -ge 4 -and [double]$j.avgCores -gt 0 -and [double]$j.peakCores -ge [double]$j.avgCores -and [double]$j.runSec -ge 3)
     $pp = Invoke-Agent $m 'poll' @{ RunId = $urun; Offset = '0' } 30
     $pline = ($pp.Out -split "`r?`n" | Where-Object { $_ -like 'RC|*' } | Select-Object -Last 1)
     $ppl = Read-PollLine $pline
-    Check "poll: the 9th field is the final tokens joined by `,` (cpu_sec $($ppl.CpuSec), avg_cores $($ppl.AvgCores)); the older fields are where they were" ($pline.Split('|').Count -eq 9 -and $pline.Split('|')[8] -match '^v=1,final=1,run_sec=\d+,' -and $ppl.CpuSec -ge 3 -and $ppl.AvgCores -ge 0.5 -and $ppl.PeakCores -gt 0 -and $ppl.RunSec -ge 4 -and $ppl.PeakMb -ge 200 -and $ppl.State -eq 'done' -and $ppl.Exit -eq 0)
+    Check "poll: the 9th field is the final tokens joined by `,` (cpu_sec $($ppl.CpuSec), avg_cores $($ppl.AvgCores)); the older fields are where they were" ($pline.Split('|').Count -eq 9 -and $pline.Split('|')[8] -match '^v=1,final=1,run_sec=\d+,' -and $ppl.CpuSec -ge 4 -and $ppl.AvgCores -gt 0 -and $ppl.PeakCores -gt 0 -and $ppl.RunSec -ge 3 -and $ppl.PeakMb -ge 200 -and $ppl.State -eq 'done' -and $ppl.Exit -eq 0)
     $jent = Get-ChildItem $env:MQ_JOURNAL_DIR -Filter '*.json' | Sort-Object LastWriteTime | Select-Object -Last 1 | ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json }
     $ja = @($jent.attempts)[0]
-    Check "journal: the attempt has peakMemMb, peakCores, avgCores and cpuSec ($($ja.peakMemMb) MB, $($ja.cpuSec) CPU s); the schema is still job-journal/1" ($jent.schema -eq 'job-journal/1' -and $ja.runId -eq $urun -and [long]$ja.peakMemMb -ge 200 -and [double]$ja.cpuSec -ge 3 -and [double]$ja.avgCores -ge 0.5 -and [double]$ja.peakCores -ge [double]$ja.avgCores)
-    # B: the hang rule off (-IdleLimit 0): the sampler runs all the same; a 4 s stub gives 3 to 5 CPU seconds
+    Check "journal: the attempt has peakMemMb, peakCores, avgCores and cpuSec ($($ja.peakMemMb) MB, $($ja.cpuSec) CPU s); the schema is still job-journal/1" ($jent.schema -eq 'job-journal/1' -and $ja.runId -eq $urun -and [long]$ja.peakMemMb -ge 200 -and [double]$ja.cpuSec -ge 4 -and [double]$ja.avgCores -gt 0 -and [double]$ja.peakCores -ge [double]$ja.avgCores)
+    # B: the hang rule off (-IdleLimit 0): the sampler runs all the same; the stub burns 4 CPU-seconds of its own (4 to 12 with the start-up on top)
     $rf = Join-Path $work 'res-usage-b.json'
     $watch = New-RunDirWatcher
     $ub = Start-Remote @('-IdleLimit', '0', '-NoProgress', '0', '-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-File', "`"$burn`"", "`"$(Join-Path $work 'burn-up-b')`"")
@@ -985,7 +1062,53 @@ Start-Sleep -Seconds 600
     $r = Wait-Remote $ub 30
     $j = Get-Content $rf -Raw | ConvertFrom-Json
     $finB = Read-File "$($bst.Dir)\usage"
-    Check "usage, hang rule off: the sampler still wrote a tick before the end ($($seenB.Count) seen) and the final line has 3 to 5 CPU seconds and 200 MB or more (cpu_sec $(Get-UsageFig $finB 'cpu_sec'), peak_mb $(Get-UsageFig $finB 'peak_mb'))" ($r.Code -eq 0 -and $seenB.Count -ge 1 -and $finB -match '^v=1 final=1 ' -and (Get-UsageFig $finB 'cpu_sec') -ge 3 -and (Get-UsageFig $finB 'cpu_sec') -le 5 -and (Get-UsageFig $finB 'peak_mb') -ge 200 -and [double]$j.cpuSec -ge 3 -and [double]$j.cpuSec -le 5)
+    Check "usage, hang rule off: the sampler still wrote a tick before the end ($($seenB.Count) seen) and the final line has 4 to 12 CPU seconds and 200 MB or more (cpu_sec $(Get-UsageFig $finB 'cpu_sec'), peak_mb $(Get-UsageFig $finB 'peak_mb'))" ($r.Code -eq 0 -and $seenB.Count -ge 1 -and $finB -match '^v=1 final=1 ' -and (Get-UsageFig $finB 'cpu_sec') -ge 4 -and (Get-UsageFig $finB 'cpu_sec') -le 12 -and (Get-UsageFig $finB 'peak_mb') -ge 200 -and [double]$j.cpuSec -ge 4 -and [double]$j.cpuSec -le 12)
+    # The final line against what else touches `usage`, each held at the point by a hook that waits for a file the test makes (events, no timing). (The commands are a 4 s sleep:
+    # the sampler ticks at least once, so `usage` exists before the command ends.)
+    $sleep4 = '"Start-Sleep -Seconds 4"'
+    #  a) a sampler tick in flight (holding the lock, its line not written yet) when the command ends: the final line waits for it (no exit yet) and is the one that stays
+    $rf = Join-Path $work 'res-usage-tick.json'
+    $watch = New-RunDirWatcher
+    $tickRun = Start-Remote @('-IdleLimit', '0', '-NoProgress', '0', '-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', $sleep4) $repo @{ MQ_REMOTE_TEST_HOLD_TICK = 1 }
+    $tdir = ''
+    Check 'usage vs tick: a tick is in flight (it holds the lock and says so)' (Wait-Until { $d = & $watch; if ($d) { $script:tdir = $d.FullName }; $script:tdir -and (Test-Path "$script:tdir\tick-hold") } 90)
+    Check 'usage vs tick: the command ends' (Wait-Until { (Read-File "$script:tdir\log") -match 'command took' } 60)
+    # (a negative wait: it can only pass by mistake, never fail by mistake. The exit file comes after the final line, which waits for the tick's lock.)
+    Check 'usage vs tick: with the tick still in flight the final line, and so the exit file, wait for it' (-not (Wait-Until { Test-Path "$script:tdir\exit" } 3))
+    Set-Content "$script:tdir\tick-go" 'go'
+    $r = Wait-Remote $tickRun 90
+    $finT = Read-File "$script:tdir\usage"
+    Check "usage vs tick: after the tick is let go the final line is the last word and whole (exit $($r.Code): $finT)" ($r.Code -eq 0 -and $finT -match '^v=1 final=1 run_sec=\d+ .* cpu_sec=[\d.]+ avg_cores=[\d.]+$')
+    #  b) a probe that has `usage` open (a hook holds its read) while the runner swaps the final line in: the swap is not refused, the line is the final one
+    $rf = Join-Path $work 'res-usage-probe.json'
+    $uh = Join-Path $work 'usage-probe-hold'; Remove-Item "$uh.held", "$uh.release" -ErrorAction SilentlyContinue
+    $probeScript = Join-Path $work 'probe-hold.ps1'
+    Set-Content $probeScript ". '$(Join-Path $repo 'lib\remote-lib.ps1')'; `$pm = Resolve-Machine (Import-Machines `$env:MQ_MACHINES) 'local'; `$pr = Invoke-Agent `$pm 'probe' @{} 90; Write-Output `"probe-exit=`$(`$pr.Code)`"; Write-Output `$pr.Out"
+    $watch = New-RunDirWatcher
+    $swapRun = Start-Remote @('-IdleLimit', '0', '-NoProgress', '0', '-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', $sleep4) $repo @{ MQ_REMOTE_TEST_HOLD_FINAL_USAGE = 1 }
+    $sdir = ''
+    Check 'usage vs probe: the runner has the final line in usage.tmp and waits to swap it in (and a tick wrote `usage` before)' (Wait-Until { $d = & $watch; if ($d) { $script:sdir = $d.FullName }; $script:sdir -and (Test-Path "$script:sdir\usage-hold") -and (Test-Path "$script:sdir\usage") } 90)
+    $probeRun = Start-Ps $probeScript '' $repo @{ MQ_REMOTE_TEST_USAGE_HOLD = $uh }
+    Check 'usage vs probe: the probe has `usage` open and says so' (Wait-Until { Test-Path "$uh.held" } 90)
+    Set-Content "$script:sdir\usage-go" 'go'
+    Check 'usage vs probe: the swap goes through while the probe holds the file: the run ends (exit file)' (Wait-Until { Test-Path "$script:sdir\exit" } 60)
+    $finP = Read-File "$script:sdir\usage"
+    Set-Content "$uh.release" 'go'
+    $pro = Wait-Remote $probeRun 90
+    $r = Wait-Remote $swapRun 60
+    Check "usage vs probe: the final line is the one in `usage`, the probe read went on and answered (run exit $($r.Code), probe $($pro.Code)): $finP" ($r.Code -eq 0 -and $finP -match '^v=1 final=1 ' -and $pro.Code -eq 0 -and $pro.Out -match 'probe-exit=0' -and $pro.Out -match '(?m)^runners=')
+    #  c) the swap refused by a reader (simulated: the first N tries fail) is tried again, 5 tries in all, 50 ms apart; with no try left the run still ends well, without a final line
+    $rf = Join-Path $work 'res-usage-retry.json'
+    $watch = New-RunDirWatcher
+    $r = Wait-Remote (Start-Remote @('-IdleLimit', '0', '-NoProgress', '0', '-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo @{ MQ_REMOTE_TEST_USAGE_REPLACE_FAILS = 4 }) 90
+    $finR = Read-File "$((& $watch).FullName)\usage"
+    Check "usage swap: four refused tries then the fifth goes through: the final line is there (exit $($r.Code): $finR)" ($r.Code -eq 0 -and $finR -match '^v=1 final=1 ')
+    $watch = New-RunDirWatcher
+    $r = Wait-Remote (Start-Remote @('-IdleLimit', '0', '-NoProgress', '0', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo @{ MQ_REMOTE_TEST_USAGE_REPLACE_FAILS = 5 }) 90
+    $finR5 = Read-File "$((& $watch).FullName)\usage"
+    Check "usage swap: five refused tries: no final line, and the run is still its own good result (exit $($r.Code))" ($r.Code -eq 0 -and $finR5 -notmatch 'final=1')
+    #  d) peak_cores counts only from a whole 10 s window: no line of a run younger than 10 s has a peak yet (seen above in case A)
+    Check "usage: peak_cores counts from a whole 10 s window only: every tick of the first 10 s says 0.00 ($(@($seen | Where-Object { (Get-UsageFig $_ 'run_sec') -lt 10 }).Count) of $($seen.Count) ticks were that young)" (@($seen | Where-Object { (Get-UsageFig $_ 'run_sec') -lt 10 -and (Get-UsageFig $_ 'peak_cores') -gt 0 }).Count -eq 0)
     # a command that never started (cannot be found) has no usage line, and a worker's answer without the 9th field leaves the figures 0
     $rf = Join-Path $work 'res-usage-c.json'
     $r = Wait-Remote (Start-Remote @('-ResultFile', "`"$rf`"", '--', 'mq-no-such-program-here'))
@@ -1030,7 +1153,7 @@ Start-Sleep -Seconds 600
     # Detached runners (their command line is exactly what agent.ps1 builds, with this test's own root) and the marked pings the flood
     # command started, both created after the test began. Never matched by a substring anywhere in a command line: that would hit
     # whatever shell runs this test.
-    $sizes = ' -l (' + (($mk..($mk + 7)) -join '|') + ') 127\.0\.0\.1'
+    $sizes = ' -l (' + (($mk..($mk + 10)) -join '|') + ') 127\.0\.0\.1'
     $runnerLine = '^powershell\.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + [regex]::Escape("$root\run\") + '[0-9a-f-]+' + [regex]::Escape('\bin\runner.ps1') + '" -RunDir "'
     foreach ($c in @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='ping.exe'" -ErrorAction SilentlyContinue)) {
         if ($c.CreationDate -lt $testStart) { continue }
