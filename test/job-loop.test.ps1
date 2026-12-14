@@ -1,0 +1,141 @@
+# Tests of the paths of Invoke-JobQueue (lib/job-queue.ps1) that job.test.ps1's fake-machine runs do not reach: an attempt given back (Requeue), the calls the loop
+# makes to the job journal (against fakes of the journal functions, which the journal library defines), a job that is stopped, a job that can never run, and the
+# give-up knob. Fake machines, fake probes, no network, no waiting for a clock.
+#   powershell -NoProfile -File test\job-loop.test.ps1
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'assert.ps1')
+. (Join-Path $root 'lib\config.ps1')
+. (Join-Path $root 'lib\machines.ps1')
+. (Join-Path $root 'lib\job-lib.ps1')
+. (Join-Path $root 'lib\job-queue.ps1')
+$rankingFile = Join-Path $PSScriptRoot 'fixtures\ranking.psd1'
+function Check([string]$what, $cond) { Assert-True ($cond -eq $true) $what }
+function CheckTry([string]$what, [scriptblock]$body) { try { Check $what (& $body) } catch { Assert-True $false "$what (threw: $($_.Exception.Message))" } }
+
+# ---- fakes of the journal library: each call is one line in $script:jlog. The real functions never throw (they warn and go on; New-JournalEntry returns $null when it cannot
+# make the entry): $script:jFail names the one that fails here (new returns $null, the others throw) to show the loop copes with both ----
+$script:jlog = New-Object Collections.ArrayList
+$script:jFail = ''
+function Add-JLine([string]$s) { [void]$script:jlog.Add($s) }
+function Test-JFail([string]$what) { if ($script:jFail -eq $what) { throw 'disk full' } }
+function New-JournalEntry([hashtable]$f) { if ($script:jFail -eq 'new') { return $null }; Add-JLine "new class=$($f.Class) project=$($f.Project) worktree=$($f.Worktree) parent=$($f.Parent)"; [pscustomobject]@{ Id = $f.Id } }
+function Set-JournalPlacement($e, $p) { Test-JFail 'placement'; Add-JLine "placement kind=$($p.kind) machine=$($p.machine)" }
+function Set-JournalWait($e, $w) { Add-JLine "wait position=$($w.position)" }
+function Add-JournalAttempt($e, [string]$machine, [string]$runId = '', [string]$log = '', [string[]]$link = @(), [int]$threads = 0) { Add-JLine "attempt machine=$machine threads=$threads runId=$([bool]$runId) link=$($link.Count)" }
+function Close-JournalAttempt($e, [string]$outcome, $exit = $null, [string]$reason = '', [long]$peakMb = 0) { Test-JFail 'close'; Add-JLine "close outcome=$outcome exit=$(if ($null -eq $exit) { 'null' } else { $exit }) reason=$reason peak=$peakMb" }
+function Complete-JournalEntry($e, $exit, [string]$outcome, [string]$reason = '', [long]$peakMb = 0) { Test-JFail 'complete'; Add-JLine "complete exit=$(if ($null -eq $exit) { 'null' } else { $exit }) outcome=$outcome reason=$reason" }
+function Get-JournalOutcome($code, [bool]$infra = $false, [string]$reason = '') { if ($infra) { 'infra' } elseif ($code -eq 0) { 'ok' } else { 'failed' } }
+function Write-JournalWarning([string]$m) { Add-JLine "warning $m" }
+function Format-JournalError($err) { "$($err.Exception.Message)" }
+function New-RunId { 'run-20261214-120000-ab' }
+function Get-RemoteLocalLogPath([string]$machine, [string]$runId) { "logs\$machine-$runId.log" }
+function ConvertTo-EpochMs([long]$ticks) { [long]($ticks / 10000) }
+
+# ---- machines, ranking, the loop runner ----
+$mach = { param($name, $os, $extra = @{}) $r = @{ Transport = 'ssh'; Alias = $name; Os = $os; Root = $(if ($os -eq 'windows') { 'C:\mq' } else { '~/mq' }); MaxJobs = 4; MemGb = 32; Threads = 32 }; foreach ($k in $extra.Keys) { $r[$k] = $extra[$k] }; New-MachineObject $name $r (Test-MachineConfig $name $r) $false }
+$mBuilder = & $mach 'builder' 'windows'
+$rk = Import-Ranking $rankingFile
+$mDesk = New-DispatcherMachine $rk 'C:\work\app'
+$exr = Expand-RankingForMachines $rk @($mBuilder)
+$qroot = New-TestRoot
+$pUp = { $n = [DateTime]::UtcNow.Ticks; [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 32; CpuPct = 5; Busy = 'none'; Ac = 'yes'; Runners = 0; Time = $n; DownSince = 0 } }
+$pDown = { $n = [DateTime]::UtcNow.Ticks; [pscustomobject]@{ Ok = $false; Time = $n; DownSince = ($n - 1000 * 10000000L); Error = 'down' } }
+$runLoop = {
+    param([string]$name, [string]$class, $machines, [scriptblock]$probe, [scriptblock]$attempt, [hashtable]$extra = @{})
+    $qd = Join-Path $qroot "q-$name"; $script:qLines = New-Object Collections.ArrayList; $script:qTurns = 0; $script:jlog.Clear()
+    $say = { param($s) [void]$script:qLines.Add($s); if (++$script:qTurns -gt 400) { throw 'queue did not end' } }
+    $ctx = @{ Dir = $qd; Worktree = "w-$name"; Class = $class; Command = @('x'); Machines = $machines; Ranking = $exr; Toolchain = 'R'; Now = { Get-Date }
+        Probe = $probe; Attempt = $attempt; Say = $say; PollMs = 20; Group = ''; Only = ''; IdleMs = 0; RetryPauseMs = 0; Pinned = @() }
+    foreach ($k in $extra.Keys) { $ctx[$k] = $extra[$k] }
+    $script:qDir = $qd
+    try { $res = @(Invoke-JobQueue $ctx); [int]$res[-1] } catch { Write-Host "  loop threw: $($_.Exception.Message)"; -99 }
+}
+# the attempt that gives the job back $times times, then runs it; it records what it saw of the ticket
+$script:giveTimes = 0; $script:giveAbandoned = $true
+$giveBackAttempt = { param($m, $command, $ticket, $runId, $need, $placement)
+    $script:calls += $m.Name
+    $script:seen += [pscustomobject]@{ Exclude = @($ticket.Exclude).Count; Retries = [bool]$ticket.PSObject.Properties['SameRetries']; Placement = "$($placement.kind)"; Threads = [int]$need.Threads }
+    if ($script:calls.Count -le $script:giveTimes) { @{ Code = 3; Abandoned = $script:giveAbandoned; Requeue = $true; Reason = 'dispatcher slot taken' } } else { @{ Code = 0; Abandoned = $false; PeakMb = 412 } }
+}
+$giveBack = { param([int]$times, [bool]$abandoned = $true) $script:giveTimes = $times; $script:giveAbandoned = $abandoned; $script:calls = @(); $script:seen = @(); $giveBackAttempt }
+
+# ---- Requeue: the attempt never ran, the job goes back to the queue ----
+$code = & $runLoop 'requeue' 'prepared' @($mBuilder, $mDesk) $pUp (& $giveBack 3)
+$qd = $script:qDir
+CheckTry "requeue: an attempt given back three times (more than the two retries of an abandoned attempt) is tried again on the same machine and then runs: exit 0 after 4 attempts (exit $code, calls $($script:calls -join ','))" {
+    $code -eq 0 -and ($script:calls -join ',') -eq 'builder,builder,builder,builder'
+}
+CheckTry 'requeue: a given-back attempt is no abandoned one: no machine is excluded, no retry is counted, and nothing says "abandoned" or "gave up"' {
+    @($script:seen | Where-Object { $_.Exclude -ne 0 -or $_.Retries }).Count -eq 0 -and @($script:qLines | Where-Object { $_ -match 'abandoned|giving up|giveup' }).Count -eq 0
+}
+CheckTry 'requeue: the line names the machine, the time and the reason, and says that the job waits in the queue again; it is said once per given-back attempt' {
+    $l = @($script:qLines | Where-Object { $_ -match '^job: attempt on builder given back after \d+ s \(dispatcher slot taken\); the job waits in the queue again$' })
+    $l.Count -eq 3 -and @($script:qLines | Where-Object { $_ -match '^job: finished on builder in \d+ s, exit 0$' }).Count -eq 1
+}
+CheckTry 'requeue: the lease of a given-back attempt is dropped without a record (a closed record would hide a run that never started); only the run that really ran leaves one; no lease and no ticket is left' {
+    @(Get-HeldLeases $qd 'builder').Count -eq 0 -and @(Get-ClosedLeases $qd 'builder').Count -eq 1 -and @(Get-Tickets $qd).Count -eq 0
+}
+CheckTry 'requeue: every attempt gets the lease''s need (the thread grant) and the placement' {
+    @($script:seen | Where-Object { $_.Threads -eq 16 -and $_.Placement -eq 'only' }).Count -eq 4
+}
+$code = & $runLoop 'requeue2' 'prepared' @($mBuilder, $mDesk) $pUp (& $giveBack 1 $false)
+CheckTry "requeue: a result that has Requeue but not Abandoned is given back the same way (exit $code, calls $($script:calls -join ','))" {
+    $code -eq 0 -and ($script:calls -join ',') -eq 'builder,builder' -and @($script:qLines | Where-Object { $_ -match 'given back' }).Count -eq 1 -and @(Get-HeldLeases $script:qDir 'builder').Count -eq 0
+}
+
+# ---- the calls to the job journal ----
+$jx = @{ Journal = $true; Parent = 'parent-1'; Project = 'app'; Expect = 'pass'; WorktreeLabel = 'wt-label' }
+$code = & $runLoop 'jrequeue' 'prepared' @($mBuilder, $mDesk) $pUp (& $giveBack 1) $jx
+$jl = @($script:jlog)
+CheckTry "journal: a job that is given back once and then runs writes the entry (project, worktree label, parent), the placement and the attempt for each try, 'abandoned' with no exit code and 'requeued: <why>' for the first, the outcome and peak memory of the second, and completes once (exit $code)" {
+    $code -eq 0 -and $jl[0] -eq 'new class=prepared project=app worktree=wt-label parent=parent-1' -and
+        ($jl[1..($jl.Count - 1)] -join "`n") -eq (@(
+            'placement kind=only machine=builder', 'attempt machine=builder threads=16 runId=True link=1', 'close outcome=abandoned exit=null reason=requeued: dispatcher slot taken peak=0',
+            'placement kind=only machine=builder', 'attempt machine=builder threads=16 runId=True link=1', 'close outcome=ok exit=0 reason= peak=412',
+            'complete exit=0 outcome=ok reason=') -join "`n")
+}
+$code = & $runLoop 'jlabel' 'prepared' @($mBuilder, $mDesk) $pUp (& $giveBack 0) @{ Journal = $true }
+CheckTry 'journal: without a worktree label the entry names the context''s worktree' { $script:jlog[0] -match '^new class=prepared project= worktree=w-jlabel parent=$' -and @($script:jlog | Where-Object { $_ -like 'complete*' }).Count -eq 1 }
+$code = & $runLoop 'jnone' 'prepared' @($mBuilder, $mDesk) $pUp (& $giveBack 0)
+CheckTry 'journal: with no Journal in the context the loop calls no journal function at all' { $code -eq 0 -and $script:jlog.Count -eq 0 }
+$script:calls = @()
+$code = & $runLoop 'jabandon' 'prepared' @($mBuilder, $mDesk) $pUp { param($m) $script:calls += $m.Name; @{ Code = 3; Abandoned = $true; Reason = 'lost the connection' } } $jx
+CheckTry "journal: an abandoned attempt is closed with the outcome the journal gives an abandoned run, with its exit code and reason; after the first and two retries the machine has dropped the job, nothing else can take it, and the job completes as infra with every machine's reason (exit $code, calls $($script:calls.Count))" {
+    $closes = @($script:jlog | Where-Object { $_ -like 'close*' })
+    $code -eq 3 -and $script:calls.Count -eq 3 -and $closes.Count -eq 3 -and @($closes | Where-Object { $_ -eq 'close outcome=infra exit=3 reason=lost the connection peak=0' }).Count -eq 3 -and $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=no machine can take class prepared: builder: dropped the job'
+}
+$script:calls = @()
+$code = & $runLoop 'jnever' 'prepared' @($mDesk) $pUp { param($m) $script:calls += $m.Name; @{ Code = 0 } } $jx
+CheckTry "journal: a job that no machine can ever take completes as infra with the reason of every machine, and no attempt is written (exit $code)" {
+    $code -eq 3 -and @($script:jlog | Where-Object { $_ -like 'attempt*' }).Count -eq 0 -and $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=no machine can take class prepared: .*desktop: class prepared is not offered here'
+}
+$code = & $runLoop 'jstop' 'prepared' @($mBuilder, $mDesk) $pUp { throw 'killed' } $jx
+CheckTry "journal: a job that is stopped (the attempt throws: Ctrl+C, a crash) completes as stopped with no exit code, closes no attempt, and leaves no lease and no ticket (the loop's result: $code)" {
+    $code -eq -99 -and $script:jlog[$script:jlog.Count - 1] -eq 'complete exit=null outcome=stopped reason=' -and @($script:jlog | Where-Object { $_ -like 'close*' }).Count -eq 0 -and @(Get-HeldLeases $script:qDir 'builder').Count -eq 0 -and @(Get-Tickets $script:qDir).Count -eq 0
+}
+foreach ($f in 'new', 'placement', 'close', 'complete') {
+    $script:jFail = $f
+    try { $code = & $runLoop "jfail-$f" 'prepared' @($mBuilder, $mDesk) $pUp (& $giveBack 0) $jx } finally { $script:jFail = '' }
+    $ff = $f
+    if ($ff -eq 'new') {
+        CheckTry "journal: an entry that cannot be made (New-JournalEntry returns `$null) leaves the job without a journal: it runs, exit 0, no journal call (exit $code)" { $code -eq 0 -and $script:jlog.Count -eq 0 }
+    } else {
+        CheckTry "journal: a journal function that throws ($ff) never fails the job: it runs and exits 0, one warning line says why, and the entry still completes unless that is the one that failed (exit $code)" {
+            $code -eq 0 -and @($script:jlog | Where-Object { $_ -eq 'warning disk full' }).Count -eq 1 -and (($ff -eq 'complete') -or @($script:jlog | Where-Object { $_ -like 'complete*' }).Count -eq 1)
+        }
+    }
+}
+
+# ---- the give-up knob of a job whose every machine is unreachable ----
+$saved = $env:MQ_UNREACHABLE_SECONDS
+try {
+    $env:MQ_UNREACHABLE_SECONDS = '0'
+    $script:calls = @()
+    $code = & $runLoop 'unreach' 'prepared' @($mBuilder, $mDesk) $pDown { param($m) $script:calls += $m.Name; @{ Code = 0 } } $jx
+} finally { if ($null -eq $saved) { Remove-Item Env:MQ_UNREACHABLE_SECONDS -ErrorAction SilentlyContinue } else { $env:MQ_UNREACHABLE_SECONDS = $saved } }
+CheckTry "give-up: MQ_UNREACHABLE_SECONDS gives the time every machine of the job may be unreachable: 0 ends it at once with exit 3, the line and the journal say so, nothing ran (exit $code)" {
+    $code -eq 3 -and $script:calls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -eq 'job: builder unreachable for 0 s: giving up (infrastructure, exit 3)' }).Count -eq 1 -and $script:jlog[$script:jlog.Count - 1] -eq 'complete exit=3 outcome=infra reason=builder unreachable for 0 s'
+}
+
+Complete-Tests

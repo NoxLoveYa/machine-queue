@@ -1299,4 +1299,188 @@ CheckTry 'loop: Invoke-Admission asks the dispatcher admission fresh under the l
     $x1.Locked -and $x1.Lease -and $script:askedFresh.Count -eq 1 -and $script:askedFresh[0] -eq $true
 }
 
+# =====================================================================================================================================
+# Part 2: the dispatcher's admission under its lock, the heavy reserve in the room, the estimate caches, jumps, the wait text, the class entry's
+# Env, the needs table, the self-test guard, the knobs, the journal text helpers and the signatures the engine changed in machine-queue.
+# =====================================================================================================================================
+$p2Root = New-TestRoot
+$p2Jobs = { param($n) $d = Join-Path $p2Root $n; Initialize-JobsDir $d; $d }
+
+# ---- the dispatcher's admission is asked FRESH under the dispatcher's lock, and only for a split ----
+CheckTry 'admission: under the dispatcher''s lock a split job is asked fresh: a refusal stops it (no lease, the reason is the dispatcher''s, nothing marked running), an admission lets it in; the answer of the caller 20 s ago does not count' {
+    $hd = & $p2Jobs 'adm-split'
+    $tk = New-Ticket $hd @{ Worktree = 'wh'; Class = 'test'; Command = @('x') }
+    $states = @($lapFull4, $deskFree)
+    $durs = @{ 'test|builder' = (70 * 60 + 200) }
+    $script:p2Asked = @()
+    $cBusy = @{ Dir = $hd; Ranking = $ranking; Worktree = 'wh'; Command = @('x'); RunDurationsNow = $durs; DispatcherAdmission = { param($t, $fresh) $script:p2Asked += [bool]$fresh; 'shared slot busy' } }
+    $r1 = Invoke-Admission $cBusy $tk $deskM ([pscustomobject]@{ Ok = $true }) $states $null (& $nowAt 1)
+    $stopped = (-not $r1.Lease) -and -not $tk.Running
+    $cFree = @{ Dir = $hd; Ranking = $ranking; Worktree = 'wh'; Command = @('x'); RunDurationsNow = $durs; DispatcherAdmission = { param($t, $fresh) $script:p2Asked += [bool]$fresh; '' } }
+    $r2 = Invoke-Admission $cFree $tk $deskM ([pscustomobject]@{ Ok = $true }) $states $null (& $nowAt 1)
+    $got = [bool]$r2.Lease -and $tk.Running
+    if ($r2.Lease) { Close-Lease $r2.Lease }
+    $stopped -and $r1.Res.Why["$($tk.Id)"]['desktop'] -eq 'shared slot busy' -and $got -and ($script:p2Asked -join ',') -eq 'True,True'
+}
+CheckTry 'admission: a job that is not a split candidate (-Local, a dispatcher-only class, the offline fallback of a Fallback class) is never held up by the dispatcher''s admission question' {
+    $script:p2Asked = @()
+    $ask = { param($t, $fresh) $script:p2Asked += 'asked'; 'shared slot busy' }
+    $down = [pscustomobject]@{ Name = 'builder'; Free = $false; FreeSlots = 0; Reachable = $false; Worktrees = @() }
+    $cases = @(@('only', 'test', 'desktop', @($deskFree)), @('fixed', 'desktop-only', '', @($deskFree)), @('fallback', 'window', '', @($down, $deskFree)))
+    $ok = $true
+    foreach ($k in $cases) {
+        $hd = & $p2Jobs "adm-$($k[0])"
+        $tk = New-Ticket $hd @{ Worktree = 'wh'; Class = $k[1]; Only = $k[2]; Command = @('x') }
+        $c = @{ Dir = $hd; Ranking = $ranking; Worktree = 'wh'; Command = @('x'); DispatcherAdmission = $ask }
+        $r = Invoke-Admission $c $tk $deskM ([pscustomobject]@{ Ok = $true }) $k[3] $null (& $nowAt 1)
+        if (-not $r.Lease) { $ok = $false; Write-Host "     $($k[0]): no lease" } else { Close-Lease $r.Lease }
+    }
+    $ok -and $script:p2Asked.Count -eq 0
+}
+
+# ---- the heavy reserve in the room: what the run reports first, then the machine's key, then the ranking's, then 8 GB and 4 threads ----
+CheckTry 'heavy room: a machine whose heavy run reports its own settings (heap 12, cpu 6) keeps 10 GB and 6 threads of a 24 GB / 12 thread machine; without them the machine''s Heavy key (16 GB, 6 threads) applies, without that 8 GB and 4 threads' {
+    $mk = { param($extra) $b = @{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 22; CpuPct = 50; Busy = 'none'; Ac = 'yes'; Runners = 0; Heavy = 'analyzer'; MemTotalGb = 24; Cpus = 12; ProbeStart = $T0 }; foreach ($k in $extra.Keys) { $b[$k] = $extra[$k] }; [pscustomobject]$b }
+    $own = Get-MachineRoom (& $mk @{ HeavyHeap = '12'; HeavyCpu = '6' }) @() $macM $ranking
+    $keyed = Get-MachineRoom (& $mk @{}) @() $miniHv $ranking
+    $dflt = Get-MachineRoom (& $mk @{}) @() $macM $ranking
+    Write-Host "     heavy room: own $($own.MemGb) GB / $($own.Threads) thr, keyed $($keyed.MemGb) / $($keyed.Threads), default $($dflt.MemGb) / $($dflt.Threads)"
+    # (the default run reserves 4 threads while the probe shows 50 % of 12 = 6 busy: the 2 the reserve does not explain are foreign, so 12 - 4 - 2 = 6 are left)
+    $own.MemGb -eq 10 -and $own.Threads -eq 6 -and $own.Heavy -and $keyed.MemGb -eq 6 -and $keyed.Threads -eq 6 -and $dflt.MemGb -eq 14 -and $dflt.Threads -eq 6
+}
+CheckTry 'heavy wait: an exclusive job (a gate) on a machine that runs a heavy job has an infinite wait there (it never starts beside it), not 0; without the heavy run the wait is 0' {
+    # (a 64 GB machine: the memory left beside the run would fit the gate, so only the heavy flag can make the wait infinite)
+    $big = & $dyn 'builder' 64 32 6 4 16
+    $st = & $stateOf $big ([pscustomobject]@{ Ok = $true; MemFreeGb = 60; CpuPct = 0; Runners = 0; ProbeStart = $T0; Heavy = 'analyzer' }) @()
+    $w = Get-MachineWaitSeconds (& $tkAt 'g' 0 'G' 'gate') $st @() $ranking @{} (& $nowAt 0)
+    $wn = Get-MachineWaitSeconds (& $tkAt 'g' 0 'G' 'gate') (& $stateOf $big (& $probeAt 60) @()) @() $ranking @{} (& $nowAt 0)
+    [double]::IsInfinity($w) -and $st.Room.Heavy -and $wn -eq 0
+}
+
+# ---- the estimate caches of one round ----
+CheckTry 'estimate cache: 25 waiting tickets with the builder full and the dispatcher free give the same answer with and without the round''s cache, and the cache is filled (the need and the run statistics are worked out once per class and machine, not once per simulated start)' {
+    $many = @(0..24 | ForEach-Object { & $tkAt "m$_" $_ "M$_" })
+    $plain = & $wait $many @($lapFull4, $deskFree) @{} 30
+    $cache = @{}
+    $cached = Get-Assignments $many @($lapFull4, $deskFree) $ranking $null (& $nowAt 30) @{} $cache
+    $same = ($plain.Assign.Count -eq $cached.Assign.Count) -and (@($many | Where-Object { "$($plain.Why[$_.Id]['desktop'])" -ne "$($cached.Why[$_.Id]['desktop'])" }).Count -eq 0)
+    $same -and $cache.Count -ge 2 -and $cached.Assign.Count -eq 0 -and $cached.Why['m24']['desktop'] -match '^builder wait ~\d+ min <= 60$'
+}
+CheckTry 'estimate cache: under the lock only the admitted ticket''s estimate is worked out again: with the round''s estimates cached, a changed cache entry of ANOTHER ticket is used as it is, this ticket''s is not' {
+    $t1 = & $tkAt 'e1' 0 'E1'; $t2 = & $tkAt 'e2' 1 'E2'
+    $cache = @{}
+    $durs = @{ 'test|builder' = (70 * 60 + 200) }
+    $first = Get-Assignments @($t1, $t2) @($lapFull4, $deskFree) $ranking $null (& $nowAt 1) $durs $cache
+    $keys = @($cache.Keys)
+    foreach ($k in $keys) { $cache[$k] = @{ Machine = 'builder'; Seconds = 5.0 } }       # a planted answer: "5 s of wait" for both
+    $again = Get-Assignments @($t1, $t2) @($lapFull4, $deskFree) $ranking $null (& $nowAt 1) $durs $cache 'e2'
+    $first.Assign['e1'] -eq 'desktop' -and $keys.Count -ge 2 -and -not $again.Assign.ContainsKey('e1') -and $again.Why['e1']['desktop'] -match '^builder wait ~0 min <= 60$' -and $again.Why['e2']['_split'] -match '^builder wait ~\d+ min > 60$'
+}
+
+# ---- jumps before a held gate, and the text of a wait over the limit ----
+CheckTry 'jump: only a held EXCLUSIVE job is jumped (a plain holder gives no jump), and a jumper counts with its p90: a 30 s median with a p90 of 400 s gives no jump, a p90 of 250 s jumps and adds 250 s to the holder''s account; MQ_SHORT_SECONDS 0 means no job is short' {
+    $st = & $stateOf $lapM (& $probeAt 27) @((& $leaseOf 1 1 ($T0 - 200 * $S10) $false 'test'))
+    $gateH = @{ Id = 'g'; Class = 'gate' }; $runH = @{ Id = 'h'; Class = 'test' }
+    $d30 = @{ 'test|builder' = 30 }
+    $d400 = @{ 'test|builder' = @{ Median = 30; P90 = 400 } }; $d250 = @{ 'test|builder' = @{ Median = 30; P90 = 250 } }
+    $a = Test-ShortJobMayJump 'test' $st $gateH $ranking $d30
+    $b = Test-ShortJobMayJump 'test' $st $runH $ranking $d30
+    $c = Test-ShortJobMayJump 'test' $st $gateH $ranking $d400
+    $e = Test-ShortJobMayJump 'test' $st $gateH $ranking $d250
+    $x = Test-ShortJobMayJump 'gate' $st $gateH $ranking $d30
+    $saved = $env:MQ_SHORT_SECONDS
+    try { $env:MQ_SHORT_SECONDS = '0'; $z = Test-ShortJobMayJump 'test' $st $gateH $ranking $d30 } finally { if ($null -eq $saved) { Remove-Item Env:MQ_SHORT_SECONDS -ErrorAction SilentlyContinue } else { $env:MQ_SHORT_SECONDS = $saved } }
+    $a.Allowed -and $a.Seconds -eq 30 -and -not $b.Allowed -and -not $c.Allowed -and $e.Allowed -and $e.Seconds -eq 250 -and $e.Total -eq 250 -and -not $x.Allowed -and -not $z.Allowed
+}
+CheckTry 'wait text: a wait over the limit never reads "~60 min > 60": 3601 to 3629 s print as 61 when they are over the limit, as 60 when they are not; an unreachable machine prints 999+' {
+    $d = @{ 'test|builder' = (60.4 * 60 + 200) }
+    $a = & $wait @((& $tkAt 'a1' 0 'A' 'test')) @($lapFull4, $deskFree) $d
+    (Format-WaitMinutes 3601 $true) -eq '61' -and (Format-WaitMinutes 3629 $true) -eq '61' -and (Format-WaitMinutes 3600 $true) -eq '60' -and (Format-WaitMinutes 3629) -eq '60' -and (Format-WaitMinutes ([double]::PositiveInfinity) $true) -eq '999+' -and $a.Why['a1']['_split'] -eq 'builder wait ~61 min > 60'
+}
+
+# ---- what a class entry sets for the command, and the table of the needs ----
+CheckTry 'env: a class entry''s Env is set for the command on that machine with {root} replaced by the machine''s root (a trailing slash dropped, keys sorted); a class without Env, a machine that is not in the class, an unknown class and a missing machine set nothing' {
+    $e = Get-AttemptEnv 'prepared' 'builder' $mBuilder $ranking
+    $slash = & $mach 'builder' 'windows' @{ Root = 'C:\mq\' }
+    $e2 = Get-AttemptEnv 'prepared' 'builder' $slash $ranking
+    $e3 = Get-AttemptEnv 'prepared' 'builder' $null $ranking
+    ((@($e.Keys) -join ',') -eq 'APP_DATA,APP_DATA_REQUIRED') -and $e['APP_DATA'] -eq 'C:\mq\data' -and $e['APP_DATA_REQUIRED'] -eq '1' -and $e2['APP_DATA'] -eq 'C:\mq\data' -and $e3['APP_DATA'] -eq '\data' -and
+        (Get-AttemptEnv 'test' 'builder' $mBuilder $ranking).Count -eq 0 -and (Get-AttemptEnv 'prepared' 'mini' $mMini $ranking).Count -eq 0 -and (Get-AttemptEnv 'nowhere' 'builder' $mBuilder $ranking).Count -eq 0
+}
+$ntRank = @{ Jobs = @{ Default = @{ MemGb = 6; Share = 0.5 } }; Free = @{ MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 } }
+    Needs = @{ 'c-over' = @{ MemGb = 4 }; 'c-excl' = @{ Exclusive = $true; MemGb = 12 }; 'c-big' = @{ MemGb = 40 }; 'c-bare' = @{ Share = 0.5 } }
+    Classes = @{ 'c-over' = @{ mini = @{ MemGb = 2 } }; 'c-excl' = @{}; 'c-big' = @{}; 'c-bare' = @{} } }
+CheckTry 'needs table: the raw value with its key and the metric: the machine''s override (Classes.<class>.<machine>.MemGb, rss on macOS), the class entry (Needs.<class>.MemGb, commit on Windows), a class bigger than the machine keeps its raw 40, a class with no entry is Jobs.Default.MemGb and marked Default' {
+    $over = Get-NeedTableEntry 'c-over' $mMini $ntRank; $overB = Get-NeedTableEntry 'c-over' $mBuilder $ntRank
+    $big = Get-NeedTableEntry 'c-big' $mMini $ntRank; $bare = Get-NeedTableEntry 'c-bare' $mBuilder $ntRank
+    $over.Gb -eq 2 -and $over.Key -eq 'Classes.c-over.mini.MemGb' -and $over.Metric -eq 'rss' -and -not $over.Default -and -not $over.Whole -and
+        $overB.Gb -eq 4 -and $overB.Key -eq 'Needs.c-over.MemGb' -and $overB.Metric -eq 'commit' -and -not $overB.Default -and
+        $big.Gb -eq 40 -and $big.Key -eq 'Needs.c-big.MemGb' -and $bare.Gb -eq 6 -and $bare.Key -eq 'Jobs.Default.MemGb' -and $bare.Default
+}
+CheckTry 'needs table: an Exclusive class has no value and says "whole machine" (not Get-JobNeed''s floor); the dispatcher and a machine the files do not know have no value and no key' {
+    $ex = Get-NeedTableEntry 'c-excl' $mMini $ntRank; $dsp = Get-NeedTableEntry 'c-over' $mDesk $ntRank; $none = Get-NeedTableEntry 'c-over' $null $ntRank
+    $ex.Gb -eq $null -and $ex.Key -eq 'whole machine' -and $ex.Whole -and $ex.Metric -eq 'rss' -and $dsp.Gb -eq $null -and $dsp.Key -eq '-' -and $none.Gb -eq $null -and $none.Key -eq '-' -and $none.Metric -eq '-' -and (Get-JobNeed 'c-excl' $mMini $ntRank).MinMemGb -eq 12
+}
+
+# ---- the guard of the queue's own self test ----
+CheckTry 'self-test guard: with no remote run and no -Local the self test is not allowed; -Local allows it; under a remote runner (MQ_REMOTE_RUN set to its run id) it is allowed' {
+    $saved = $env:MQ_REMOTE_RUN
+    try {
+        $env:MQ_REMOTE_RUN = ''; $none = Test-SelfTestAllowed $false; $local = Test-SelfTestAllowed $true
+        $env:MQ_REMOTE_RUN = '20261213-120000-abcd'; $remote = Test-SelfTestAllowed $false
+        Remove-Item Env:MQ_REMOTE_RUN -ErrorAction SilentlyContinue; $unset = Test-SelfTestAllowed $false
+    } finally { if ($null -eq $saved) { Remove-Item Env:MQ_REMOTE_RUN -ErrorAction SilentlyContinue } else { $env:MQ_REMOTE_RUN = $saved } }
+    -not $none -and $local -and $remote -and -not $unset
+}
+
+# ---- the knobs: the ranking's value, the environment's override, the default ----
+CheckTry 'knobs: the hold time (MQ_HOLD_SECONDS over Jobs.HoldSeconds over 120), the ramp time, the thread share (a floor of at least 1 thread) and the thread limit (ThreadOvercommit) are read from the ranking and the environment' {
+    $none = @{ Jobs = @{} }; $own = @{ Jobs = @{ HoldSeconds = 30; RampSeconds = 15; ThreadOvercommit = 1.5 } }
+    $cap = @{ Cpus = 32 }
+    $saved = $env:MQ_HOLD_SECONDS
+    try { $env:MQ_HOLD_SECONDS = '45'; $envHold = Get-HoldSeconds $own } finally { if ($null -eq $saved) { Remove-Item Env:MQ_HOLD_SECONDS -ErrorAction SilentlyContinue } else { $env:MQ_HOLD_SECONDS = $saved } }
+    (Get-HoldSeconds $none) -eq 120 -and (Get-HoldSeconds $own) -eq 30 -and $envHold -eq 45 -and (Get-RampSeconds $none) -eq 120 -and (Get-RampSeconds $own) -eq 15 -and
+        (Get-ThreadShare 0.5 $cap) -eq 16 -and (Get-ThreadShare 0.07 $cap) -eq 2 -and (Get-ThreadShare 0.001 $cap) -eq 1 -and (Get-ThreadLimit $cap $none) -eq 32 -and (Get-ThreadLimit $cap $own) -eq 48
+}
+CheckTry 'knobs: the Default need (6 GB and half the threads, or Jobs.Default), with unknown capacity no threads; Format-Gb prints one decimal at most; a number from a probe may be a string or empty' {
+    $c8 = @{ Cpus = 8 }; $c0 = @{ Cpus = $null }
+    $d = Get-DefaultNeed $mBuilder $c8 @{ Jobs = @{} }; $d2 = Get-DefaultNeed $mBuilder $c8 @{ Jobs = @{ Default = @{ MemGb = 3; Share = 0.25 } } }; $d0 = Get-DefaultNeed $mBuilder $c0 @{ Jobs = @{} }
+    $d.MemGb -eq 6 -and $d.Threads -eq 4 -and $d2.MemGb -eq 3 -and $d2.Threads -eq 2 -and $d0.Threads -eq 0 -and (Format-Gb 6) -eq '6' -and (Format-Gb 5.5) -eq '5.5' -and (Format-Gb 4.04) -eq '4' -and
+        (ConvertTo-OptionalNumber ' 12.5 ') -eq 12.5 -and $null -eq (ConvertTo-OptionalNumber '') -and $null -eq (ConvertTo-OptionalNumber 'junk') -and $null -eq (ConvertTo-OptionalNumber $null) -and (ConvertTo-OptionalTicks '123') -eq 123 -and (ConvertTo-OptionalTicks 'x') -eq 0
+}
+CheckTry 'journal text: the need and the room as the journal keeps them: rounded to 0.1, an unknown value left out, no threads for a need without a grant' {
+    $n = ConvertTo-JournalNeed @{ MemGb = 6.04; Threads = 16; Exclusive = $false }; $n0 = ConvertTo-JournalNeed @{ MemGb = $null; Threads = 0; Exclusive = $true }
+    $r = ConvertTo-JournalRoom @{ MemGb = 20.26; Threads = 8; Jobs = 1; Cap = 4; MemFreeGb = 27.04 }; $r0 = ConvertTo-JournalRoom @{ MemGb = $null; Threads = $null; Jobs = 0; Cap = 1; MemFreeGb = $null }
+    $n['memGb'] -eq 6 -and $n['threads'] -eq 16 -and $n['exclusive'] -eq $false -and -not $n0.Contains('memGb') -and -not $n0.Contains('threads') -and $n0['exclusive'] -eq $true -and
+        $r['memGb'] -eq 20.3 -and $r['threads'] -eq 8 -and $r['jobs'] -eq 1 -and $r['cap'] -eq 4 -and $r['memFreeGb'] -eq 27 -and -not $r0.Contains('memGb') -and -not $r0.Contains('threads') -and -not $r0.Contains('memFreeGb') -and $r0['cap'] -eq 1
+}
+CheckTry 'helpers: Join-QuotedArgs quotes every argument (an inner quote escaped, a trailing backslash doubled), Get-LeafName takes the last part of a path or a command text, Get-Field reads a hashtable or an object, Test-PresetOn, Get-ProjectHook and Get-MachineClassList read the ranking and the machine' {
+    $q = Join-QuotedArgs @('a b', 'say "hi"', 'C:\dir\')
+    $obj = [pscustomobject]@{ X = 1 }
+    $q -eq '"a b" "say \"hi\"" "C:\dir\\"' -and (Get-LeafName 'C:\tools\bash.exe') -eq 'bash.exe' -and (Get-LeafName 'a/b/c') -eq 'c' -and (Get-LeafName 'cargo test -p x') -eq 'cargo test -p x' -and
+        (Get-Field @{ A = 2 } 'A') -eq 2 -and $null -eq (Get-Field @{ A = 2 } 'B') -and (Get-Field $obj 'X') -eq 1 -and $null -eq (Get-Field $obj 'Y') -and $null -eq (Get-Field $null 'X') -and
+        (Test-PresetOn $pr 'cargo') -and -not (Test-PresetOn $pr 'nothing') -and -not (Test-PresetOn $null 'cargo') -and (Get-ProjectHook $hr 'Test-DispatcherAdmission') -is [scriptblock] -and $null -eq (Get-ProjectHook $pr 'Test-DispatcherAdmission') -and $null -eq (Get-ProjectHook $null 'x') -and
+        (@(Get-MachineClassList (& $mach 'ci-box' 'windows' @{ Classes = @('test', 'build') })) -join ',') -eq 'test,build' -and @(Get-MachineClassList $mBuilder).Count -eq 0 -and
+        (Get-DispatcherInfo @{}).Name -eq 'desktop' -and (Get-DispatcherInfo @{ Dispatcher = @{ Name = 'edge' } }).Name -eq 'edge' -and (Get-RankingDefaults).Jobs.HoldSeconds -eq 120 -and (Get-RankingDefaults).Classes.Count -eq 0
+}
+
+# ---- the signatures machine-queue changed from the first queue it was taken from (each needs its caller to use the new form) ----
+CheckTry 'signatures: Convert-CommandForMachine and Get-JobThreadEnv take the ranking (the preset and the project hook live there), Import-Ranking takes a path and a project config (both optional), Get-MachineFree names its second parameter toolchain, Resolve-JobInfo has no timing-variable parameter' {
+    $p = { param($n) (Get-Command $n).Parameters.Keys }
+    @(& $p 'Convert-CommandForMachine') -contains 'Ranking' -and @(& $p 'Get-JobThreadEnv') -contains 'Ranking' -and (@(& $p 'Import-Ranking') -contains 'Path') -and (@(& $p 'Import-Ranking') -contains 'Config') -and
+        @(& $p 'Get-MachineFree') -contains 'toolchain' -and @(& $p 'Get-MachineFree') -notcontains 'desktopRustc' -and @(& $p 'Resolve-JobInfo') -notcontains 'TimingEnv' -and @(& $p 'Resolve-JobInfo') -contains 'ClassArg' -and
+        (Get-Command Get-SplitWaitSeconds -ErrorAction SilentlyContinue) -and (Get-Command Get-HeavyReserve -ErrorAction SilentlyContinue)
+}
+CheckTry 'signatures: the new parameters work by name: Get-MachineFree -toolchain, Convert-CommandForMachine and Get-JobThreadEnv with -Ranking, Import-Ranking -Path and -Config, Resolve-JobInfo with a class argument; the old calls without the new parameter still work' {
+    $f = Get-MachineFree -probe (& $p @{ Rustc = 'R' }) -toolchain 'R' -held 0 -Ranking $ranking -now $now
+    $f2 = Get-MachineFree -probe (& $p @{ Rustc = 'X' }) -toolchain 'R' -held 0 -Ranking $ranking -now $now
+    $cv = Convert-CommandForMachine -Command @('cargo', 'check', '-p', 'x') -m $mMiniX -Class 'build' -Ranking $pr
+    $cv0 = Convert-CommandForMachine -Command @('cargo', 'check', '-p', 'x') -m $mMiniX -Class 'build'
+    $th = Get-JobThreadEnv -need @{ Threads = 8 } -m (& $mach 'builder' 'windows' @{ TestThreads = 4 }) -Ranking $pr
+    $th0 = Get-JobThreadEnv @{ Threads = 8 } (& $mach 'builder' 'windows' @{ TestThreads = 4 })
+    $ir = Import-Ranking -Path $rankingFile -Config $cfg
+    $ri = Resolve-JobInfo @('cargo', 'build') $pr 'release'
+    $f.Free -and -not $f2.Free -and $f2.Permanent -and ($cv -join ' ') -match 'xwin check -p x --target' -and ($cv0 -join ' ') -eq 'cargo check -p x' -and $th['RUST_TEST_THREADS'] -eq '4' -and $th0.Count -eq 0 -and $ir.ProjectName -eq 'app' -and $ri.Class -eq 'release'
+}
+
 Complete-Tests
