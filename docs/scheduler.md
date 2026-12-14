@@ -88,6 +88,83 @@ no entry for any enabled machine fails at once with exit 3 ([Jobs that can never
   `none`, `false`); `heavy_heap` and `heavy_cpu` give what it really uses. Its memory and threads are reserved in the room (`Get-HeavyReserve`: the probe's values, then the machine's `Heavy.MemGb` /
   `Threads`, then `Jobs.Heavy`, then 8 GB and 4 threads), and only a job that needs the whole machine waits for it.
 
+### Learned reservations
+
+The class table is the **first-run guess**. After a command has run on a machine its reservation comes from what it used ([needs.md](needs.md): the key, the store, the samples).
+
+**The estimate** (`Get-NeedEstimate`, per machine; the exact key counts with 1 usable sample, the family key with 2, else the class table):
+
+- Memory: `est` is the **heaviest** usable peak of the window (at most 10 samples, none older than `MaxAgeDays`): a cached and a cold build share a key, and a lower figure (the p90 of ten)
+  would reserve for the cached one and let the cold one run out of memory.
+  `MemGb = round_up_0.1(est x (1 + MemMarginPct) + MemPlusGb)`, the margin doubled below 3 samples, at least `MemMinGb`. A heavier run raises it at once; it falls only as the heavy run leaves
+  the window (10 runs, 30 days). A failed or limit run counts only when it raised the peak (the store keeps it only then). A sample dated more than a day ahead of now (a clock that stepped
+  forward) and one with a field that is no number are skipped, here and by the writer.
+- Threads: `ceil(p75(avgCores) x (1 + CoresMarginPct))`, at least 1, over the samples that measured cores. The **grant** (what `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` are set to) is not learned: it
+  stays the class's `Share`. The lease's `threads` is the reservation; `grant` is the grant (a lease without it, an older queue version's, grants its `threads`).
+- A learned value may exceed the class table. A need above what an empty machine has room for is clamped to it and becomes `Whole`, as before. An exclusive class skips all of this: the whole
+  machine, and its start floor (`MinMemGb`) stays the table's.
+- The ticket carries the learning key (`NeedKey`, `Get-TicketNeedKeys`), so every dispatcher that reads it looks the same history up; `Get-TicketNeed` is `Get-JobNeed` with the estimate of that key
+  from `Ranking.NeedStore` (the store, read once per poll and again under the admission lock).
+
+**The effective reservation of a running job** (`Get-EffectiveReservation`). Its lease has a `run` (the run id `mq remote -RunId` is given, made at admission); the probe's `run=` line of that run is `U`, used only
+for a lease the probe started after. `R` is what the lease reserved.
+
+| Case | memory | threads |
+|---|---|---|
+| no `U` (old agent, stale probe, old lease, exclusive) | `R` | `R` |
+| learned (`from` = history) | `max(R, U.peak x 1.15)` | `max(R, ceil(U.cores30))` |
+| first run, `run_sec < RampSeconds` | `max(R, U.peak x 1.15)` | `max(R, ceil(U.cores30))` |
+| first run, `run_sec >= max(RampSeconds, 0.8 x the class's median run)` | `max(U.peak x 1.5, R x FirstRunFloor, MemMinGb)` | `max(1, ceil(U.cores30 x 1.25))` |
+
+The class's median run is `Get-RunStats` for the lease's class on that machine (the journal's median, else the ranking's `Run`, else 300 s), so a cargo build is past its link before it shrinks;
+a lease with no class waits for the ramp alone. It grows at the first probe that sees more, and shrinks only for a first-run job, once. Memory terms are running maxima (`U.peak` never falls), CPU is a 30 s average rounded up and moves
+only the thread room.
+
+**The room** (`Get-MachineRoom`; without `Runs` every term is the one of the older queue):
+
+```
+headroom(L) = U ? max(0, eff.mem - U.mem) : (L ramping ? R.mem : 0)
+ledger      = MemTotal   - KeepFree - sum eff.mem - the orphans' reservations
+probe       = MemFree    - KeepFree - sum unseen R.mem - sum seen headroom
+commit      = CommitFree - KeepFree - sum unseen R.mem - sum seen headroom      (Windows, when the probe has commit_free_gb)
+mem room    = min(ledger, probe, commit)
+explained   = sum over seen leases (U ? U.cores30 : R.thr) + closed-seen threads + the orphans'
+foreign     = max(0, round(CpuPct / 100 x Cpus) - explained)
+thread room = floor(Cpus x ThreadOvercommit) - sum eff.thr - the orphans' threads - foreign
+```
+
+The hold's "empty machine" room uses the same `eff` values.
+
+**Orphans** are runs the probe lists (a `run=` line) that no lease, live or just closed, explains. Their count is the larger of the probe's runner count less the seen leases (a lease that
+still syncs has no runner yet, so the count alone is too low) and the lines no lease names less the leases that have no run id (an older queue version's: their line is theirs). An orphan with a
+line reserves `U.peak x 1.15` memory and `max(1, ceil(U.cores30 x 1.15))` threads, but never less than `Jobs.Default` while its run is younger than `RampSeconds` (it has not reached its peak); one with
+none yet, or one of an old agent that lists no runs, reserves `Jobs.Default`. Direct runs get a lease of their own in a later change.
+
+**Admission gates** (`Test-JobFits`, none for a job that needs the whole machine except the first): `memory pressure` (macOS `mem_pressure` 2 or more: the machine is not free),
+`full: N jobs since the last probe` (at most `AdmitPerProbe` leases admitted after the probe started: a wrong estimate shows only when a probe sees the job; `AdmitPerProbe = 0` = no limit),
+`full: CPU 97 %` (the CPU at or over `CpuFullPct` in **two probes in a row**: one probe samples 2 s, and the probe file keeps the CPU of the probe before as `PrevCpuPct`; the first probe after a
+silence blocks nothing; `CpuFullPct = 0` = off).
+
+- **A machine that has taken its `AdmitPerProbe` jobs since its last probe does not hold the next job:** the job spills, in the same round, to the next machine that fits, as it would if the
+  first machine were full. The wait for a new probe (at most `ProbeSeconds`, 30 s) is only for a job no other machine can take.
+- **The wait estimate and the hold know the gates of the machine's own load** (a CPU over `CpuFullPct` in two probes, memory pressure): with none of our jobs on the machine nothing of ours can end
+  the gate, so the wait there is infinite (a `Split` dispatcher then takes the job, text `builder wait ~999+ min > 60`) and no hold is kept for it; with jobs of ours there the wait starts when the
+  first of them ends and a hold stays.
+
+**Knobs** (`Jobs.Learn`, defaults in `Get-LearnConfig`): `Enabled` $true, `Live` $true, `ProbeTerms` $true, `Window` 10, `MaxAgeDays` 30, `MemMarginPct` 20, `MemPlusGb` 0.25, `MemMinGb` 0.5, `CoresMarginPct` 25,
+`FirstRunFloor` 0.5, `AdmitPerProbe` 2, `CpuFullPct` 95. A value that is no number or no boolean (`'maybe'`, `'abc'`, a negative number) is ignored: the default applies and `mq job -Status` warns
+(`'false'` and `'true'` read as booleans). `Live = $false` stops the correction of running jobs and the reading of the probe's `run=` lines (every orphan holds `Jobs.Default`). `ProbeTerms = $false`
+drops the commit term and the memory pressure gate. `RampSeconds` and `ThreadOvercommit` stay in `Jobs`.
+
+**Rollback to the decisions before the learning briefs** (no code change):
+`Jobs = @{ ...; Learn = @{ Enabled = $false; Live = $false; ProbeTerms = $false; AdmitPerProbe = 0; CpuFullPct = 0 } }`: the class table only, no live correction, no commit term, no pressure gate, no
+per-probe limit, no CPU gate. The room then equals the old formulas whatever the probe carries (`test/job.test.ps1`, "rollback (M1)"). `Enabled = $false` alone keeps the live correction and the gates.
+
+`mq job -History -Needs -Seed` imports the journal's peaks as samples (memory only), so history counts on day one, in one locked write. It skips an attempt the runner measured (it has `cpuSec` or
+`avgCores`: its sample was stored when it ended) and one whose exact entry already holds a sample of the same peak within 10 minutes of its end; a second import adds nothing.
+
+The self test's learned scenarios run alone with `mq job -SelfTest -Name learned`; its fake machines have no run id unless `MQ_FAKE_LEASE_RUN` is set (the scenarios set it, so a scripted probe can name the run of a lease).
+
 ## Placement
 
 `Get-Placement` picks the free capable machine with the lowest `Run + Sync` (+ the dispatcher's `Penalty`), in two passes: the workers first, the Split entry of the dispatcher only if none of
