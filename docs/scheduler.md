@@ -161,7 +161,12 @@ drops the commit term and the memory pressure gate. `RampSeconds` and `ThreadOve
 per-probe limit, no CPU gate. The room then equals the old formulas whatever the probe carries (`test/job.test.ps1`, "rollback (M1)"). `Enabled = $false` alone keeps the live correction and the gates.
 
 `mq job -History -Needs -Seed` imports the journal's peaks as samples (memory only), so history counts on day one, in one locked write. It skips an attempt the runner measured (it has `cpuSec` or
-`avgCores`: its sample was stored when it ended) and one whose exact entry already holds a sample of the same peak within 10 minutes of its end; a second import adds nothing.
+`avgCores`: its sample was stored when it ended) and one whose exact entry in the store already holds a sample of the same peak that ended within 5 s of it; a second import adds nothing.
+Attempts of one import never count against each other (two runs with the same peak minutes apart are two runs).
+
+**A key with no `ok` run never lowers the table.** The estimate carries `OkRuns`, the usable samples whose outcome is `ok`. With none (a first run that failed in 3 s with 50 MB, or only
+`limit` runs), `Get-JobNeed` reserves the larger of the class table's memory and the estimate's, and keeps the table's threads: a failed run says what it used, not what the next (maybe
+cold) run needs.
 
 The self test's learned scenarios run alone with `mq job -SelfTest -Name learned`; its fake machines have no run id unless `MQ_FAKE_LEASE_RUN` is set (the scenarios set it, so a scripted probe can name the run of a lease).
 

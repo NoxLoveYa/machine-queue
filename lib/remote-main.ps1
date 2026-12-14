@@ -349,7 +349,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 Add-JournalAttempt $st.Entry $chosen.Name $runId (Join-Path (Get-RemoteLogDir) "$($chosen.Name)-$runId.log") @($runId)
                 # what the sample of a direct run needs (Exit-With adds the outcome and the figures): only a run with a class, on the machine it ran on
                 if ($jClass -and (Get-Command Add-NeedSample -ErrorAction SilentlyContinue)) {
-                    $st.Need = @{ Machine = $chosen.Name; Os = "$($chosen.Os)"; Class = $jClass; Command = $Command; Worktree = $top; Config = (Get-NeedKeyConfig $project) }
+                    $st.Need = @{ Machine = $chosen.Name; Os = "$($chosen.Os)"; MemGb = $(if ($chosen.PSObject.Properties['MemGb']) { $chosen.MemGb }); Class = $jClass; Command = $Command; Worktree = $top; Config = (Get-NeedKeyConfig $project) }
                 }
             }
 

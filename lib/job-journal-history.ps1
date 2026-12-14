@@ -180,18 +180,18 @@ function Get-JournalPeakRows($window, [string]$machine = '', [string]$class = ''
     $rows
 }
 # The text: per row the table's RAW value and the key it comes from (`$table`: scriptblock class machine -> Get-NeedTableEntry's hashtable, or $null for a machine the
-# machines file does not know), and "raise <key> to N GB" (the p90 rounded up to a whole GB) when the p90 is more than 20 % over the value. The metric column says what the
+# machines file does not know), and "raise <key> to N GB" (the max rounded up to a whole GB) when the max is more than 20 % over the value (the learned estimate also reserves for the heaviest run). The metric column says what the
 # peak is: `commit` (Windows, committed memory of the job object) or `rss` (macOS, resident size): the two are not the same number for the same job. An Exclusive class
 # has no value (it takes the whole machine); a class without a value of its own is told to get one. A value is only a suggestion: nothing here writes the ranking file.
 function Format-JournalNeeds($rows, [scriptblock]$table, [string]$machine = '', [string]$class = '') {
     $f = [Globalization.CultureInfo]::InvariantCulture
     $fmt = '{0,-14} {1,-9} {2,-6} {3,5} {4,8} {5,8} {6,8} {7,8}  {8,-30} {9}'
     $lines = @()
-    $lines += "job needs: peak memory of the finished attempts in the window$(if ($machine) { ", on $machine" })$(if ($class) { ", class $class" }) (p90 = the value 9 in 10 runs stayed under)"
+    $lines += "job needs: peak memory of the finished attempts in the window$(if ($machine) { ", on $machine" })$(if ($class) { ", class $class" }) (the suggestion follows the max: the heaviest run, which a reservation must hold)"
     $lines += ($fmt -f 'class', 'machine', 'metric', 'runs', 'p50 GB', 'p90 GB', 'max GB', 'table GB', 'table key', 'suggestion')
     foreach ($r in @($rows)) {
         $t = & $table $r.Class $r.Machine
-        $raise = ([Math]::Ceiling($r.P90Gb - 1e-9)).ToString($f)
+        $raise = ([Math]::Ceiling($r.MaxGb - 1e-9)).ToString($f)
         if ($null -eq $t) { $metric = '-'; $tt = '-'; $key = '-'; $s = 'machine not in the machines config: no table value' }
         else {
             $metric = "$($t.Metric)"; $key = "$($t.Key)"
@@ -199,7 +199,7 @@ function Format-JournalNeeds($rows, [scriptblock]$table, [string]$machine = '', 
             elseif ($null -eq $t.Gb) { $tt = '-'; $s = 'no resource model here' }
             else {
                 $tt = ([double]$t.Gb).ToString('0.#', $f)
-                $s = if ($r.P90Gb -le ([double]$t.Gb) * 1.2) { 'ok' } elseif ($t.Default) { "give Needs.$($r.Class) MemGb $raise GB" } else { "raise $key to $raise GB" }
+                $s = if ($r.MaxGb -le ([double]$t.Gb) * 1.2) { 'ok' } elseif ($t.Default) { "give Needs.$($r.Class) MemGb $raise GB" } else { "raise $key to $raise GB" }
             }
         }
         $lines += ($fmt -f $r.Class, $r.Machine, $metric, $r.Runs, $r.P50Gb.ToString('0.0', $f), $r.P90Gb.ToString('0.0', $f), $r.MaxGb.ToString('0.0', $f), $tt, $key, $s)

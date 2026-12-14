@@ -427,7 +427,8 @@ function Get-DefaultNeed($m, $cap, $Ranking) {
 # KeepFreeGb), else Jobs.Default.MemGb. Whole: the wanted MemGb when it fits an empty machine (a clamp by the threads only), else, when the memory forced
 # the clamp, at most Jobs.Default.MemGb (a probe under the capacity could not satisfy more, so the job would wait for ever). Not Whole: MinMemGb is MemGb.
 # $cap: the machine's capacity (Get-MachineCapacity), else the machines file's.
-# $Estimate (Get-NeedEstimate's: From 'history', Match, Runs, MemGb, Cores; Get-TicketNeed gives the ticket's): what the command used before. Its MemGb replaces the table's (then the same clamp),
+# $Estimate (Get-NeedEstimate's: From 'history', Match, Runs, OkRuns, MemGb, Cores; Get-TicketNeed gives the ticket's): what the command used before. Its MemGb replaces the table's (then the same clamp;
+# with OkRuns 0 it only raises it),
 # its Cores set the thread RESERVATION (Threads, at most the grant). Also returned: Grant (the threads the job is told to use: the class's share, never learned), From (history, class: the table
 # names the class or the machine; default: Jobs.Default), Runs and Match (of the estimate). An Exclusive class ignores the estimate.
 function Get-JobNeed([string]$class, $m, $Ranking, $cap = $null, $Estimate = $null) {
@@ -451,8 +452,13 @@ function Get-JobNeed([string]$class, $m, $Ranking, $cap = $null, $Estimate = $nu
     $threads = if ($cap.Cpus) { Get-ThreadShare $share $cap } else { 0 }
     # What the command used before (Get-NeedEstimate; the caller's, per ticket): its memory replaces the table's (it may be above it: reserving less than a job has used is how a
     # machine runs out of memory), its cores shrink the thread RESERVATION. The thread GRANT (CARGO_BUILD_JOBS, RUST_TEST_THREADS) is not learned: it stays the class's share.
+    # An estimate with no `ok` run (OkRuns 0: only failed or limit runs are stored) never lowers the table: the memory and the threads are the larger of the table's and the estimate's.
     $learned = $false; $cores = 0
-    if ($Estimate -and (Get-LearnConfig $Ranking).Enabled -and "$(Get-Field $Estimate 'From')" -eq 'history' -and [double](Get-Field $Estimate 'MemGb') -gt 0) { $mem = [double]$Estimate.MemGb; $cores = [int](Get-Field $Estimate 'Cores'); $learned = $true }
+    if ($Estimate -and (Get-LearnConfig $Ranking).Enabled -and "$(Get-Field $Estimate 'From')" -eq 'history' -and [double](Get-Field $Estimate 'MemGb') -gt 0) {
+        $okRuns = Get-Field $Estimate 'OkRuns'
+        if ($null -ne $okRuns -and [int]$okRuns -eq 0) { if ([double]$Estimate.MemGb -gt $mem) { $mem = [double]$Estimate.MemGb; $learned = $true } }      # (the threads stay the table's: the learned cores never exceed the grant)
+        else { $mem = [double]$Estimate.MemGb; $cores = [int](Get-Field $Estimate 'Cores'); $learned = $true }
+    }
     $whole = $false; $wanted = $mem; $memClamped = $false
     if ($cap.MemGb) { $empty = [Math]::Max(0.0, [double]$cap.MemGb - [double]$cap.KeepFreeGb); if ($mem -gt $empty + 1e-9) { $mem = $empty; $whole = $true; $memClamped = $true } }
     if ($cap.Cpus) { $lim = Get-ThreadLimit $cap $Ranking; if ($threads -gt $lim) { $threads = $lim; $whole = $true } }

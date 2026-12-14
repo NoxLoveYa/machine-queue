@@ -749,6 +749,30 @@ Assert-True ([bool]$rkQ.NeedStore -and (Get-TicketNeed $tkN $mBuilder $rkQ).From
 Set-RankingNeedStore $rkQ (New-TestRoot)
 Assert-True ($null -eq $rkQ.NeedStore) 'queue: no store file: none'
 
+# a key with no `ok` run never lowers the table (a failed 3 s / 50 MB first run said what the failure used, not what the next build needs)
+$eF1 = Est @(New-Smp 50 1.0 ($t0 + 1000) 'failed' 3)
+Assert-True ($eF1.Runs -eq 1 -and $eF1.OkRuns -eq 0 -and (Est (New-Series @(900))).OkRuns -eq 1 -and (Est @((New-Smp 900 1.0 ($t0 + 1000) 'ok'), (New-Smp 2000 1.0 ($t0 + 2000) 'failed' 20))).OkRuns -eq 1) 'estimate: OkRuns counts the usable samples whose outcome is ok'
+$nF1 = Get-JobNeed 'test' $mBuilder $rk $null $eF1
+Assert-True ($nF1.MemGb -eq 6 -and $nF1.MinMemGb -eq 6 -and $nF1.Threads -eq 16 -and $nF1.Grant -eq 16 -and $nF1.From -eq 'class' -and -not $nF1.Whole) 'need: a failed 3 s / 50 MB first sample leaves the reservation at the class table (6 GB, 16 threads, from class), not the 0.5 GB the sample alone gives'
+$nF2 = Get-JobNeed 'test' $mBuilder $rk $null (Est @(New-Smp 9000 1.0 ($t0 + 1000) 'failed' 20))
+Assert-True ($nF2.MemGb -eq 12.6 -and $nF2.Threads -eq 16 -and $nF2.From -eq 'history') 'need: a failed sample heavier than the table still raises it (9000 / 1024 x 1.4 + 0.25 = 12.55, up to 12.6 GB); the threads stay the table''s'
+$nF3 = Get-JobNeed 'test' $mBuilder $rk $null (Est @((New-Smp 300 1.0 ($t0 + 1000) 'ok'), (New-Smp 50 1.0 ($t0 + 2000) 'failed' 3)))
+Assert-True ($nF3.MemGb -lt 6 -and $nF3.From -eq 'history') 'need: one ok run among the samples is a history: it replaces the table as before'
+$dF = New-TestRoot
+[void](Add-NeedSample $dF (New-S @{ Machine = 'builder'; Os = 'windows'; Command = @('powershell', '-File', 'Test\Q.ps1'); Config = @{}; Outcome = 'failed'; Sec = 3; PeakMb = 50; Now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }))
+$rkF = @{} + $rk; $rkF.NeedStore = Read-NeedStore $dF
+$tnF = Get-TicketNeed $tkN $mBuilder $rkF
+Assert-True ($tnF.MemGb -eq 6 -and $tnF.Threads -eq 16 -and $tnF.From -eq 'class') 'ticket need: a store whose only sample is a failed 3 s / 50 MB run gives the class table'
+
+# a peak above twice the machine's memory is a measuring error: never stored, one warning
+$dA = New-TestRoot
+$wa = @(Add-NeedSample $dA (New-S @{ PeakMb = 65536; MemGb = 27 }) 3>&1)
+Assert-True (-not ($wa | Where-Object { $_ -is [bool] -and $_ }) -and -not (Test-Path -LiteralPath (Join-Path $dA 'needs.json')) -and @($wa | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 1 -and "$($wa | Where-Object { $_ -is [Management.Automation.WarningRecord] })" -match '65536 MB.*27 GB') 'absurd peak: 64 GB on a 27 GB machine is not stored, and says so in one warning line'
+Assert-True (Add-NeedSample $dA (New-S @{ PeakMb = 40000; MemGb = 27 })) 'absurd peak: 40000 MB on a 27 GB machine (under 2 x) is stored'
+Assert-True (-not (Add-NeedSample $dA (New-S @{ Now = ($t0 + 1000); PeakMb = 55297; MemGb = 27 }) 3>$null)) 'absurd peak: one MB over 2 x 27 GB is dropped'
+$dA2 = New-TestRoot
+Assert-True (Add-NeedSample $dA2 (New-S @{ PeakMb = 65536 })) 'absurd peak: a machine with no known memory has no bound (nothing to compare with)'
+
 # -Seed: the journal's peaks become samples (memory only), once
 $dS = New-TestRoot
 $jt = $t0 + 5000
@@ -788,6 +812,16 @@ $gotN2 = Import-NeedSeed $dN2 $jMany $seedMachines $seedCfg
 $script:NeedHook = $null
 Assert-True ($gotN2 -eq 10 -and $script:locks -eq 1 -and @((Get-Store $dN2).entries | Where-Object kind -eq 'exact').Count -eq 5) 'seed: ten attempts of five commands are stored in one locked write (one lock, ten samples)'
 Assert-Equal (Import-NeedSeed $dN2 $jMany $seedMachines $seedCfg) 0 'seed: and a second import still adds nothing'
+# runs of one command with the same peak minutes apart are different runs: the batch never dedupes against itself (only the store's samples count)
+$dSame = New-TestRoot
+$jSame = @(1..10 | ForEach-Object { [pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @([pscustomobject]@{ machine = 'builder'; started = ($endS + $_ * 120000 - 60000); ended = ($endS + $_ * 120000); outcome = 'ok'; peakMemMb = 900 }) } })
+Assert-Equal (Import-NeedSeed $dSame $jSame $seedMachines $seedCfg) 10 'seed: ten runs with the same peak 2 min apart import ten samples (a 10 min window gave 6)'
+Assert-Equal @(@((Get-Store $dSame).entries | Where-Object kind -eq 'exact')[0].samples).Count 10 'seed: and all ten are in the store'
+Assert-Equal (Import-NeedSeed $dSame $jSame $seedMachines $seedCfg) 0 'seed: a second import of the ten adds nothing'
+# a seeded attempt of a machine with a known memory: a junk peak (64 GB on a 32 GB builder) is dropped by the writer
+$dJunk = New-TestRoot
+$jJunk = & $jOne ([pscustomobject]@{ machine = 'builder'; started = ($endS - 60000); ended = $endS; outcome = 'ok'; peakMemMb = 70000 })
+Assert-Equal (Import-NeedSeed $dJunk $jJunk $seedMachines $seedCfg 3>$null) 0 'seed: a peak above 2 x the machine''s memory (70000 MB on 32 GB) is not imported'
 
 # N1: the estimate cache is keyed by the knobs too
 $dN1 = New-TestRoot

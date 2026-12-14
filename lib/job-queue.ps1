@@ -567,7 +567,7 @@ function Invoke-JobQueue([hashtable]$c) {
                     # the runner's own seconds (RunSec): an older worker has none, and the attempt's stopwatch includes the sync and the wait for a slot.
                     if (-not $r.Requeue -and [double]$r.RunSec -gt 0 -and (Get-Command Add-NeedSample -CommandType Function -ErrorAction SilentlyContinue)) {
                         try {
-                            [void](Add-NeedSample $dir @{ Machine = $m.Name; Os = "$(Get-MachineProp $m 'Os')"; Class = $ticket.Class; Command = $c.Command; Worktree = "$($c.WorktreePath)"; Config = (Get-NeedKeyConfig $c.Ranking)
+                            [void](Add-NeedSample $dir @{ Machine = $m.Name; Os = "$(Get-MachineProp $m 'Os')"; MemGb = (Get-MachineProp $m 'MemGb'); Class = $ticket.Class; Command = $c.Command; Worktree = "$($c.WorktreePath)"; Config = (Get-NeedKeyConfig $c.Ranking)
                                 Outcome = (Get-JournalOutcome $r.Code ([bool]$r.Abandoned) "$($r.Reason)"); Sec = [double]$r.RunSec; PeakMb = [long]$r.PeakMb
                                 PeakCores = [double]$r.PeakCores; AvgCores = [double]$r.AvgCores; CpuSec = [double]$r.CpuSec })
                         } catch { & $jWarn $_ }
