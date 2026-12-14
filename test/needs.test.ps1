@@ -621,4 +621,181 @@ Assert-True ($fl.Code -eq 1 -and $fe -and @($fe.samples)[0].outcome -eq 'failed'
 Assert-Equal (Get-NeedKey @('powershell', '-File', 'T\A.ps1') 'x' $mBuilder @{}).Exact 'powershell -File t/a.ps1' 'key: the OS comes from the machine object when the config has none'
 Assert-Equal (Get-NeedKey @('powershell', '-File', 'T\A.ps1') 'x' 'builder' @{}).Exact 'powershell -File T/A.ps1' 'key: a machine given by name says nothing of its OS'
 
+# ---- the estimate (L2: Get-NeedEstimate, Get-JobNeed with it) ----
+# a store as Read-NeedStore returns it (objects of ConvertFrom-Json), one entry; samples are written oldest first, t counts up from $t0
+function New-EstStore($samples, [string]$kind = 'exact', [string]$key = 'cargo test -p core --lib', [string]$machine = 'builder') {
+    $e = @{ machine = $machine; kind = $kind; key = $key; class = 'unit'; used = $t0; samples = @($samples) }
+    @{ schema = 'job-needs/1'; entries = @($e) } | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+}
+function New-Smp([long]$peak, [double]$cores = 1.0, [long]$t = $t0, [string]$outcome = 'ok', [int]$sec = 30) { @{ t = $t; outcome = $outcome; sec = $sec; peakMemMb = $peak; avgCores = $cores; peakCores = $cores; cpuSec = ($cores * $sec) } }
+function New-Series([long[]]$peaks) { $i = 0; @($peaks | ForEach-Object { $i++; New-Smp $_ 1.0 ($t0 + $i * 1000) }) }
+$ek = @{ Exact = 'cargo test -p core --lib'; Family = 'cargo test -p core --lib' }
+$nowE = $t0 + 100000
+function Est($samples, $key = $ek) { Get-NeedEstimate (New-EstStore $samples) 'builder' $key $null $nowE }
+function Gb($e) { if ($e) { [Math]::Round($e.MemGb, 3) } else { $null } }
+
+Assert-True ($null -eq (Get-NeedEstimate $null 'builder' $ek $null $nowE) -and $null -eq (Est @())) 'estimate n = 0: no store, or an entry with no sample: none (the class table applies)'
+$e1 = Est (New-Series @(1024))
+Assert-Equal "$($e1.From)/$($e1.Match)/$($e1.Runs)/$(Gb $e1)/$($e1.Cores)" 'history/exact/1/1.7/2' 'estimate n = 1: max peak 1 GB, the margin doubled (40 %) plus 0.25 GB, up to 0.1: 1.7 GB; 1 core x 1.25 up: 2 threads'
+Assert-Equal (Gb (Est (New-Series @(1024, 2048)))) 3.1 'estimate n = 2: the larger of the two peaks (2 GB x 1.4 + 0.25 = 3.05 up to 3.1)'
+Assert-Equal (Gb (Est (New-Series @(1000, 1024, 1100)))) 1.6 'estimate n = 3: the heaviest peak = 1100 MB, margin 20 % (1100 / 1024 x 1.2 + 0.25 = 1.54 up to 1.6)'
+Assert-Equal (Gb (Est (New-Series @(100, 200, 300, 400, 500, 600, 700, 800, 900, 1000)))) 1.5 'estimate n = 10: the heaviest run is the latest: 1000 MB (1.42 up to 1.5)'
+Assert-Equal (Gb (Est (New-Series @(200, 300, 400, 500, 600, 700, 800, 900, 1000, 100)))) 1.5 'estimate n = 10: the latest run is the lightest: the heaviest of the window (1000 MB: 1.42 up to 1.5) counts, the light run does not lower it'
+# H1 (owner, 2026-12-14): the heaviest peak of the window, not p90: a cached and a cold build share a key, one cold run in ten must still be reserved for
+$eCold = Est (New-Series @(300, 300, 3000, 300, 300, 300, 300, 300, 300, 300))
+Assert-True ($eCold.MemGb -ge (3000 / 1024 * 1.2 + 0.25) -and (Gb $eCold) -eq 3.8) 'estimate: nine cached runs (300 MB) and one cold run (3000 MB) that is not the latest: the cold peak counts (3000 / 1024 x 1.2 + 0.25 = 3.77 up to 3.8 GB), not the 0.7 GB the p90 gave'
+Assert-True ((Gb (Est (New-Series @(300, 300, 3000)))) -eq 3.8 -and (Gb (Est (New-Series @(3000, 300, 300, 300)))) -eq 3.8) 'estimate: the heavy run counts at any place of the window'
+# L1: a sample dated more than a day ahead (a clock that stepped forward) is dropped, here and by the writer; it would stay "the latest" for a year
+$serF = @((New-Smp 8000 1.0 ($t0 + 365 * $day))) + @(New-Series @(300, 300, 300, 300, 300, 300, 300, 300, 300))
+Assert-Equal (Gb (Est $serF)) 0.7 'estimate: a sample dated a year ahead is not read (the nine of 300 MB give 0.7 GB, not 9.7)'
+Assert-Equal (Gb (Est @((New-Smp 900 1.0 ($t0 + 5000)), (New-Smp 5000 1.0 ($nowE + 2 * $day))))) 1.5 'estimate: a sample two days ahead of now is dropped, one inside the day is kept'
+$dFut = New-TestRoot
+Write-Fixture $dFut @((New-FixEntry 'cargo test -p core --lib' @((New-FixSample ($t0 + 365 * $day) 8000), (New-FixSample ($t0 - 6000) 400)) ($t0 - 1000)), (New-FixEntry 'cargo build' @((New-FixSample ($t0 + 365 * $day) 9000), (New-FixSample ($t0 - 2000) 700)) ($t0 - 2000)))
+Assert-True (Add-NeedSample $dFut (New-S @{ Now = $t0 })) 'future samples: the write succeeds'
+$fe = @((Get-Store $dFut).entries)
+Assert-True ((@(@($fe | Where-Object { $_.key -eq 'cargo test -p core --lib' -and $_.kind -eq 'exact' }).samples | ForEach-Object { $_.peakMemMb }) -join ',') -eq '400,800' -and (@(@($fe | Where-Object { $_.key -eq 'cargo build' }).samples | ForEach-Object { $_.peakMemMb }) -join ',') -eq '700') 'future samples: the writer drops them from the entry it touched and, in the first sweep, from the one it did not'
+# L4: a sample whose number is junk is skipped alone; the entry still gives an estimate and nothing throws
+$smpJ = New-Smp 5000 1.0 ($t0 + 9000); $smpJ.avgCores = 'abc'
+$smpJ2 = New-Smp 6000 1.0 ($t0 + 9500); $smpJ2.sec = 'x'
+$smpJ3 = New-Smp 7000 1.0 ($t0 + 9700); $smpJ3.t = 'later'
+$eJunk = Est (@(New-Series @(500, 600, 700)) + @($smpJ, $smpJ2, $smpJ3))
+Assert-True ($eJunk -and $eJunk.Runs -eq 3 -and (Gb $eJunk) -eq 1.1) 'estimate: samples with a junk avgCores, sec or t are skipped one by one (the three good ones: 700 MB, 1.07 up to 1.1 GB)'
+# M6: one hash lookup per entry, the index is built once per store object (the audit: 30 misses cost 616 ms on 1,000 entries)
+$bigE = @(1..1000 | ForEach-Object { @{ machine = $(if ($_ % 2) { 'builder' } else { 'mini' }); kind = 'exact'; key = "cargo test -p crate$_ --lib"; class = 'unit'; used = $t0 + $_; samples = @((New-Smp 500 1.0 ($t0 + $_))) } })
+$bigStore = @{ schema = 'job-needs/1'; entries = $bigE } | ConvertTo-Json -Depth 6 -Compress | ConvertFrom-Json
+$builds0 = $script:NeedIndexBuilds
+$swE = [Diagnostics.Stopwatch]::StartNew()
+$hitsE = 0; foreach ($q in 1..90) { $r = Get-NeedEstimate $bigStore 'builder' @{ Exact = "cargo test -p crate$(2 * ($q % 400) + 1) --lib"; Family = "none$q" } $null $nowE; if ($r) { $hitsE++ } }
+$swMs = $swE.ElapsedMilliseconds
+Write-Host "info - 90 estimates on a 1,000-entry store: $swMs ms"
+Assert-True (($script:NeedIndexBuilds - $builds0) -eq 1 -and $hitsE -eq 90) 'estimate lookups: 90 of them on a 1,000-entry store build the index once (no scan per lookup) and find their entries'
+Assert-True ($null -eq (Get-NeedEstimate $bigStore 'builder' @{ Exact = 'cargo test -p crate2 --lib'; Family = '' } $null $nowE) -and ($script:NeedIndexBuilds - $builds0) -eq 1) 'estimate lookups: an entry of another machine is not found (the index is by machine, kind and key)'
+$bigStore2 = @{ schema = 'job-needs/1'; entries = @($bigE | Select-Object -First 4) } | ConvertTo-Json -Depth 6 -Compress | ConvertFrom-Json
+[void](Get-NeedEstimate $bigStore2 'builder' @{ Exact = 'x'; Family = '' } $null $nowE)
+Assert-True (($script:NeedIndexBuilds - $builds0) -eq 2) 'estimate lookups: another store object gets its own index'
+Assert-Equal (Gb (Est (New-Series @(500, 500, 500, 500, 500, 500, 500, 500, 500, 2000)))) 2.6 'a heavier latest run raises it at once: nine runs of 500 MB and one of 2000 MB (p90 alone would say 500 MB) give 2.6 GB'
+Assert-Equal (Gb (Est (New-Series @(1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 100)))) 1.5 'a lighter latest run does not lower it: nine runs of 1000 MB then one of 100 MB stay 1.5 GB (it lowers only as old runs leave the window)'
+Assert-Equal (Gb (Est (New-Series @(10)))) 0.5 'estimate floor: a 10 MB job still reserves MemMinGb (0.5 GB)'
+Assert-Equal (Gb (Get-NeedEstimate (New-EstStore (New-Series @(1000))) 'builder' $ek @{ MemMinGb = 3.0; MemPlusGb = 0.0; MemMarginPct = 0.0; Window = 10; MaxAgeDays = 30; CoresMarginPct = 25 } $nowE)) 3 'estimate: the knobs are the ranking''s Jobs.Learn (a floor of 3 GB)'
+$eNo = Est @((New-Smp 1024 0.0 ($t0 + 1000)))
+Assert-True ($eNo.Cores -eq 0 -and (Gb $eNo) -eq 1.7) 'estimate with no avgCores (a seeded history, memory only): Cores 0, the grant stands'
+Assert-Equal (Est @((New-Smp 100 1 ($t0 + 1) 'ok' 30), (New-Smp 100 2 ($t0 + 2) 'ok' 30), (New-Smp 100 3 ($t0 + 3) 'ok' 30), (New-Smp 100 4 ($t0 + 4) 'ok' 30))).Cores 4 'estimate cores: the p75 (3rd of 4 = 3 cores) x 1.25 = 3.75, up to 4'
+Assert-Equal (Est (@((New-Smp 100 0.0 ($t0 + 1)), (New-Smp 100 2.0 ($t0 + 2))))).Cores 3 'estimate cores: a sample with no cores figure is left out of the p75 (2 cores x 1.25 = 2.5, up to 3)'
+# the usable samples only
+$eMix = Est @((New-Smp 400 1 ($t0 + 1)), (New-Smp 9000 1 ($t0 + 2) 'infra'), (New-Smp 9000 1 ($t0 + 3) 'stopped'), (New-Smp 9000 1 ($t0 + 4) 'ok' 1), (New-Smp 0 1 ($t0 + 5)))
+Assert-True ($eMix.Runs -eq 1 -and (Gb $eMix) -eq 0.8) 'estimate: infra and stopped attempts, a run under 2 s and an unmeasured peak are not samples (hand-made store entries too)'
+Assert-True ($null -eq (Get-NeedEstimate (New-EstStore (New-Series @(1000))) 'builder' $ek $null ($t0 + 31 * $day))) 'estimate: a sample older than MaxAgeDays (30) is no longer one'
+# the chain: exact with 1 sample, family with 2, per machine
+$famOne = New-EstStore (New-Series @(800)) 'family'
+$famTwo = New-EstStore (New-Series @(800, 900)) 'family'
+Assert-True ($null -eq (Get-NeedEstimate $famOne 'builder' $ek $null $nowE)) 'chain: the family key counts with 2 samples, not 1'
+$ft = Get-NeedEstimate $famTwo 'builder' $ek $null $nowE
+Assert-True ($ft -and $ft.Match -eq 'family' -and $ft.Runs -eq 2) 'chain: ... with 2 it is the estimate (match family)'
+Assert-True ($null -eq (Get-NeedEstimate (New-EstStore (New-Series @(800, 900)) 'exact' 'cargo test -p core --lib' 'mini') 'builder' $ek $null $nowE)) 'chain: never across machines (the mini''s samples say nothing of the builder)'
+Assert-True ($null -eq (Get-NeedEstimate (New-EstStore (New-Series @(800))) 'builder' @{ Exact = 'cargo test -p other'; Family = '' } $null $nowE)) 'chain: another key, no family: the class table'
+# through the store file: a failed short run does not lower it, a failed heavy one raises it
+$dE = New-TestRoot
+[void](Add-NeedSample $dE (New-S @{ Now = ($t0 + 1000); PeakMb = 1000 }))
+$beforeE = Gb (Get-NeedEstimate (Read-NeedStore $dE) 'builder' $ek $null $nowE)
+Assert-True (-not (Add-NeedSample $dE (New-S @{ Now = ($t0 + 2000); Outcome = 'failed'; PeakMb = 300; Sec = 6 }))) 'estimate: a failed short run (300 MB in 6 s) is not stored'
+Assert-Equal (Gb (Get-NeedEstimate (Read-NeedStore $dE) 'builder' $ek $null $nowE)) $beforeE 'estimate: so it does not lower the estimate'
+[void](Add-NeedSample $dE (New-S @{ Now = ($t0 + 3000); Outcome = 'failed'; PeakMb = 3000; Sec = 20 }))
+Assert-Equal (Gb (Get-NeedEstimate (Read-NeedStore $dE) 'builder' $ek $null $nowE)) 4.4 'estimate: a failed heavy run (3000 MB) raises it (3000 / 1024 x 1.4 + 0.25 = 4.35, up to 4.4)'
+
+# Get-JobNeed with an estimate: the cap, the floor, the grant
+$est = { param($gb, $cores = 2, $runs = 7) @{ From = 'history'; Match = 'exact'; Runs = $runs; MemGb = $gb; Cores = $cores } }
+$nClass = Get-JobNeed 'test' $mBuilder $rk
+Assert-True ($nClass.MemGb -eq 6 -and $nClass.Threads -eq 16 -and $nClass.Grant -eq 16 -and $nClass.From -eq 'class' -and $nClass.Runs -eq 0 -and -not $nClass.Whole) 'need: no estimate gives the class value (6 GB, 16 threads, the grant is the threads, from class)'
+Assert-True ((Get-JobNeed 'no-such-class' $mBuilder $rk).From -eq 'default') 'need: a class with no Needs entry is from default'
+$nL = Get-JobNeed 'test' $mBuilder $rk $null (& $est 1.8)
+Assert-True ($nL.MemGb -eq 1.8 -and $nL.MinMemGb -eq 1.8 -and $nL.Threads -eq 2 -and $nL.Grant -eq 16 -and $nL.From -eq 'history' -and $nL.Runs -eq 7 -and $nL.Match -eq 'exact' -and -not $nL.Whole -and -not $nL.Exclusive) 'need: an estimate reserves its memory and threads (1.8 GB, 2), the grant stays the class share (16), from history, 7 runs, match exact'
+Assert-Equal (Get-JobNeed 'test' $mBuilder $rk $null (& $est 9.0)).MemGb 9 'need: a learned value may exceed the class table (reserving less than a job has used is how a machine runs out of memory)'
+$nCap = Get-JobNeed 'test' $mBuilder $rk $null (& $est 40.0)
+Assert-True ($nCap.MemGb -eq 26 -and $nCap.Whole -and $nCap.MinMemGb -eq 6 -and $nCap.From -eq 'history') 'need cap: an estimate above an empty machine''s room (32 - 6 = 26 GB) is clamped and becomes Whole, with the class Default as its start floor'
+Assert-Equal (Get-JobNeed 'test' $mBuilder $rk $null (& $est 1.8 0)).Threads 16 'need: no cores in the estimate (a seeded history): the grant is the reservation'
+Assert-Equal (Get-JobNeed 'test' $mBuilder $rk $null (& $est 1.8 40)).Threads 16 'need: cores above the grant are clamped to it'
+$nGateE = Get-JobNeed 'gate' $mBuilder $rk $null (& $est 1.0)
+Assert-True ($nGateE.Exclusive -and $nGateE.MemGb -eq 32 -and $nGateE.Threads -eq 32 -and $nGateE.Grant -eq 32 -and $nGateE.From -eq 'class' -and $nGateE.MinMemGb -eq 12) 'need: an exclusive class ignores the estimate (the whole machine, the table''s start floor of 12 GB)'
+$rkOff = @{} + $rk; $rkOff.Jobs = @{} + $rk.Jobs; $rkOff.Jobs.Learn = @{ Enabled = $false }
+Assert-True ((Get-JobNeed 'test' $mBuilder $rkOff $null (& $est 1.8)).From -eq 'class' -and (Get-JobNeed 'test' $mBuilder $rkOff $null (& $est 1.8)).MemGb -eq 6) 'need: Jobs.Learn.Enabled = $false gives the class table, the estimate is not read'
+Assert-True ($nL.Grant -eq 16 -and (Get-NeedGrant $nL) -eq 16 -and (Get-NeedGrant @{ Threads = 8 }) -eq 8 -and (Get-NeedGrant $null) -eq 0) 'grant: Get-NeedGrant reads Grant, else Threads'
+$thE = Get-JobThreadEnv $nL $mBuilder $rk
+Assert-True ($thE['CARGO_BUILD_JOBS'] -eq '16' -and $thE['RUST_TEST_THREADS'] -eq '16') 'grant left alone: CARGO_BUILD_JOBS and RUST_TEST_THREADS are the class share (16), not the learned 2 threads'
+# the ticket's key against the store
+$kmap = Get-TicketNeedKeys @('powershell', '-File', 'Test\Q.ps1') 'test' @{ Presets = @('cargo'); Wrappers = @() }
+Assert-True ($kmap.Exact -ceq 'powershell -File Test/Q.ps1' -and $kmap.Windows.Exact -ceq 'powershell -File test/q.ps1' -and $kmap.Family -ceq 'powershell Test/Q.ps1' -and $kmap.Windows.Family -ceq 'powershell test/q.ps1') 'ticket key: the keys of a Windows worker (script paths lower case) and of the others, both stored'
+$dT = New-TestRoot
+[void](Add-NeedSample $dT (New-S @{ Machine = 'builder'; Os = 'windows'; Command = @('powershell', '-File', 'Test\Q.ps1'); Config = @{}; PeakMb = 500; AvgCores = 1.0; Now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }))
+$rkS = @{} + $rk; $rkS.NeedStore = Read-NeedStore $dT
+$tkN = [pscustomobject]@{ Id = 't1'; Class = 'test'; Command = 'powershell -File Test\Q.ps1'; NeedKey = $kmap }
+$tkOld = [pscustomobject]@{ Id = 't2'; Class = 'test'; Command = 'powershell -File Test\Q.ps1' }
+$mMini = [pscustomobject]@{ Name = 'mini'; Os = 'macos'; MemGb = '16'; Threads = '12'; KeepFreeGb = '2'; MaxJobs = 3; Transport = 'ssh' }
+$tnW = Get-TicketNeed $tkN $mBuilder $rkS; $tnO = Get-TicketNeed $tkOld $mBuilder $rkS; $tnM = Get-TicketNeed $tkN $mMini $rkS
+Assert-True ($tnW.From -eq 'history' -and $tnW.Runs -eq 1 -and $tnW.MemGb -eq 1 -and $tnW.Threads -eq 2 -and $tnW.Grant -eq 16) 'ticket need: the stored key finds the Windows worker''s history (1 run of 500 MB: 1 GB, 2 threads, grant 16)'
+Assert-True ($tnO.From -eq 'history' -and $tnO.MemGb -eq 1) 'ticket need: a ticket from older code (no NeedKey) is keyed by its Command'
+Assert-True ($tnM.From -eq 'class' -and $tnM.MemGb -eq 6) 'ticket need: another machine has no history of it: the class table'
+Assert-True ((Get-TicketNeed $tkN $mBuilder $rk).From -eq 'class') 'ticket need: no store in the ranking gives the class table'
+$rkE = @{} + $rk; $rkE.NeedStore = [pscustomobject]@{ schema = 'job-needs/1'; entries = @() }
+Assert-True ((Get-TicketNeed $tkN $mBuilder $rkE).From -eq 'class' -and (Get-TicketNeed $tkN $mBuilder $rkE).MemGb -eq 6) 'ticket need: an empty store gives the class table'
+$tkGate = [pscustomobject]@{ Id = 't3'; Class = 'gate'; Command = 'powershell -File Test\Q.ps1' }
+$tnG = Get-TicketNeed $tkGate $mBuilder $rkS
+Assert-True ($tnG.Exclusive -and $tnG.From -eq 'class' -and $tnG.MemGb -eq 32) 'ticket need: an exclusive class ignores a full store (the same command, class gate: the whole machine)'
+$rkSOff = @{} + $rkS; $rkSOff.Jobs = @{} + $rk.Jobs; $rkSOff.Jobs.Learn = @{ Enabled = $false }
+Assert-True ((Get-TicketNeed $tkN $mBuilder $rkSOff).From -eq 'class') 'ticket need: Learn.Enabled = $false ignores the store'
+# the queue's own use: the store of this poll, in the ranking
+$rkQ = @{} + $rk
+Set-RankingNeedStore $rkQ $dT
+Assert-True ([bool]$rkQ.NeedStore -and (Get-TicketNeed $tkN $mBuilder $rkQ).From -eq 'history') 'queue: Set-RankingNeedStore puts the jobs folder''s store in the ranking'
+Set-RankingNeedStore $rkQ (New-TestRoot)
+Assert-True ($null -eq $rkQ.NeedStore) 'queue: no store file: none'
+
+# -Seed: the journal's peaks become samples (memory only), once
+$dS = New-TestRoot
+$jt = $t0 + 5000
+$jAtt = { param($machine, $outcome, $peak, $ms = 60000) [pscustomobject]@{ machine = $machine; started = $jt; ended = ($jt + $ms); outcome = $outcome; peakMemMb = $peak } }
+$jEntries = @(
+    [pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib --no-fail-fast'; attempts = @((& $jAtt 'builder' 'ok' 900), (& $jAtt 'builder' 'infra' 5000 61000)) },
+    [pscustomobject]@{ kind = 'group'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @() },
+    [pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @((& $jAtt 'desktop' 'ok' 700), (& $jAtt 'gone' 'ok' 700), (& $jAtt 'builder' 'ok' 0)) })
+$seedCfg = @{ Presets = @('cargo') }
+$seedMachines = @{ builder = $mBuilder; desktop = $mDesk }
+Assert-Equal (Import-NeedSeed $dS $jEntries $seedMachines $seedCfg) 1 'seed: one sample: the finished attempt with a peak on a measured machine (infra, no peak, the dispatcher, an unknown machine and a group are not)'
+$sd = Get-Store $dS; $sdx = @($sd.entries | Where-Object kind -eq 'exact')[0]
+Assert-True ($sdx.key -ceq 'cargo test -p core --lib' -and @($sdx.samples)[0].peakMemMb -eq 900 -and @($sdx.samples)[0].sec -eq 60 -and @($sdx.samples)[0].avgCores -eq 0 -and @($sdx.samples)[0].t -eq ($jt + 60000)) 'seed: under the command''s key, 900 MB, 60 s, no cores, at the time the attempt ended'
+Assert-Equal (Import-NeedSeed $dS $jEntries $seedMachines $seedCfg) 0 'seed: a second import adds nothing'
+$eSeed = Get-NeedEstimate (Read-NeedStore $dS) 'builder' $ek $null ($jt + 120000)
+Assert-True ($eSeed.Runs -eq 1 -and $eSeed.Cores -eq 0 -and (Gb $eSeed) -eq 1.5) 'seed: the estimate counts it on day one (900 MB: 1.5 GB), with no cores (the grant stands)'
+
+# M3: a seed after the runner's live samples counts nothing twice
+$endS = $t0 + 600000
+$jOne = { param($att) @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @($att) }) }
+$attS = { param($peak = 900, $extra = @{}) $o = [ordered]@{ machine = 'builder'; started = ($endS - 60000); ended = $endS; outcome = 'ok'; peakMemMb = $peak }; foreach ($k in $extra.Keys) { $o[$k] = $extra[$k] }; [pscustomobject]$o }
+$dM3 = New-TestRoot
+[void](Add-NeedSample $dM3 (New-S @{ Now = ($endS + 1500); PeakMb = 900; Sec = 58; CpuSec = 58 }))
+Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 900)) $seedMachines $seedCfg) 0 'seed: a live sample 1.5 s after the attempt''s end, the same peak: the attempt is that run, nothing is added'
+Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 900 @{ cpuSec = 58; avgCores = 1 })) $seedMachines $seedCfg) 0 'seed: an attempt that carries cpuSec / avgCores was sampled live by the runner: not imported'
+$dM3b = New-TestRoot
+Assert-Equal (Import-NeedSeed $dM3b (& $jOne (& $attS 900 @{ cpuSec = 58; avgCores = 1 })) $seedMachines $seedCfg) 0 'seed: a measured attempt is skipped even when the store has nothing of it'
+Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 1500)) $seedMachines $seedCfg) 1 'seed: another peak at the same time is another run: it is added'
+$dM3c = New-TestRoot
+[void](Add-NeedSample $dM3c (New-S @{ Now = ($endS + 11 * 60000); PeakMb = 900; Sec = 58 }))
+Assert-Equal (Import-NeedSeed $dM3c (& $jOne (& $attS 900)) $seedMachines $seedCfg) 1 'seed: a sample of the same peak 11 minutes away is another run'
+# N2: all the samples of a seed are written under one lock
+$dN2 = New-TestRoot
+$jMany = @(1..5 | ForEach-Object { [pscustomobject]@{ kind = 'test'; class = 'unit'; command = "cargo test -p crate$_ --lib"; attempts = @([pscustomobject]@{ machine = 'builder'; started = ($endS - 60000); ended = ($endS + $_); outcome = 'ok'; peakMemMb = (500 + $_) }, [pscustomobject]@{ machine = 'builder'; started = ($endS - 60000); ended = ($endS + 3600000 + $_); outcome = 'ok'; peakMemMb = (700 + $_) }) } })
+$script:locks = 0; $script:NeedHook = { param($n, $a) if ($n -eq 'locked') { $script:locks++ } }
+$gotN2 = Import-NeedSeed $dN2 $jMany $seedMachines $seedCfg
+$script:NeedHook = $null
+Assert-True ($gotN2 -eq 10 -and $script:locks -eq 1 -and @((Get-Store $dN2).entries | Where-Object kind -eq 'exact').Count -eq 5) 'seed: ten attempts of five commands are stored in one locked write (one lock, ten samples)'
+Assert-Equal (Import-NeedSeed $dN2 $jMany $seedMachines $seedCfg) 0 'seed: and a second import still adds nothing'
+
+# N1: the estimate cache is keyed by the knobs too
+$dN1 = New-TestRoot
+[void](Add-NeedSample $dN1 (New-S @{ Machine = 'builder'; Os = 'windows'; Command = @('powershell', '-File', 'Test\Q.ps1'); Config = @{}; PeakMb = 1000; AvgCores = 1.0; Now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }))
+$rkK = @{} + $rk; $rkK.NeedStore = Read-NeedStore $dN1
+$gb1 = (Get-TicketEstimate $tkN $mBuilder $rkK).MemGb
+$rkK2 = @{} + $rkK; $rkK2.Jobs = @{} + $rk.Jobs; $rkK2.Jobs.Learn = @{ MemPlusGb = 4 }
+$gb2 = (Get-TicketEstimate $tkN $mBuilder $rkK2).MemGb
+Assert-True ($gb2 -gt $gb1 + 3.5 -and (Get-TicketEstimate $tkN $mBuilder $rkK).MemGb -eq $gb1) 'estimate cache: the same store and key under other Learn knobs (MemPlusGb 4) is a new answer, and the first ranking still gets its own'
+
 Complete-Tests

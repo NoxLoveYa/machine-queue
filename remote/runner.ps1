@@ -10,7 +10,19 @@
 param([Parameter(Mandatory = $true)][string]$RunDir)
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
-$job = Get-Content -Raw -LiteralPath "$RunDir\job.json" | ConvertFrom-Json
+# A job file that is missing, torn or corrupt reads as nothing, and a runner that went on with nothing would make folders at the drive root (`\lock`): the fields every step
+# needs are checked as soon as the log and Exit-Early exist (below), and the run ends as infrastructure with the reason.
+$job = $null; $jobProblem = ''
+try { $job = Get-Content -Raw -LiteralPath "$RunDir\job.json" -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { $jobProblem = "job.json cannot be read ($($_.Exception.Message))" }
+if (-not $jobProblem) {
+    $missing = @()
+    foreach ($f in 'root', 'worktree', 'runId', 'ref') { if (-not "$($job.$f)".Trim()) { $missing += $f } }
+    if (-not @($job.command).Count -or -not "$(@($job.command)[0])") { $missing += 'command' }
+    if ($missing.Count) { $jobProblem = "job.json is incomplete (no $($missing -join ', '))" }
+    elseif (-not [IO.Path]::IsPathRooted("$($job.root)") -or "$($job.root)".TrimEnd('\', '/').Length -le 2) { $jobProblem = "job.json names no usable root folder ('$($job.root)')" }
+    elseif ("$($job.worktree)" -cnotmatch '^[A-Za-z0-9._-]+$' -or "$($job.worktree)" -match '^\.+$') { $jobProblem = "job.json names a worktree folder that is not a plain name ('$($job.worktree)')" }
+}
+if ($jobProblem) { $job = [pscustomobject]@{ root = ''; worktree = ''; pathAppend = @(); prefix = 'mq'; runId = ''; command = @() } }
 # the machine's own PATH additions (its `PathAppend` key), appended last so what the system provides still wins; `%VAR%` and a leading `~/` expanded here
 foreach ($pa in @($job.pathAppend)) {
     $pa = "$pa"; if (-not $pa) { continue }
@@ -28,27 +40,60 @@ $slotLimit = if ($job.slotLimit) { [int]$job.slotLimit } else { 600 }
 # runner for the same run folder (a retried `start` that was not caught by the agent's claim) finds it taken and goes away without touching anything.
 try { $runnerLock = New-Object IO.FileStream("$RunDir\runner.lock", 'OpenOrCreate', 'ReadWrite', 'None') } catch { exit 3 }
 
-$log = New-Object IO.StreamWriter((New-Object IO.FileStream("$RunDir\log", 'Append', 'Write', 'ReadWrite')), (New-Object Text.UTF8Encoding $false))
-$log.AutoFlush = $true
-function Log([string]$m) { $log.WriteLine("remote: $m") }
+function New-LogWriter { $w = New-Object IO.StreamWriter((New-Object IO.FileStream("$RunDir\log", 'Append', 'Write', 'ReadWrite')), (New-Object Text.UTF8Encoding $false)); $w.AutoFlush = $true; $w }
+$log = $null; try { $log = New-LogWriter } catch { }
+# The test hook `testDiskFull` (job file): every write of a run file and of the log fails with "not enough space on the disk" until the log has been cleared to make room.
+$script:testFull = [bool]$job.testDiskFull
+function Assert-NoTestFull { if ($script:testFull) { throw (New-Object IO.IOException 'There is not enough space on the disk.', -2147024784) } }
+# ERROR_DISK_FULL (112) and ERROR_HANDLE_DISK_FULL (39) in the low word of an exception's HResult, anywhere in its chain.
+function Test-DiskFull($ex) { for ($e = $ex; $e; $e = $e.InnerException) { $h = [int]($e.HResult -band 0xFFFF); if ($h -eq 112 -or $h -eq 39) { return $true } }; $false }
+# A log line never fails the run: a write that fails (the disk is full) is remembered, not thrown.
+$script:logError = $null
+function Log([string]$m) { try { Assert-NoTestFull; $log.WriteLine("remote: $m") } catch { $script:logError = $_.Exception } }
 # A reader (the watchdog thread's ReadAllText of `state` every 2 s, the agent's poll) may hold the file for an instant: its share mode refuses the writer,
 # and one such collision ended a run as a runner error (exit 3, infrastructure). So a write is tried again for up to 2 s.
 function Write-RunFile([string]$name, [string]$text) {
     for ($i = 0; ; $i++) {
-        try { [IO.File]::WriteAllText("$RunDir\$name", $text); return } catch [IO.IOException] { if ($i -ge 20) { throw }; Start-Sleep -Milliseconds 100 }
+        try { Assert-NoTestFull; [IO.File]::WriteAllText("$RunDir\$name", $text); return } catch [IO.IOException] { if ($i -ge 20 -or (Test-DiskFull $_.Exception)) { throw }; Start-Sleep -Milliseconds 100 }
     }
 }
+# The one file of this run that can be big is the log: when nothing else can be written (the disk is full) its text goes, so that the reason and the exit file fit. The writer is
+# opened again at the new end (a stream in append mode cannot seek back). $false when even that was refused.
+function Clear-RunLog {
+    try {
+        $fs = New-Object IO.FileStream("$RunDir\log", 'Open', 'Write', 'ReadWrite'); try { $fs.SetLength(0) } finally { $fs.Dispose() }
+        $script:testFull = $false
+        try { $log.Dispose() } catch { }
+        $script:log = $null; try { $script:log = New-LogWriter } catch { }
+        $true
+    } catch { $false }
+}
 function Set-State([string]$s) { Write-RunFile 'state' $s }
-function Set-Infra([string]$why) { Write-RunFile 'infra' ($why -replace '[|\r\n]', ' ') }
-# The exit file comes last and appears whole (rename): the poller finishes when it sees it and the log is complete.
-function Write-ExitFile([int]$c) { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); Move-Item -Force "$RunDir\exit.tmp" "$RunDir\exit" }
+# The reason is written in a try of its own: when the run folder cannot be written (the disk is full) the log is cleared for room and the reason says so, `disk full on <root>`
+# first (the poller prints it; the queue reads it as infrastructure). Never throws.
+function Set-Infra([string]$why) {
+    $text = $why -replace '[|\r\n]', ' '
+    $err = $null
+    try { Write-RunFile 'infra' $text; return } catch { $err = $_.Exception }
+    $lead = if (Test-DiskFull $err) { "disk full on $root" } else { "cannot write the run folder on $root ($($err.Message -replace '[|\r\n]', ' '))" }
+    if (Clear-RunLog) { try { Write-RunFile 'infra' "${lead}: $text"; Log "$lead; the log was cleared to make room" } catch { } }
+}
+# The exit file comes last and appears whole (rename): the poller finishes when it sees it and the log is complete. With no room for the temp file it is written in place
+# (one digit: a poll reads it whole or not at all), and as the last resort after the log has been cleared. Never throws: a run must not end without one.
+function Write-ExitFile([int]$c) {
+    try { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); Move-Item -Force "$RunDir\exit.tmp" "$RunDir\exit"; return } catch { }
+    try { [IO.File]::WriteAllText("$RunDir\exit", "$c"); return } catch { }
+    if (Clear-RunLog) { try { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); Move-Item -Force "$RunDir\exit.tmp" "$RunDir\exit" } catch { try { [IO.File]::WriteAllText("$RunDir\exit", "$c") } catch { } } }
+}
 # state done, then the exit file: the exit file is written whatever the state write does (a write that fails after its retries must not leave a finished run with no exit)
 function Write-Done([int]$c) { try { Set-State 'done' } catch { Log "could not write the state: $($_.Exception.Message)" } finally { Write-ExitFile $c } }
 # The runner cannot even start its work: infrastructure (exit 3), before any lock is taken.
 function Exit-Early([string]$why) {
     Log "runner error: $why"; Set-Infra "runner error: $why"; Write-Done 3
-    $log.Dispose(); exit 3
+    try { $log.Dispose() } catch { }
+    exit 3
 }
+if ($jobProblem) { Exit-Early $jobProblem }
 
 # Constrained PowerShell (AppLocker, WDAC) cannot Add-Type: say so instead of failing later with a misleading 127.
 $mode = "$($ExecutionContext.SessionState.LanguageMode)"
@@ -335,6 +380,9 @@ function Get-StartTicks([int]$id) {
     try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction Stop; if ($c) { return [long]$c.CreationDate.ToUniversalTime().ToFileTimeUtc() } else { return [long]0 } } catch { return [long]-1 }
 }
 function Test-SameStart([long]$a, [long]$b) { [Math]::Abs($a - $b) -le 50 }
+# The age in seconds of a file stamped $fileUtc, at $nowUtc: UTC against UTC, so the daylight-saving step never moves it (local time minus local time is an hour wrong across it,
+# and a `nopoller` stop of every run followed). A stamp from the future is age 0. A duration inside this process is a Stopwatch. (The same text is in lib/job-queue.ps1 and agent.ps1.)
+function Get-AgeSeconds([datetime]$nowUtc, [datetime]$fileUtc) { [Math]::Max(0.0, ($nowUtc.ToUniversalTime() - $fileUtc.ToUniversalTime()).TotalSeconds) }
 # This runner is named `<pid> <start>`: -Stop, prune and the locks tell it from a stranger that was given its pid later. Its own start is
 # read up to 3 times; when it stays unreadable the run ends here (infrastructure), before any lock is taken: nobody could prove who holds them.
 $myStart = [long]-1
@@ -344,7 +392,7 @@ for ($try = 0; $try -lt 3 -and $myStart -le 0; $try++) {
 }
 $me = "$PID $myStart"
 if ($job.testDelayBeforePidMs) { Start-Sleep -Milliseconds ([int]$job.testDelayBeforePidMs) }      # test hook: a runner that is slow to say it is there
-[IO.File]::WriteAllText("$RunDir\pid", $me)
+try { [IO.File]::WriteAllText("$RunDir\pid", $me) } catch { Exit-Early "cannot write $RunDir\pid ($($_.Exception.Message))" }
 if ($myStart -le 0) { Exit-Early "cannot read this runner's own start time (pid $PID)" }
 # A `stop` that came before this runner began (the agent gave up waiting for it, or -Stop ran early): no work at all.
 if (Test-Path "$RunDir\stop") {
@@ -354,8 +402,10 @@ if (Test-Path "$RunDir\stop") {
     Log 'stopped by -Stop before the runner started any work'; Set-Infra $(if ($byHand) { 'stopped by hand: -Stop (before the run started)' } else { 'stopped by -Stop (before the run started)' }); Write-Done $c0
     $log.Dispose(); exit $c0
 }
-[IO.File]::WriteAllText("$RunDir\polled", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())")     # the poller's clock starts now
-Set-State 'starting'
+try {
+    [IO.File]::WriteAllText("$RunDir\polled", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())")     # the poller's clock starts now
+    Set-State 'starting'
+} catch { Exit-Early "cannot write the run folder ($($_.Exception.Message))" }
 
 # Heartbeat: a thread of its own, so a silent compile still beats. The poller reads the file's age (the machine's own clock).
 # $ux: what the usage sampler measured last (shared with it); $uxLock: held by the sampler while it writes `usage` and by this thread for the final line.
@@ -376,24 +426,26 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
 #    the busiest processes of the tree (`hung: no CPU for N s (tree: cl.exe 4120 12.0 s, ...)`).
 [void]$ps.AddScript({
     param($hb, $busy, $dir, $limit, $runLimit, $idleSec, $idleMs, $ux, $uxLock)
-    $t0 = $null; $samples = New-Object Collections.ArrayList
+    # Durations here are a Stopwatch's seconds (monotonic: the daylight-saving step or a clock set back moves none of them); the age of a FILE is UTC against UTC.
+    $t0 = $null; $samples = New-Object Collections.ArrayList; $clk = [Diagnostics.Stopwatch]::StartNew()
+    function Get-AgeSeconds([datetime]$nowUtc, [datetime]$fileUtc) { [Math]::Max(0.0, ($nowUtc.ToUniversalTime() - $fileUtc.ToUniversalTime()).TotalSeconds) }
     # The usage sampler (docs/transport.md, "Usage"): every loop (2 s) while the state is `running`, whatever the hang rule says. It keeps the last 30 samples (60 s)
     # of the command's tree: committed memory, the job's CPU time. `<RunDir>\usage` is one line of key=value tokens, rewritten whole through a rename. The numbers go to
     # $ux (shared) so the main thread can write the final line from them; $uxLock keeps a late tick from overwriting that final line.
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $U = @{ T0 = $null; Pk = 0.0; S = New-Object Collections.ArrayList }
     function Write-Usage([long]$cpu) {
-        $now = Get-Date
-        if (-not $U.T0) { $U.T0 = $now }
+        $now = $clk.Elapsed.TotalSeconds
+        if ($null -eq $U.T0) { $U.T0 = $now }
         $mem = [MqJob]::CommitMb(); $pkMb = [MqJob]::PeakMb()
         [void]$U.S.Add(@($now, $cpu, $mem)); while ($U.S.Count -gt 30) { $U.S.RemoveAt(0) }
         $mx = 0; foreach ($s in $U.S) { if ($s[2] -gt $mx) { $mx = $s[2] } }
         # cores30: the CPU over the newest sample at least 30 s back (the oldest one while the run is younger); peak_cores: the largest average over 10 s so far
-        $b = $U.S[0]; for ($i = $U.S.Count - 1; $i -ge 0; $i--) { if (($now - $U.S[$i][0]).TotalSeconds -ge 30) { $b = $U.S[$i]; break } }
-        $c30 = 0.0; $dt = ($now - $b[0]).TotalSeconds; if ($dt -ge 1) { $c30 = ($cpu - $b[1]) / 1000 / $dt }
-        $w = $U.S[0]; for ($i = $U.S.Count - 1; $i -ge 0; $i--) { if (($now - $U.S[$i][0]).TotalSeconds -ge 10) { $w = $U.S[$i]; break } }
-        $dw = ($now - $w[0]).TotalSeconds; if ($dw -ge 2) { $p10 = ($cpu - $w[1]) / 1000 / $dw; if ($p10 -gt $U.Pk) { $U.Pk = $p10 } }
-        $runSec = [int]($now - $U.T0).TotalSeconds
+        $b = $U.S[0]; for ($i = $U.S.Count - 1; $i -ge 0; $i--) { if (($now - $U.S[$i][0]) -ge 30) { $b = $U.S[$i]; break } }
+        $c30 = 0.0; $dt = ($now - $b[0]); if ($dt -ge 1) { $c30 = ($cpu - $b[1]) / 1000 / $dt }
+        $w = $U.S[0]; for ($i = $U.S.Count - 1; $i -ge 0; $i--) { if (($now - $U.S[$i][0]) -ge 10) { $w = $U.S[$i]; break } }
+        $dw = ($now - $w[0]); if ($dw -ge 2) { $p10 = ($cpu - $w[1]) / 1000 / $dw; if ($p10 -gt $U.Pk) { $U.Pk = $p10 } }
+        $runSec = [int]($now - $U.T0)
         [Threading.Monitor]::Enter($uxLock)
         try {
             if ($ux.Final) { return }
@@ -428,27 +480,27 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
                     if ($on) { [IO.File]::WriteAllText("$dir\preempted", $t); $why = 'busy' }
                 }
                 if (-not $why -and (Test-Path "$dir\polled")) {
-                    $age = ((Get-Date) - [IO.File]::GetLastWriteTime("$dir\polled")).TotalSeconds
+                    $age = Get-AgeSeconds ([DateTime]::UtcNow) ([IO.File]::GetLastWriteTimeUtc("$dir\polled"))
                     if ($age -gt $limit) { [IO.File]::WriteAllText("$dir\nopoller", "$([int]$age)"); $why = 'nopoller' }
                 }
                 if (-not $why) {
-                    $now = Get-Date
-                    if (-not $t0) { $t0 = $now }
+                    $now = $clk.Elapsed.TotalSeconds
+                    if ($null -eq $t0) { $t0 = $now }
                     if ((Test-Path "$dir\hung") -or (Test-Path "$dir\limit")) { $why = 'again' }
-                    elseif ($runLimit -gt 0 -and ($now - $t0).TotalSeconds -ge $runLimit) { [IO.File]::WriteAllText("$dir\limit", "time limit $runLimit s"); $why = 'limit' }
+                    elseif ($runLimit -gt 0 -and ($now - $t0) -ge $runLimit) { [IO.File]::WriteAllText("$dir\limit", "time limit $runLimit s"); $why = 'limit' }
                     elseif ($idleSec -gt 0) {
                         $cpu = $cpuU
                         if ($cpu -ge 0) {
                             [void]$samples.Add(@($now, $cpu))
-                            while ($samples.Count -gt 1 -and ($now - $samples[1][0]).TotalSeconds -ge $idleSec) { $samples.RemoveAt(0) }
+                            while ($samples.Count -gt 1 -and ($now - $samples[1][0]) -ge $idleSec) { $samples.RemoveAt(0) }
                             $b = $samples[0]
-                            if (($now - $b[0]).TotalSeconds -ge $idleSec -and ($cpu - $b[1]) -lt $idleMs) {
+                            if (($now - $b[0]) -ge $idleSec -and ($cpu - $b[1]) -lt $idleMs) {
                                 $top = @([MqJob]::Pids() | ForEach-Object {
                                     $pr = Get-Process -Id $_ -ErrorAction SilentlyContinue
                                     if ($pr) { $c = 0.0; try { $c = [double]$pr.CPU } catch { }; [pscustomobject]@{ N = $pr.ProcessName; Id = $pr.Id; C = $c } }
                                 } | Sort-Object C -Descending | Select-Object -First 5 | ForEach-Object { '{0} {1} {2:N1} s' -f $_.N, $_.Id, $_.C })
                                 if ($top.Count -eq 0) { $top = @('no process left') }
-                                [IO.File]::WriteAllText("$dir\hung", "hung: no CPU for $([int]($now - $b[0]).TotalSeconds) s (tree: $($top -join ', '))"); $why = 'hung'
+                                [IO.File]::WriteAllText("$dir\hung", "hung: no CPU for $([int]($now - $b[0])) s (tree: $($top -join ', '))"); $why = 'hung'
                             }
                         }
                     }
@@ -486,7 +538,7 @@ function Lock-Dir([string]$dir) {
         if (-not $text) {
             # the owner made the folder and has not written its pid yet
             $made = (Get-Item $dir -ErrorAction SilentlyContinue)
-            if ($made -and ((Get-Date) - $made.CreationTime).TotalSeconds -lt 10) { return $false }
+            if ($made -and (Get-AgeSeconds ([DateTime]::UtcNow) $made.CreationTimeUtc) -lt 10) { return $false }
         } elseif (Test-OwnerAlive $text) { return $false }
         $tomb = "$dir.stale.$PID." + [Guid]::NewGuid().ToString('N').Substring(0, 6)
         try { [IO.Directory]::Move($dir, $tomb) } catch { return $false }     # another contender won the takeover
@@ -514,7 +566,7 @@ function Test-Abort {
     $bn = Get-BusyNow
     if ($bn) { throw "preempted: the busy flag says '$bn'" }
     if (Test-Path "$RunDir\polled") {
-        $age = ((Get-Date) - [IO.File]::GetLastWriteTime("$RunDir\polled")).TotalSeconds
+        $age = Get-AgeSeconds ([DateTime]::UtcNow) ([IO.File]::GetLastWriteTimeUtc("$RunDir\polled"))
         if ($age -gt $pollLimit) { throw "no poller for $([int]$age) s (nobody follows this run)" }
     }
 }
@@ -565,19 +617,19 @@ try {
     New-Item -ItemType Directory -Force "$root\lock", "$root\slot" | Out-Null
     # One run per worktree at a time (a build tool's own lock would serialise them anyway).
     Set-State 'waiting-worktree'
-    $t0 = Get-Date
+    $t0 = [Diagnostics.Stopwatch]::StartNew()
     while (-not (Lock-Dir "$root\lock\$($job.worktree)")) {
         Test-Abort
-        if (((Get-Date) - $t0).TotalSeconds -gt 600) { throw 'the worktree is busy with another run for 10 minutes' }
+        if ($t0.Elapsed.TotalSeconds -gt 600) { throw 'the worktree is busy with another run for 10 minutes' }
         Start-Sleep -Seconds 2
     }
     Set-State 'waiting-slot'
-    $slot = 0; $told = $false; $t0 = Get-Date
+    $slot = 0; $told = $false; $t0 = [Diagnostics.Stopwatch]::StartNew()
     while (-not $slot) {
         for ($i = 1; $i -le [int]$job.slots -and -not $slot; $i++) { if (Lock-Dir "$root\slot\$i") { $slot = $i } }
         if (-not $slot) {
             Test-Abort
-            if (((Get-Date) - $t0).TotalSeconds -gt $slotLimit) { throw "no free slot for $slotLimit s (of $($job.slots)); the machine is busy with other runs" }
+            if ($t0.Elapsed.TotalSeconds -gt $slotLimit) { throw "no free slot for $slotLimit s (of $($job.slots)); the machine is busy with other runs" }
             if (-not $told) { Log "waiting for a free slot (of $($job.slots))"; $told = $true }
             Start-Sleep -Seconds 2
         }
@@ -677,6 +729,6 @@ try {
     foreach ($d in $held) { if ((Get-Content "$d\pid" -ErrorAction SilentlyContinue) -eq $me) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue } }
 }
 Write-Done $code
-$log.Dispose()
-$ps.Stop(); $rs.Dispose()
+try { $log.Dispose() } catch { }
+try { $ps.Stop(); $rs.Dispose() } catch { }
 exit $code

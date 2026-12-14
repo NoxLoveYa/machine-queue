@@ -68,6 +68,28 @@ write_exit() {
   [ -n "$1" ] && printf %s "$1" > "$RD/infra"
   echo "${2:-3}" > "$RD/exit.tmp" && mv "$RD/exit.tmp" "$RD/exit"
 }
+# The command of a run whose runner is gone. `child` holds `<pid> <start>` (the runner writes both): only a process that still has that start is ours (a reused pid is
+# a stranger; a start that was not recorded proves nothing). Its process group and its tree get TERM, and KILL after 5 s. $1 = the run folder.
+kill_child() {
+  local cf cp cs p pids i alive
+  cf="$(small "$1/child")"; [ -n "$cf" ] || return 0
+  cp="${cf%% *}"; cs="${cf#* }"
+  [ "$cf" != "$cp" ] && [ -n "$cp" ] && [ "$(pstart "$cp")" = "$cs" ] || return 0
+  pids="$(tree_pids "$cp")"
+  kill -TERM -- "-$cp" 2>/dev/null
+  for p in $pids; do kill -TERM "$p" 2>/dev/null; done
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    alive=
+    for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done
+    kill -0 -- "-$cp" 2>/dev/null && alive=1
+    [ -z "$alive" ] && break
+    sleep 0.5
+  done
+  kill -KILL -- "-$cp" 2>/dev/null
+  for p in $pids; do kill -KILL "$p" 2>/dev/null; done
+  echo "remote: the runner is gone: its command (pid $cp) was ended" >> "$1/log"
+  rm -f "$1/child"
+}
 # Locks a dead or killed runner left (its `held` file): removed only while they still carry that runner's pid ($1).
 remove_run_locks() {
   local d
@@ -154,6 +176,29 @@ prepare)
   mkdir -p "$ROOT/wt" "$ROOT/run" "$ROOT/bin" "$ROOT/slot" "$ROOT/lock"
   stop_stale_agent_calls
   [ -f "$ROOT/repo.git/HEAD" ] || git init --bare -q "$ROOT/repo.git"
+  # A run folder with no `exit` whose runner is gone (the machine restarted, the runner was killed) and whose heartbeat is older than twice its poll limit is closed here: its
+  # command is ended if it still lives (kill_child), its locks are freed and the run ends as infrastructure (exit 3). Otherwise it stays for ever, every probe counts it and
+  # it is never pruned. A runner that lives, or that ps cannot tell apart (runner_state 2), is left alone.
+  for rd0 in "$ROOT"/run/*; do
+    [ -d "$rd0" ] && [ ! -f "$rd0/exit" ] || continue
+    # A folder no start ever got going (a start refused by a full disk or a missing permission leaves it): no claim, no pid, no job, and not touched for 2 minutes (a start
+    # makes its claim within a second of the folder). Nothing can follow it: dropped.
+    if [ ! -e "$rd0/claim" ] && [ ! -e "$rd0/pid" ] && [ ! -e "$rd0/job.sh" ]; then
+      m0="$(stat -f %m "$rd0" 2>/dev/null)"
+      if [ -n "$m0" ] && [ $(( $(date +%s) - m0 )) -gt 120 ]; then rm -rf "$rd0"; continue; fi
+    fi
+    pl="$(sed -n "s/^JOB_POLL_LIMIT=['\"]*\([0-9][0-9]*\).*/\1/p" "$rd0/job.sh" 2>/dev/null | head -1)"; : "${pl:=300}"
+    if [ -f "$rd0/heartbeat" ]; then hb0="$(stat -f %m "$rd0/heartbeat" 2>/dev/null)"; else hb0="$(stat -f %m "$rd0" 2>/dev/null)"; fi
+    [ -n "$hb0" ] && [ $(( $(date +%s) - hb0 )) -gt $(( 2 * pl )) ] || continue
+    pt0="$(small "$rd0/pid")"
+    runner_state "$pt0" "$rd0"; [ $? -eq 1 ] || continue
+    RD="$rd0"
+    kill_child "$rd0"
+    [ -n "${pt0%% *}" ] && remove_run_locks "${pt0%% *}"
+    echo 'remote: the runner is gone (machine restarted or runner killed); prepare closed the run' >> "$rd0/log"
+    write_exit 'runner gone (machine restarted or runner killed)' 3
+  done
+  RD="$ROOT/run/$RUN_ID"
   # Old finished runs go; a run without an exit file may still be running.
   for d in $(ls -t "$ROOT/run" | tail -n +31); do [ -f "$ROOT/run/$d/exit" ] && rm -rf "$ROOT/run/$d"; done
   # Temp copies of the runner that a start left behind (it died between the write and the rename): the shared one older agents write, and the per-run ones.
@@ -177,6 +222,9 @@ start)
   # The claim: only the call whose mkdir succeeds starts a runner. `mq remote` repeats `start` with the same run id when ssh ends with 255 (the
   # answer of the first call was lost while it still ran): that call finds the claim, waits for the runner's pid and answers with it.
   if ! mkdir "$RD/claim" 2>/dev/null; then
+    # mkdir fails because the claim EXISTS (an earlier start made it), or for another reason (the run folder refuses new files: no room, no permission): the other reason
+    # ends at once, there is nobody to wait for. An empty folder this call made is removed.
+    if [ ! -d "$RD/claim" ]; then rmdir "$RD" 2>/dev/null; echo "RC-FAIL cannot write the run folder $RD (no room or no permission)"; exit 3; fi
     if w="$(wait_runner_pid 150)"; then echo "RC-STARTED $w"; exit 0; fi
     echo 'RC-FAIL this run id was claimed by an earlier start that got no runner going (stopped, or no pid within 45 s)'; exit 3
   fi
@@ -206,6 +254,8 @@ poll)
   ex="$(small "$RD/exit")"          # read before the log: the runner writes `exit` after the last log byte
   infra=
   [ -n "$ex" ] && infra="$(small "$RD/infra" | tr '|' ' ')"
+  # only a whole integer is relayed as the exit code: a damaged `exit` file (garbage, cut off) is an infrastructure end, exit 3, with its own reason
+  if [ -n "$ex" ] && ! [[ $ex =~ ^-?[0-9]{1,9}$ ]]; then ex=3; infra='runner exit file unreadable'; fi
   peak=
   [ -n "$ex" ] && peak="$(small "$RD/peak" | tr -dc '0-9')"      # the command's peak memory in MB (the runner writes it before `exit`)
   # the usage's final tokens (the runner writes the line before `exit`), joined by `,`: what the command's tree really used (docs/transport.md, "Usage")
@@ -241,7 +291,7 @@ stop)
     i=0; while [ "$i" -lt 24 ] && [ ! -f "$RD/exit" ]; do sleep 0.5; i=$((i + 1)); done
     if [ ! -f "$RD/exit" ]; then
       if is_runner "$pt" "$RD"; then
-        c="$(small "$RD/child")"
+        c="$(small "$RD/child")"; c="${c%% *}"      # `child` is `<pid> <start>`
         [ -n "$c" ] && { kill -KILL -- "-$c" 2>/dev/null; for q in $(tree_pids "$c"); do kill -KILL "$q" 2>/dev/null; done; }
         kill -KILL "$p" 2>/dev/null
         sleep 1
@@ -252,9 +302,11 @@ stop)
     fi
     echo "RC-STOPPED $p"
   else
-    # No such runner any more (it died, or its pid now belongs to a stranger): kill nothing, close the run as infrastructure.
+    # No such runner any more (it died, or its pid now belongs to a stranger): the runner itself is not touched (it is not ours), but its command is, when it still lives
+    # (kill_child: the same pid and start `child` names), and the run is closed as infrastructure.
+    kill_child "$RD"
     remove_run_locks "$p"
-    echo 'remote: -Stop found no live runner for this run (it died); nothing was killed' >> "$RD/log"
+    echo 'remote: -Stop found no live runner for this run (it died); only its command, if it still lived, was ended' >> "$RD/log"
     write_exit 'the runner is gone (died without writing an exit)'
     echo "RC-STOPPED $p not a live runner"
   fi

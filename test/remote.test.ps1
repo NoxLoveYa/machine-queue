@@ -275,6 +275,10 @@ $pl = Read-PollLine 'RC|done|0|0|11||x|412|cpu_sec=junk,peak_cores=-2,avg_cores=
 Check 'poll line: garbled tokens (not a number, negative, an exponent, no name) are not measured, the good ones stay' ($pl.CpuSec -eq 0 -and $pl.PeakCores -eq 0 -and $pl.AvgCores -eq 0 -and $pl.RunSec -eq 9)
 $pr = @(Read-ProbeRuns "host=bld`nrun=20261214-100000-ab12 mem_mb=402 mem_max60_mb=455 peak_mb=1251 cores30=1.00 run_sec=184`nrun=20261214-100001-cd34 mem_mb=junk run_sec=7`nrunners=2`nnoise")
 Check 'probe: one run= line per live run becomes @{ Id; MemMb; MemMax60Mb; PeakMb; Cores30; RunSec }; a figure that is not a number is 0; Read-ProbeOutput still gives the other keys' ($pr.Count -eq 2 -and $pr[0].Id -eq '20261214-100000-ab12' -and $pr[0].MemMb -eq 402 -and $pr[0].MemMax60Mb -eq 455 -and $pr[0].PeakMb -eq 1251 -and $pr[0].Cores30 -eq 1 -and $pr[0].RunSec -eq 184 -and $pr[1].MemMb -eq 0 -and $pr[1].RunSec -eq 7 -and (Read-ProbeOutput "host=bld`nrunners=2").runners -eq '2' -and @(Read-ProbeRuns "host=bld`nrunners=0").Count -eq 0)
+$pg = Read-PollLine 'RC|done|garbage|0|11||'
+$pg2 = Read-PollLine 'RC|done|1x|0|11||old reason'
+$pg3 = Read-PollLine 'RC|done|99999999999|0|11||'
+Check 'poll line: an exit field that is no integer (garbage, cut off, too big) is infrastructure: exit 3, "runner exit file unreadable", never a cast error; a negative one is a number' ($pg.Exit -eq 3 -and $pg.Infra -eq 'runner exit file unreadable' -and $pg2.Exit -eq 3 -and $pg2.Infra -eq 'runner exit file unreadable' -and $pg3.Exit -eq 3 -and $pg3.Infra -eq 'runner exit file unreadable' -and (Read-PollLine 'RC|done|-1073741819|0|11||').Exit -eq -1073741819 -and $null -eq (Read-PollLine 'RC|running||0|11||').Exit)
 Check 'poll line: noise and a short line are refused' ($null -eq (Read-PollLine 'garbage') -and $null -eq (Read-PollLine 'RC|x|1'))
 Check 'run id: date, time and 4 hex digits' ((New-RunId) -match '^\d{8}-\d{6}-[0-9a-f]{4}$')
 
@@ -314,6 +318,38 @@ Check 'limits: the hang rule is the table''s, a class row may change either numb
     $i1.Seconds -eq 300 -and $i1.CpuSeconds -eq 10 -and $i2.Seconds -eq 0 -and $i2.CpuSeconds -eq 1.5 -and $i3.Seconds -eq 300 -and $i3.CpuSeconds -eq 1.5)
 $ex = Import-JobLimits (Join-Path $repo 'examples\limits.example.psd1')
 Check 'limits: the example file loads and its -Full rule fires' ($ex.Idle.Seconds -eq 600 -and (Get-ClassLimit 'check' 'bld' $null $ex @('x', '-Full')) -eq 2700 -and (Get-ClassLimit 'check' 'bld' $null $ex @('x')) -eq 1800)
+Check 'limits (Q7 H2): a run on the dispatcher has a limit: the first matching rule, the class row, the formula for the dispatcher''s entry, else the file''s `Dispatcher` (3600 by default); never 0' (
+    (Get-DispatcherLimit 'check' 'bld' $null $lim @('do', 'special')) -eq 5 -and (Get-DispatcherLimit 'check' 'bld' $null $lim) -eq 1800 -and (Get-DispatcherLimit 'other' 'bld' $null $lim) -eq 999 -and
+    (Get-DispatcherLimit 'other' 'nowhere' $null $lim) -eq 3600 -and $d0.Dispatcher -eq 3600 -and $d1.Dispatcher -eq 3600)
+Write-TestFile (Join-Path $work 'limits-disp.psd1') '@{ Dispatcher = 120 }'
+Check 'limits (Q7 H2): the file''s Dispatcher is the limit of a class with no row and no entry on the dispatcher' ((Get-DispatcherLimit 'other' 'nowhere' $null (Import-JobLimits (Join-Path $work 'limits-disp.psd1'))) -eq 120)
+# a Limit of 0 in a rule or a class row is skipped (it is no limit, and a run on the dispatcher always has one): the next source gives it, ending at Dispatcher, then 3600
+Write-TestFile (Join-Path $work 'limits-zero.psd1') "@{ Dispatcher = 120; Classes = @{ rowed = @{ Limit = 0 } }; Rules = @(@{ Match = 'zero'; Limit = 0 }, @{ Class = 'rowed'; Match = 'later'; Limit = 45 }) }"
+$lz = Import-JobLimits (Join-Path $work 'limits-zero.psd1')
+Check 'limits (Q7F1): a Limit of 0 in a class row falls through to the file''s Dispatcher, not to "no limit"' ((Get-DispatcherLimit 'rowed' 'nowhere' $null $lz @('x')) -eq 120)
+Check 'limits (Q7F1): a rule with Limit 0 is skipped (the class row of 0 too, then Dispatcher), a later rule still fires' ((Get-DispatcherLimit 'other' 'nowhere' $null $lz @('zero')) -eq 120 -and (Get-DispatcherLimit 'rowed' 'nowhere' $null $lz @('zero', 'later')) -eq 45)
+Write-TestFile (Join-Path $work 'limits-zero2.psd1') "@{ Classes = @{ rowed = @{ Limit = 0 } }; Rules = @(@{ Match = 'zero'; Limit = 0 }) }"
+$lz2 = Import-JobLimits (Join-Path $work 'limits-zero2.psd1')
+Check 'limits (Q7F1): with no Dispatcher key either, 3600' ((Get-DispatcherLimit 'rowed' 'nowhere' $null $lz2 @('zero')) -eq 3600)
+
+# ---- Q7 round 0: nothing waits for ever on a child that does not do what it should ----
+# M1: the transport child never reads its stdin (ping ends by itself after ~20 s): the write of the script is inside the timeout
+$realCallArgs = ${function:Get-CallArgs}
+function Get-CallArgs($m, [bool]$long = $false) { @{ File = 'ping.exe'; Args = '-n 21 127.0.0.1' } }
+$sw1 = [Diagnostics.Stopwatch]::StartNew()
+$r1 = Invoke-RemoteText $a ('#' * 1048576) 3
+Check "Invoke-RemoteText (M1): a child that never reads stdin is ended at the timeout (3 s), not after the write that never ends: code 255, `timed out after 3 s` ($([Math]::Round($sw1.Elapsed.TotalSeconds, 1)) s)" ($r1.Code -eq 255 -and $r1.Err -eq 'timed out after 3 s' -and $sw1.Elapsed.TotalSeconds -le 5.5)
+Remove-Item Function:\Get-CallArgs; Set-Item Function:\Get-CallArgs $realCallArgs
+# M2: a bounded child process (git push has a 300 s cap): the tree goes at the cap, a normal run gives its code and its text
+$hx = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+$sw2 = [Diagnostics.Stopwatch]::StartNew()
+$bp = Invoke-BoundedProcess $hx @('-NoProfile', '-Command', 'ping.exe -n 60 -l 31339 127.0.0.1 | Out-Null') 6
+$leftPing = @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object { $_.CommandLine -like '*-l 31339*' })
+Check "bounded process (M2): a program that outlives its cap (6 s) is ended with its whole tree: TimedOut, code 124, no child left ($([Math]::Round($sw2.Elapsed.TotalSeconds, 1)) s)" ($bp.TimedOut -and $bp.Code -eq 124 -and $leftPing.Count -eq 0 -and $sw2.Elapsed.TotalSeconds -lt 30)
+$bq = Invoke-BoundedProcess $hx @('-NoProfile', '-Command', 'Write-Output hi; [Console]::Error.WriteLine(''oops''); exit 5') 90
+Check 'bounded process (M2): one that ends in time gives its exit code and both outputs' (-not $bq.TimedOut -and $bq.Code -eq 5 -and $bq.Out -match 'hi' -and $bq.Err -match 'oops')
+$bn = Invoke-BoundedProcess 'no-such-program-q7.exe' @() 5
+Check 'bounded process (M2): a program that cannot start is code 127 with the reason' (-not $bn.TimedOut -and $bn.Code -eq 127 -and $bn.Err)
 
 # ---- scripts that travel: ASCII and parse ----
 foreach ($m in $a, $b) {

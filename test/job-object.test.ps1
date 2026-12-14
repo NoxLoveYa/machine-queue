@@ -1,0 +1,87 @@
+# Test of the job object `mq job` holds (lib/job-object.ps1): a process the job REFUSES is ended and the start throws, and a started process inherits only the standard
+# handles. Each scenario runs in a process of its own (the job object is one per process, and a scenario swaps its handle), with its stdout read here.
+#   powershell -NoProfile -File test\job-object.test.ps1
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'assert.ps1')
+$hostExe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+$scratch = New-TestRoot
+
+# Runs $text as a script in a new PowerShell with its stdout and stderr read here; at most $cap seconds (then its tree is ended). Returns @{ Out; Err; Code }.
+function Invoke-Scenario([string]$name, [string]$text, [hashtable]$vars = @{}, [int]$cap = 120) {
+    $f = Join-Path $scratch "$name.ps1"; Write-TestFile $f $text.Replace('@@REPO@@', $repo)
+    $psi = New-Object Diagnostics.ProcessStartInfo $hostExe, "-NoProfile -ExecutionPolicy Bypass -File `"$f`""
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    foreach ($k in $vars.Keys) { $psi.EnvironmentVariables[$k] = "$($vars[$k])" }
+    $p = [Diagnostics.Process]::Start($psi)
+    $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($cap * 1000)) { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null; [void]$p.WaitForExit(15000) }
+    @{ Out = "$($o.Result)"; Err = "$($e.Result)"; Code = $p.ExitCode }
+}
+# the processes whose command line holds $marker (a scenario's busy children): ended here, whatever the scenario left
+function Stop-MarkedProcesses([string]$marker) {
+    foreach ($c in @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -like "*$marker*" })) { Stop-Process -Id ([int]$c.ProcessId) -Force -ErrorAction SilentlyContinue }
+}
+
+# ---- a refused assignment: the process is ended, the start throws with the Win32 error, nothing runs unheld ----
+# (the held job's handle is swapped for a duplicate with JOB_OBJECT_QUERY only: AssignProcessToJobObject is refused with access denied, as a parent job that does not nest would)
+$marker = 'MQREFUSED' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+$refused = @'
+. '@@REPO@@\lib\job-main.ps1'
+[void](Initialize-JobHold)
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AuDup { [DllImport("kernel32.dll", SetLastError=true)] public static extern bool DuplicateHandle(IntPtr sp, IntPtr s, IntPtr tp, out IntPtr t, uint acc, bool inh, uint opt); [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess(); }'
+$f = [MqJobHold].GetField('job', [Reflection.BindingFlags]'NonPublic,Static')
+$q = [IntPtr]::Zero
+[void][AuDup]::DuplicateHandle([AuDup]::GetCurrentProcess(), [IntPtr]$f.GetValue($null), [AuDup]::GetCurrentProcess(), [ref]$q, 0x4, $false, 0)
+$f.SetValue($null, $q)
+$m = $env:MQ_TEST_MARKER
+$p = $null
+try { $p = Start-HeldProcess 'cmd.exe' "/c echo ${m}X & ping -n 40 127.0.0.1 > nul"; Write-Output "STARTED pid $($p.Id)" } catch { Write-Output "REFUSED: $($_.Exception.Message)" }
+$left = -1
+# (TerminateProcess does not wait for the process to be gone: poll until none is left, 10 s at most)
+for ($i = 0; $i -lt 100; $i++) {
+    $left = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*${m}X*" }).Count
+    if ($left -eq 0) { break }
+    Start-Sleep -Milliseconds 100
+}
+Write-Output "LEFT $left"
+if ($p) { Stop-JobHoldProcesses $p }
+'@
+try {
+    $r = Invoke-Scenario 'refused' $refused @{ MQ_TEST_MARKER = $marker }
+    Assert-True ($r.Out -match '(?m)^REFUSED: AssignProcessToJobObject failed: 5\s*$') "refused assignment: the start throws 'AssignProcessToJobObject failed: <Win32 error>' (access denied, 5), the process is not run unheld ($(($r.Out -split "`n" | Select-Object -First 1).Trim()) $($r.Err.Trim()))"
+    Assert-True ($r.Out -match '(?m)^LEFT 0\s*$') 'refused assignment: the suspended process was ended: no process of it is left'
+} finally { Stop-MarkedProcesses $marker }
+
+# ---- only the three standard handles are inherited ----
+# an inheritable pipe is made in the scenario (as another thread's start of a process would while a build starts); the child writes to it by its handle VALUE, which works only
+# when the child inherited it (that value may also name the child's own standard handle, so what the child prints about the write proves nothing). The pipe's server end reads:
+# 0 bytes (GOT 0) is the only proof of no leak. The child's exit code and its first stdout line (CHILD start) are checked as well.
+$inherit = @'
+. '@@REPO@@\lib\job-main.ps1'
+$srv = New-Object IO.Pipes.AnonymousPipeServerStream ([IO.Pipes.PipeDirection]::In), ([IO.HandleInheritability]::Inheritable)
+$h = $srv.ClientSafePipeHandle.DangerousGetHandle().ToInt64()
+$child = '"CHILD start"; $w = [Text.Encoding]::ASCII.GetBytes("PING"); try { $c = New-Object IO.Pipes.AnonymousPipeClientStream ([IO.Pipes.PipeDirection]::Out), "' + $h + '"; $c.Write($w, 0, 4); $c.Flush(); "CHILD wrote" } catch { "CHILD no handle" }; exit 7'
+$enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child))
+$p = Start-HeldProcess ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) "-NoProfile -NonInteractive -EncodedCommand $enc"
+$srv.DisposeLocalCopyOfClientHandle()
+$buf = New-Object byte[] 8
+$t = $srv.ReadAsync($buf, 0, 8)
+$ended = $p.WaitForExit(90000)
+$got = if ($t.Wait(20000)) { $t.Result } else { -1 }
+Write-Output "EXIT $($p.ExitCode) ended=$ended"
+Write-Output "GOT $got"
+# a standard handle that is NOT inheritable (the flag cleared) is passed on as an inheritable duplicate: the child's output still arrives
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AuStd { [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n); [DllImport("kernel32.dll")] public static extern bool SetHandleInformation(IntPtr h, uint mask, uint flags); }'
+$so = [AuStd]::GetStdHandle(-11)
+[void][AuStd]::SetHandleInformation($so, 1, 0)
+try { $p2 = Start-HeldProcess 'cmd.exe' '/c echo NONINHERITABLE-STDOUT-ARRIVED'; [void]$p2.WaitForExit(60000) } finally { [void][AuStd]::SetHandleInformation($so, 1, 1) }
+Write-Output "EXIT2 $($p2.ExitCode)"
+'@
+$r = Invoke-Scenario 'inherit' $inherit
+Assert-True ($r.Out -match '(?m)^EXIT 7 ended=True\s*$') "inheritance: the child ends with its own exit code (7) ($($r.Out.Trim() -replace '\s+', ' ') $($r.Err.Trim()))"
+Assert-True ($r.Out -match '(?m)^GOT 0\s*$') 'inheritance: an inheritable handle another thread created is NOT inherited by the child (the pipe reads 0 bytes), only the standard handles are'
+Assert-True ($r.Out -match '(?m)^CHILD start\s*$') 'inheritance: the child''s stdout reaches this process''s stdout (the standard handle is inherited)'
+Assert-True ($r.Out -match '(?m)^NONINHERITABLE-STDOUT-ARRIVED\s*$' -and $r.Out -match '(?m)^EXIT2 0\s*$') 'inheritance: a standard handle that is not inheritable is passed on as a duplicate: the child''s output arrives'
+
+Complete-Tests

@@ -1,7 +1,7 @@
 # Measured needs
 
-What the queue measures about each job, and the store it keeps it in. **This only records.** No decision (the room, the admission, the placement) reads the store
-yet: `Get-JobNeed` and `Get-MachineRoom` use the class table as before. The code is `lib/job-needs.ps1` (the key and the store) and `lib/presets/cargo.ps1`
+What the queue measures about each job, and the store it keeps it in. The store feeds the estimate of what a job reserves next ([scheduler.md](scheduler.md#learned-reservations): `Get-NeedEstimate`,
+`Get-TicketNeed`); with no samples, or `Jobs.Learn.Enabled = $false`, the class table decides as before. The code is `lib/job-needs.ps1` (the key, the store, the estimate) and `lib/presets/cargo.ps1`
 (`Get-CargoNeedKey`); what a runner measures is in [transport.md](transport.md#usage). Names here are invented.
 
 ## The learning key
@@ -49,7 +49,7 @@ are in it as written. The store is a file in the jobs folder and is never sent a
 | `cargo nextest run -p core` | `cargo nextest run -p core` | same (`nextest list` is another family) |
 | `bash -c "make all"` | `bash -c #<12 hex>` | none |
 
-**Fallback chain (for the estimate that comes later; it is per machine, never across machines: a Windows commit and a macOS resident size are different measures):**
+**Fallback chain (used by `Get-NeedEstimate`; the store's own age-out runs hourly and only on a write, so the estimate drops every sample older than `MaxAgeDays` itself; it is per machine, never across machines: a Windows commit and a macOS resident size are different measures):**
 the exact key with 1 usable sample, then the family with 2, then the class table.
 
 ## The store

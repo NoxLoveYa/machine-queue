@@ -169,8 +169,9 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             $dir = Get-RemoteLogDir
             New-Item -ItemType Directory -Force $dir | Out-Null
             $local = Join-Path $dir "$($m.Name)-$runId.log"
-            $offset = [long]0; $lastOk = Get-Date; $started = Get-Date
-            $runSw = $null; $lastGrow = Get-Date; $limited = $false; $limitWhy = ''
+            # durations in this process are Stopwatches: a step of the clock (the daylight-saving change, a sync) moves none of them
+            $offset = [long]0; $lastOk = [Diagnostics.Stopwatch]::StartNew(); $started = [Diagnostics.Stopwatch]::StartNew()
+            $runSw = $null; $lastGrow = [Diagnostics.Stopwatch]::StartNew(); $limited = $false; $limitWhy = ''
             $followLimit = if ($Limit -gt 0) { $Limit + 60 } else { 0 }      # (the runner has the limit too and ends the command at $Limit: this one is for a runner that is gone)
             $dec = $utf8.GetDecoder()
             $res = { param($c, $i, $why, $peak = 0, $poll = $null) [pscustomobject]@{ Code = $c; Infra = [bool]$i; Reason = "$why"; PeakMb = [long]$peak; Usage = $(if ($poll) { [pscustomobject]@{ PeakCores = $poll.PeakCores; AvgCores = $poll.AvgCores; CpuSec = $poll.CpuSec; RunSec = $poll.RunSec } } else { $null }) } }
@@ -179,25 +180,27 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 $s = $null
                 if ($r.Code -eq 0) { $s = Read-PollLine (($r.Out -split "`r?`n" | Where-Object { $_ -like 'RC|*' } | Select-Object -Last 1)) }
                 if ($s) {
-                    $lastOk = Get-Date
+                    $lastOk.Restart()
                     # the limits count from the moment the command runs, not from the wait for a slot or the sync
-                    if ($s.State -eq 'running' -and -not $runSw) { $runSw = [Diagnostics.Stopwatch]::StartNew(); $lastGrow = Get-Date }
+                    if ($s.State -eq 'running' -and -not $runSw) { $runSw = [Diagnostics.Stopwatch]::StartNew(); $lastGrow.Restart() }
+                    $more = $false
                     if ($s.Bytes.Length -gt 0) {
-                        $lastGrow = Get-Date
+                        $lastGrow.Restart()
                         $chars = New-Object char[] ($s.Bytes.Length + 4)
                         $n = $dec.GetChars($s.Bytes, 0, $s.Bytes.Length, $chars, 0)
                         [Console]::Out.Write((New-Object string -ArgumentList $chars, 0, $n)); [Console]::Out.Flush()
                         $fs = [IO.File]::Open($local, 'Append', 'Write', 'Read'); $fs.Write($s.Bytes, 0, $s.Bytes.Length); $fs.Dispose()
                         $offset = $s.Offset
-                        continue    # more may be waiting
+                        $more = $true    # more may be waiting: the next poll comes at once. The limit and the heartbeat below are checked all the same: a command that prints for ever must end too
                     }
                     # a limit: ask the runner to stop, keep following until its exit shows (the rest of the log comes with it)
                     if ($runSw -and -not $limited -and $null -eq $s.Exit) {
                         if ($followLimit -gt 0 -and $runSw.Elapsed.TotalSeconds -ge $followLimit) { $limitWhy = "time limit $Limit s" }
-                        elseif ($NoProgress -gt 0 -and ((Get-Date) - $lastGrow).TotalSeconds -ge $NoProgress) { $limitWhy = "no output for $NoProgress s" }
+                        elseif ($NoProgress -gt 0 -and $lastGrow.Elapsed.TotalSeconds -ge $NoProgress) { $limitWhy = "no output for $NoProgress s" }
                         if ($limitWhy) { $limited = $true; Write-Host "remote: $limitWhy reached: stopping run $runId"; [void](Invoke-Agent $m 'stop' @{ RunId = $runId } 60) }
                     }
                     if ($s.State -eq 'missing') { Write-Host "remote: run $runId not found on $($m.Name)"; return (& $res 3 $true "run $runId not found on $($m.Name)") }
+                    if ($null -ne $s.Exit -and $more) { continue }      # the rest of the log comes first
                     if ($null -ne $s.Exit) {
                         # the runner's own watchdog ended it (time limit, hung) or a person stopped it by hand: a result of its own, not infrastructure (never retried)
                         $end = Get-RunnerEnd $s.Exit $s.Infra
@@ -206,12 +209,13 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                         Write-Host "remote: exit $($s.Exit)$(if ($s.Infra) { " (infrastructure: $($s.Infra))" })  (log: $local)"
                         return (& $res $s.Exit ([bool]$s.Infra) $s.Infra $s.PeakMb $s)
                     }
-                    $stale = if ($s.Age -ge 0) { $s.Age -gt 30 } else { ((Get-Date) - $started).TotalSeconds -gt 60 }
+                    $stale = if ($s.Age -ge 0) { $s.Age -gt 30 } else { $started.Elapsed.TotalSeconds -gt 60 }
                     if ($stale) {
                         Write-Host "remote: runner heartbeat lost on $($m.Name) (state $($s.State), age $($s.Age) s); run $runId may be dead. -Attach $runId looks again; -Stop $runId closes it (it kills only a runner it can prove is this run's)"
                         return (& $res 3 $true "runner heartbeat lost on $($m.Name) (age $($s.Age) s)")
                     }
-                } elseif (((Get-Date) - $lastOk).TotalSeconds -gt $Lost) {
+                    if ($more) { continue }
+                } elseif ($lastOk.Elapsed.TotalSeconds -gt $Lost) {
                     Write-Host "remote: $($m.Name) unreachable for $Lost s. Run $runId may still be running: mq remote -Attach $runId -Machine $($m.Name)"
                     return (& $res 3 $true "$($m.Name) unreachable for $Lost s")
                 }
@@ -310,8 +314,12 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                         # the worktree's commit and each submodule's, from the repository that holds it (a repeat of one already there is a no-op)
                         $pushCode = 0
                         foreach ($item in $pushItems) {
-                            git -C $item.Dir push -q --force $url "$($item.Commit):refs/heads/$($item.Ref)" 2>&1 | Where-Object { "$_" -notmatch '^\*\*|post-quantum|^\s*$' } | ForEach-Object { Write-Host "  git: $_" }
-                            $pushCode = $LASTEXITCODE
+                            # a push that never ends (a stalled ssh, a prompt) is ended after 300 s and counts as a failed try: nothing in this command waits without a bound
+                            $pushLimit = if ("$env:MQ_PUSH_LIMIT_SECONDS" -match '^\d+$') { [int]$env:MQ_PUSH_LIMIT_SECONDS } else { 300 }
+                            $gp = Invoke-BoundedProcess 'git' @('-C', $item.Dir, 'push', '-q', '--force', $url, "$($item.Commit):refs/heads/$($item.Ref)") $pushLimit
+                            "$($gp.Out)`n$($gp.Err)" -split "`r?`n" | Where-Object { "$_" -notmatch '^\*\*|post-quantum|^\s*$' } | ForEach-Object { Write-Host "  git: $_" }
+                            if ($gp.TimedOut) { Write-Host "remote: push to $url did not end within $pushLimit s: ended" }
+                            $pushCode = $gp.Code
                             if ($pushCode -ne 0) { if ($item.Rel) { Write-Host "remote: push of submodule $($item.Rel) failed" }; break }
                         }
                         if ($pushCode -eq 0) { $pushed = $true; break }

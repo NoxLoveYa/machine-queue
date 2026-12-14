@@ -85,7 +85,8 @@ monitor's tests pin too. Names in this page are invented: machines `builder` and
   (`--journal <id>`) or starts a script that journals itself.
 - **The sweep.** A live entry whose owner process is gone and that was not written for 10 minutes (`MQ_JOURNAL_SWEEP_SECONDS`) is finished as `stopped`, reason
   `dispatcher gone` on its running attempt. `mq job` and `mq remote` sweep before they start. The entry is read again just before the write, so one that was adopted or
-  written meanwhile is left alone. "Gone" means the pid is dead, or alive with a start time more than 30 s away from the recorded one (a reused pid).
+  written meanwhile is left alone. A file that is no whole JSON object (empty, cut off, not JSON) is named in one `WARNING` line and set aside as `<name>.bad` by the sweep and by the
+  `-History` reader (the prune deletes `.bad` files after a week). "Gone" means the pid is dead, or alive with a start time more than 30 s away from the recorded one (a reused pid).
 
 ## `mq job -History`
 

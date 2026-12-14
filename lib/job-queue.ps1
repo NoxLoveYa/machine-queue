@@ -8,11 +8,17 @@ function Initialize-JobsDir([string]$dir) {
 }
 # A writer that died between its WriteAllText and its replace leaves `<file>.<pid>.tmp`: remove those older than 10 minutes (a live writer's is seconds old).
 function Remove-StaleTemp([string]$dir) {
-    $old = (Get-Date).AddMinutes(-10)
+    $now = [DateTime]::UtcNow
     foreach ($d in $dir, (Join-Path $dir 'queue')) {
-        Get-ChildItem -LiteralPath $d -Filter '*.tmp' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.tmp$' -and $_.LastWriteTime -lt $old } | Remove-Item -Force -ErrorAction SilentlyContinue
+        Get-ChildItem -LiteralPath $d -Filter '*.tmp' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.tmp$' -and (Get-AgeSeconds $now $_.LastWriteTimeUtc) -gt 600 } | Remove-Item -Force -ErrorAction SilentlyContinue
     }
+    # the ticket files set aside as corrupt (Set-AsideBadTicket) are kept a week for a look
+    Get-ChildItem -LiteralPath (Join-Path $dir 'queue') -Filter '*.bad' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.bad$' -and (Get-AgeSeconds $now $_.LastWriteTimeUtc) -gt 604800 } | Remove-Item -Force -ErrorAction SilentlyContinue
 }
+# The age in seconds of something stamped $fileUtc (a file's LastWriteTimeUtc, a time another process wrote), at $nowUtc: both UTC, so a change of the local clock (the
+# daylight-saving step, a time zone) never moves it. Local time minus local time is wrong across that step by an hour. A stamp from the future (a clock that stepped back)
+# is age 0. A duration inside one process is a Stopwatch instead, never a clock difference. (remote/runner.ps1 and remote/agent.ps1 carry the same function: they ship alone.)
+function Get-AgeSeconds([datetime]$nowUtc, [datetime]$fileUtc) { [Math]::Max(0.0, ($nowUtc.ToUniversalTime() - $fileUtc.ToUniversalTime()).TotalSeconds) }
 # Writes the file whole or not at all: the text goes to `<path>.<pid>.tmp`, then File.Replace swaps it in (Move-Item -Force deletes first, so a
 # reader could find no file). A reader that has the file open (FileShare.Read, no Delete) makes the swap fail for a moment: retried $tries times
 # (default 80 x 25 ms, about 2 s; the job journal passes 8: a journal write must never hold a job up).
@@ -33,7 +39,8 @@ function Read-JsonFile([string]$path) { try { [IO.File]::ReadAllText($path) | Co
 
 # A process is "the same" when its pid lives and its start time is the recorded one (a reused pid is a stranger). The start is read from
 # the process object, or when that is refused (a system or elevated process) from CIM (Win32_Process.CreationDate: the same instant).
-# 0 = no such process; -1 = it lives but its start cannot be read (counted as alive: deleting a live job's ticket is the worse error).
+# 0 = no such process; -1 = it lives but its start cannot be read (Get-HolderState says 'unknown': counted as alive for a while, never for ever: a lease is then judged by the
+# hold on its file, a ticket by its age).
 function Get-ProcessStart([int]$id) {
     $p = Get-Process -Id $id -ErrorAction SilentlyContinue
     if (-not $p) { return 0 }
@@ -42,12 +49,25 @@ function Get-ProcessStart([int]$id) {
     try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -OperationTimeoutSec 5 -ErrorAction Stop; if ($c -and $c.CreationDate) { return $c.CreationDate.ToUniversalTime().Ticks } } catch { }
     -1
 }
-function Test-Holder([int]$id, [long]$start) {
+function Test-Holder([int]$id, [long]$start) { (Get-HolderState $id $start) -ne 'gone' }
+# 'alive' (the pid lives and has the recorded start), 'gone' (no such process, or another start: a stranger), 'unknown' (it lives, its start cannot be read).
+function Get-HolderState([int]$id, [long]$start) {
     $now = Get-ProcessStart $id
-    if ($now -eq 0) { return $false }
-    if ($now -lt 0) { return $true }
-    [Math]::Abs($now - $start) -lt 20000000
+    if ($now -eq 0) { return 'gone' }
+    if ($now -lt 0) { return 'unknown' }
+    if ([Math]::Abs($now - $start) -lt 20000000) { 'alive' } else { 'gone' }
 }
+# Is a lease file held open by its holder (Open-Lease opens it with FileShare.Read: nobody else may open it for writing)? The OS drops that hold when the holder dies, however
+# it dies, so this is the answer where the process list cannot name the holder: a process that cannot be read must not keep a lease for ever. $true when it cannot be told.
+function Test-LeaseFileHeld([string]$path) {
+    if (-not $path) { return $true }
+    try { $fs = New-Object IO.FileStream $path, 'Open', 'ReadWrite', 'None'; $fs.Dispose(); return $false }
+    catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return $false }
+    catch { return $true }
+}
+# How long a ticket whose holder cannot be told is kept (seconds since it was last written): a job gives up after its longest wait (Get-MaxWaitSeconds' default, 6 h), so a
+# ticket older than that plus a margin has no waiter. Its holder was unreadable (a process of another session that the process list refuses).
+function Get-UnknownHolderSeconds { 22200 }
 
 # ---- leases ----
 # A lease is a reservation (docs/scheduler.md "Leases and admission"): the JSON holds pid, start, ticket, worktree, class, command, since, slot and
@@ -60,10 +80,24 @@ function Enter-AdmitLock([string]$dir, [string]$machine, [int]$waitMs = 2000) {
     $path = Join-Path $dir "lease\$machine.admit"
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
-        try { return (New-Object IO.FileStream $path, 'OpenOrCreate', 'ReadWrite', 'None') } catch { }
+        try { return (New-Object IO.FileStream $path, 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch { if (-not (Test-FileContention $_)) { throw (New-LeaseWriteError $_) } }
         if ($sw.ElapsedMilliseconds -ge $waitMs) { return $null }
         Start-Sleep -Milliseconds 50
     }
+}
+# Is this error another process holding the file (a sharing or lock violation)? That is contention: the caller waits. Anything else (access denied, no space, no such folder)
+# is a failure that no wait ends.
+function Test-FileContention($err) {
+    $e = if ($err -is [Management.Automation.ErrorRecord]) { $err.Exception } else { $err }
+    while ($e.InnerException -and $e -isnot [IO.IOException] -and $e -isnot [UnauthorizedAccessException]) { $e = $e.InnerException }
+    ($e -is [IO.IOException]) -and $e -isnot [IO.FileNotFoundException] -and $e -isnot [IO.DirectoryNotFoundException] -and ((([int]$e.HResult) -band 0xFFFF) -in 32, 33)
+}
+# The error of a lease or admission file that cannot be written: Invoke-JobQueue ends the job on it (infrastructure, exit 3), with the cause in the text.
+function New-LeaseWriteError($err) {
+    $e = if ($err -is [Management.Automation.ErrorRecord]) { $err.Exception } else { $err }
+    while ($e.InnerException -and $e -is [Management.Automation.MethodInvocationException]) { $e = $e.InnerException }
+    New-Object IO.IOException ("cannot write the lease: " + (Format-MqOneLine $e.Message))
 }
 # The short-job jump account of a machine (R3, dynamic-jobs.md "Short jobs before a waiting gate"): `lease\<machine>.jumps` = { id, seconds }: the expected run seconds of the
 # short jobs that went first on the machine while it was held for the ticket `id`. Written only under the machine's admission lock. $null = none.
@@ -83,15 +117,18 @@ function Open-Lease([string]$dir, [string]$machine, [int]$slots, $info) {
     $keep = [long]((Get-ClosedKeepSeconds) * 1e7); $nowT = [DateTime]::UtcNow.Ticks
     foreach ($pass in 1, 2) {
         for ($n = 1; $n -le $slots; $n++) {
-            try { $fs = New-Object IO.FileStream (Get-LeasePath $dir $machine $n), 'OpenOrCreate', 'ReadWrite', 'Read' } catch [IO.IOException] { continue }
+            try { $fs = New-Object IO.FileStream (Get-LeasePath $dir $machine $n), 'OpenOrCreate', 'ReadWrite', 'Read' }
+            catch { if (Test-FileContention $_) { continue }; throw (New-LeaseWriteError $_) }
             if ($pass -eq 1 -and $fs.Length -gt 0) {
                 $text = ''; try { $text = (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8, $false, 1024, $true)).ReadToEnd() } catch { }
                 $rec = $null; try { $rec = $text | ConvertFrom-Json } catch { }
-                if ($rec -and $rec.PSObject.Properties['closed'] -and ($nowT - (ConvertTo-OptionalTicks $rec.closed)) -lt $keep) { $fs.Dispose(); continue }
+                $age = if ($rec -and $rec.PSObject.Properties['closed']) { $nowT - (ConvertTo-OptionalTicks $rec.closed) } else { [long]::MaxValue }
+                if ($age -lt $keep -and $age -ge -[long]((Get-ClosedSkewSeconds) * 1e7)) { $fs.Dispose(); continue }
             }
             $info.slot = $n
             $bytes = (New-Object Text.UTF8Encoding $false).GetBytes(($info | ConvertTo-Json -Compress))
-            $fs.SetLength(0); $fs.Position = 0; $fs.Write($bytes, 0, $bytes.Length); $fs.Flush()
+            try { $fs.SetLength(0); $fs.Position = 0; $fs.Write($bytes, 0, $bytes.Length); $fs.Flush() }
+            catch { $fs.Dispose(); throw (New-LeaseWriteError $_) }
             return @{ Stream = $fs; Slot = $n; Info = $info }
         }
     }
@@ -126,7 +163,8 @@ function Read-LeaseRecords([string]$dir, [string]$machine) {
         try { $fs = New-Object IO.FileStream $f.FullName, 'Open', 'Read', 'ReadWrite' } catch { continue }
         try { $text = (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
         if (-not $text) { continue }
-        try { $out += ($text | ConvertFrom-Json) } catch { continue }
+        try { $rec = ($text | ConvertFrom-Json) } catch { continue }
+        if ($rec) { $rec | Add-Member -NotePropertyName leaseFile -NotePropertyValue $f.FullName -Force; $out += $rec }
     }
     $out
 }
@@ -136,19 +174,27 @@ function Get-HeldLeases([string]$dir, [string]$machine) {
     $held = @()
     foreach ($i in (Read-LeaseRecords $dir $machine)) {
         if ($i.PSObject.Properties['closed']) { continue }
-        if ($i.pid -and (Test-Holder ([int]$i.pid) ([long]$i.start))) { $held += $i }
+        if (-not $i.pid) { continue }
+        $hs = Get-HolderState ([int]$i.pid) ([long]$i.start)
+        # a holder whose start the process list will not give: the file's own hold says whether it lives (a dead one's lease must not count for ever)
+        if ($hs -eq 'alive' -or ($hs -eq 'unknown' -and (Test-LeaseFileHeld "$($i.leaseFile)"))) { $held += $i }
     }
     $held
 }
 # The leases of the machine that were closed in the last Get-ClosedKeepSeconds (Get-MachineRoom's $closed).
 function Get-ClosedLeases([string]$dir, [string]$machine) {
-    $from = [DateTime]::UtcNow.Ticks - [long]((Get-ClosedKeepSeconds) * 1e7)
-    @(Read-LeaseRecords $dir $machine | Where-Object { $_.PSObject.Properties['closed'] -and (ConvertTo-OptionalTicks $_.closed) -gt $from })
+    $nowT = [DateTime]::UtcNow.Ticks
+    $from = $nowT - [long]((Get-ClosedKeepSeconds) * 1e7)
+    # a stamp in the future (the clock stepped back) is no recent close: it would reserve room until the clock caught up. A skew of a minute is allowed (two clocks' rounding).
+    $to = $nowT + [long]((Get-ClosedSkewSeconds) * 1e7)
+    @(Read-LeaseRecords $dir $machine | Where-Object { $_.PSObject.Properties['closed'] -and (ConvertTo-OptionalTicks $_.closed) -gt $from -and (ConvertTo-OptionalTicks $_.closed) -le $to })
 }
+function Get-ClosedSkewSeconds { 60 }
 # Puts the run id (and the folder the job was started from) into the lease the holder still has open, so `mq machine disable --now` can stop the run. The new text is
 # longer than the old (it only adds fields) and is written over it before the length is set, so a reader never sees an empty or cut file.
 function Set-LeaseRun($lease, [string]$run, [string]$cwd) {
     try {
+        if ("$($lease.Info['run'])" -ceq $run -and "$($lease.Info['cwd'])" -ceq $cwd) { return }      # (the admission already wrote both)
         $lease.Info['run'] = $run; $lease.Info['cwd'] = $cwd
         $bytes = (New-Object Text.UTF8Encoding $false).GetBytes(($lease.Info | ConvertTo-Json -Compress))
         $lease.Stream.Position = 0; $lease.Stream.Write($bytes, 0, $bytes.Length); $lease.Stream.SetLength($bytes.Length); $lease.Stream.Flush()
@@ -193,21 +239,61 @@ function New-Ticket([string]$dir, [hashtable]$f) {
         Worktree = $f.Worktree; Class = $f.Class; Group = "$($f.Group)"; Only = "$($f.Only)"; Pinned = @($f.Pinned | Where-Object { $_ } | ForEach-Object { "$_" }); Exclude = @(); Running = $false; Command = ($f.Command -join ' ')
         Turn = (Get-NewTicketTurn @(Get-Tickets $dir) "$($f.Worktree)" "$($f.Group)")
     }
+    # the learning key (Get-TicketNeedKeys), worked out once here so every dispatcher that reads the ticket looks the same history up; none (no key, an older caller): a reader works it out
+    if ($f.NeedKey) { $t['NeedKey'] = $f.NeedKey }
     Write-AtomicText (Join-Path $dir "queue\$($t.Id).json") ($t | ConvertTo-Json -Compress)
     [pscustomobject]$t
 }
+# The needs store for this poll, where Get-TicketNeed reads it (Ranking.NeedStore; Read-NeedStore caches it by its write time, so a poll costs a stat): $null with
+# Jobs.Learn.Enabled = $false, with no store, or when the file cannot be used (Read-NeedStore warns once and the class table applies).
+function Set-RankingNeedStore($Ranking, [string]$dir) {
+    $s = $null
+    if ((Get-LearnConfig $Ranking).Enabled -and (Test-Path -LiteralPath 'function:Read-NeedStore')) { try { $s = Read-NeedStore $dir } catch { $s = $null } }
+    $Ranking['NeedStore'] = $s
+}
 function Save-Ticket([string]$dir, $t) { Write-AtomicText (Join-Path $dir "queue\$($t.Id).json") ($t | ConvertTo-Json -Compress) }
 function Remove-Ticket([string]$dir, $t) { Remove-Item -Force (Join-Path $dir "queue\$($t.Id).json") -ErrorAction SilentlyContinue }
-# Live tickets; a ticket whose process is gone is deleted (the waiter was killed).
+# Live tickets; a ticket whose process is gone is deleted (the waiter was killed), and so is a file that is no ticket (torn or corrupt) once it is 10 minutes old (its
+# waiter, if it lives, wrote it again long before: Invoke-JobQueue checks its own ticket every round). A ticket whose process lives but whose start cannot be read is kept
+# for Get-UnknownHolderSeconds after it was last written, not for ever.
 function Get-Tickets([string]$dir) {
     $out = @()
+    $nowUtc = [DateTime]::UtcNow
     foreach ($f in Get-ChildItem (Join-Path $dir 'queue') -Filter '*.json' -ErrorAction SilentlyContinue) {
-        $t = Read-JsonFile $f.FullName
-        if (-not $t -or -not $t.Id) { continue }
-        if (-not (Test-Holder ([int]$t.Pid) ([long]$t.Start))) { Remove-Item -Force $f.FullName -ErrorAction SilentlyContinue; continue }
+        # a file that cannot be read now (its writer swaps it in) is skipped for this round, never judged bad
+        $text = $null; try { $text = [IO.File]::ReadAllText($f.FullName) } catch { continue }
+        $t = $null; try { $t = $text | ConvertFrom-Json } catch { }
+        $age = Get-AgeSeconds $nowUtc $f.LastWriteTimeUtc
+        if (-not $t -or -not $t.Id) { Set-AsideBadTicket $f $age; continue }
+        $hs = Get-HolderState ([int]$t.Pid) ([long]$t.Start)
+        if ($hs -eq 'gone' -or ($hs -eq 'unknown' -and $age -gt (Get-UnknownHolderSeconds))) { Remove-Item -Force $f.FullName -ErrorAction SilentlyContinue; continue }
         $out += $t
     }
     $out
+}
+# One line `<tool>: WARNING: <text>` for a state file that is bad (the tool name is the journal's: `job`, or `mq remote`'s own).
+function Write-StateWarning([string]$text) { Write-Host "$(if ($script:JournalWho) { $script:JournalWho } else { 'job' }): WARNING: $text" }
+# A file in the queue folder that is no ticket (empty, cut off, not JSON, no Id): one WARNING for it (once per file and process); it is kept while young, set aside as
+# `<name>.bad` once it is older than Get-BadTicketGraceSeconds (kept for a look; Remove-StaleTemp deletes it after a week), and deleted when it is older than 10 minutes
+# (its waiter, if it lives, wrote it again long before).
+$script:BadTicketSeen = @{}
+function Set-AsideBadTicket($file, [double]$age) {
+    $name = $file.Name
+    $how = ''
+    if ($age -gt 600) { Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath $file.FullName)) { $how = 'removed' } }
+    elseif ($age -gt (Get-BadTicketGraceSeconds)) { try { Move-Item -LiteralPath $file.FullName -Destination "$($file.FullName).bad" -Force -ErrorAction Stop; $how = "set aside as $name.bad" } catch { } }
+    if (-not $how) { $how = "skipped (set aside as $name.bad if it stays $(Get-BadTicketGraceSeconds) s)" }
+    if (-not $script:BadTicketSeen.ContainsKey($name)) {
+        $script:BadTicketSeen[$name] = $true
+        Write-StateWarning "ticket file $name is corrupt (unreadable, not a ticket); $how"
+    }
+}
+# A young bad file is kept in place (its owner, if it lives, writes it again at its next round: Test-OwnTicketIntact); one that stays this long is set aside.
+function Get-BadTicketGraceSeconds { 60 }
+# Is the ticket file on disk this job's own, whole ticket? (Another process deletes a ticket whose holder it cannot read; a torn or corrupt file is no ticket.)
+function Test-OwnTicketIntact([string]$dir, $ticket) {
+    $t = Read-JsonFile (Join-Path $dir "queue\$($ticket.Id).json")
+    [bool]($t -and "$($t.Id)" -eq "$($ticket.Id)")
 }
 
 # ---- probe cache: at most one probe per machine per ProbeSeconds, shared by all sessions ----
@@ -221,7 +307,7 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
     $ageOf = { param($f) (((& $clock).Ticks) - [long]$f.Time) / 1e7 }
     $fresh = { $c = Read-JsonFile $path; if ($c) { $a = & $ageOf $c; if ($a -ge -$slack -and $a -lt $ttl) { return $c } }; $null }
     $c = & $fresh; if ($c) { return $c }
-    $t0 = Get-Date
+    $t0 = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         try { $lock = New-Object IO.FileStream (Join-Path $dir "probe-$($m.Name).lock"), 'OpenOrCreate', 'ReadWrite', 'None' } catch [IO.IOException] { $lock = $null }
         if ($lock) {
@@ -244,7 +330,11 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
                         if ([long]$old.DownSince -le [long]$old.Time -and $probeStart -ge [long]$old.Time -and (($probeStart - $oldStart) / 1e7) -lt (Get-ProbeGapSeconds)) { $ds = [long]$old.DownSince }
                     }
                 }
-                $o = [ordered]@{ Time = (& $clock).Ticks; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; Rustc = "$($p.Rustc)"; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)"
+                # PrevCpuPct: the CPU the probe before this one saw (an answer, not older than Get-ProbeTrustSeconds): the CPU gate (Test-JobFits) wants two probes in a row over CpuFullPct,
+                # since one sample is 2 s of a machine that may be at 100 % for a moment only
+                $prevCpu = ''
+                if ($old -and $old.Ok -and "$($old.Time)" -match '^[1-9]\d*$' -and "$($old.CpuPct)" -ne '' -and (($probeStart - [long]$old.Time) / 1e7) -le (Get-ProbeTrustSeconds) -and $probeStart -ge [long]$old.Time) { $prevCpu = "$($old.CpuPct)" }
+                $o = [ordered]@{ Time = (& $clock).Ticks; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; PrevCpuPct = $prevCpu; Rustc = "$($p.Rustc)"; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)"
                     # what the live runs there use (the probe's `run=` lines), the Windows commit headroom and the macOS memory pressure: measured, no decision reads them yet
                     CommitFreeGb = "$($p.CommitFreeGb)"; MemPressure = "$($p.MemPressure)"; Runs = @($p.Runs | Where-Object { $_ } | ForEach-Object { [ordered]@{ Id = "$($_.Id)"; MemMb = [double]$_.MemMb; MemMax60Mb = [double]$_.MemMax60Mb; PeakMb = [double]$_.PeakMb; Cores30 = [double]$_.Cores30; RunSec = [double]$_.RunSec } }) }
                 # a write that keeps failing (a reader holds the file ~2 s) must not end the job: the probe answer is still good, only not shared
@@ -254,7 +344,7 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
         }
         Start-Sleep -Milliseconds 300
         $c = & $fresh; if ($c) { return $c }
-        if (((Get-Date) - $t0).TotalSeconds -gt $lockWaitSeconds) {
+        if ($t0.Elapsed.TotalSeconds -gt $lockWaitSeconds) {
             # the lock holder is still probing: use the file only when it is an ANSWER (Ok) young enough to say something about now. A failure that
             # is older than the TTL (the lock holder's recovery probe may be about to overwrite it), one from the future, an old file, or none, is
             # returned as `Stale` (not free, and Test-MachineReachable counts it as reachable: the job waits for the next probe, it never goes to the dispatcher)
@@ -275,6 +365,11 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
 function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states, $names, [datetime]$now, [scriptblock]$afterRead = $null, [int]$lockWaitMs = 2000) {
     $dir = $c.Dir
     $out = @{ Lease = $null; Need = $null; Room = $null; Res = $null; Locked = $false; Stale = $false }
+    # The dispatcher's slot may be shared with other sessions and projects (the project's Test-DispatcherAdmission hook): a split takes it only while the hook admits.
+    # Asked fresh here (the caller's answer may be 20 s old), BEFORE the lock is taken: a project's hook can be slow, and a slow hook under the machine's admission lock would
+    # hold every other dispatcher up (the hook has its own time limit as well, Invoke-ProjectHook). The attempt asks once more just before it runs.
+    $hb = $null
+    if ($m.Name -eq (Get-DispatcherName $c.Ranking) -and ($c.DispatcherAdmission -or (Get-ProjectHook $c.Ranking 'Test-DispatcherAdmission')) -and -not "$($ticket.Only)" -and (Test-SplitEntry "$($ticket.Class)" $m.Name $c.Ranking)) { try { $hb = "$(Get-DispatcherAnswer $c $ticket $true)" } catch { $hb = 'dispatcher admission failed' } }
     $lock = Enter-AdmitLock $dir $m.Name $lockWaitMs
     if (-not $lock) { return $out }
     $out.Locked = $true
@@ -285,13 +380,11 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
             $fresh = @(@(& $c.MachinesNow $now $true) | Where-Object { "$($_.Name)" -eq "$($m.Name)" }) | Select-Object -First 1
             if ($fresh -and (Get-MachineAbsence $fresh $now)) { $out.Stale = $true; return $out }
         }
+        # a sample written since this round began (another dispatcher's job ended) is caught here: the store is read again under the lock (cached by its write time)
+        Set-RankingNeedStore $c.Ranking $dir
         $held2 = @(Get-HeldLeases $dir $m.Name)
-        $room2 = Get-MachineRoom $probe $held2 $m $c.Ranking @(Get-ClosedLeases $dir $m.Name)
+        $room2 = Get-MachineRoom $probe $held2 $m $c.Ranking @(Get-ClosedLeases $dir $m.Name) $c.RunDurationsNow
         $out.Room = $room2
-        # The dispatcher's slot may be shared with other sessions and projects (the project's Test-DispatcherAdmission hook): a split takes it only while the hook admits.
-        # Asked fresh here, under the dispatcher's lock (the caller's answer may be 20 s old); the attempt asks once more just before it runs.
-        $hb = $null
-        if ($m.Name -eq (Get-DispatcherName $c.Ranking) -and ($c.DispatcherAdmission -or (Get-ProjectHook $c.Ranking 'Test-DispatcherAdmission')) -and -not "$($ticket.Only)" -and (Test-SplitEntry "$($ticket.Class)" $m.Name $c.Ranking)) { try { $hb = "$(Get-DispatcherAnswer $c $ticket $true)" } catch { $hb = 'dispatcher admission failed' } }
         if ($env:MQ_ADMIT_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:MQ_ADMIT_DELAY_MS) }      # test hook: widens the window between the read and the write
         if ($afterRead) { & $afterRead }
         $tickets2 = @(Get-Tickets $dir | Where-Object { -not $_.Running })
@@ -300,9 +393,16 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
         $res2 = Get-Assignments $tickets2 $states2 $c.Ranking $names $now $c.RunDurationsNow $c.EstCache "$($ticket.Id)"
         $out.Res = $res2
         if ($res2.Assign["$($ticket.Id)"] -eq $m.Name) {
-            $need = Get-JobNeed $ticket.Class $m $c.Ranking $room2.Capacity
+            $need = Get-TicketNeed $ticket $m $c.Ranking $room2.Capacity
+            # `threads` is the reservation (what the room counts), `grant` the threads the job is told to use (a lease without it, an older queue version's, grants its `threads`);
+            # `run` is the run id the attempt is given (`mq remote -RunId`): the probe's `run=` line of the run is matched to the lease by it, and `mq machine disable --now` stops the run by it
+            # (every transport but self and fake gets one, journal or not); `cwd` the folder the job was started from; `from` and `runs` say where the reservation came from (history, class or default; how many runs)
             $info = [ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = $ticket.Id; worktree = $c.Worktree; class = $ticket.Class; command = ($c.Command -join ' '); since = (Get-Date).ToString('s'); slot = 0
-                memGb = $need.MemGb; threads = $need.Threads; exclusive = [bool]$need.Exclusive; admitted = [DateTime]::UtcNow.Ticks }
+                memGb = $need.MemGb; threads = $need.Threads; grant = (Get-NeedGrant $need); exclusive = [bool]$need.Exclusive; admitted = [DateTime]::UtcNow.Ticks
+                from = "$($need.From)"; runs = [int]$need.Runs }
+            # (the self test's fake machines have none, but MQ_FAKE_LEASE_RUN gives them one so that a scripted probe can name the run of a lease)
+            $rid0 = ''; try { if ($m.Transport -notin 'self', 'fake' -or ($m.Transport -eq 'fake' -and $env:MQ_FAKE_LEASE_RUN)) { $rid0 = New-RunId } } catch { $rid0 = '' }
+            if ($rid0) { $info['run'] = $rid0; $info['cwd'] = "$($c.Top)" }
             $lease = Open-Lease $dir $m.Name (Get-MachineCap $m) $info
             # (still under the lock: the next dispatcher must not count this job as waiting as well as holding). A ticket that cannot be saved gives the lease
             # back (an open lease with no running job would hold the room for ever): the next poll tries again.
@@ -333,17 +433,48 @@ function Get-DispatcherAnswer([hashtable]$c, $ticket, [bool]$fresh = $false) {
 #     is about to get the dispatcher, and fresh (no cache) under the dispatcher's lock in Invoke-Admission), AfterRead (optional scriptblock: Invoke-Admission's test hook),
 #     Durations (optional scriptblock -> hashtable "<class>|<machine>" -> median seconds of the finished jobs, the job journal's; without it the ranking's `Run`),
 #     Say (scriptblock string), PollMs, Group, Only (machine name forced, -Local), Pinned (machine names, -Machine), IdleMs (status line interval),
-#     UnreachableSeconds (default 600; env MQ_UNREACHABLE_SECONDS), Journal, Parent, Project, Expect, WorktreeLabel (the job journal's, job-journal.ps1).
-# Returns the exit code of the accepted attempt; 3 when no machine can ever take the job (Get-JobBlockers: each machine's reason is in the message), or every machine
-# the job could use has been unreachable (as the cached probe says) for UnreachableSeconds: a job pinned to a machine that is down does not wait for ever, and neither
-# does one that no machine will ever take. A transient reason (offline, busy, full, held, maintenance, a short disable) waits.
+#     BlockedSeconds (default 1800; env MQ_BLOCKED_SECONDS; Ranking Jobs.BlockedSeconds; the older UnreachableSeconds / MQ_UNREACHABLE_SECONDS are read too), MaxWaitSeconds
+#     (default 21600; env MQ_MAX_WAIT_SECONDS; Ranking Jobs.MaxWaitSeconds, Needs.<class>.MaxWaitSeconds), Journal, Parent, Project, Expect, WorktreeLabel (the job journal's, job-journal.ps1).
+# Returns the exit code of the accepted attempt; 3 when no machine can ever take the job (Get-JobBlockers: each machine's reason is in the message; a busy flag with no end is one), or
+# every machine the job could use has been blocked only by reasons that are not load (unreachable, disk low, a busy flag with an end, on battery, maintenance) for BlockedSeconds,
+# or the job has waited MaxWaitSeconds in all without a turn: no job waits for ever (infrastructure, every machine's reason in the journal). Load (CPU, memory, a full machine,
+# held for a gate) is waited for: it ends by itself, up to MaxWaitSeconds.
+function Get-BlockedSeconds([hashtable]$c) {
+    if ($null -ne $c.BlockedSeconds) { return [int]$c.BlockedSeconds }
+    if ($null -ne $c.UnreachableSeconds) { return [int]$c.UnreachableSeconds }
+    if ("$env:MQ_BLOCKED_SECONDS" -match '^\d+$') { return [int]$env:MQ_BLOCKED_SECONDS }
+    if ("$env:MQ_UNREACHABLE_SECONDS" -match '^\d+$') { return [int]$env:MQ_UNREACHABLE_SECONDS }
+    if ($c.Ranking -is [hashtable] -and $c.Ranking.Jobs -is [hashtable] -and $null -ne $c.Ranking.Jobs.BlockedSeconds) { return [int]$c.Ranking.Jobs.BlockedSeconds }
+    1800
+}
+# The total cap of a job's wait, always more than 0 (no job waits for ever): the first source that gives a number above 0, else 21600. A 0 (or less, or text) in a source
+# is skipped as "not set", as the dispatcher's limit does.
+function Get-MaxWaitSeconds([hashtable]$c, [string]$class) {
+    $pick = { param($v) $n = 0; try { $n = [int]$v } catch { }; $n }
+    $n = & $pick $c.MaxWaitSeconds; if ($n -gt 0) { return $n }
+    $n = & $pick $env:MQ_MAX_WAIT_SECONDS; if ($n -gt 0) { return $n }
+    if ($c.Ranking -is [hashtable]) {
+        if ($c.Ranking.Needs -is [hashtable] -and $c.Ranking.Needs[$class] -is [hashtable]) { $n = & $pick $c.Ranking.Needs[$class].MaxWaitSeconds; if ($n -gt 0) { return $n } }
+        if ($c.Ranking.Jobs -is [hashtable]) { $n = & $pick $c.Ranking.Jobs.MaxWaitSeconds; if ($n -gt 0) { return $n } }
+    }
+    21600
+}
+# A not-free reason (Get-MachineFree's text) that is not load: the machine is out of reach, short of disk, flagged busy for a while, on battery or in maintenance. Load (a busy
+# CPU, a full machine) is not: it ends when the other jobs do.
+function Test-NonLoadReason([string]$why) { "$why" -match '^(unreachable|disk:|busy flag|on battery|maintenance:)' }
 function Invoke-JobQueue([hashtable]$c) {
     $dir = $c.Dir; Initialize-JobsDir $dir
     $say = $c.Say
-    $unreach = if ($c.UnreachableSeconds) { [int]$c.UnreachableSeconds } elseif ($env:MQ_UNREACHABLE_SECONDS) { [int]$env:MQ_UNREACHABLE_SECONDS } else { 600 }
+    $unreach = Get-BlockedSeconds $c
+    $maxWait = Get-MaxWaitSeconds $c "$($c.Class)"
     $dn = Get-DispatcherName $c.Ranking
-    $ticket = New-Ticket $dir @{ Worktree = $c.Worktree; Class = $c.Class; Group = $c.Group; Only = $c.Only; Pinned = @($c.Pinned); Command = $c.Command }
-    $queuedAt = Get-Date; $lastSay = [datetime]::MinValue; $downSince = $null; $downAt = @{}
+    # the learning key of the command, in the ticket (job-needs.ps1; a ticket without one is keyed by whoever reads it)
+    $nk = $null
+    if (Test-Path -LiteralPath 'function:Get-TicketNeedKeys') { try { $kc = Get-NeedKeyConfig $c.Ranking; $kc.Worktree = "$($c.WorktreePath)"; $nk = Get-TicketNeedKeys $c.Command "$($c.Class)" $kc } catch { $nk = $null } }
+    $ticket = New-Ticket $dir @{ Worktree = $c.Worktree; Class = $c.Class; Group = $c.Group; Only = $c.Only; Pinned = @($c.Pinned); Command = $c.Command; NeedKey = $nk }
+    # every duration inside this process is a Stopwatch (monotonic: a step of the clock, an hour at the daylight-saving change, moves none of them); $c.Now is only the wall
+    # clock the placement reads (maintenance windows, a busy flag's end)
+    $queuedAt = [Diagnostics.Stopwatch]::StartNew(); $saySw = $null; $downSw = $null; $downAt = @{}; $inAttempt = 0.0
     # The job journal (job-journal.ps1; only with Journal = $true, so the unit tests of the queue write none): one entry with the ticket's id, saved
     # when the job queues, waits (the reasons, at most every 5 s), takes a slot (placement + attempt), ends an attempt and ends. It never fails the job.
     $jr = @{ Entry = $null; Done = $false }
@@ -357,12 +488,27 @@ function Invoke-JobQueue([hashtable]$c) {
     $j = $jr.Entry
     # $outcome '' = from the exit code and the reason (Get-JournalOutcome).
     $jEnd = { param($code, $outcome, $reason = '') try { if ($jr.Entry -and -not $jr.Done) { $jr.Done = $true; if (-not $outcome) { $outcome = Get-JournalOutcome $code $false $reason }; Complete-JournalEntry $jr.Entry $code $outcome $reason } } catch { & $jWarn $_ } }
-    $jWaitSig = ''; $jWaitAt = [datetime]::MinValue; $downTicks = @{}
+    $jWaitSig = ''; $jWaitSw = $null; $downTicks = @{}
     $freeMap = @{}; $reloadNow = $false
+    # queue state that cannot be written (the disk is full, the folder is gone): the job ends as infrastructure, with the reason in the line and the journal
+    $stateFail = { param($err) $m = "cannot write queue state: $(Format-MqOneLine $err.Exception.Message)"; & $say "job: ${m} (infrastructure, exit 3)"; & $jEnd 3 'infra' $m }
+    # The max wait ends the job as infrastructure (exit 3), each machine's last reason said ($shown and $why2 are those of the last round that looked).
+    $why2 = @{}; $shown = @()
+    $giveUpWaiting = {
+        $waitedAll = $queuedAt.Elapsed.TotalSeconds - $inAttempt
+        $allWhy = (($shown | ForEach-Object { "${_}: $(if ($why2.ContainsKey($_) -and $why2[$_]) { $why2[$_] } else { 'slot taken' })" }) -join '; ')
+        $giveMsg = "waited $([int]$waitedAll) s without a turn (limit $maxWait s)$(if ($allWhy) { ": $allWhy" })"
+        & $say "job: ${giveMsg}: giving up (infrastructure, exit 3)"; & $jEnd 3 'infra' $giveMsg
+    }
     try {
         while ($true) {
-            # another process deleted our ticket (it could not read our start time): it is ours, write it again
-            if (-not (Test-Path (Join-Path $dir "queue\$($ticket.Id).json"))) { Save-Ticket $dir $ticket }
+            # The whole wait is bounded at the top of every round, so a round that ends in `continue` (an attempt given back, a retry) cannot skip it: a job whose attempts are
+            # given back for ever (an admission hook that says yes, then no) still ends at the max wait. Time inside attempts does not count.
+            if ($queuedAt.Elapsed.TotalSeconds - $inAttempt -ge $maxWait) { & $giveUpWaiting; return 3 }
+            # another process deleted our ticket (it could not read our start time), or the file is torn or corrupt: it is ours, write it again
+            if (-not (Test-OwnTicketIntact $dir $ticket)) {
+                try { Save-Ticket $dir $ticket } catch { & $stateFail $_; return 3 }
+            }
             $now = & $c.Now
             # the machines as they are now: a disabled or invalid machine is absent (its classes fall back to the dispatcher at once), a disable that ran out is over
             $all = if ($c.MachinesNow) { @(& $c.MachinesNow $now $reloadNow) } else { @($c.Machines) }
@@ -388,7 +534,12 @@ function Invoke-JobQueue([hashtable]$c) {
                 # a machine with no state counts as alive for ever
                 if (-not "$($t.Only)") { foreach ($n in (Get-CapableMachines $t.Class $usableNames $c.Ranking @() '' $pin)) { if (-not (Test-FallbackEntry $t.Class $n $c.Ranking)) { $want[$n] = $true } } }
             }
+            # the measured run time per class and machine (the job journal's medians; the ranking's `Run` where there is none): the wait estimate of a split reads it, and so does the room
+            # (a first-run job shrinks only after 0.8 x its class's median run)
+            $durs = $null; if ($c.Durations) { try { $durs = & $c.Durations } catch { $durs = $null } }
+            $c.RunDurationsNow = $durs
             $states = @(); $why = @{}; $probes = @{}; $freeMap = @{}
+            Set-RankingNeedStore $c.Ranking $dir      # (what each waiting command used before: Get-TicketNeed reads it from the ranking)
             $fb = if ($env:MQ_FALLBACK_SECONDS) { [int]$env:MQ_FALLBACK_SECONDS } elseif ($c.Ranking.ContainsKey('FallbackSeconds')) { [int]$c.Ranking.FallbackSeconds } else { 180 }     # (the env shortens it for the self test)
             $nowT = $now.ToUniversalTime().Ticks
             foreach ($m in $usable) {
@@ -404,7 +555,7 @@ function Invoke-JobQueue([hashtable]$c) {
                 $probes[$m.Name] = $probe
                 # the room: capacity less the reservations of the live leases (and of the runs the machine reports that no lease explains: other
                 # sessions', a drained job), corrected by what the probe saw (Get-MachineRoom)
-                $room = Get-MachineRoom $probe $held $m $c.Ranking @(Get-ClosedLeases $dir $m.Name)
+                $room = Get-MachineRoom $probe $held $m $c.Ranking @(Get-ClosedLeases $dir $m.Name) $durs
                 # Reachable (for a class's Fallback machine, the dispatcher): the probe answers, or its failures have lasted less than FallbackSeconds (a
                 # dropped Wi-Fi must not send a worker's tests to the controller). Test-MachineReachable reads the probe file's `DownSince`
                 # (shared by all processes), up to the last probe, and trusts no probe older than 2 minutes; a probe without a DownSince (fake
@@ -427,18 +578,21 @@ function Invoke-JobQueue([hashtable]$c) {
                 & $say "job: no machine can ever take class $($ticket.Class): $($blk.Text)"
                 & $jEnd 3 'infra' "no machine can take class $($ticket.Class): $($blk.Text)"; return 3
             }
-            # every machine this job could use unreachable for $unreach s: infrastructure (exit 3), not a wait without end. The class's Fallback entry
-            # (the dispatcher: always reachable) does not count: it is not a machine the job waits for, it only takes over from the others.
+            # every machine this job could use blocked for $unreach s by reasons that are not load (unreachable, disk low, a busy flag with an end, on battery, maintenance):
+            # infrastructure (exit 3), not a wait without end. The class's Fallback entry (the dispatcher: always reachable) does not count: it is not a machine the job waits
+            # for, it only takes over from the others. The seconds are a Stopwatch's; they start over when any machine is blocked by load or is free (a machine that
+            # comes and goes is no outage: MaxWaitSeconds bounds that).
             $core = @($capable | Where-Object { -not (Test-FallbackEntry $ticket.Class $_ $c.Ranking) })
             if ($core.Count -eq 0) { $core = $capable }
-            $down = @($core | Where-Object { $why.ContainsKey($_) -and "$($why[$_])" -like 'unreachable*' })
-            if ($core.Count -gt 0 -and $down.Count -eq $core.Count) {
-                if (-not $downSince) { $downSince = Get-Date }
-                if (((Get-Date) - $downSince).TotalSeconds -ge $unreach) { & $say "job: $($core -join ', ') unreachable for $unreach s: giving up (infrastructure, exit 3)"; & $jEnd 3 'infra' "$($core -join ', ') unreachable for $unreach s"; return 3 }
-            } else { $downSince = $null }
-            # the measured run time per class and machine (the job journal's medians; the ranking's `Run` where there is none): the wait estimate of a split reads it
-            $durs = $null; if ($c.Durations) { try { $durs = & $c.Durations } catch { $durs = $null } }
-            $c.RunDurationsNow = $durs
+            $blockedNow = @($core | Where-Object { $why.ContainsKey($_) -and (Test-NonLoadReason "$($why[$_])") })
+            if ($core.Count -gt 0 -and $blockedNow.Count -eq $core.Count) {
+                if (-not $downSw) { $downSw = [Diagnostics.Stopwatch]::StartNew() }
+                if ($downSw.Elapsed.TotalSeconds -ge $unreach) {
+                    if (@($core | Where-Object { "$($why[$_])" -like 'unreachable*' }).Count -eq $core.Count) { $giveMsg = "$($core -join ', ') unreachable for $unreach s" }
+                    else { $giveMsg = "$($core -join ', ') blocked for $unreach s ($(($core | ForEach-Object { "${_}: $($why[$_])" }) -join '; '))" }
+                    & $say "job: ${giveMsg}: giving up (infrastructure, exit 3)"; & $jEnd 3 'infra' $giveMsg; return 3
+                }
+            } else { $downSw = $null }
             $c.EstCache = @{}
             $res = Get-Assignments $tickets $states $c.Ranking $names $now $durs $c.EstCache
             # The dispatcher's slot may be shared with other sessions and projects (the project's Test-DispatcherAdmission hook, or the caller's DispatcherAdmission). A SPLIT
@@ -471,26 +625,33 @@ function Invoke-JobQueue([hashtable]$c) {
             if ($mine) {
                 $m = $c.Machines | Where-Object { $_.Name -eq $mine } | Select-Object -First 1
                 if (-not $m) { $m = $all | Where-Object { $_.Name -eq $mine } | Select-Object -First 1 }
-                $adm = Invoke-Admission $c $ticket $m $probes[$m.Name] $states $names $now $c.AfterRead
+                # a lease (or its admission lock) that cannot be written is no contention, no wait ends it: infrastructure, exit 3 (any other error is not ours)
+                try { $adm = Invoke-Admission $c $ticket $m $probes[$m.Name] $states $names $now $c.AfterRead }
+                catch {
+                    if ("$($_.Exception.Message)" -notlike 'cannot write the lease:*') { throw }
+                    $lm = "$($_.Exception.Message)"
+                    & $say "job: ${lm} (infrastructure, exit 3)"; & $jEnd 3 'infra' $lm; return 3
+                }
                 $lease = $adm.Lease; $need = $adm.Need; $room2 = $adm.Room; $res2 = $adm.Res
                 if ($adm.Stale) { $reloadNow = $true }     # the machine was disabled after the list was read (the admission saw it under the lock): read the list again
                 # the second look under the lock is the newer one: when it found no room (another dispatcher took it), that is the reason the job waits
                 if ($res2 -and -not $lease) { $mw = $res2.Why["$($ticket.Id)"]; if ($mw) { foreach ($k in $mw.Keys) { if (-not "$($why2[$k])") { $why2[$k] = $mw[$k] } } } }
                 if ($lease) {
-                    $waited = ((Get-Date) - $queuedAt).TotalSeconds
+                    $waited = $queuedAt.Elapsed.TotalSeconds - $inAttempt
                     & $say ("job: class {0} -> {1} (slot {2}), waited {3:N0} s" -f $ticket.Class, $m.Name, $lease.Slot, $waited)
                     $sw = [Diagnostics.Stopwatch]::StartNew()
                     # the placement and the attempt, written before it starts; a remote attempt gets its run id now (mq remote -RunId), so the monitor can
                     # link the runner's processes to it, and the dispatcher's attempt is linked by the journal id in hidden-run.js's command line
                     # (each part in a try of its own: a placement that cannot be worked out still leaves the attempt; a failed run id leaves '' and remote names its own)
-                    $rid = ''
+                    # (the run id was made at the admission and is in the lease: the probe's line of the run is matched to the lease by it, journal or not)
+                    $rid = "$($lease.Info.run)"
                     # why it runs here (kind owner, split, fallback, ...): the journal keeps it, and the attempt gets it (the dispatcher's `--local "<reason>"` for the monitor)
                     $plc = $null
                     try { $plc = Get-PlacementReason $ticket.Class $m.Name $states $why2 $c.Ranking "$($ticket.Only)" @($c.Pinned | Where-Object { $_ }) $downTicks $need $room2 @($ticket.Exclude) } catch { if ($j) { Write-JournalWarning (Format-JournalError $_) } }
                     # (a group runner reads this line to put the same placement on its group entry)
                     if ($plc -and "$($plc.kind)" -in 'split', 'fallback') { & $say "job: placement $($plc.kind): $($plc.reason)" }
                     # (made with or without a journal: the lease needs it below, so `mq machine disable --now` can stop the run)
-                    try { if ($m.Transport -notin 'self', 'fake') { $rid = New-RunId } } catch { $rid = ''; if ($j) { Write-JournalWarning (Format-JournalError $_) } }
+                    try { if (-not $rid -and $m.Transport -notin 'self', 'fake') { $rid = New-RunId } } catch { $rid = ''; if ($j) { Write-JournalWarning (Format-JournalError $_) } }
                     if ($j) {
                         try { if ($plc) { Set-JournalPlacement $j $plc } } catch { Write-JournalWarning (Format-JournalError $_) }
                         $jLog = ''; $jLink = @()
@@ -498,13 +659,15 @@ function Invoke-JobQueue([hashtable]$c) {
                             if ($rid) { $jLog = Get-RemoteLocalLogPath $m.Name $rid; $jLink = @($rid) }
                             elseif ($m.Transport -eq 'self') { $jLink = @($ticket.Id) }
                         } catch { $rid = ''; $jLog = ''; $jLink = @(); Write-JournalWarning (Format-JournalError $_) }
-                        try { Add-JournalAttempt $j $m.Name $rid $jLog $jLink ([int]$need.Threads) } catch { & $jWarn $_ }
+                        try { Add-JournalAttempt $j $m.Name $rid $jLog $jLink (Get-NeedGrant $need) } catch { & $jWarn $_ }
                     }
                     # the lease names the run, so `mq machine disable --now` can stop it
                     if ($rid) { Set-LeaseRun $lease $rid "$($c.Top)" }
                     # (an abandoned attempt's runner may still be running: no closed record, which would hide it from the room until the probe sees it)
                     $r = $null
-                    try { $r = & $c.Attempt $m $c.Command $ticket $rid $need $plc } finally { if ($r -and $r.Abandoned) { Close-Lease $lease -Discard } else { Close-Lease $lease } }
+                    # (time inside an attempt is not waiting; an attempt that was GIVEN BACK never ran, its seconds were waiting: a hook that is slow and then says no, every round, must not
+                    # push the max wait out to several times its limit. A stop by `machine disable --now` did run.)
+                    try { $r = & $c.Attempt $m $c.Command $ticket $rid $need $plc } finally { if (-not ($r -and $r -isnot [array] -and $r.Requeue -and -not $r.Disabled)) { $inAttempt += $sw.Elapsed.TotalSeconds }; if ($r -and $r.Abandoned) { Close-Lease $lease -Discard } else { Close-Lease $lease } }
                     # A result the loop cannot read (nothing returned, or stray output before it, or no exit code): never an exit 0. Stray output ahead of the result
                     # is skipped (the last item that has a `Code` is the result); without any, the attempt is infrastructure (exit 3) and the journal says why.
                     if ($r -is [array]) { $r = @($r | Where-Object { $null -ne $_ -and $null -ne $_.Code })[-1] }
@@ -548,7 +711,8 @@ function Invoke-JobQueue([hashtable]$c) {
                         # count: the ticket waits again for the workers or for a free slot (the estimate decides again)
                         if ($r.Disabled) { $reloadNow = $true; & $say ("job: attempt on {0} stopped after {1:N0} s ({2}); the job goes back to placement" -f $m.Name, $sw.Elapsed.TotalSeconds, "$($r.Reason)") }
                         else { & $say ("job: attempt on {0} given back after {1:N0} s ({2}); the job waits in the queue again" -f $m.Name, $sw.Elapsed.TotalSeconds, "$($r.Reason)") }
-                        $ticket.Running = $false; Save-Ticket $dir $ticket
+                        $ticket.Running = $false
+                        try { Save-Ticket $dir $ticket } catch { & $stateFail $_; return 3 }
                         Start-Sleep -Milliseconds ([Math]::Max([int]$c.PollMs, 100))
                         continue
                     }
@@ -565,7 +729,8 @@ function Invoke-JobQueue([hashtable]$c) {
                         if ($next -eq 'same') {
                             $ticket | Add-Member -NotePropertyName SameRetries -NotePropertyValue ($again + 1) -Force
                             & $say ("job: attempt on {0} abandoned after {1:N0} s (exit {2}: {5}); no other machine may run it now: retry {3} of {4} on {0}" -f $m.Name, $sw.Elapsed.TotalSeconds, $r.Code, ($again + 1), $retryMax, $lastWhy)
-                            $ticket.Running = $false; Save-Ticket $dir $ticket
+                            $ticket.Running = $false
+                            try { Save-Ticket $dir $ticket } catch { & $stateFail $_; return 3 }
                             if (Get-Command Add-JobHistory -ErrorAction SilentlyContinue) { Add-JobHistory $dir $ticket.Class $m.Name $sw.Elapsed.TotalSeconds $r.Code $true }
                             $pause = if ($null -ne $c.RetryPauseMs) { [int]$c.RetryPauseMs } else { [Math]::Max([int]$c.PollMs, 1000) * 5 }
                             Start-Sleep -Milliseconds $pause
@@ -581,7 +746,7 @@ function Invoke-JobQueue([hashtable]$c) {
                         # the retries on the machine the job leaves are used up with it: the next machine (or this one, after the dispatcher's turn) counts afresh
                         $ticket | Add-Member -NotePropertyName SameRetries -NotePropertyValue 0 -Force
                         $ticket.Exclude = @($ticket.Exclude) + $m.Name; $ticket.Running = $false
-                        Save-Ticket $dir $ticket
+                        try { Save-Ticket $dir $ticket } catch { & $stateFail $_; return 3 }
                         if (Get-Command Add-JobHistory -ErrorAction SilentlyContinue) { Add-JobHistory $dir $ticket.Class $m.Name $sw.Elapsed.TotalSeconds $r.Code $true }
                         continue
                     }
@@ -593,8 +758,10 @@ function Invoke-JobQueue([hashtable]$c) {
             }
             # the machines of the line the job shows: the ones it could use, and the absent ones the class has an entry for
             $shown = @($usableNames | Where-Object { $capable -contains $_ }) + $absent
+            # the whole wait is bounded as well: a job that has waited $maxWait s (not counting its attempts) without a turn ends as infrastructure, each machine's reason said
+            if ($queuedAt.Elapsed.TotalSeconds - $inAttempt -ge $maxWait) { & $giveUpWaiting; return 3 }
             # why the job still waits, for the journal: its place in the line and, per machine it could use, the short reason (saved when they change, at most every 5 s)
-            if ($j -and ((Get-Date) - $jWaitAt).TotalSeconds -ge 5) {
+            if ($j -and (-not $jWaitSw -or $jWaitSw.Elapsed.TotalSeconds -ge 5)) {
                 try {
                     $ahead1 = @(Get-TicketOrder $tickets | ForEach-Object { $_.Ticket.Id })
                     $pos1 = [Array]::IndexOf($ahead1, $ticket.Id)
@@ -604,15 +771,15 @@ function Invoke-JobQueue([hashtable]$c) {
                         $w1
                     })
                     $sig = "$($pos1 + 1)/$($tickets.Count)|" + (($wm | ForEach-Object { "$($_.machine):$($_.why)" }) -join ',')
-                    if ($sig -ne $jWaitSig -or $script:JournalDirty) { $jWaitSig = $sig; $jWaitAt = Get-Date; Set-JournalWait $j @{ position = ($pos1 + 1); of = $tickets.Count; machines = $wm } }
-                } catch { $jWaitAt = Get-Date; Write-JournalWarning (Format-JournalError $_) }
+                    if ($sig -ne $jWaitSig -or $script:JournalDirty) { $jWaitSig = $sig; $jWaitSw = [Diagnostics.Stopwatch]::StartNew(); Set-JournalWait $j @{ position = ($pos1 + 1); of = $tickets.Count; machines = $wm } }
+                } catch { $jWaitSw = [Diagnostics.Stopwatch]::StartNew(); Write-JournalWarning (Format-JournalError $_) }
             }
-            if (((Get-Date) - $lastSay).TotalMilliseconds -gt $c.IdleMs) {
+            if (-not $saySw -or $saySw.Elapsed.TotalMilliseconds -gt $c.IdleMs) {
                 $ahead = @(Get-TicketOrder $tickets | ForEach-Object { $_.Ticket.Id })
                 $pos = [Array]::IndexOf($ahead, $ticket.Id)
                 $reasons = ($shown | ForEach-Object { if ($why2.ContainsKey($_) -and $why2[$_]) { "${_}: $($why2[$_])" } else { "${_}: slot taken" } }) -join '; '
-                & $say ("job: queued ({0} of {1}), class {2}, waiting {3:N0} s [{4}]" -f ($pos + 1), $tickets.Count, $ticket.Class, ((Get-Date) - $queuedAt).TotalSeconds, $reasons)
-                $lastSay = Get-Date
+                & $say ("job: queued ({0} of {1}), class {2}, waiting {3:N0} s [{4}]" -f ($pos + 1), $tickets.Count, $ticket.Class, $queuedAt.Elapsed.TotalSeconds, $reasons)
+                $saySw = [Diagnostics.Stopwatch]::StartNew()
             }
             Start-Sleep -Milliseconds ([int]$c.PollMs)
         }

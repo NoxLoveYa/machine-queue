@@ -156,6 +156,170 @@ CheckTry "give-up: MQ_UNREACHABLE_SECONDS gives the time every machine of the jo
     $code -eq 3 -and $script:calls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -eq 'job: builder unreachable for 0 s: giving up (infrastructure, exit 3)' }).Count -eq 1 -and $script:jlog[$script:jlog.Count - 1] -eq 'complete exit=3 outcome=infra reason=builder unreachable for 0 s'
 }
 
+# ---- Q7 round 0, H1: no job waits for ever on a reason that is not load ----
+# a probe with the fields given over the healthy answer
+$probeWith = { param([hashtable]$over) $o = @{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 32; CpuPct = 5; Busy = 'none'; Ac = 'yes'; Runners = 0; DownSince = 0 }; foreach ($k in $over.Keys) { $o[$k] = $over[$k] }; $o.Time = [DateTime]::UtcNow.Ticks; [pscustomobject]$o }
+$neverRuns = { param($m) $script:calls += $m.Name; @{ Code = 0 } }
+$timed = { param([scriptblock]$body) $sw = [Diagnostics.Stopwatch]::StartNew(); $r = & $body; @{ Code = $r; Sec = $sw.Elapsed.TotalSeconds } }
+$script:calls = @()
+$t = & $timed { & $runLoop 'h1-busy-noend' 'prepared' @($mBuilder, $mDesk) ({ & $probeWith @{ Busy = 'drain' } }.GetNewClosure()) $neverRuns $jx }
+CheckTry "H1: a busy flag with no `until=` has no end, like a disable with no end: the job fails at once with exit 3 and the reason, nothing ran (exit $($t.Code) after $([int]$t.Sec) s)" {
+    $t.Code -eq 3 -and $t.Sec -lt 10 -and $script:calls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -match '^job: no machine can ever take class prepared: builder: busy flag \(drain, no end\)' }).Count -eq 1 -and
+        $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=no machine can take class prepared: builder: busy flag \(drain, no end\)'
+}
+$endsIn30 = (Get-Date).AddDays(30).ToString('s')
+$t = & $timed { & $runLoop 'h1-busy-end' 'prepared' @($mBuilder, $mDesk) ({ & $probeWith @{ Busy = "drain until=$endsIn30" } }.GetNewClosure()) $neverRuns ($jx + @{ BlockedSeconds = 1 }) }
+CheckTry "H1: a busy flag WITH an end is waited for, but only BlockedSeconds: then exit 3 (infrastructure) says every machine's reason, nothing ran (exit $($t.Code) after $([int]$t.Sec) s)" {
+    $t.Code -eq 3 -and $t.Sec -ge 1 -and $t.Sec -lt 20 -and $script:calls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -match '^job: builder blocked for 1 s \(builder: busy flag \(drain\)\): giving up \(infrastructure, exit 3\)$' }).Count -eq 1 -and
+        $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=builder blocked for 1 s \(builder: busy flag \(drain\)\)$'
+}
+$t = & $timed { & $runLoop 'h1-disk' 'prepared' @($mBuilder, $mDesk) ({ & $probeWith @{ FreeGb = 1 } }.GetNewClosure()) $neverRuns ($jx + @{ BlockedSeconds = 1 }) }
+CheckTry "H1: a disk below MinFreeGb ends the wait after BlockedSeconds too (exit $($t.Code) after $([int]$t.Sec) s)" {
+    $t.Code -eq 3 -and $t.Sec -ge 1 -and $t.Sec -lt 20 -and $script:calls.Count -eq 0 -and $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=builder blocked for 1 s \(builder: disk: 1 GB free\)$'
+}
+$t = & $timed { & $runLoop 'h1-battery' 'prepared' @($mBuilder, $mDesk) ({ & $probeWith @{ Ac = 'no' } }.GetNewClosure()) $neverRuns ($jx + @{ BlockedSeconds = 1 }) }
+CheckTry "H1: on battery is the same (exit $($t.Code))" { $t.Code -eq 3 -and $script:jlog[$script:jlog.Count - 1] -match 'blocked for 1 s \(builder: on battery\)$' }
+$t = & $timed { & $runLoop 'h1-load' 'prepared' @($mBuilder, $mDesk) ({ & $probeWith @{ CpuPct = 95 } }.GetNewClosure()) $neverRuns ($jx + @{ BlockedSeconds = 1; MaxWaitSeconds = 3 }) }
+CheckTry "H1: a busy CPU is load, not a block: BlockedSeconds does not end it, the total cap MaxWaitSeconds does, with the machine's reason (exit $($t.Code) after $([int]$t.Sec) s)" {
+    $t.Code -eq 3 -and $t.Sec -ge 3 -and $t.Sec -lt 25 -and $script:calls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -match 'blocked for' }).Count -eq 0 -and
+        $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=waited \d+ s without a turn \(limit 3 s\): builder: cpu 95 %'
+}
+# Q7F1: an attempt that is given back every time (the admission hook says yes, then no just before the run) used to skip the cap: the round ended in `continue` before the check
+$script:calls = @()
+$giveBack = { param($m) $script:calls += $m.Name; if ($script:calls.Count -gt 300) { throw 'given back for ever: the cap never fired' }; @{ Code = 3; Abandoned = $true; Requeue = $true; Reason = 'dispatcher busy' } }
+$t = @{ Code = -1; Sec = 0 }
+try { $t = & $timed { & $runLoop 'q7f1-requeue' 'prepared' @($mBuilder, $mDesk) $pUp $giveBack ($jx + @{ BlockedSeconds = 600; MaxWaitSeconds = 3 }) } } catch { $t = @{ Code = -1; Sec = 0; Err = "$_" } }
+CheckTry "Q7F1: an attempt given back every time still ends at MaxWaitSeconds: exit 3 (infrastructure) with the reason, not for ever (exit $($t.Code) after $([int]$t.Sec) s, $($script:calls.Count) attempts $($t.Err))" {
+    $t.Code -eq 3 -and $t.Sec -ge 3 -and $t.Sec -lt 25 -and $script:calls.Count -ge 2 -and @($script:qLines | Where-Object { $_ -match 'giving up \(infrastructure, exit 3\)$' }).Count -eq 1 -and
+        $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=waited \d+ s without a turn \(limit 3 s\)'
+}
+$script:calls = @()
+# Q7F1F: the seconds of an attempt that was GIVEN BACK are waiting, not running: a slow hook (2 s) that says no every round still ends the job near MaxWaitSeconds (3 s), not after
+# 3 s of rounds that all count as "inside an attempt" (it ended only at the guard below)
+$slowBack = { param($m) $script:calls += $m.Name; if ($script:calls.Count -gt 12) { throw 'given back for ever: the cap never fired' }; Start-Sleep -Seconds 2; @{ Code = 3; Abandoned = $true; Requeue = $true; Reason = 'dispatcher busy' } }
+$t = @{ Code = -1; Sec = 0 }
+try { $t = & $timed { & $runLoop 'q7f1f-slowback' 'prepared' @($mBuilder, $mDesk) $pUp $slowBack ($jx + @{ BlockedSeconds = 600; MaxWaitSeconds = 3 }) } } catch { $t = @{ Code = -1; Sec = 0; Err = "$_" } }
+CheckTry "Q7F1F: a given-back attempt's seconds count as waiting: 2 s rounds under MaxWaitSeconds 3 end after 2 attempts, near the cap (exit $($t.Code) after $([int]$t.Sec) s, $($script:calls.Count) attempts $($t.Err))" {
+    $t.Code -eq 3 -and $t.Sec -ge 3 -and $t.Sec -lt 9 -and $script:calls.Count -le 3 -and $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=waited \d+ s without a turn \(limit 3 s\)'
+}
+# Q7F1F: MaxWaitSeconds 0 is "not set" (the default, 21600 s), in the loop's two checks alike: a machine busy for two rounds is waited for, a job given back twice then runs
+$script:calls = @(); $script:flap = 0
+$loadThenFree = { $script:flap++; if ($script:flap -ge 3) { & $probeWith @{} } else { & $probeWith @{ CpuPct = 95 } } }
+$t = & $timed { & $runLoop 'q7f1f-max0-wait' 'prepared' @($mBuilder, $mDesk) $loadThenFree $neverRuns ($jx + @{ BlockedSeconds = 600; MaxWaitSeconds = 0 }) }
+CheckTry "Q7F1F: MaxWaitSeconds 0 is the default, not an end at once: a machine busy for two rounds is waited for and the job runs (exit $($t.Code), calls $($script:calls -join ','))" { $t.Code -eq 0 -and ($script:calls -join ',') -eq 'builder' }
+$script:calls = @()
+$backTwice = { param($m) $script:calls += $m.Name; if ($script:calls.Count -le 2) { @{ Code = 3; Abandoned = $true; Requeue = $true; Reason = 'dispatcher busy' } } else { @{ Code = 0 } } }
+$t = & $timed { & $runLoop 'q7f1f-max0-back' 'prepared' @($mBuilder, $mDesk) $pUp $backTwice ($jx + @{ BlockedSeconds = 600; MaxWaitSeconds = 0 }) }
+CheckTry "Q7F1F: MaxWaitSeconds 0 with a job given back twice: it runs the third time (exit $($t.Code), $($script:calls.Count) attempts)" { $t.Code -eq 0 -and $script:calls.Count -eq 3 }
+CheckTry 'Q7F1F: Get-MaxWaitSeconds never returns 0 or less: a 0, a negative number or text in the context, the environment, a class row or Jobs is skipped for the next source, the default 21600 last' {
+    $sv = $env:MQ_MAX_WAIT_SECONDS
+    try {
+        Remove-Item Env:MQ_MAX_WAIT_SECONDS -ErrorAction SilentlyContinue
+        $rk = @{ Jobs = @{ MaxWaitSeconds = 0 }; Needs = @{ x = @{ MaxWaitSeconds = -5 } } }
+        $a = (Get-MaxWaitSeconds @{ Ranking = $rk; MaxWaitSeconds = 0 } 'x') -eq 21600
+        $env:MQ_MAX_WAIT_SECONDS = '0'
+        $b = (Get-MaxWaitSeconds @{ Ranking = @{ Jobs = @{ MaxWaitSeconds = 900 } }; MaxWaitSeconds = 'abc' } 'y') -eq 900
+        $env:MQ_MAX_WAIT_SECONDS = '45'
+        $c = (Get-MaxWaitSeconds @{ Ranking = $rk; MaxWaitSeconds = -1 } 'x') -eq 45
+        $a -and $b -and $c
+    } finally { if ($null -eq $sv) { Remove-Item Env:MQ_MAX_WAIT_SECONDS -ErrorAction SilentlyContinue } else { $env:MQ_MAX_WAIT_SECONDS = $sv } }
+}
+$script:calls = @()
+# a machine that is down and up again resets the blocked count (the cap above bounds that): one healthy round between two outages
+$script:flap = 0
+$flapProbe = { $script:flap++; if ($script:flap -eq 3) { & $probeWith @{} } else { & $probeWith @{ FreeGb = 1 } } }
+$t = & $timed { & $runLoop 'h1-flap' 'prepared' @($mBuilder, $mDesk) $flapProbe $neverRuns ($jx + @{ BlockedSeconds = 600 }) }
+CheckTry "H1: a machine that comes back is free again: the job runs (exit $($t.Code), calls $($script:calls -join ','))" { $t.Code -eq 0 -and ($script:calls -join ',') -eq 'builder' }
+CheckTry 'H1: the knobs: the context, then MQ_BLOCKED_SECONDS (the older MQ_UNREACHABLE_SECONDS too), then Jobs.BlockedSeconds, then 1800; the total cap: the context, MQ_MAX_WAIT_SECONDS, Needs.<class>.MaxWaitSeconds, Jobs.MaxWaitSeconds, 21600' {
+    $sv = @{ B = $env:MQ_BLOCKED_SECONDS; U = $env:MQ_UNREACHABLE_SECONDS; M = $env:MQ_MAX_WAIT_SECONDS }
+    try {
+        Remove-Item Env:MQ_BLOCKED_SECONDS, Env:MQ_UNREACHABLE_SECONDS, Env:MQ_MAX_WAIT_SECONDS -ErrorAction SilentlyContinue
+        $rk0 = @{ Jobs = @{}; Needs = @{} }
+        $a = (Get-BlockedSeconds @{ Ranking = $rk0 }) -eq 1800 -and (Get-MaxWaitSeconds @{ Ranking = $rk0 } 'x') -eq 21600
+        $rk1 = @{ Jobs = @{ BlockedSeconds = 90; MaxWaitSeconds = 7000 }; Needs = @{ x = @{ MaxWaitSeconds = 8000 } } }
+        $b = (Get-BlockedSeconds @{ Ranking = $rk1 }) -eq 90 -and (Get-MaxWaitSeconds @{ Ranking = $rk1 } 'x') -eq 8000 -and (Get-MaxWaitSeconds @{ Ranking = $rk1 } 'y') -eq 7000
+        $env:MQ_UNREACHABLE_SECONDS = '70'; $env:MQ_MAX_WAIT_SECONDS = '60'
+        $c = (Get-BlockedSeconds @{ Ranking = $rk1 }) -eq 70 -and (Get-MaxWaitSeconds @{ Ranking = $rk1 } 'x') -eq 60
+        $env:MQ_BLOCKED_SECONDS = '80'
+        $d = (Get-BlockedSeconds @{ Ranking = $rk1 }) -eq 80 -and (Get-BlockedSeconds @{ Ranking = $rk1; BlockedSeconds = 5 }) -eq 5 -and (Get-BlockedSeconds @{ Ranking = $rk1; UnreachableSeconds = 6 }) -eq 6 -and (Get-MaxWaitSeconds @{ Ranking = $rk1; MaxWaitSeconds = 4 } 'x') -eq 4
+        $a -and $b -and $c -and $d
+    } finally { foreach ($p in @(@('MQ_BLOCKED_SECONDS', $sv.B), @('MQ_UNREACHABLE_SECONDS', $sv.U), @('MQ_MAX_WAIT_SECONDS', $sv.M))) { if ($null -eq $p[1]) { Remove-Item "Env:$($p[0])" -ErrorAction SilentlyContinue } else { Set-Item "Env:$($p[0])" $p[1] } } }
+}
+
+# ---- Q7 round 0, M4: the bounds are monotonic time, whatever the clock says ----
+# the context's clock steps an hour forward and an hour back on every call (a daylight-saving change, a clock set by hand): the wait still ends at BlockedSeconds of real time
+$script:fk = 0
+$steppingNow = { $script:fk++; (Get-Date).AddHours($(if ($script:fk % 2) { 1 } else { -1 })) }
+$t = & $timed { & $runLoop 'm4-clock' 'prepared' @($mBuilder, $mDesk) ({ & $probeWith @{ FreeGb = 1 } }.GetNewClosure()) $neverRuns ($jx + @{ BlockedSeconds = 2; Now = $steppingNow }) }
+CheckTry "M4: with a clock that steps an hour each way on every read the give-up comes at exactly the bound of monotonic time, not at once and not never (exit $($t.Code) after $([Math]::Round($t.Sec, 1)) s)" {
+    $t.Code -eq 3 -and $t.Sec -ge 1.9 -and $t.Sec -lt 20 -and $script:fk -gt 5 -and $script:jlog[$script:jlog.Count - 1] -match 'blocked for 2 s'
+}
+CheckTry 'M4: Get-AgeSeconds is UTC against UTC: 3 s across the instant the clocks of Europe go forward (01:00 UTC on 2027-03-28), a stamp from the future is 0, local-kind times give the same' {
+    $w = [DateTime]::new(2027, 3, 28, 0, 59, 58, [DateTimeKind]::Utc); $n = [DateTime]::new(2027, 3, 28, 1, 0, 1, [DateTimeKind]::Utc)
+    $tz = [TimeZoneInfo]::FindSystemTimeZoneById('W. Europe Standard Time')
+    $lw = [DateTime]::SpecifyKind([TimeZoneInfo]::ConvertTimeFromUtc($w, $tz), [DateTimeKind]::Local); $ln = [DateTime]::SpecifyKind([TimeZoneInfo]::ConvertTimeFromUtc($n, $tz), [DateTimeKind]::Local)
+    $wrongLocalMinusLocal = ([TimeZoneInfo]::ConvertTimeFromUtc($n, $tz) - [TimeZoneInfo]::ConvertTimeFromUtc($w, $tz)).TotalSeconds     # what `local - local` gives there: an hour too many
+    (Get-AgeSeconds $n $w) -eq 3 -and (Get-AgeSeconds $w $n) -eq 0 -and $wrongLocalMinusLocal -eq 3603 -and (Get-AgeSeconds $n.ToLocalTime() $w.ToLocalTime()) -eq 3
+}
+CheckTry 'M4: the three copies of Get-AgeSeconds (the queue, the Windows runner, the Windows agent: they ship alone) are one text' {
+    $all = @(); $each = @()
+    foreach ($f in 'lib\job-queue.ps1', 'remote\runner.ps1', 'remote\agent.ps1') {
+        $tok = $null; $err = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root $f), [ref]$tok, [ref]$err)
+        $fn = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-AgeSeconds' }, $true))     # (the runner has one more inside its watchdog's script block)
+        $each += $fn.Count; foreach ($x in $fn) { $all += $x.Extent.Text }
+    }
+    @($each | Where-Object { $_ -lt 1 }).Count -eq 0 -and @($all | Select-Object -Unique).Count -eq 1
+}
+
+# ---- Q7 round 0, M5: queue state that cannot be written ends the job as infrastructure, with the reason ----
+$realSave = ${function:Save-Ticket}
+function Save-Ticket([string]$dir, $t) { if ($script:failSave -and -not $t.Running) { throw 'There is not enough space on the disk.' }; & $realSave $dir $t }
+$script:failSave = $false; $script:calls = @()
+$code = & $runLoop 'm5-save' 'prepared' @($mBuilder, $mDesk) $pUp { param($m) $script:calls += $m.Name; $script:failSave = $true; @{ Code = 3; Abandoned = $true; Reason = 'lost the connection' } } $jx
+$script:failSave = $false
+CheckTry "M5: a ticket that cannot be saved after an attempt ends the job: exit 3, the line and the journal say `cannot write queue state: <why>`, no lease and no ticket is left (exit $code)" {
+    $code -eq 3 -and $script:calls.Count -eq 1 -and @($script:qLines | Where-Object { $_ -eq 'job: cannot write queue state: There is not enough space on the disk. (infrastructure, exit 3)' }).Count -eq 1 -and
+        $script:jlog[$script:jlog.Count - 1] -eq 'complete exit=3 outcome=infra reason=cannot write queue state: There is not enough space on the disk.' -and @(Get-HeldLeases $script:qDir 'builder').Count -eq 0 -and @(Get-Tickets $script:qDir).Count -eq 0
+}
+Remove-Item Function:\Save-Ticket; Set-Item Function:\Save-Ticket $realSave
+
+# ---- Q7 round 0, M7: a ticket that is torn or corrupt ----
+$script:corrupted = $false
+$pCorrupt = { if (-not $script:corrupted) { $script:corrupted = $true; $f = @(Get-ChildItem (Join-Path $script:qDir 'queue') -Filter '*.json')[0]; [IO.File]::WriteAllText($f.FullName, '{"Id":') }; & $pUp }
+$script:calls = @()
+$code = & $runLoop 'm7-own' 'prepared' @($mBuilder, $mDesk) $pCorrupt $neverRuns $jx
+CheckTry "M7: the job's own ticket turning unreadable is written again at the next round: the job is placed and runs (exit $code, calls $($script:calls -join ','), $($script:qTurns) lines)" {
+    $script:corrupted -and $code -eq 0 -and ($script:calls -join ',') -eq 'builder' -and $script:qTurns -lt 50
+}
+$cq = Join-Path $qroot 'q-corrupt'; Initialize-JobsDir $cq
+$oldT = Join-Path $cq 'queue\20260101000000000-1-abc.json'; $newT = Join-Path $cq 'queue\20260101000000000-2-abc.json'
+[IO.File]::WriteAllText($oldT, 'garbage'); [IO.File]::WriteAllText($newT, 'garbage')
+(Get-Item $oldT).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-11)
+[void](Get-Tickets $cq)
+CheckTry 'M7: Get-Tickets deletes a file that is no ticket once it is 10 minutes old, and keeps a young one (a write in progress, or its owner about to write it again)' { -not (Test-Path $oldT) -and (Test-Path $newT) }
+
+# ---- Q7 round 0, L1: a holder whose start the process list will not give ----
+$realStart = ${function:Get-ProcessStart}
+function Get-ProcessStart([int]$id) { if ($script:unreadable -contains $id) { return -1 }; & $realStart $id }
+$script:unreadable = @($PID)
+$lq = Join-Path $qroot 'q-unknown'; Initialize-JobsDir $lq
+$tk = [ordered]@{ Id = 'zz-1'; Time = [DateTime]::UtcNow.Ticks; Pid = $PID; Start = 5; Worktree = 'w'; Class = 'prepared'; Running = $false }
+$tf = Join-Path $lq 'queue\zz-1.json'
+[IO.File]::WriteAllText($tf, ($tk | ConvertTo-Json -Compress))
+CheckTry 'L1: a ticket whose holder lives but cannot be read is kept while it is young' { @(Get-Tickets $lq).Count -eq 1 }
+(Get-Item $tf).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(-(Get-UnknownHolderSeconds) - 60)
+CheckTry 'L1: ... and goes after Get-UnknownHolderSeconds (about 6 h): it does not stay for ever' { @(Get-Tickets $lq).Count -eq 0 -and -not (Test-Path $tf) }
+$lf = Join-Path $lq 'lease\builder-1.lease'
+[IO.File]::WriteAllText($lf, ([ordered]@{ pid = $PID; start = -1; ticket = 'zz-2'; worktree = 'w'; class = 'prepared'; slot = 1 } | ConvertTo-Json -Compress))
+CheckTry 'L1: a lease whose holder cannot be read and whose file nobody holds open is not held (its holder died: the OS dropped the hold)' { @(Get-HeldLeases $lq 'builder').Count -eq 0 }
+Remove-Item $lf -Force
+$ls = Open-Lease $lq 'builder' 4 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = 'zz-3'; worktree = 'w'; slot = 0 })
+CheckTry 'L1: ... while one whose file is held open is, whatever the process list says' { @(Get-HeldLeases $lq 'builder').Count -eq 1 }
+Close-Lease $ls -Discard
+$script:unreadable = @()
+Remove-Item Function:\Get-ProcessStart; Set-Item Function:\Get-ProcessStart $realStart
+
 # ---- `mq machine disable --now`: the stopped attempt goes back to placement as a new round ----
 # The attempt writes the marker (what the command does before it stops the runs), is "stopped" (abandoned, as `mq remote -Stop -Internal` leaves it), and the machine
 # list the loop reads next has builder disabled (the command rewrites the file before the marker).

@@ -42,10 +42,10 @@ Actions and their answers (every answer is `RC...` lines; exit 3 with `RC-FAIL <
 
 | Action | Does | Answer |
 |---|---|---|
-| `prepare` | makes `wt run bin slot lock`, the bare `repo.git`, drops finished runs beyond 30, stops leftovers | `RC-OK busy=<none\|drain\|text>` |
+| `prepare` | makes `wt run bin slot lock`, the bare `repo.git`, closes the run folders of runners that are gone ([A runner that dies](#a-runner-that-dies)), drops finished runs beyond 30, stops leftovers | `RC-OK busy=<none\|drain\|text>` |
 | `start` | claims the run id (exclusive file), writes the job and the runner into the run folder, starts the runner detached (Windows: `Win32_Process.Create`, or a hidden scheduled task for `Interactive`; macOS: `nohup caffeinate -i bash`) | `RC-STARTED <pid>` (a repeated start of the same id answers the same pid) |
 | `poll` | records that somebody follows the run, returns the new log bytes | `RC\|state\|exit\|age\|offset\|base64 chunk\|infra\|peak\|usage` |
-| `stop` | writes `stop` (`hand` with `Why = hand`), waits for a live runner to end its job, else closes the run | `RC-STOPPED ...` |
+| `stop` | writes `stop` (`hand` with `Why = hand`), waits for a live runner to end its job, else ends the command of a runner that is gone and closes the run | `RC-STOPPED ...` |
 | `prune` | lists the worktree folders of this repository and clone and deletes the stale ones (`Apply = 1`) | `WT\|name\|MB\|last use\|status\|deleted` lines, `RC-OK pruned` |
 | `probe` | what the queue needs to place a job | `key=value` lines |
 
@@ -103,8 +103,28 @@ its own process group; the run's watchdog samples only that run's processes and 
 controllers of different releases share workers. A new field is optional and a reader ignores what it does not know.
 
 **Exit codes of a run.** The command's own; 124: the time limit or the hang rule ended it (reason in `infra`); 130: stopped by hand (`stop` holds
-`hand`); 3: infrastructure (no slot, no poller, busy flag, preempted, runner error, stopped by the queue; `infra` says why). 124 and 130 are results,
+`hand`); 3: infrastructure (no slot, no poller, busy flag, preempted, runner error, runner died, stopped by the queue; `infra` says why). 124 and 130 are results,
 never retried.
+
+### A runner that dies
+
+- **macOS.** `child` holds `<pid> <start>` of the command (the start is `ps lstart`, as in `pid`); the command writes it itself before it runs, so there is no gap between the fork and the record.
+  A sync's git call (fetch, checkout) is the leader of a process group of its own and is recorded the same way in `sync` while it runs. The heartbeat loop of the runner (a subshell that outlives a
+  `kill -9` of the runner; the runner counts as gone when its pid is dead or has another start time) sees the runner go within 2 s: when there is no `exit`, it ends the command's process group
+  and tree if `child` still names that process, ends the sync's git call if `sync` still names it, frees the locks the runner held, and writes `infra`
+  `runner died (killed or crashed)` plus `; its command was ended` and `; its git sync was ended` for what it really ended, and `exit` 3 (a `stop` file turns it into that stop's end: 130 for `hand`). `prepare` and `stop` do the same for a run folder whose
+  runner is gone (`runner_state` says so) and whose heartbeat is older than twice its poll limit (`prepare`, `runner gone (machine restarted or runner killed)`) or at once (`stop`); a
+  runner that lives, or that `ps` cannot tell apart, is left alone. A `child` whose start differs (a reused pid) ends nothing.
+- **Windows.** The runner holds the Job Object with `KILL_ON_JOB_CLOSE`: its death ends the command. `prepare` closes a run folder with no `exit`, a gone runner and a heartbeat older than twice
+  its poll limit, the same way.
+- **A run folder no start got going** (no `claim`, no `pid`, no job file, untouched for 2 minutes: a start refused by a full disk leaves one) is dropped by `prepare`. A `start` whose claim cannot be made
+  because the folder refuses new files (not because an earlier start made it) ends at once with `RC-FAIL cannot write the run folder ...` and removes the empty folder.
+- **An `exit` file that is no integer** is never relayed: `poll` answers exit 3 with the infra reason `runner exit file unreadable`, and the controller's `Read-PollLine` does the same for any non-numeric field.
+- **A job file that is missing, torn or corrupt** (Windows `job.json`) ends the run at once: exit 3, `runner error: job.json ...`, before any folder is made.
+- **A full disk.** Writes of the run folder never end the runner: the log and the reason are written in a `try`; when they fail the log is cleared for room and `infra` says
+  `disk full on <root>: <why>`; the `exit` file is written whole through a rename, in place when there is no room for the temp file, and always. `JOB_TEST_DISK_FULL` / `testDiskFull` is the test hook.
+- **Ages across processes** (the heartbeat, `polled`, a lock folder) are UTC against UTC (`Get-AgeSeconds`); a duration inside the runner is a Stopwatch: the daylight-saving step ended
+  every run with `nopoller` once.
 
 ## The hang rule
 

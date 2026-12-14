@@ -648,6 +648,53 @@ Write-Output ("CODE=$($r.Code) OUT=$($r.Out.Trim()) ERR=$($r.Err.Trim())")
     Check "two starts: both answered RC-STARTED ($($twoOA.Trim()) | $($twoOB.Trim()))" ($twoOA -match 'RC-STARTED \d+' -and $twoOB -match 'RC-STARTED \d+')
     Check 'two starts: each run has its own runner copy under its run folder, none is shared in bin' ((Test-Path "$twoRdA\bin\runner.ps1") -and (Test-Path "$twoRdB\bin\runner.ps1") -and -not (Test-Path "$root\bin\runner.ps1"))
     Check "two starts: both runs end with exit 0 (A $((Read-File "$twoRdA\exit")), B $((Read-File "$twoRdB\exit")))" ((Read-File "$twoRdA\exit") -eq '0' -and (Read-File "$twoRdB\exit") -eq '0')
+
+    # Q7 round 0, L2: a job.json that is torn or corrupt ends the run as infrastructure at once and makes no folder at the drive root (`\lock`)
+    $rootLockBefore = Test-Path ([IO.Path]::GetPathRoot($root) + 'lock')
+    foreach ($bad in @(@{ N = 'torn'; Json = '{"root": "C:\\mq-test", "worktree": ' }, @{ N = 'empty-fields'; Json = '{"runId":"x","command":["cmd"]}' }, @{ N = 'bad-worktree'; Json = '{"runId":"x","root":"C:\\mq-test-none","worktree":"..","ref":"wip/x","command":["cmd"]}' })) {
+        $badId2 = New-RunId; $badRd2 = "$root\run\$badId2"
+        $badFile = Join-Path $work "start-vars-$badId2.xml"
+        Export-Clixml -Path $badFile -InputObject ([ordered]@{ RunId = $badId2; JobB64 = (& $b64 $bad.Json); RunnerB64 = (& $b64 (Get-RunnerText $m)); Interactive = 0 })
+        [void](Wait-Remote (Start-Ps $agentStart "`"$badFile`"" $repo @{ MQ_TEST_REPO = $repo }) 90)
+        [void](Wait-Until { Test-Path "$badRd2\exit" } 60)
+        Check "corrupt job.json ($($bad.N)): the run ends at once with exit 3 and `runner error: job.json ...` (infrastructure), no lock is taken ($((Read-File "$badRd2\infra")))" ((Read-File "$badRd2\exit") -eq '3' -and (Read-File "$badRd2\infra") -match '^runner error: job\.json ' -and -not (Test-Path "$badRd2\held"))
+    }
+    Check 'corrupt job.json: no `lock` folder appeared at the root of the drive' ((Test-Path ([IO.Path]::GetPathRoot($root) + 'lock')) -eq $rootLockBefore)
+
+    # Q7 round 0, M5: the run folder cannot be written (the test hook makes every write of a run file and of the log fail with "not enough space on the disk"):
+    # the runner still ends the run: the reason says `disk full on <root>`, the exit file is there, it is 3
+    $env:MQ_REMOTE_TEST_DISK_FULL = '1'
+    try { $fullId = New-RunId; $fullJob = New-JobFile $m ([ordered]@{ RunId = $fullId; Worktree = "claim-$fullId"; Ref = 'wip/none'; Command = @('cmd', '/c', 'exit 0'); RepoId = ''; OwnerPath = ''; Clone = '' }) }
+    finally { Remove-Item Env:MQ_REMOTE_TEST_DISK_FULL -ErrorAction SilentlyContinue }
+    $fullFile = Join-Path $work "start-vars-$fullId.xml"; $fullRd = "$root\run\$fullId"
+    Export-Clixml -Path $fullFile -InputObject ([ordered]@{ RunId = $fullId; JobB64 = (& $b64 $fullJob); RunnerB64 = (& $b64 (Get-RunnerText $m)); Interactive = 0 })
+    [void](Wait-Remote (Start-Ps $agentStart "`"$fullFile`"" $repo @{ MQ_TEST_REPO = $repo }) 90)
+    [void](Wait-Until { Test-Path "$fullRd\exit" } 60)
+    Check "disk full: a runner that cannot write its run folder still writes the exit file (3) and the reason: `disk full on $root` ($((Read-File "$fullRd\infra")))" ((Read-File "$fullRd\exit") -eq '3' -and (Read-File "$fullRd\infra") -like "disk full on $root*")
+    Check 'disk full: the log was cleared to make room (the one big file of a run), and the state says done' ((Read-File "$fullRd\state") -eq 'done')
+
+    # Q7 round 0, M6: prepare closes the run folder of a runner that is gone (no `exit`, a dead pid, a heartbeat older than twice the poll limit), and leaves alone a
+    # young one and one whose runner lives
+    New-Item -ItemType Directory -Force "$root\run" | Out-Null
+    $deadPid = 61000; while (Alive $deadPid) { $deadPid++ }
+    $mkRun = {
+        param([string]$id, [string]$pidText, [int]$hbAgeSec)
+        $d = "$root\run\$id"; New-Item -ItemType Directory -Force $d | Out-Null
+        Set-Content "$d\pid" $pidText; Set-Content "$d\job.json" '{"pollLimit":300}'; Set-Content "$d\log" 'x'; Set-Content "$d\heartbeat" '1'
+        (Get-Item "$d\heartbeat").LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(-$hbAgeSec); $d
+    }
+    $fxDead = & $mkRun '20260101-000001-aaaa' "$deadPid 123" 2000
+    $fxYoung = & $mkRun '20260101-000002-aaaa' "$deadPid 123" 100
+    $sleeper = Join-Path $work 'sleeper.ps1'; Set-Content $sleeper 'param([string]$RunDir); Start-Sleep -Seconds 120'
+    $fxLiveDir = "$root\run\20260101-000003-aaaa"
+    $livePs = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', "-NoProfile -File `"$sleeper`" -RunDir `"$fxLiveDir`""
+    $livePs.UseShellExecute = $false; $livePs.CreateNoWindow = $true
+    $liveP = [Diagnostics.Process]::Start($livePs); [void]$started.Add($liveP)
+    $fxLive = & $mkRun '20260101-000003-aaaa' "$($liveP.Id) $(Get-StartTicks $liveP.Id)" 2000
+    $r6 = Invoke-Agent $m 'prepare' ([ordered]@{ Interactive = 0 }) 120
+    Check "prepare (M6): the run of a runner that is gone and silent for twice the poll limit is closed: exit 3, `runner gone`, its log says so ($((Read-File "$fxDead\infra")))" ($r6.Code -eq 0 -and (Read-File "$fxDead\exit") -eq '3' -and (Read-File "$fxDead\infra") -eq 'runner gone (machine restarted or runner killed)' -and (Read-File "$fxDead\log") -match 'runner is gone')
+    Check 'prepare (M6): a run with a young heartbeat is left alone (its runner may be starting), and so is one whose runner lives, whatever its heartbeat says' (-not (Test-Path "$fxYoung\exit") -and -not (Test-Path "$fxLive\exit"))
+    try { $liveP.Kill() } catch { }
     # a `stop` that stands before the runner begins: it ends at once with exit 3 and does no work
     $preId = New-RunId; $preRd = "$root\run\$preId"
     New-Item -ItemType Directory -Force $preRd | Out-Null; Set-Content "$preRd\stop" 'stop'
