@@ -199,11 +199,15 @@ function Invoke-DispatcherRun($S, [string[]]$cmd, [string]$label, [string]$reaso
     try {
         # quoted only where the text needs it (a space, a quote, empty), as a native call from PowerShell does: a monitor reads `--local "<reason>"` from this command line
         $argLine = (@($line.Args) | ForEach-Object { if ("$_" -eq '' -or "$_" -match '[\s"]') { '"' + ("$_" -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { "$_" } }) -join ' '
-        $p = Start-HeldProcess $line.Exe $argLine @{ MQ_PROJECT = "$($S.Project.Name)"; MQ_DISPATCHER = "$($S.DispatcherName)" }
+        # a run held by a wrapper: hidden-run.js writes this file when the wrapper's command starts, and only then does the hang rule count (the wrapper's wait for a shared slot is no hang)
+        $started = ''
+        $runVars = @{ MQ_PROJECT = "$($S.Project.Name)"; MQ_DISPATCHER = "$($S.DispatcherName)" }
+        if ($line.Wrapped) { $started = Join-Path ([IO.Path]::GetTempPath()) "mq-started-$PID-$([guid]::NewGuid().ToString('N')).flag"; $runVars.MQ_STARTED_FILE = $started }
+        $p = Start-HeldProcess $line.Exe $argLine $runVars
         # test hook: holds the job here for N ms, so a program that ends at once has ended before anything reads its handle (the window of the old Start-Process race, widened on purpose)
         if ("$env:MQ_JOB_START_DELAY_MS" -match '^\d+$') { Start-Sleep -Milliseconds ([int]$env:MQ_JOB_START_DELAY_MS) }
         # every run is bounded: the time limit (the caller always gives one) and the hang rule (no CPU in the whole job for the idle window), both counted by a Stopwatch
-        $end = Wait-HeldProcess $p $limit $idle
+        $end = Wait-HeldProcess $p $limit $idle $started
         if ($end.Kind -eq 'limit') {
             Write-JobLine "job: the run on $($S.DispatcherName) passed its time limit ($limit s): ending the wrapper's run (pid $($p.Id)) and its processes"
             Stop-JobHoldProcesses $p
@@ -217,30 +221,42 @@ function Invoke-DispatcherRun($S, [string[]]$cmd, [string]$label, [string]$reaso
             return @{ Code = 124; Limit = $true; Reason = "$($end.Reason)" }
         }
         return $p.ExitCode
-    } finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) } }
+    } finally {
+        foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
+        if ($started) { Remove-Item -LiteralPath $started -ErrorAction SilentlyContinue }
+    }
 }
-# Starts a program for `mq job` and puts it in the job object this process holds (lib/job-object.ps1): it ends with `mq job` however `mq job` ends. Process.Start, not
-# Start-Process -PassThru: Windows PowerShell 5.1 opens the handle of the Start-Process result after the start, so a program that ends at once leaves ExitCode empty (the job
-# read as exit 3, infra, and was retried). Process.Start keeps the handle CreateProcess returned. The program's output goes to this console (no window of its own).
+# Starts a program for `mq job` inside the job object this process holds (lib/job-object.ps1): it ends with `mq job` however `mq job` ends. Never Start-Process -PassThru:
+# Windows PowerShell 5.1 opens the handle of the Start-Process result after the start, so a program that ends at once leaves ExitCode empty (the job read as exit 3, infra, and
+# was retried); the Process returned here has its handle from before the program ran. The program's output goes to this console (no window of its own).
 function Start-HeldProcess([string]$exe, [string]$argLine, [hashtable]$vars = @{}) {
+    # with a job object the program is started suspended, put in the job and then resumed (Start-JobHoldProcess: not even its first child is outside the job, and the job's type is
+    # compiled before the first start); without one (Constrained language, no job object) it is a plain Process.Start and the callers end its tree with taskkill
+    $held = Start-JobHoldProcess $exe $argLine $vars
+    if ($held) { return $held }
     $psi = New-Object Diagnostics.ProcessStartInfo $exe, $argLine
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     foreach ($k in $vars.Keys) { $psi.EnvironmentVariables["$k"] = "$($vars[$k])" }
-    $p = [Diagnostics.Process]::Start($psi)
-    [void](Add-JobHoldProcess $p)
-    $p
+    [Diagnostics.Process]::Start($psi)
 }
 # Waits for $p, at most $limit seconds (0 = no limit) and, when $idle (@{ Seconds; CpuSeconds }, Seconds 0 = off) says so, until the job object's CPU has moved less than
 # CpuSeconds in Seconds in a row: the hang rule of the remote runner, here for a run on this controller. Output is not progress, only CPU. Without a job object (none could be
 # made) the hang rule is off and only the limit counts. Returns @{ Kind = 'exited' | 'limit' | 'hung'; Reason }. Never waits without a bound the caller did not give.
-function Wait-HeldProcess([Diagnostics.Process]$p, [int]$limit = 0, $idle = $null) {
+function Wait-HeldProcess([Diagnostics.Process]$p, [int]$limit = 0, $idle = $null, [string]$startedFile = '') {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $idleSec = if ($idle) { [int]$idle.Seconds } else { 0 }
     $idleMs = if ($idle) { [double]$idle.CpuSeconds * 1000 } else { 0 }
     $markT = 0.0; $markCpu = Get-JobHoldCpuMs
+    # $startedFile (a run a dispatcher wrapper holds: the wrapper may wait for a shared slot with no CPU, which is no hang): the hang rule is off until that file exists (hidden-run.js
+    # writes it when the wrapper's command starts), and its window starts then. A wrapper that never signals leaves only the time limit.
+    $armed = -not $startedFile
     while (-not $p.WaitForExit(500)) {
         $t = $sw.Elapsed.TotalSeconds
         if ($limit -gt 0 -and $t -ge $limit) { return @{ Kind = 'limit'; Reason = "time limit $limit s" } }
+        if (-not $armed) {
+            if (-not (Test-Path -LiteralPath $startedFile)) { continue }
+            $armed = $true; $markT = $t; $markCpu = Get-JobHoldCpuMs
+        }
         if ($idleSec -gt 0 -and $markCpu -ge 0) {
             $cpu = Get-JobHoldCpuMs
             if ($cpu -lt 0) { continue }

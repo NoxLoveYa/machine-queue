@@ -162,13 +162,13 @@ to place the next job within these bounds, with the cause in the job journal and
 | What waits | Bound | Knob |
 |---|---|---|
 | a job blocked only by reasons that are not load (every machine it could use unreachable, disk below `Free.MinFreeGb`, a busy flag with an end, on battery, maintenance) | 1800 s, then exit 3 naming each machine's reason; the count starts over when a machine is free or blocked by load | `Jobs.BlockedSeconds`, `MQ_BLOCKED_SECONDS` (the older `MQ_UNREACHABLE_SECONDS` is read too) |
-| a job that has waited in all (not counting its attempts) | 21600 s, then exit 3 with every machine's reason | `Jobs.MaxWaitSeconds`, `Needs.<class>.MaxWaitSeconds`, `MQ_MAX_WAIT_SECONDS` |
+| a job that has waited in all (not counting its attempts; checked at the top of every round, so attempts that are given back for ever do not skip it) | 21600 s, then exit 3 with every machine's reason | `Jobs.MaxWaitSeconds`, `Needs.<class>.MaxWaitSeconds`, `MQ_MAX_WAIT_SECONDS` |
 | a busy flag with no `until=`, a disable with no end | no wait: the job that needs only that machine fails at once; a `Fallback` class falls back | |
 | a run on the dispatcher | its limit (`-Limit`, the class's row of the limits file, the formula for the dispatcher's entry, else the limits file's `Dispatcher`, 3600 s), and the hang rule (no CPU in the run's job for the class's `Idle` window): exit 124 | `Limits` file: `Dispatcher`, `Classes.<c>.Limit`, `Idle` |
 | the `mq remote` of an attempt | the attempt's limit (6 h when it has none) + 1800 s of waits and sync + `-Lost` + 120 s: its tree is ended, the run is stopped on the machine (`-Stop -Internal`), the attempt is abandoned | |
 | `git push` of the sync | 300 s per try (three tries) | `MQ_PUSH_LIMIT_SECONDS` |
 | a call to a machine | its timeout, the write of the script included | |
-| a project hook (`Get-ProjectJobClass`, `Convert-ProjectCommand`, `Test-DispatcherAdmission`) | 10 s in a runspace of its own; a timeout is an error (class, command) or a refusal (admission) with the reason `timed out after 10 s` | |
+| a project hook (`Get-ProjectJobClass`, `Convert-ProjectCommand`, `Test-DispatcherAdmission`) | 10 s in a runspace of its own; a timeout is an error (class, command) or a refusal (admission) with the reason `timed out after 10 s`; a call that cannot be stopped stays in its runspace, and until it ends the hook's calls answer `timed out` at once (one stuck runspace per hook, not one per call) | |
 | a ticket or lease whose holder cannot be read from the process list | a lease is judged by the hold on its file; a ticket lives 6 h after it was last written; a ticket file that is not valid JSON goes after 10 minutes | |
 | `mq job` itself dying | the dispatcher's wrapper and the `mq remote` it started end with it (a Windows job object with `KILL_ON_JOB_CLOSE`) | |
 
@@ -206,12 +206,16 @@ command that exits 3 by itself is a result (its attempt ended with `infra = fals
 - **The machines list is re-read** every 5 s while a job waits (`MachinesNow`), so `mq machine disable` is seen. The job sees the dispatcher as the last machine.
 - **Limits.** `-Limit`, else the class's row of the project's limits file (`Limits`), else `max(3 x the class median + 120 s, 2 x the cold build)` from the ranking; the hang rule
   (`Idle`) goes to every remote attempt as `-IdleLimit` / `-IdleCpu`, and `-NoProgress` only while that rule is off. A run on the dispatcher has one too (`-Limit`, the class's row, the formula for the dispatcher's
-  entry, else the limits file's `Dispatcher`, 3600 s) and the hang rule: its tree used no CPU for the class's `Idle` window (exit 124, `hung: no CPU for N s`). The wrapper's own wait for a shared
-  slot counts: raise `Dispatcher` or the class's `Limit` where a run may wait longer.
+  entry, else the limits file's `Dispatcher`, 3600 s; a `Limit` of 0 in a rule or class row is skipped, not "no limit") and the hang rule: its tree used no CPU for the class's `Idle`
+  window (exit 124, `hung: no CPU for N s`). Under a dispatcher **wrapper** the hang rule is off until the wrapper's command starts: `mq job` sets `MQ_STARTED_FILE` and `lib/hidden-run.js`
+  writes that file when the wrapper has given it its turn, so the wrapper's wait for a shared slot is no hang. A wrapper that does not pass the environment on (or does not run
+  `hidden-run.js`) never signals: such a run has only its time limit. The wait for a slot counts against that limit: raise `Dispatcher` or the class's `Limit` where a run may wait longer.
 - **A job on the dispatcher** runs `<Wrapper...> <Node> lib/hidden-run.js [--journal <id>] --local "<reason>" <command>`; the wrapper's words may hold `{label}` (`<prefix> job <class>
   <worktree>`); without a wrapper it is `<Node> lib/hidden-run.js ...`. `Dispatcher.Env` is set for the run (the name's case kept) and put back after it. A wrapper or program that is
   not found abandons the attempt (exit 3 when no machine is left); with `Dispatcher.Required` and no wrapper the job is refused at once (exit 1). A run that is ended at its limit
-  has its whole process tree ended (it runs in a job object `mq job` holds: it ends with `mq job`, however `mq job` ends).
+  has its whole process tree ended (it runs in a job object `mq job` holds: it ends with `mq job`, however `mq job` ends). A program of `mq job` is started suspended, put in the
+  job object and then resumed, so nothing it forks is ever outside the job (also the very first start of a process, which compiles the job object's type); a stop runs `taskkill /T` on
+  its tree first and ends the job object after.
 - **A split job** takes the dispatcher only while the admission hook says yes, asked fresh just before the run; a no gives the attempt back (journal `abandoned`, `requeued: <why>`).
 - **The queue never fails on its journal and never reads an unreadable result as success.** Every journal call of the loop is guarded; an attempt that returns nothing, a table
   with no exit code, or an exception is infrastructure: exit 3, the attempt and the job closed as `infra` with the reason `the attempt on <machine> returned no result`. Stray

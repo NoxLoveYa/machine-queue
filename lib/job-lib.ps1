@@ -120,9 +120,11 @@ function Get-ProjectHook($Ranking, [string]$Name) {
 # prompt) must not hold the queue, least of all under an admission lock. The hooks file is dot-sourced into that runspace first (its own helper functions are there; a
 # runspace for a file is kept between calls, so script variables of the file keep their values), a hook with no file (a hand-made table) runs from its text.
 # A timeout throws "timed out after N s" (the callers count a throw as a refusal or an error) and the stuck runspace is dropped; an error the hook throws is thrown again.
+# A call that a stop cannot end stays in its runspace (one per hook, $script:HookStuck): until it ends the hook's calls answer "timed out" at once and start no runspace.
 $script:HookTimeoutSec = 10
 $script:HookRunspaces = @{}
 $script:HookFileDefines = @{}
+$script:HookStuck = @{}     # hook key -> the timed-out call (@{ Ps; Rs; Ar }) that may still run: at most one runspace is left behind per hook
 function Invoke-ProjectHook($Ranking, [string]$Name, [object[]]$HookArgs = @()) {
     $hook = Get-ProjectHook $Ranking $Name
     if (-not $hook) { return $null }
@@ -138,6 +140,16 @@ function Invoke-ProjectHook($Ranking, [string]$Name, [object[]]$HookArgs = @()) 
             $script:HookFileDefines[$key] = [bool]@($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true)).Count
         }
         if (-not $script:HookFileDefines[$key]) { $file = '' }
+    }
+    # A call of this hook that timed out may still be stuck in its runspace (a thread that cannot be stopped): while it is, every call answers "timed out" at once with no new
+    # runspace (each one would leave another stuck thread and its memory behind); once it has ended, its runspace is released and the hook runs again.
+    $stuckKey = if ($file) { "$file|$Name" } else { "text|$Name|$($hook.ToString())" }
+    if ($script:HookStuck.ContainsKey($stuckKey)) {
+        $st = $script:HookStuck[$stuckKey]
+        if (-not $st.Ar.IsCompleted) { throw "timed out after $($script:HookTimeoutSec) s (the previous call of the hook is still running)" }
+        $script:HookStuck.Remove($stuckKey)
+        try { $st.Ps.Dispose() } catch { }
+        try { $st.Rs.Dispose() } catch { }
     }
     $rs = $null
     if ($file -and $script:HookRunspaces.ContainsKey($file)) { $rs = $script:HookRunspaces[$file] }
@@ -159,6 +171,10 @@ function Invoke-ProjectHook($Ranking, [string]$Name, [object[]]$HookArgs = @()) 
             # stuck: stop it without waiting for it, and never use that runspace again
             if ($file) { $script:HookRunspaces.Remove($file) }
             try { [void]$ps.BeginStop($null, $null); $rs.CloseAsync() } catch { }
+            # a hook that a stop reaches (Start-Sleep, a cmdlet) ends within a moment and leaves nothing; one that a stop cannot reach (a .NET call, a blocked read) is remembered
+            # so that its next calls do not start a runspace each
+            $ended = $false; try { $ended = $ar.AsyncWaitHandle.WaitOne(500) } catch { }
+            if ($ended) { try { $ps.Dispose() } catch { }; try { $rs.Dispose() } catch { } } else { $script:HookStuck[$stuckKey] = @{ Ps = $ps; Rs = $rs; Ar = $ar } }
             $ps = $null
             throw "timed out after $($script:HookTimeoutSec) s"
         }

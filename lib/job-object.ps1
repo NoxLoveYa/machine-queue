@@ -3,8 +3,8 @@
 #   - when `mq job` dies, however it dies (a taskkill, a closed console, a crash), the OS closes the handle and ends every process in it: a command it started never outlives it;
 #   - the CPU the processes of the run used is one number (CpuMs), which the hang rule of a dispatcher run reads;
 #   - ending a run's whole tree is one call (Stop-JobHoldProcesses), also a grandchild that left its parent.
-# A process is put in right after it starts (Process.Start cannot start it inside): what it forks in the first milliseconds, before the assignment, is outside. Its children after
-# that are inside (membership is inherited). The same Win32 calls as MqJob in remote/runner.ps1, which cannot share its text: the runner ships to the worker as one file.
+# A process is started SUSPENDED, put in the job and only then resumed (Start-JobHoldProcess): nothing it forks is ever outside, and the type is compiled before the first process
+# starts. Its children are inside (membership is inherited). The same Win32 calls as MqJob in remote/runner.ps1, which cannot share its text: the runner ships to the worker as one file.
 # Where the type cannot be compiled (Constrained PowerShell) or a job object cannot be made, nothing is held: the callers end a tree with taskkill /T instead.
 # Dot-source it from lib/job-main.ps1.
 $script:JobHoldReady = $null
@@ -73,6 +73,41 @@ public static class MqJobHold {
         }
     }
     public static void Terminate() { lock (lk) { if (job != IntPtr.Zero) TerminateJobObject(job, 3); } }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct STARTUPINFO { public int cb; public string lpReserved; public string lpDesktop; public string lpTitle; public int dwX; public int dwY; public int dwXSize; public int dwYSize; public int dwXCountChars; public int dwYCountChars; public int dwFillAttribute; public int dwFlags; public short wShowWindow; public short cbReserved2; public IntPtr lpReserved2; public IntPtr hStdInput; public IntPtr hStdOutput; public IntPtr hStdError; }
+    [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr hProcess; public IntPtr hThread; public int dwProcessId; public int dwThreadId; }
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessW(string app, System.Text.StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint ResumeThread(IntPtr thread);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr process, uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+
+    // Starts a process SUSPENDED (no instruction of it has run) and puts it in the job before anything can fork: its whole tree is in the job from the first child on. It stays
+    // suspended until Resume. $cmdLine: the whole command line; $envBlock: the environment as NAME=value NUL entries (null = this process's); no window of its own, the console and
+    // the standard handles are inherited (what Process.Start does without redirection). Returns the pid; hProcess and hThread belong to the caller (Resume or Abort).
+    // inJob is false when the job could not take it (no job, or the process is in a job that does not nest): the caller ends its tree with taskkill instead.
+    public static int StartSuspended(string cmdLine, string envBlock, out IntPtr hProcess, out IntPtr hThread, out bool inJob) {
+        STARTUPINFO si = new STARTUPINFO(); si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        PROCESS_INFORMATION pi;
+        IntPtr env = IntPtr.Zero;
+        try {
+            if (envBlock != null) env = Marshal.StringToHGlobalUni(envBlock);     // (the marshaller adds the final NUL: the block ends with two)
+            // CREATE_SUSPENDED 0x4 | CREATE_UNICODE_ENVIRONMENT 0x400 | CREATE_NO_WINDOW 0x08000000
+            if (!CreateProcessW(null, new System.Text.StringBuilder(cmdLine), IntPtr.Zero, IntPtr.Zero, true, 0x08000404u, env, null, ref si, out pi))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        } finally { if (env != IntPtr.Zero) Marshal.FreeHGlobal(env); }
+        hProcess = pi.hProcess; hThread = pi.hThread;
+        inJob = Assign(pi.hProcess);
+        return pi.dwProcessId;
+    }
+    // Lets a suspended process run and closes our two handles (the caller holds its own Process object by then).
+    public static void Resume(IntPtr hProcess, IntPtr hThread) {
+        uint r = ResumeThread(hThread);
+        int err = Marshal.GetLastWin32Error();
+        if (r == 0xFFFFFFFFu) { TerminateProcess(hProcess, 3); CloseHandle(hThread); CloseHandle(hProcess); throw new System.ComponentModel.Win32Exception(err); }
+        CloseHandle(hThread); CloseHandle(hProcess);
+    }
+    // A suspended process that will not be resumed (its Process object could not be made): ended, handles closed.
+    public static void Abort(IntPtr hProcess, IntPtr hThread) { TerminateProcess(hProcess, 3); CloseHandle(hThread); CloseHandle(hProcess); }
 }
 '@
         }
@@ -80,19 +115,41 @@ public static class MqJobHold {
     } catch { $script:JobHoldReady = $false }
     $script:JobHoldReady
 }
-# Puts a started process in the held job. $false when nothing is held (the caller then ends its tree with taskkill).
-function Add-JobHoldProcess([Diagnostics.Process]$p) {
-    if (-not (Initialize-JobHold)) { return $false }
-    try { [bool][MqJobHold]::Assign($p.Handle) } catch { $false }
+# Starts a program INSIDE the held job: created suspended, put in the job, then resumed, so not even its first child is outside (Process.Start then assigning would leave the
+# first moments of the process, and a cold start's whole Add-Type compile, outside: its children escaped). $vars: environment variables set for it on top of this process's
+# (names keep their case). Returns the Process, or $null when nothing is held (no job object: the caller starts it with Process.Start and ends its tree with taskkill).
+# A program that cannot be started throws (Win32Exception), as Process.Start does. Its output goes to this console / these handles; no window of its own.
+function Start-JobHoldProcess([string]$exe, [string]$argLine, [hashtable]$vars = @{}) {
+    if (-not (Initialize-JobHold)) { return $null }
+    $envMap = New-Object 'System.Collections.Generic.SortedDictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $envMap["$($e.Key)"] = "$($e.Value)" }
+    foreach ($k in $vars.Keys) { $envMap["$k"] = "$($vars[$k])" }
+    $block = ((@($envMap.Keys | ForEach-Object { "$_=$($envMap[$_])" }) -join "`0") + "`0")
+    $name = if ($exe.StartsWith('"')) { $exe } else { '"' + $exe + '"' }
+    $hp = [IntPtr]::Zero; $ht = [IntPtr]::Zero; $inJob = $false
+    $procId = [MqJobHold]::StartSuspended("$name $argLine", $block, [ref]$hp, [ref]$ht, [ref]$inJob)
+    # (.NET opens a Process's handle on first use, not in GetProcessById: `.Handle` opens it NOW, while the process still exists and cannot end, so its exit code stays readable
+    # however soon the program ends once it is resumed)
+    try { $p = [Diagnostics.Process]::GetProcessById($procId); [void]$p.Handle } catch { [MqJobHold]::Abort($hp, $ht); throw }
+    [MqJobHold]::Resume($hp, $ht)
+    $p
 }
 # The CPU milliseconds of everything that was in the held job (-1 = not held or not readable).
 function Get-JobHoldCpuMs { if ($script:JobHoldReady) { try { [long][MqJobHold]::CpuMs() } catch { -1 } } else { -1 } }
 # How many processes are in the held job now (-1 = not held or not readable).
 function Get-JobHoldActive { if ($script:JobHoldReady) { try { [int][MqJobHold]::Active() } catch { -1 } } else { -1 } }
-# Ends everything in the held job (the current child and its tree). Without a job: taskkill /T /F on $p.
+# Ends everything in the held job (the current child and its tree). The tree of $p is ended with taskkill /T /F FIRST, whatever state $p is in (a wrapper that already died
+# leaves a tree behind that only its parent links name; a process outside the job, where the job could not take it, is reached only this way), then the job is terminated.
 function Stop-JobHoldProcesses([Diagnostics.Process]$p = $null) {
-    if ($script:JobHoldReady) { try { [MqJobHold]::Terminate() } catch { } }
     if ($p) {
-        try { if (-not $p.HasExited) { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null } } catch { }
+        # (bounded: a taskkill that hangs is ended after 20 s, the job's own termination below still runs)
+        try {
+            $psi = New-Object Diagnostics.ProcessStartInfo 'taskkill.exe', "/PID $($p.Id) /T /F"
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $tk = [Diagnostics.Process]::Start($psi)
+            [void]$tk.StandardOutput.ReadToEndAsync(); [void]$tk.StandardError.ReadToEndAsync()
+            if (-not $tk.WaitForExit(20000)) { try { $tk.Kill() } catch { } }
+        } catch { }
     }
+    if ($script:JobHoldReady) { try { [MqJobHold]::Terminate() } catch { } }
 }

@@ -108,9 +108,11 @@ never retried.
 
 ### A runner that dies
 
-- **macOS.** `child` holds `<pid> <start>` of the command (the start is `ps lstart`, as in `pid`). The heartbeat loop of the runner (a subshell that outlives a `kill -9` of the runner)
-  sees the runner go within 2 s: when there is no `exit`, it ends the command's process group and tree if `child` still names that process, frees the locks the runner held, and writes `infra`
-  `runner died (killed or crashed); its command was ended` and `exit` 3 (a `stop` file turns it into that stop's end: 130 for `hand`). `prepare` and `stop` do the same for a run folder whose
+- **macOS.** `child` holds `<pid> <start>` of the command (the start is `ps lstart`, as in `pid`); the command writes it itself before it runs, so there is no gap between the fork and the record.
+  A sync's git call (fetch, checkout) is the leader of a process group of its own and is recorded the same way in `sync` while it runs. The heartbeat loop of the runner (a subshell that outlives a
+  `kill -9` of the runner; the runner counts as gone when its pid is dead or has another start time) sees the runner go within 2 s: when there is no `exit`, it ends the command's process group
+  and tree if `child` still names that process, ends the sync's git call if `sync` still names it, frees the locks the runner held, and writes `infra`
+  `runner died (killed or crashed)` plus `; its command was ended` and `; its git sync was ended` for what it really ended, and `exit` 3 (a `stop` file turns it into that stop's end: 130 for `hand`). `prepare` and `stop` do the same for a run folder whose
   runner is gone (`runner_state` says so) and whose heartbeat is older than twice its poll limit (`prepare`, `runner gone (machine restarted or runner killed)`) or at once (`stop`); a
   runner that lives, or that `ps` cannot tell apart, is left alone. A `child` whose start differs (a reused pid) ends nothing.
 - **Windows.** The runner holds the Job Object with `KILL_ON_JOB_CLOSE`: its death ends the command. `prepare` closes a run folder with no `exit`, a gone runner and a heartbeat older than twice

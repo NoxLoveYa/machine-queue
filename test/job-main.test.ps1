@@ -162,8 +162,14 @@ function Wait-Until([scriptblock]$cond, [int]$sec = 30) { $sw = [Diagnostics.Sto
 function Alive0([int]$id) { [bool](Get-Process -Id $id -ErrorAction SilentlyContinue) }
 function Read-Pid([string]$f) { try { [int]((Get-Content -LiteralPath $f -ErrorAction Stop | Select-Object -First 1).Trim()) } catch { 0 } }
 # the dispatcher's "wrapper": a program that says its pid and then waits for ever (300 s at most, so a leak ends); another that ends at once
-$stubSleep = Join-Path $scratch 'stub-sleep.ps1'; Write-TestFile $stubSleep 'Set-Content -LiteralPath $env:MQ_STUB_PID -Value $PID; Start-Sleep -Seconds 300'
+# (stub-sleep signals the start of its command as lib/hidden-run.js does, MQ_STARTED_FILE: the hang rule of a wrapped run only counts from then on)
+$stubSleep = Join-Path $scratch 'stub-sleep.ps1'; Write-TestFile $stubSleep 'Set-Content -LiteralPath $env:MQ_STUB_PID -Value $PID; if ($env:MQ_STARTED_FILE) { Set-Content -LiteralPath $env:MQ_STARTED_FILE -Value 1 }; Start-Sleep -Seconds 300'
 $stubExit = Join-Path $scratch 'stub-exit.ps1'; Write-TestFile $stubExit 'exit 7'
+# a wrapper that waits 10 s for its shared slot with no CPU, then starts its command (the signal), which ends at once; another that never signals and sleeps
+$stubWait = Join-Path $scratch 'stub-wait.ps1'; Write-TestFile $stubWait 'Set-Content -LiteralPath $env:MQ_STUB_PID -Value $PID; Start-Sleep -Seconds 10; if ($env:MQ_STARTED_FILE) { Set-Content -LiteralPath $env:MQ_STARTED_FILE -Value 1 }; exit 0'
+$stubSilent = Join-Path $scratch 'stub-silent.ps1'; Write-TestFile $stubSilent 'Set-Content -LiteralPath $env:MQ_STUB_PID -Value $PID; Start-Sleep -Seconds 300'
+$rkWait = @{ Dispatcher = @{ Name = 'desktop'; Wrapper = @($hostExe0, '-NoProfile', '-File', $stubWait) } }
+$rkSilent = @{ Dispatcher = @{ Name = 'desktop'; Wrapper = @($hostExe0, '-NoProfile', '-File', $stubSilent) } }
 $rkW = @{ Dispatcher = @{ Name = 'desktop'; Wrapper = @($hostExe0, '-NoProfile', '-File', $stubSleep) } }
 $rkX = @{ Dispatcher = @{ Name = 'desktop'; Wrapper = @($hostExe0, '-NoProfile', '-File', $stubExit) } }
 $SD = { param($rk) @{ Top = $repo; Ranking = $rk; Project = @{ Name = 't' }; DispatcherName = 'desktop'; Local = $true } }
@@ -182,6 +188,18 @@ try {
     Assert-True ($r -is [hashtable] -and $r.Code -eq 124 -and $r.Reason -match '^hung: no CPU for \d+ s' -and $sw.Elapsed.TotalSeconds -lt 60 -and $p2 -gt 0 -and -not (Alive0 $p2)) "dispatcher run: the hang rule (no CPU in the job for 3 s) ends a run that only waits, long before its 120 s limit: exit 124, `hung: no CPU for N s` ($([int]$sw.Elapsed.TotalSeconds) s, $($r.Reason))"
     $r = Invoke-DispatcherRun (& $SD $rkX) @('x') 'lbl' 'why' '' 'FALLBACK' 30 @{ Seconds = 600; CpuSeconds = 2 }
     Assert-True ($r -eq 7) 'dispatcher run: a run that ends by itself gives its own exit code back'
+    # Q7F1: a wrapper waits 10 s for a shared slot with no CPU (no signal yet): the hang rule (5 s) does not count that wait; it counts once the command has started
+    $env:MQ_STUB_PID = Join-Path $scratch 'wait.pid'
+    $sw.Restart()
+    $r = Invoke-DispatcherRun (& $SD $rkWait) @('x') 'lbl' 'why' '' 'FALLBACK' 120 @{ Seconds = 5; CpuSeconds = 2 }
+    $p3 = Read-Pid $env:MQ_STUB_PID; if ($p3) { [void]$stubPids.Add($p3) }
+    Assert-True ($r -eq 0 -and $sw.Elapsed.TotalSeconds -ge 10 -and $sw.Elapsed.TotalSeconds -lt 60) "dispatcher run (Q7F1): a wrapper that waits 10 s with no CPU under a 5 s hang rule is not killed while it waits (exit $r after $([int]$sw.Elapsed.TotalSeconds) s)"
+    # a wrapper that never signals the start has only the time limit: here 6 s, long before the 600 s hang window
+    $env:MQ_STUB_PID = Join-Path $scratch 'silent.pid'
+    $sw.Restart()
+    $r = Invoke-DispatcherRun (& $SD $rkSilent) @('x') 'lbl' 'why' '' 'FALLBACK' 6 @{ Seconds = 2; CpuSeconds = 2 }
+    $p4 = Read-Pid $env:MQ_STUB_PID; if ($p4) { [void]$stubPids.Add($p4) }
+    Assert-True ($r -is [hashtable] -and $r.Code -eq 124 -and $r.Reason -eq 'time limit 6 s' -and $p4 -gt 0 -and -not (Alive0 $p4)) "dispatcher run (Q7F1): a wrapper that never signals its start is held by the time limit only ($($r.Reason))"
 
     # H2: every run on the dispatcher gets a limit, also a -Local one and a class of the dispatcher only (it used to get none)
     $realDR = ${function:Invoke-DispatcherRun}
@@ -244,6 +262,36 @@ $S = @{ Top = '@@REPO@@'; Ranking = @{ Dispatcher = @{ Name = 'desktop'; Wrapper
     try { $hp.Kill() } catch { }; [void]$hp.WaitForExit(15000)
     $gone = Wait-Until { -not (Alive0 $kid) } 5
     Assert-True ($started -and $aliveBefore -and $gone) 'mq job killed: the dispatcher''s wrapper it started is gone within 5 s of its death (a job object with KILL_ON_JOB_CLOSE), not left running'
+
+    # Q7F1: the FIRST process a fresh `mq job` starts (the job object's type is not compiled yet) is in the job from its first instruction: its busy child is counted by the
+    # hang rule (a 3 s window does not fire while the child works) and a stop ends the child too. A process of its own: this one has compiled the type already.
+    $cold = Join-Path $scratch 'cold.ps1'
+    Write-TestFile $cold (@'
+. '@@REPO@@\lib\job-main.ps1'
+$busy = { param($sec) "/c powershell -NoProfile -Command `"`$e=[DateTime]::UtcNow.AddSeconds($sec); while([DateTime]::UtcNow -lt `$e){}`"" }
+function Find-Kid([int]$parent) { $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt 30) { $k = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$parent AND Name='powershell.exe'" | ForEach-Object { [int]$_.ProcessId }); if ($k.Count) { return $k[0] }; Start-Sleep -Milliseconds 200 }; 0 }
+$p = Start-HeldProcess 'cmd.exe' (& $busy 9)
+$kid = Find-Kid $p.Id
+$active = Get-JobHoldActive
+$e = Wait-HeldProcess $p 90 @{ Seconds = 3; CpuSeconds = 1 }
+Write-Output "COLD1 kind=$($e.Kind) active=$active kid=$kid reason='$($e.Reason)'"
+$p2 = Start-HeldProcess 'cmd.exe' (& $busy 120)
+$kid2 = Find-Kid $p2.Id
+Stop-JobHoldProcesses $p2; [void]$p2.WaitForExit(15000)
+$sw = [Diagnostics.Stopwatch]::StartNew(); $gone = $false
+while ($sw.Elapsed.TotalSeconds -lt 10) { if (-not (Get-Process -Id $kid2 -ErrorAction SilentlyContinue)) { $gone = $true; break }; Start-Sleep -Milliseconds 100 }
+Write-Output "COLD2 kid=$kid2 gone=$gone"
+if (-not $gone -and $kid2) { Stop-Process -Id $kid2 -Force -ErrorAction SilentlyContinue }
+'@).Replace('@@REPO@@', $repo)
+    $psi = New-Object Diagnostics.ProcessStartInfo $hostExe0, "-NoProfile -ExecutionPolicy Bypass -File `"$cold`""
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $cp = [Diagnostics.Process]::Start($psi)
+    $cErr = $cp.StandardError.ReadToEndAsync(); $cOut = $cp.StandardOutput.ReadToEndAsync()
+    if (-not $cp.WaitForExit(150000)) { try { $cp.Kill() } catch { } }
+    $cText = "$($cOut.Result)"
+    foreach ($m in [regex]::Matches($cText, 'kid2?=(\d+)')) { [void]$stubPids.Add([int]$m.Groups[1].Value) }
+    Assert-True ($cText -match "COLD1 kind=exited active=([2-9]|\d\d+) kid=\d+ reason=''") "cold start: the first process of a fresh mq job holds both cmd and its busy child in the job object, and a 3 s hang rule does not fire while the child works ($(($cText -split "`n" | Select-Object -First 1).Trim()))"
+    Assert-True ($cText -match 'COLD2 kid=\d+ gone=True') "cold start: a stop ends the cold process's busy child too ($(($cText -split "`n" | Select-Object -Skip 1 -First 1).Trim()))"
 } finally {
     foreach ($sp in $stubPids) { if ($sp -gt 0 -and (Alive0 $sp)) { Stop-Process -Id $sp -Force -ErrorAction SilentlyContinue } }
     Remove-Item Env:MQ_STUB_PID -ErrorAction SilentlyContinue

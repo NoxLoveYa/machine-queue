@@ -43,6 +43,7 @@ function Get-ClassLimit([string]$class, [string]$machine, $Ranking, $Limits = $n
 
 # Seconds a run on the dispatcher (this controller) may last: every run has a limit, none waits for ever. The first rule that matches the command (and the class), else the
 # class's own row (`Limit`), else the ranking's formula for the dispatcher's entry in the class table (Get-AttemptLimit), else the file's `Dispatcher` (default 3600).
+# A `Limit` of 0 (or less) in a rule or a class row is skipped, not "no limit": a run on the dispatcher always gets one.
 # The wrapper's own wait for a shared slot counts: raise `Dispatcher` (or the class's `Limit`) where a run may wait longer than that.
 function Get-DispatcherLimit([string]$class, [string]$machine, $Ranking, $Limits = $null, [string[]]$Command = @()) {
     if (-not $Limits) { $Limits = Import-JobLimits }
@@ -50,9 +51,9 @@ function Get-DispatcherLimit([string]$class, [string]$machine, $Ranking, $Limits
     foreach ($r in @($Limits.Rules)) {
         if (-not $r.ContainsKey('Limit') -or -not $r.ContainsKey('Match')) { continue }
         if ($r.ContainsKey('Class') -and "$($r.Class)" -ne $class) { continue }
-        if ($text -match "$($r.Match)") { return [int]$r.Limit }
+        if ($text -match "$($r.Match)") { $rl = 0; try { $rl = [int]$r.Limit } catch { }; if ($rl -gt 0) { return $rl } }     # a Limit of 0 (or unreadable) is no limit: the next source gives one
     }
-    if ($Limits.Classes.ContainsKey($class) -and $Limits.Classes[$class].ContainsKey('Limit')) { return [int]$Limits.Classes[$class].Limit }
+    if ($Limits.Classes.ContainsKey($class) -and $Limits.Classes[$class].ContainsKey('Limit')) { $cl = 0; try { $cl = [int]$Limits.Classes[$class].Limit } catch { }; if ($cl -gt 0) { return $cl } }
     $base = Get-AttemptLimit $class $machine $Ranking
     if ($base -gt 0) { return $base }
     $d = 0; try { $d = [int]$Limits.Dispatcher } catch { }

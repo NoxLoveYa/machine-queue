@@ -1373,6 +1373,28 @@ CheckTry 'hooks: a hook that hangs is ended after the hook time limit and counts
     $script:HookTimeoutSec = 10
     $m1 -eq 'hook Get-ProjectJobClass failed: timed out after 2 s' -and $m2 -eq 'hook Convert-ProjectCommand failed: timed out after 2 s' -and $r3 -eq 'admission hook failed: timed out after 2 s' -and $fast -eq '' -and $sw.Elapsed.TotalSeconds -lt 40
 }
+CheckTry 'hooks (Q7F1): 30 calls of a hook that a stop cannot end start at most ONE runspace (each used to leave a stuck thread and its memory behind): the first times out, the rest answer "timed out" at once' {
+    $script:HookTimeoutSec = 1
+    try {
+        $rkS = @{ Hooks = @{ 'Test-DispatcherAdmission' = { param($t, $f) [Threading.Thread]::Sleep(30000) } } }
+        $n0 = @(Get-Runspace).Count
+        $first = Get-DispatcherRefusal $rkS ([pscustomobject]@{ Id = 'x' }) $true
+        $n1 = @(Get-Runspace).Count
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $texts = @(1..30 | ForEach-Object { Get-DispatcherRefusal $rkS ([pscustomobject]@{ Id = 'x' }) $true })
+        $n2 = @(Get-Runspace).Count
+        $first -match '^admission hook failed: timed out after 1 s' -and ($n1 - $n0) -le 1 -and $n2 -eq $n1 -and $sw.Elapsed.TotalSeconds -lt 10 -and @($texts | Where-Object { $_ -match '^admission hook failed: timed out after 1 s' }).Count -eq 30
+    } finally { $script:HookTimeoutSec = 10 }
+}
+CheckTry 'hooks (Q7F1): a hook that a stop CAN end (Start-Sleep) leaves nothing stuck: the next call runs the hook again' {
+    $script:HookTimeoutSec = 1
+    try {
+        $rkE = @{ Hooks = @{ 'Test-DispatcherAdmission' = { param($t, $f) if ("$($t.Id)" -eq 'slow') { Start-Sleep -Seconds 60 }; $true } } }
+        $a = Get-DispatcherRefusal $rkE ([pscustomobject]@{ Id = 'slow' }) $true
+        $b = Get-DispatcherRefusal $rkE ([pscustomobject]@{ Id = 'quick' }) $true
+        $a -match 'timed out after 1 s' -and $b -eq ''
+    } finally { $script:HookTimeoutSec = 10 }
+}
 CheckTry 'hooks: a hook sees its own hooks file (the helper functions it defines), runs again in the same runspace (a script variable of the file keeps its value), and an error it throws reaches the caller with its text' {
     $hf = Join-Path $p2Root 'stateful-hooks.ps1'
     Write-TestFile $hf @'

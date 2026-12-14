@@ -567,6 +567,37 @@ start_with "$RF2" f2 "bash -c 'echo hello'" "$(printf 'JOB_TEST_DISK_FULL=1')"
 wait_for "$RDF2/exit" '^[0-9]+$' 150
 check "disk full (M5): a command that ran and ended keeps its own exit code (0) and the exit file is written although state and usage writes failed" [ "$(val "$RDF2/exit")" = 0 ]
 
+# Q7F1: a runner killed (kill -9) or stopped in the middle of the sync's `git fetch` ends that git call too: it used to leave it writing into a worktree whose lock was freed.
+# The fetch is slowed by a fake upload-pack (a script that sleeps); its process and the fake's are looked for by the fake's own file name.
+mkslow() {     # $1 worktree, $2 the fake's name: a worktree whose origin is the test's repo.git and whose fetch waits on the fake for 30 s
+  mkdir -p "$W/fakebin" "$W/root/wt/$1"; printf '#!/bin/bash\nsleep 30\n' > "$W/fakebin/$2"; chmod +x "$W/fakebin/$2"
+  git init -q "$W/root/wt/$1"; git -C "$W/root/wt/$1" remote add origin "$W/root/repo.git"; git -C "$W/root/wt/$1" config remote.origin.uploadpack "$W/fakebin/$2"
+}
+wait_slow() {     # $1 run folder, $2 the fake's name: the sync file is written and the fake runs; sets SYP (git's pid) and SLP (the fake's)
+  wait_for "$1/sync" '^[0-9]+ [A-Z][a-z][a-z] ' 150
+  local i=0; while [ -z "$(pgrep -f "$W/fakebin/$2")" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  SYP="$(cpid "$1/sync")"; SLP="$(pgrep -f "$W/fakebin/$2" | head -1)"; track "$SYP" "$SLP" "$(cut -d' ' -f1 "$1/pid")"
+}
+mkslow sy1 slowpack1
+RY=20261214-170030-aaaa; RDY="$W/root/run/$RY"
+start_with "$RY" sy1 "bash -c 'sleep 60 # neverrun-aaaa'" "JOB_IDLE_SECONDS=0"
+wait_slow "$RDY" slowpack1
+check "sync (Q7F1): while git fetch runs the run says so: state syncing, a sync file '<pid> <start>' and the fake upload-pack running" bash -c "[ \"\$(cat '$RDY/state')\" = syncing ] && [ -n '$SYP' ] && [ -n '$SLP' ] && kill -0 $SYP"
+check "sync (Q7F1): git fetch leads a process group of its own, apart from the runner's" bash -c "[ \"\$(ps -o pgid= -p $SYP | tr -d ' ')\" = $SYP ] && [ \"\$(ps -o pgid= -p $(cut -d' ' -f1 "$RDY/pid") | tr -d ' ')\" != $SYP ]"
+kill -9 "$(cut -d' ' -f1 "$RDY/pid")"
+wait_for "$RDY/exit" '^[0-9]+$' 100
+wait_gone "$SYP" 30; wait_gone "$SLP" 30
+check "sync killed (Q7F1): the run ends exit 3 and git fetch and its upload-pack are gone when the exit file is there (they were left running)" bash -c "[ -n '$SYP' ] && [ -n '$SLP' ] && [ \"\$(cat '$RDY/exit')\" = 3 ] && ! kill -0 $SYP 2>/dev/null && ! kill -0 $SLP 2>/dev/null"
+check "sync killed (Q7F1): the reason says the git sync was ended, the worktree lock is freed, no sync file is left" bash -c "grep -q 'its git sync was ended' '$RDY/infra' && [ ! -d '$W/root/lock/sy1' ] && [ ! -f '$RDY/sync' ] && [ ! -f '$RDY/child' ]"
+mkslow sy2 slowpack2
+RY2=20261214-170031-aaab; RDY2="$W/root/run/$RY2"
+start_with "$RY2" sy2 "bash -c 'sleep 60 # neverrun-aaab'" "JOB_IDLE_SECONDS=0"
+wait_slow "$RDY2" slowpack2
+env ACTION=stop ROOT="$W/root" RUN_ID="$RY2" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RY2.out" 2>&1
+wait_for "$RDY2/exit" '^[0-9]+$' 100
+wait_gone "$SYP" 30; wait_gone "$SLP" 30
+check "sync stopped (Q7F1): a -Stop in the middle of the fetch ends git fetch and its upload-pack too, exit 3, the lock is freed" bash -c "[ -n '$SYP' ] && [ -n '$SLP' ] && [ \"\$(cat '$RDY2/exit')\" = 3 ] && ! kill -0 $SYP 2>/dev/null && ! kill -0 $SLP 2>/dev/null && [ ! -d '$W/root/lock/sy2' ] && [ ! -f '$RDY2/sync' ]"
+
 # ---- 7. submodules: the runner builds each one from repo.git (refs wipsub/<worktree>/<key of its path>), nested ones too, never from the URL ----
 # The repositories are made by hand the way the controller's sync leaves them: the parent's commit has the gitlinks, the submodule's commit has the nested
 # gitlink, each commit is pushed to the bare repo under its own ref. .gitmodules names a URL nothing can reach: a runner that used it would fail.

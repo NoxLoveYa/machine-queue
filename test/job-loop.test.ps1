@@ -184,6 +184,16 @@ CheckTry "H1: a busy CPU is load, not a block: BlockedSeconds does not end it, t
     $t.Code -eq 3 -and $t.Sec -ge 3 -and $t.Sec -lt 25 -and $script:calls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -match 'blocked for' }).Count -eq 0 -and
         $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=waited \d+ s without a turn \(limit 3 s\): builder: cpu 95 %'
 }
+# Q7F1: an attempt that is given back every time (the admission hook says yes, then no just before the run) used to skip the cap: the round ended in `continue` before the check
+$script:calls = @()
+$giveBack = { param($m) $script:calls += $m.Name; if ($script:calls.Count -gt 300) { throw 'given back for ever: the cap never fired' }; @{ Code = 3; Abandoned = $true; Requeue = $true; Reason = 'dispatcher busy' } }
+$t = @{ Code = -1; Sec = 0 }
+try { $t = & $timed { & $runLoop 'q7f1-requeue' 'prepared' @($mBuilder, $mDesk) $pUp $giveBack ($jx + @{ BlockedSeconds = 600; MaxWaitSeconds = 3 }) } } catch { $t = @{ Code = -1; Sec = 0; Err = "$_" } }
+CheckTry "Q7F1: an attempt given back every time still ends at MaxWaitSeconds: exit 3 (infrastructure) with the reason, not for ever (exit $($t.Code) after $([int]$t.Sec) s, $($script:calls.Count) attempts $($t.Err))" {
+    $t.Code -eq 3 -and $t.Sec -ge 3 -and $t.Sec -lt 25 -and $script:calls.Count -ge 2 -and @($script:qLines | Where-Object { $_ -match 'giving up \(infrastructure, exit 3\)$' }).Count -eq 1 -and
+        $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=waited \d+ s without a turn \(limit 3 s\)'
+}
+$script:calls = @()
 # a machine that is down and up again resets the blocked count (the cap above bounds that): one healthy round between two outages
 $script:flap = 0
 $flapProbe = { $script:flap++; if ($script:flap -eq 3) { & $probeWith @{} } else { & $probeWith @{ FreeGb = 1 } } }

@@ -419,8 +419,19 @@ function Invoke-JobQueue([hashtable]$c) {
     $freeMap = @{}; $reloadNow = $false
     # queue state that cannot be written (the disk is full, the folder is gone): the job ends as infrastructure, with the reason in the line and the journal
     $stateFail = { param($err) $m = "cannot write queue state: $(Format-MqOneLine $err.Exception.Message)"; & $say "job: ${m} (infrastructure, exit 3)"; & $jEnd 3 'infra' $m }
+    # The max wait ends the job as infrastructure (exit 3), each machine's last reason said ($shown and $why2 are those of the last round that looked).
+    $why2 = @{}; $shown = @()
+    $giveUpWaiting = {
+        $waitedAll = $queuedAt.Elapsed.TotalSeconds - $inAttempt
+        $allWhy = (($shown | ForEach-Object { "${_}: $(if ($why2.ContainsKey($_) -and $why2[$_]) { $why2[$_] } else { 'slot taken' })" }) -join '; ')
+        $giveMsg = "waited $([int]$waitedAll) s without a turn (limit $maxWait s)$(if ($allWhy) { ": $allWhy" })"
+        & $say "job: ${giveMsg}: giving up (infrastructure, exit 3)"; & $jEnd 3 'infra' $giveMsg
+    }
     try {
         while ($true) {
+            # The whole wait is bounded at the top of every round, so a round that ends in `continue` (an attempt given back, a retry) cannot skip it: a job whose attempts are
+            # given back for ever (an admission hook that says yes, then no) still ends at the max wait. Time inside attempts does not count.
+            if ($maxWait -gt 0 -and $queuedAt.Elapsed.TotalSeconds - $inAttempt -ge $maxWait) { & $giveUpWaiting; return 3 }
             # another process deleted our ticket (it could not read our start time), or the file is torn or corrupt: it is ours, write it again
             if (-not (Test-OwnTicketIntact $dir $ticket)) {
                 try { Save-Ticket $dir $ticket } catch { & $stateFail $_; return 3 }
@@ -664,12 +675,7 @@ function Invoke-JobQueue([hashtable]$c) {
             # the machines of the line the job shows: the ones it could use, and the absent ones the class has an entry for
             $shown = @($usableNames | Where-Object { $capable -contains $_ }) + $absent
             # the whole wait is bounded as well: a job that has waited $maxWait s (not counting its attempts) without a turn ends as infrastructure, each machine's reason said
-            $waitedAll = $queuedAt.Elapsed.TotalSeconds - $inAttempt
-            if ($waitedAll -ge $maxWait) {
-                $allWhy = (($shown | ForEach-Object { "${_}: $(if ($why2.ContainsKey($_) -and $why2[$_]) { $why2[$_] } else { 'slot taken' })" }) -join '; ')
-                $giveMsg = "waited $([int]$waitedAll) s without a turn (limit $maxWait s)$(if ($allWhy) { ": $allWhy" })"
-                & $say "job: ${giveMsg}: giving up (infrastructure, exit 3)"; & $jEnd 3 'infra' $giveMsg; return 3
-            }
+            if ($queuedAt.Elapsed.TotalSeconds - $inAttempt -ge $maxWait) { & $giveUpWaiting; return 3 }
             # why the job still waits, for the journal: its place in the line and, per machine it could use, the short reason (saved when they change, at most every 5 s)
             if ($j -and (-not $jWaitSw -or $jWaitSw.Elapsed.TotalSeconds -ge 5)) {
                 try {

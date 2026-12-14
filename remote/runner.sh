@@ -83,6 +83,31 @@ killtree() {
   kill -KILL -- "-$1" 2>/dev/null
   for p in $pids; do kill -KILL "$p" 2>/dev/null; done
 }
+# A process that registers itself before it runs its program: `bash -c "$SPAWN_REG" name <file> <program> [args]` writes `<pid> <start>` of ITSELF to <file> (through a rename), then
+# `exec`s the program, which keeps that pid. The pid is on record from the first instruction of the program, so a runner killed at any moment leaves nothing it cannot find
+# (a record written by the parent after the fork would leave a gap).
+SPAWN_REG='f=$1; shift; s=$(ps -o lstart= -p $$ 2>/dev/null | sed -E "s/^ +//; s/ +$//; s/ +/ /g"); { echo "$$ $s" > "$f.tmp" && mv -f "$f.tmp" "$f"; } 2>/dev/null; exec "$@"'
+# One git call of the sync, as the leader of a process group of its own (`set -m`) with its `<pid> <start>` in <rundir>/sync while it runs: a runner that dies or is stopped meanwhile
+# ends it (kill_sync) instead of leaving a `git fetch` writing into a worktree whose lock is freed. Returns the call's exit code.
+run_sync() {
+  local pid rc
+  set -m
+  bash -c "$SPAWN_REG" mq-sync "$RUNDIR/sync" "$@" </dev/null &
+  pid=$!
+  set +m
+  wait "$pid"; rc=$?
+  rm -f "$RUNDIR/sync"
+  return $rc
+}
+# Ends the sync's git call when <rundir>/sync names a process that is still the one it recorded (a reused pid is a stranger). 0 = it ended one.
+kill_sync() {
+  local sf sp ss
+  sf="$(cat "$RUNDIR/sync" 2>/dev/null)"; sp="${sf%% *}"; ss="${sf#* }"
+  rm -f "$RUNDIR/sync"
+  [ -n "$sf" ] && [ "$sf" != "$sp" ] && [ -n "$sp" ] && [ "$(pstart "$sp")" = "$ss" ] || return 1
+  killtree "$sp"
+  return 0
+}
 finish() {
   local code=$1 d
   for d in "${HELD[@]}"; do [ "$(cat "$d/pid" 2>/dev/null)" = "$ME" ] && rm -rf "$d"; done
@@ -92,8 +117,8 @@ finish() {
 }
 on_stop() {
   # `stop` says `hand` when a person ran `mq remote -Stop`: exit 130, not infrastructure (the queue does not retry it); any other stop is exit 3
-  if [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then log "stopped by hand"; infra "stopped by hand: -Stop"; [ -n "$CHILD" ] && killtree "$CHILD"; finish 130; fi
-  log "stopped"; infra "stopped by -Stop"; [ -n "$CHILD" ] && killtree "$CHILD"; finish 3
+  if [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then log "stopped by hand"; infra "stopped by hand: -Stop"; [ -n "$CHILD" ] && killtree "$CHILD"; kill_sync; finish 130; fi
+  log "stopped"; infra "stopped by -Stop"; [ -n "$CHILD" ] && killtree "$CHILD"; kill_sync; finish 3
 }
 trap on_stop TERM INT HUP
 if [ -z "$ME_START" ]; then log "runner error: cannot read this runner's own start time"; infra "runner error: cannot read this runner's own start time (ps)"; finish 3; fi
@@ -127,7 +152,9 @@ IDLE_CS="$(awk -v c="${JOB_IDLE_CPU:-2}" 'BEGIN { printf "%d", c * 100 }')"
 ( peak=0
   t0=; cum=0; n=0; head=0; ST=(); SC=()
   UT=(); UC=(); UM=(); upk=0; upc=0
-  while kill -0 $$ 2>/dev/null; do
+  # the runner is alive while its pid lives AND still has the start time it had at the beginning (a start that cannot be read this time is no proof of death)
+  runner_alive() { local s; kill -0 $$ 2>/dev/null || return 1; s="$(pstart $$)"; [ -z "$s" ] || [ "$s" = "$ME_START" ]; }
+  while runner_alive; do
     date +%s > "$RUNDIR/heartbeat"
     if [ -f "$RUNDIR/child" ]; then
       why=
@@ -212,16 +239,20 @@ IDLE_CS="$(awk -v c="${JOB_IDLE_CPU:-2}" 'BEGIN { printf "%d", c * 100 }')"
   # ended only when it is still the process `child` names (`<pid> <start>`: a reused pid is a stranger); the locks the runner held are freed.
   if [ ! -f "$RUNDIR/exit" ]; then
     cf="$(cat "$RUNDIR/child" 2>/dev/null)"; cp="${cf%% *}"; cs="${cf#* }"
+    ended=
     if [ -n "$cf" ] && [ "$cf" != "$cp" ] && [ -n "$cp" ] && [ "$(pstart "$cp")" = "$cs" ]; then
       killtree "$cp"
       echo "remote: the runner died; its command (pid $cp) was ended" >> "$RUNDIR/log"
+      ended="; its command was ended"
     else
       echo "remote: the runner died" >> "$RUNDIR/log"
     fi
+    # a sync's git call (fetch, checkout) the runner was in the middle of: ended BEFORE the worktree lock below is freed, or it would go on writing into a worktree another run takes
+    if kill_sync; then echo "remote: the runner died; its git sync was ended" >> "$RUNDIR/log"; ended="$ended; its git sync was ended"; fi
     while read -r d; do [ -n "$d" ] && [ "$(cat "$d/pid" 2>/dev/null)" = "$ME" ] && rm -rf "$d"; done < "$RUNDIR/held" 2>/dev/null
     rm -f "$RUNDIR/child"
     # a `stop` file says who killed it: -Stop (agent `stop` kills a runner that does not answer) ends as that stop does; otherwise the runner died on its own
-    ec=3; why='runner died (killed or crashed); its command was ended'
+    ec=3; why="runner died (killed or crashed)$ended"
     if [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then ec=130; why='stopped by hand: -Stop (the runner was killed by pid)'
     elif [ -f "$RUNDIR/stop" ]; then why='stopped by -Stop (the runner was killed by pid)'; fi
     if [ ! -f "$RUNDIR/exit" ]; then
@@ -314,8 +345,8 @@ sync_subs() {
     if [ ! -d "$sd/.git" ]; then mkdir -p "$sd"; git init -q "$sd" && git -C "$sd" remote add origin "$JOB_ROOT/repo.git" || fail "git init of submodule $full failed"; fi
     git -C "$sd" config core.autocrlf "$JOB_AUTOCRLF"
     check_poller
-    git -C "$sd" fetch -q --no-recurse-submodules origin "+refs/heads/$ref:refs/remotes/origin/$ref" </dev/null || fail "git fetch of submodule $full failed"
-    git -C "$sd" checkout -q -f --detach "refs/remotes/origin/$ref" </dev/null || fail "git checkout of submodule $full failed"
+    run_sync git -C "$sd" fetch -q --no-recurse-submodules origin "+refs/heads/$ref:refs/remotes/origin/$ref" || fail "git fetch of submodule $full failed"
+    run_sync git -C "$sd" checkout -q -f --detach "refs/remotes/origin/$ref" || fail "git checkout of submodule $full failed"
     log "submodule $full at ${want:0:10}"
     sync_subs "$sd" "$full/"
   done 3<<EOF
@@ -352,8 +383,8 @@ if [ ! -d "$WT/.git" ]; then mkdir -p "$WT"; git init -q "$WT" && git -C "$WT" r
 printf 'repo=%s\npath=%s\nclone=%s\nname=%s\n' "$JOB_REPO_ID" "$JOB_OWNER_PATH" "$JOB_CLONE_PATH" "$JOB_WORKTREE" > "$WT/.$PFX-owner"
 git -C "$WT" config core.autocrlf "$JOB_AUTOCRLF"
 check_poller
-git -C "$WT" fetch -q --no-recurse-submodules origin "+refs/heads/$JOB_REF:refs/remotes/origin/$JOB_REF" || fail "git fetch failed"
-git -C "$WT" checkout -q -f --detach "refs/remotes/origin/$JOB_REF" || fail "git checkout failed"
+run_sync git -C "$WT" fetch -q --no-recurse-submodules origin "+refs/heads/$JOB_REF:refs/remotes/origin/$JOB_REF" || fail "git fetch failed"
+run_sync git -C "$WT" checkout -q -f --detach "refs/remotes/origin/$JOB_REF" || fail "git checkout failed"
 sync_subs "$WT" ""
 check_poller
 state running
@@ -366,10 +397,12 @@ SECONDS=0
 trap '' TERM INT HUP
 times > "$RUNDIR/times.0" 2>/dev/null     # the CPU of the children reaped so far (git, ...): the command's share is what `times` adds after the wait
 set -m
-( trap - TERM INT HUP; exec "${JOB_CMD[@]}" ) </dev/null &
+# The command writes its own `<pid> <start>` to `child` before it runs (SPAWN_REG): whoever ends a command whose runner died knows it is still this process, with no gap between the fork
+# and the record. The runner's own write below is the fallback (the command's could not be written).
+( trap - TERM INT HUP; exec bash -c "$SPAWN_REG" mq-run "$RUNDIR/child" "${JOB_CMD[@]}" ) </dev/null &
 CHILD=$!
 set +m
-echo "$CHILD $(pstart "$CHILD")" > "$RUNDIR/child"      # `<pid> <start>`: whoever ends a command whose runner died knows it is still this process
+[ -f "$RUNDIR/child" ] || echo "$CHILD $(pstart "$CHILD")" > "$RUNDIR/child"
 trap on_stop TERM INT HUP
 [ -f "$RUNDIR/stop" ] && on_stop
 wait "$CHILD"

@@ -319,6 +319,14 @@ Check 'limits (Q7 H2): a run on the dispatcher has a limit: the first matching r
     (Get-DispatcherLimit 'other' 'nowhere' $null $lim) -eq 3600 -and $d0.Dispatcher -eq 3600 -and $d1.Dispatcher -eq 3600)
 Write-TestFile (Join-Path $work 'limits-disp.psd1') '@{ Dispatcher = 120 }'
 Check 'limits (Q7 H2): the file''s Dispatcher is the limit of a class with no row and no entry on the dispatcher' ((Get-DispatcherLimit 'other' 'nowhere' $null (Import-JobLimits (Join-Path $work 'limits-disp.psd1'))) -eq 120)
+# a Limit of 0 in a rule or a class row is skipped (it is no limit, and a run on the dispatcher always has one): the next source gives it, ending at Dispatcher, then 3600
+Write-TestFile (Join-Path $work 'limits-zero.psd1') "@{ Dispatcher = 120; Classes = @{ rowed = @{ Limit = 0 } }; Rules = @(@{ Match = 'zero'; Limit = 0 }, @{ Class = 'rowed'; Match = 'later'; Limit = 45 }) }"
+$lz = Import-JobLimits (Join-Path $work 'limits-zero.psd1')
+Check 'limits (Q7F1): a Limit of 0 in a class row falls through to the file''s Dispatcher, not to "no limit"' ((Get-DispatcherLimit 'rowed' 'nowhere' $null $lz @('x')) -eq 120)
+Check 'limits (Q7F1): a rule with Limit 0 is skipped (the class row of 0 too, then Dispatcher), a later rule still fires' ((Get-DispatcherLimit 'other' 'nowhere' $null $lz @('zero')) -eq 120 -and (Get-DispatcherLimit 'rowed' 'nowhere' $null $lz @('zero', 'later')) -eq 45)
+Write-TestFile (Join-Path $work 'limits-zero2.psd1') "@{ Classes = @{ rowed = @{ Limit = 0 } }; Rules = @(@{ Match = 'zero'; Limit = 0 }) }"
+$lz2 = Import-JobLimits (Join-Path $work 'limits-zero2.psd1')
+Check 'limits (Q7F1): with no Dispatcher key either, 3600' ((Get-DispatcherLimit 'rowed' 'nowhere' $null $lz2 @('zero')) -eq 3600)
 
 # ---- Q7 round 0: nothing waits for ever on a child that does not do what it should ----
 # M1: the transport child never reads its stdin (ping ends by itself after ~20 s): the write of the script is inside the timeout
