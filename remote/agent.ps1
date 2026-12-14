@@ -310,7 +310,10 @@ switch ($Action) {
                 }
             } finally { $fs.Dispose() }
         }
-        Out-Line "RC|$state|$exit|$age|$new|$chunk|$infra|$peak"
+        # the usage's final tokens (the runner writes the line before `exit`), joined by `,`: what the command's tree really used (docs/transport.md, "Usage")
+        $usage = ''
+        if ($exit) { $u = Read-Small "$rd\usage"; if ($u -match '(^|\s)final=1(\s|$)') { $usage = (($u -replace '[^A-Za-z0-9_.= ]', '') -split '\s+' | Where-Object { $_ }) -join ',' } }
+        Out-Line "RC|$state|$exit|$age|$new|$chunk|$infra|$peak|$usage"
     }
     'stop' {
         $rd = "$Root\run\$RunId"
@@ -421,6 +424,8 @@ switch ($Action) {
         # Free physical memory (KB in CIM): a machine can be idle in CPU and still out of memory (a long analysis).
         $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
         Out-Line ("mem_free_gb=" + $(if ($os) { ([double]$os.FreePhysicalMemory / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { '' }))
+        # The commit headroom: the commit limit minus the commit charge, the page file included (`FreeVirtualMemory`, KB). What the jobs' committed memory (usage `mem_mb`) is measured against.
+        Out-Line ("commit_free_gb=" + $(if ($os) { ([double]$os.FreeVirtualMemory / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { '' }))
         $b = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue
         Out-Line ("ac=" + $(if (-not $b) { 'none' } elseif (@($b | Where-Object { $_.BatteryStatus -in 1, 4, 5 }).Count -gt 0) { 'no' } else { 'yes' }))
         $busy = Read-Small "$Root\busy"
@@ -428,7 +433,12 @@ switch ($Action) {
         # Our own runs that are alive (a run folder without `exit` whose runner lives): the queue counts them as held slots.
         $runners = 0
         foreach ($rd in Get-ChildItem "$Root\run" -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path "$($_.FullName)\exit") }) {
-            if ((Get-RunnerState (Read-Small "$($rd.FullName)\pid") $rd.FullName) -ne 'gone') { $runners++ }   # unreadable counts as alive
+            if ((Get-RunnerState (Read-Small "$($rd.FullName)\pid") $rd.FullName) -ne 'gone') {      # unreadable counts as alive
+                $runners++
+                # what that run's tree uses now (its `usage` file, docs/transport.md "Usage"): one `run=` line per live run that has one
+                $uk = @{}; foreach ($t in ((Read-Small "$($rd.FullName)\usage") -split '\s+')) { if ($t -match '^([a-z0-9_]+)=(\d+(\.\d+)?)$') { $uk[$Matches[1]] = $Matches[2] } }
+                if ($uk.ContainsKey('mem_mb')) { Out-Line ("run=$($rd.Name) " + ((@('mem_mb', 'mem_max60_mb', 'peak_mb', 'cores30', 'run_sec') | Where-Object { $uk.ContainsKey($_) } | ForEach-Object { "$_=$($uk[$_])" }) -join ' ')) }
+            }
         }
         Out-Line "runners=$runners"
         # Capacity: the machine's physical memory and logical CPUs. The queue's room uses them when the machine's config has no MemGb / Threads.

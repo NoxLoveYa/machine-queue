@@ -206,6 +206,73 @@ function Convert-CargoCommand([string[]]$Command, $m, [string]$Class, $Cargo, $C
     @($head + $tc + $rest)
 }
 
+# ---- the learning key of a cargo command (lib/job-needs.ps1, docs/needs.md) ----
+# Returns @{ Exact (the words of the exact key); Family (the family key) } for the first cargo call of $Tokens (the command words, paths already in forward-slash
+# form), $null when there is none. Exact: the words as given, minus what does not change what the job needs (--target-dir, --color, --message-format, -q/-v, -j/--jobs,
+# --no-fail-fast; only in front of a `--`: after it they are the test binary's). It keeps the profile, --features, the target selectors and the filters.
+# Family: `cargo [+toolchain] [xwin] <sub> <-p packages (sorted) | --workspace> <selectors> <profile>`: no features, no filters, nothing after a `--`.
+# Selectors, in this order: --lib --bins --bin <n> --test <n> --tests --doc --benches --bench <n> --examples --example <n> --all-targets --no-run (the names sorted).
+function Get-CargoNeedKey([string[]]$Tokens) {
+    $call = Get-CargoCall @($Tokens)
+    if (-not $call) { return $null }
+    $drop = {
+        # $w: the words (before the `--`); returns the words kept
+        param([string[]]$w)
+        $o = @(); $i = 0
+        while ($i -lt $w.Count) {
+            $f = $w[$i]
+            if ($f -cin '--target-dir', '--color', '--message-format', '-j', '--jobs') { $i += 2; continue }
+            if ($f -cmatch '^(--(target-dir|color|message-format|jobs)=.*|-j\d+|-q+|-v+|--quiet|--verbose|--no-fail-fast)$') { $i++; continue }
+            $o += $f; $i++
+        }
+        , @($o)
+    }
+    $head = @($Tokens | Select-Object -First $call.Index) + @('cargo')
+    $globals = & $drop @($call.Globals)
+    $flags = @($call.Flags); $dash = [Array]::IndexOf($flags, '--')
+    $before = if ($dash -ge 0) { @($flags | Select-Object -First $dash) } else { $flags }
+    $after = if ($dash -ge 0) { @($flags | Select-Object -Skip $dash) } else { @() }
+    $keptBefore = & $drop @($before)
+    $exact = @($head) + @($globals) + $(if ($call.Xwin) { @('xwin') } else { @() }) + @($call.Sub) + @($keptBefore) + @($after)
+    # the family: the selectors of the call, not its filters or features
+    $pkgs = New-Object Collections.ArrayList; $bins = New-Object Collections.ArrayList; $tests = New-Object Collections.ArrayList; $benchN = New-Object Collections.ArrayList; $exN = New-Object Collections.ArrayList
+    $on = @{}; $profile = ''
+    for ($i = 0; $i -lt $before.Count; $i++) {
+        $f = $before[$i]
+        switch -Regex -CaseSensitive ($f) {
+            '^(-p|--package)$' { $i++; if ($i -lt $before.Count) { [void]$pkgs.Add($before[$i]) } }
+            '^--package=(.+)$' { [void]$pkgs.Add($Matches[1]) }
+            '^-p(.+)$' { [void]$pkgs.Add($Matches[1]) }
+            '^--(workspace|all)$' { $on['--workspace'] = $true }
+            '^--bin$' { $i++; if ($i -lt $before.Count) { [void]$bins.Add($before[$i]) } }
+            '^--bin=(.+)$' { [void]$bins.Add($Matches[1]) }
+            '^--test$' { $i++; if ($i -lt $before.Count) { [void]$tests.Add($before[$i]) } }
+            '^--test=(.+)$' { [void]$tests.Add($Matches[1]) }
+            '^--bench$' { $i++; if ($i -lt $before.Count) { [void]$benchN.Add($before[$i]) } }
+            '^--bench=(.+)$' { [void]$benchN.Add($Matches[1]) }
+            '^--example$' { $i++; if ($i -lt $before.Count) { [void]$exN.Add($before[$i]) } }
+            '^--example=(.+)$' { [void]$exN.Add($Matches[1]) }
+            '^--(lib|bins|tests|doc|benches|examples|all-targets|no-run)$' { $on[$f] = $true }
+            '^--release$' { $profile = '--release' }
+            '^--profile$' { $i++; if ($i -lt $before.Count) { $profile = "--profile $($before[$i])" } }
+            '^--profile=(.+)$' { $profile = "--profile $($Matches[1])" }
+        }
+    }
+    $fam = @('cargo') + @($globals) + $(if ($call.Xwin) { @('xwin') } else { @() }) + @($call.Sub)
+    if ($on['--workspace']) { $fam += '--workspace' } else { foreach ($p in @($pkgs | Sort-Object -Unique)) { $fam += '-p', $p } }
+    if ($on['--lib']) { $fam += '--lib' }
+    if ($on['--bins']) { $fam += '--bins' }
+    foreach ($n in @($bins | Sort-Object -Unique)) { $fam += '--bin', $n }
+    foreach ($n in @($tests | Sort-Object -Unique)) { $fam += '--test', $n }
+    foreach ($s in '--tests', '--doc', '--benches') { if ($on[$s]) { $fam += $s } }
+    foreach ($n in @($benchN | Sort-Object -Unique)) { $fam += '--bench', $n }
+    if ($on['--examples']) { $fam += '--examples' }
+    foreach ($n in @($exN | Sort-Object -Unique)) { $fam += '--example', $n }
+    foreach ($s in '--all-targets', '--no-run') { if ($on[$s]) { $fam += $s } }
+    if ($profile) { $fam += $profile }
+    @{ Exact = @($exact); Family = (($fam | Where-Object { "$_" }) -join ' ') }
+}
+
 # ---- the threads of a job ----
 # The CARGO_BUILD_JOBS and RUST_TEST_THREADS of an attempt: the job's thread grant (0 = none: unknown capacity), at most the worker's own CargoBuildJobs /
 # TestThreads when set. Strings; a variable with no value is left out.

@@ -1,7 +1,7 @@
 #!/bin/bash
 # runner.sh -- runs ONE job detached on a macOS worker (bash 3.2, LF). agent.sh starts it with
 # `nohup caffeinate -i bash runner.sh <rundir>`. It sources <rundir>/job.sh and writes
-# <rundir>/{pid,state,heartbeat,polled,log,exit,infra,held,peak}.
+# <rundir>/{pid,state,heartbeat,polled,log,exit,infra,held,peak,usage}.
 # The job file (shell text the controller writes) sets JOB_* variables, the command as the array JOB_CMD, and may hold `export NAME=value` lines
 # (the machine's `Env`, the project's thread variables): the command runs with them. JOB_PREFIX is the project's `Prefix` (default `mq`),
 # JOB_PATH_APPEND the machine's `PathAppend` (colon-separated, a leading `~/` is $HOME), appended to PATH.
@@ -103,41 +103,70 @@ poll_age() { echo $(( $(date +%s) - $(stat -f %m "$RUNDIR/polled" 2>/dev/null ||
 IDLE_CS="$(awk -v c="${JOB_IDLE_CPU:-2}" 'BEGIN { printf "%d", c * 100 }')"
 ( peak=0
   t0=; cum=0; n=0; head=0; ST=(); SC=()
+  UT=(); UC=(); UM=(); upk=0; upc=0
   while kill -0 $$ 2>/dev/null; do
     date +%s > "$RUNDIR/heartbeat"
     if [ -f "$RUNDIR/child" ]; then
       why=
       pg="$(cat "$RUNDIR/child" 2>/dev/null)"
       now=$(date +%s); [ -z "$t0" ] && t0=$now
+      # ONE sample of the command's tree per loop (2 s) serves the usage file and the hang rule, whether the rule is on or not: the union of the process group
+      # (what `ps -g` lists) and every descendant of its leader (what tree_pids walks: a child that left the group), from one `ps` call; one row per process:
+      # pid ppid pgid rss(KB) time lstart(5 words) comm
+      snap="$(ps -axo pid=,ppid=,pgid=,rss=,time=,lstart=,comm= 2>/dev/null | awk -v pg="$pg" '
+        { pid[NR] = $1; ppid[NR] = $2; pgid[NR] = $3; row[NR] = $0; n = NR }
+        END {
+          for (i = 1; i <= n; i++) if (pgid[i] == pg || pid[i] == pg) mem[pid[i]] = 1
+          grew = 1
+          while (grew) { grew = 0; for (i = 1; i <= n; i++) if (!(pid[i] in mem) && (ppid[i] in mem)) { mem[pid[i]] = 1; grew = 1 } }
+          for (i = 1; i <= n; i++) if (pid[i] in mem) print row[i]
+        }')"
+      # CPU is keyed by pid AND start (lstart): a pid that was given to another process is a new process, not the old one with less CPU
+      act="$(printf '%s\n' "$snap" | awk -v prev="$RUNDIR/cpu.prev" -v out="$RUNDIR/cpu.cur" '
+        function cs(t,   k, a, v, i) { k = split(t, a, ":"); v = 0; for (i = 1; i <= k; i++) v = v * 60 + a[i]; return v * 100 }
+        BEGIN { while ((getline line < prev) > 0) { split(line, q, " "); old[q[1]] = q[2] } close(prev) }
+        NF >= 11 { k = $1 "_" $6 "_" $7 "_" $8 "_" $9 "_" $10; c = cs($5); if (k in old) { if (c > old[k]) d += c - old[k] } else d += c; print k, c > out }
+        END { printf "%d", d + 0 }')"
+      mv -f "$RUNDIR/cpu.cur" "$RUNDIR/cpu.prev" 2>/dev/null || : > "$RUNDIR/cpu.prev"
+      cum=$((cum + ${act:-0}))
+      # The usage (docs/transport.md, "Usage"): the resident size of that tree (the macOS figure), its CPU (a process that lived less than one loop is missed here:
+      # the final cpu_sec comes from `times`), the last 30 samples (60 s) for mem_max60_mb, cores30 and peak_cores (the largest 10 s average so far). One line of
+      # key=value tokens in <rundir>/usage, rewritten whole through a rename, and not once `child` is gone: the main flow writes the final line after that, and
+      # <rundir>/ulock (a folder) makes a tick that began before it finish first.
+      kb="$(printf '%s\n' "$snap" | awk '{ s += $4 } END { print s + 0 }')"
+      mb=$(( (${kb:-0} + 1023) / 1024 ))
+      UT=("${UT[@]}" "$now"); UC=("${UC[@]}" "$cum"); UM=("${UM[@]}" "$mb")
+      if [ "${#UT[@]}" -gt 30 ]; then UT=("${UT[@]:1}"); UC=("${UC[@]:1}"); UM=("${UM[@]:1}"); fi
+      umx=0; for v in "${UM[@]}"; do [ "$v" -gt "$umx" ] && umx=$v; done
+      [ "$mb" -gt "$upk" ] && upk=$mb
+      uc="$(i=0; while [ "$i" -lt "${#UT[@]}" ]; do echo "${UT[$i]} ${UC[$i]}"; i=$((i + 1)); done | awk -v now="$now" -v cum="$cum" -v pk="$upc" '
+        { t[NR] = $1; c[NR] = $2; n = NR }
+        END {
+          b = 1; for (i = n; i >= 1; i--) if (now - t[i] >= 30) { b = i; break }
+          dt = now - t[b]; c30 = (dt >= 1) ? (cum - c[b]) / 100 / dt : 0
+          w = 1; for (i = n; i >= 1; i--) if (now - t[i] >= 10) { w = i; break }
+          dw = now - t[w]; if (dw >= 2) { p10 = (cum - c[w]) / 100 / dw; if (p10 > pk) pk = p10 }
+          printf "%.2f %.2f", c30, pk
+        }')"
+      c30="${uc% *}"; upc="${uc#* }"
+      if mkdir "$RUNDIR/ulock" 2>/dev/null; then
+        if [ -f "$RUNDIR/child" ]; then
+          echo "v=1 run_sec=$((now - t0)) mem_mb=$mb mem_max60_mb=$umx peak_mb=$upk cores30=$c30 peak_cores=$upc cpu_sec=$(awk -v c="$cum" 'BEGIN { printf "%.2f", c / 100 }')" > "$RUNDIR/usage.tmp" && mv -f "$RUNDIR/usage.tmp" "$RUNDIR/usage"
+        fi
+        rmdir "$RUNDIR/ulock" 2>/dev/null
+      fi
       # once a reason stands (preempted, nopoller, hung, limit, a `stop` file) it keeps firing every loop: a child forked while the first kill ran is ended too
       if [ -f "$RUNDIR/preempted" ] || [ -f "$RUNDIR/nopoller" ] || [ -f "$RUNDIR/stop" ] || [ -f "$RUNDIR/hung" ] || [ -f "$RUNDIR/limit" ]; then why=again
       elif busy_now; then tr -d '\r\n' < "$JOB_ROOT/busy" > "$RUNDIR/preempted"; why=busy
       elif [ "$(poll_age)" -gt "$POLL_LIMIT" ]; then poll_age > "$RUNDIR/nopoller"; why=nopoller
       elif [ "${JOB_LIMIT:-0}" -gt 0 ] && [ $((now - t0)) -ge "${JOB_LIMIT:-0}" ]; then printf 'time limit %s s' "$JOB_LIMIT" > "$RUNDIR/limit"; why=limit
       elif [ "${JOB_IDLE_SECONDS:-0}" -gt 0 ]; then
-        # the sample: the union of the process group (what `ps -g` lists) and every descendant of its leader (what tree_pids walks: a child that left the
-        # group), from one `ps` call; one row per process: pid ppid pgid time lstart(5 words) comm
-        snap="$(ps -axo pid=,ppid=,pgid=,time=,lstart=,comm= 2>/dev/null | awk -v pg="$pg" '
-          { pid[NR] = $1; ppid[NR] = $2; pgid[NR] = $3; row[NR] = $0; n = NR }
-          END {
-            for (i = 1; i <= n; i++) if (pgid[i] == pg || pid[i] == pg) mem[pid[i]] = 1
-            grew = 1
-            while (grew) { grew = 0; for (i = 1; i <= n; i++) if (!(pid[i] in mem) && (ppid[i] in mem)) { mem[pid[i]] = 1; grew = 1 } }
-            for (i = 1; i <= n; i++) if (pid[i] in mem) print row[i]
-          }')"
-        # CPU is keyed by pid AND start (lstart): a pid that was given to another process is a new process, not the old one with less CPU
-        act="$(printf '%s\n' "$snap" | awk -v prev="$RUNDIR/cpu.prev" -v out="$RUNDIR/cpu.cur" '
-          function cs(t,   k, a, v, i) { k = split(t, a, ":"); v = 0; for (i = 1; i <= k; i++) v = v * 60 + a[i]; return v * 100 }
-          BEGIN { while ((getline line < prev) > 0) { split(line, q, " "); old[q[1]] = q[2] } close(prev) }
-          NF >= 9 { k = $1 "_" $5 "_" $6 "_" $7 "_" $8 "_" $9; c = cs($4); if (k in old) { if (c > old[k]) d += c - old[k] } else d += c; print k, c > out }
-          END { printf "%d", d + 0 }')"
-        mv -f "$RUNDIR/cpu.cur" "$RUNDIR/cpu.prev" 2>/dev/null || : > "$RUNDIR/cpu.prev"
-        cum=$((cum + ${act:-0})); ST[n]=$now; SC[n]=$cum; n=$((n + 1))
+        ST[n]=$now; SC[n]=$cum; n=$((n + 1))
         while [ $((head + 1)) -lt "$n" ] && [ $((now - ST[head + 1])) -ge "$JOB_IDLE_SECONDS" ]; do head=$((head + 1)); done
         if [ $((now - ST[head])) -ge "$JOB_IDLE_SECONDS" ] && [ $((cum - SC[head])) -lt "$IDLE_CS" ]; then
           top="$(printf '%s\n' "$snap" | awk '
             function cs(t,   k, a, v, i) { k = split(t, a, ":"); v = 0; for (i = 1; i <= k; i++) v = v * 60 + a[i]; return v }
-            NF >= 10 { n = $10; sub(/.*\//, "", n); printf "%.2f %s %s\n", cs($4), $1, n }' | sort -rn | head -5 | awk '{ printf "%s%s %s %.1f s", (NR > 1 ? ", " : ""), $3, $2, $1 }')"
+            NF >= 11 { n = $11; sub(/.*\//, "", n); printf "%.2f %s %s\n", cs($5), $1, n }' | sort -rn | head -5 | awk '{ printf "%s%s %s %.1f s", (NR > 1 ? ", " : ""), $3, $2, $1 }')"
           printf 'hung: no CPU for %s s (tree: %s)' "$((now - ST[head]))" "${top:-no process left}" > "$RUNDIR/hung"; why=hung
         fi
       fi
@@ -193,6 +222,24 @@ stop_leftovers() {
   done
 }
 fail() { log "runner error: $*"; infra "runner error: $*"; finish 3; }
+# The usage file's final line (docs/transport.md, "Usage"), written once the command has ended and `child` is gone, before the exit file. $1 = the command's
+# seconds. cpu_sec is exact: bash `times` (line 2 = the user + sys time of the children this shell has reaped, grandchildren that ended inside the tree
+# included) after the wait minus before the fork. The sampler's last figures come from the line it wrote last, if any tick saw the command.
+times_sec() { awk 'NR == 2 { for (i = 1; i <= 2; i++) { split($i, a, /[ms]/); s += a[1] * 60 + a[2] } } END { printf "%.3f", s + 0 }' "$1" 2>/dev/null; }
+usage_val() { printf %s "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -1; }
+final_usage() {
+  local run=$1 i=0 prev cpu avg mem mx pk c30 pkc
+  cpu="$(awk -v a="$(times_sec "$RUNDIR/times.1")" -v b="$(times_sec "$RUNDIR/times.0")" 'BEGIN { d = a - b; if (d < 0) d = 0; printf "%.2f", d }')"
+  rm -f "$RUNDIR/times.0" "$RUNDIR/times.1"
+  # a sampler tick that began before `child` went finishes first; it writes nothing after it
+  while ! mkdir "$RUNDIR/ulock" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+  prev="$(cat "$RUNDIR/usage" 2>/dev/null)"
+  mem="$(usage_val "$prev" mem_mb)"; mx="$(usage_val "$prev" mem_max60_mb)"; pk="$(usage_val "$prev" peak_mb)"; c30="$(usage_val "$prev" cores30)"; pkc="$(usage_val "$prev" peak_cores)"
+  avg="$(awk -v c="$cpu" -v r="$run" 'BEGIN { printf "%.2f", (r > 0) ? c / r : 0 }')"
+  pkc="$(awk -v p="${pkc:-0}" -v a="$avg" 'BEGIN { printf "%.2f", (a > p) ? a : p }')"
+  echo "v=1 final=1 run_sec=$run mem_mb=${mem:-0} mem_max60_mb=${mx:-0} peak_mb=${pk:-0} cores30=${c30:-0.00} peak_cores=$pkc cpu_sec=$cpu avg_cores=$avg" > "$RUNDIR/usage.tmp" && mv -f "$RUNDIR/usage.tmp" "$RUNDIR/usage"
+  rmdir "$RUNDIR/ulock" 2>/dev/null
+}
 check_poller() {
   local b
   [ "$(poll_age)" -gt "$POLL_LIMIT" ] && fail "no poller for $(poll_age) s (nobody follows this run)"
@@ -271,6 +318,7 @@ SECONDS=0
 # TERM/INT/HUP are held off from the fork until CHILD is known (the trap would find no child to kill); the command itself gets them back
 # (an ignored signal is inherited through exec). A stop that came meanwhile (agent writes `stop` before it sends TERM) runs on_stop now.
 trap '' TERM INT HUP
+times > "$RUNDIR/times.0" 2>/dev/null     # the CPU of the children reaped so far (git, ...): the command's share is what `times` adds after the wait
 set -m
 ( trap - TERM INT HUP; exec "${JOB_CMD[@]}" ) </dev/null &
 CHILD=$!
@@ -281,8 +329,10 @@ trap on_stop TERM INT HUP
 wait "$CHILD"
 code=$?
 CHILD=
+times > "$RUNDIR/times.1" 2>/dev/null
 rm -f "$RUNDIR/child"
 log "command took ${SECONDS} s, exit $code"
+final_usage "$SECONDS"
 if [ -f "$RUNDIR/preempted" ]; then
   why="the busy flag says '$(cat "$RUNDIR/preempted")'"
   log "stopped: $why; the job moves to another machine"; infra "preempted: $why"; code=3

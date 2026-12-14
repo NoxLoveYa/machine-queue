@@ -44,17 +44,19 @@ Actions and their answers (every answer is `RC...` lines; exit 3 with `RC-FAIL <
 |---|---|---|
 | `prepare` | makes `wt run bin slot lock`, the bare `repo.git`, drops finished runs beyond 30, stops leftovers | `RC-OK busy=<none\|drain\|text>` |
 | `start` | claims the run id (exclusive file), writes the job and the runner into the run folder, starts the runner detached (Windows: `Win32_Process.Create`, or a hidden scheduled task for `Interactive`; macOS: `nohup caffeinate -i bash`) | `RC-STARTED <pid>` (a repeated start of the same id answers the same pid) |
-| `poll` | records that somebody follows the run, returns the new log bytes | `RC\|state\|exit\|age\|offset\|base64 chunk\|infra\|peak` |
+| `poll` | records that somebody follows the run, returns the new log bytes | `RC\|state\|exit\|age\|offset\|base64 chunk\|infra\|peak\|usage` |
 | `stop` | writes `stop` (`hand` with `Why = hand`), waits for a live runner to end its job, else closes the run | `RC-STOPPED ...` |
 | `prune` | lists the worktree folders of this repository and clone and deletes the stale ones (`Apply = 1`) | `WT\|name\|MB\|last use\|status\|deleted` lines, `RC-OK pruned` |
 | `probe` | what the queue needs to place a job | `key=value` lines |
 
 **Poll line.** `state` is `starting`, `waiting-worktree`, `waiting-slot`, `syncing`, `running`, `done` or `missing`. `exit` is empty until the run ends.
 `age` is the seconds since the heartbeat (`-1` if none). `infra` (7th field, may be missing) is the reason when the runner itself set the exit;
-`peak` (8th, may be missing or empty) is the command's peak memory in MB. A reader ignores fields it does not know.
+`peak` (8th, may be missing or empty) is the command's peak memory in MB; `usage` (9th, may be missing or empty) is the tokens of the final usage line
+([Usage](#usage)) joined by `,`, once the run has ended. A reader ignores fields it does not know, and a worker of before sends 8 fields: nothing is measured then.
 
 **Probe lines:** `host`, `rustc` (only with a `Channel`), `msvc` / `xwin` (only when asked), `free_gb`, `mem_free_gb`, `mem_total_gb`, `cpus`, `ac`,
-`busy`, `runners` (runs alive here), `heavy`, `heavy_heap`, `heavy_cpu`, `cpu_pct`. A reader must not rely on the order..
+`busy`, `runners` (runs alive here), `run` (one line per live run that has a usage file, [Usage](#usage)), `commit_free_gb` (Windows) and `mem_pressure` (macOS),
+`heavy`, `heavy_heap`, `heavy_cpu`, `cpu_pct`. A reader must not rely on the order..
 
 ### Heavy
 
@@ -97,7 +99,7 @@ its own process group; the run's watchdog samples only that run's processes and 
 `PathAppend` entry of the machine (for example `%USERPROFILE%\.cargo\bin`).
 
 **Run folder** `<root>/run/<id>/`: `job.json|job.sh`, `bin/runner.*`, `claim`, `pid` (`<pid> <start>`), `state`, `heartbeat`, `polled`, `log`, `exit`
-(written last, whole), `infra`, `peak`, `held` (the locks the runner holds), `stop`, `hung`, `limit`, `preempted`, `nopoller`. This layout is frozen:
+(written last, whole), `infra`, `peak`, `usage`, `held` (the locks the runner holds), `stop`, `hung`, `limit`, `preempted`, `nopoller`. This layout is frozen:
 controllers of different releases share workers. A new field is optional and a reader ignores what it does not know.
 
 **Exit codes of a run.** The command's own; 124: the time limit or the hang rule ended it (reason in `infra`); 130: stopped by hand (`stop` holds
@@ -113,6 +115,40 @@ The clock starts with the command, not with the wait for a slot. `-IdleLimit 0` 
 The limits come from one table, the project config's `Limits` file ([`examples/limits.example.psd1`](../examples/limits.example.psd1)): `Idle`,
 per-class `Limit` and `Idle`, and `Rules` (`@{ Class; Match; Limit }`, a regular expression on the command). `lib/job-limits.ps1` reads it
 (`Import-JobLimits <path>`, else `MQ_LIMITS`, else the defaults: 600 s under 2 CPU-seconds). The queue hands each attempt's numbers to `mq remote`.
+
+## Usage
+
+What a command really used: its CPU seconds, its peak memory and the memory around it. The runner measures, nothing here changes a decision (the queue keeps the
+figures as samples, [needs.md](needs.md)). **One sampler** runs every 2 s while the state is `running`, whether the hang rule is on or not, and serves both.
+
+| Figure | Windows worker (`runner.ps1`, the watchdog thread) | macOS worker (`runner.sh`, the heartbeat loop) |
+|---|---|---|
+| `mem_mb` now | the sum of `PrivateUsage` (committed private bytes, `GetProcessMemoryInfo`) over the Job Object's processes (`CommitMb()`) | the sum of the resident size of the command's process group and every descendant of its leader (`ps -o rss`) |
+| `peak_mb` | `PeakJobMemoryUsed` of the Job Object (exact) | the largest `mem_mb` of the ticks |
+| live CPU | the Job Object's CPU counter, ended processes included (exact) | `ps time` deltas per pid and start (a process that lived less than one tick is missed) |
+| final `cpu_sec` | the Job Object's counter at the end (it holds only this command's tree) | bash `times` (children's user + sys) after the `wait` minus before the fork: exact for every descendant reaped inside the tree, a grandchild that lived under a tick included |
+
+The commit figure is Windows', the resident one macOS's: **they are not the same number for the same job**, so a figure is only ever compared with one of its own machine.
+From the last 30 samples (60 s) the runner derives `mem_max60_mb`, `cores30` (the CPU over the last 30 s, in cores) and `peak_cores` (the largest 10 s average so far).
+
+`<run>/usage` is rewritten whole through a rename every tick, one line of `key=value` tokens (a reader ignores keys it does not know, and takes a missing or garbled one as
+not measured):
+
+```
+v=1 run_sec=184 mem_mb=402 mem_max60_mb=455 peak_mb=1251 cores30=1.00 peak_cores=1.40 cpu_sec=171.20
+```
+
+When the command ends the runner writes a **final line** before the exit file: `v=1 final=1 run_sec=… mem_mb=… mem_max60_mb=… peak_mb=… cores30=… peak_cores=… cpu_sec=… avg_cores=…`
+with the exact `cpu_sec`, `run_sec` the command's own seconds, `avg_cores = cpu_sec / run_sec` and `peak_cores` at least `avg_cores`. A run whose command never started has none.
+The older `peak` file stays for older controllers.
+
+- **Poll field 9:** the final line's tokens joined by `,` (`v=1,final=1,run_sec=184,…`), sent once the run has ended. The controller keeps `peak_cores`, `avg_cores`, `cpu_sec` and `run_sec`.
+- **Result file** (`-ResultFile`): `peakCores`, `avgCores`, `cpuSec` and `runSec` next to `peakMemMb`; 0 = not measured (a missing, non-numeric, negative or absurd value is 0).
+- **Journal:** `attempts[].peakCores`, `avgCores`, `cpuSec`, only when above 0 ([journal.md](journal.md)).
+- **Probe:** one `run=<run id> mem_mb=… mem_max60_mb=… peak_mb=… cores30=… run_sec=…` line per live run that has a usage file; Windows adds `commit_free_gb`
+  (`FreeVirtualMemory`: the commit limit minus the commit charge, page file included, in GB), macOS `mem_pressure` (`kern.memorystatus_vm_pressure_level`: 1 normal, 2 warn, 4 critical).
+  The queue's probe cache keeps them as `Runs` (`[{ Id, MemMb, MemMax60Mb, PeakMb, Cores30, RunSec }]`), `CommitFreeGb` and `MemPressure`.
+- **Not measured, by design:** a run on the controller itself (`lib/hidden-run.js` holds no Job Object and the controller runs one job).
 
 ## `mq remote`
 

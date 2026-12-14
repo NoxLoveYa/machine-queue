@@ -218,6 +218,77 @@ poll_peak() { local f; f="$(grep '^RC|' "$K/poll.out" | tail -1 | awk -F'|' '{pr
 check "peak: the poll line carries it as its 8th field" poll_peak
 check "peak: no temp file is left in the run folder" lacks <(ls "$RD5") '^peak\.tmp$'
 
+# ---- 5b. the usage of a run (docs/transport.md, "Usage"), with the hang rule off (JOB_IDLE_SECONDS unset): the sampler runs all the same ----
+# The stub commits 200 MB and holds one core for 4 s (perl), and its grandchild (a subshell's perl) uses 0.5 CPU-seconds and is gone in under a second: no tick can see it, `times`
+# counts it. Run A is gated by a go file so the probe can look at it; run B is only the short grandchild.
+M="$ROOT_TMP/usage"; mkdir -p "$M/root/run/20261214-120000-abcd" "$M/root/run/20261214-120001-abcd" "$M/src"
+git init -q "$M/src" && git -C "$M/src" -c user.name=t -c user.email=t@t commit -q --allow-empty -m x \
+  && git init -q --bare "$M/root/repo.git" && git -C "$M/src" push -q "$M/root/repo.git" HEAD:refs/heads/wip/t
+cat > "$M/stub.sh" <<'EOS'
+#!/bin/bash
+# $1 = the file to make once the 200 MB are committed, $2 = a go file to wait for (at most 30 s) after the work
+perl -e '$s = "x" x (200 * 1024 * 1024); open F, ">", $ARGV[0]; print F "up"; close F; $e = time + 4; 1 while time < $e;' "$1" &
+( perl -e '$x = 0; $x++ while (times)[0] < 0.5;' )
+wait
+i=0; while [ -n "$2" ] && [ ! -f "$2" ] && [ $i -lt 150 ]; do sleep 0.2; i=$((i + 1)); done
+echo stub-done
+EOS
+cat > "$M/grandchild.sh" <<'EOS'
+#!/bin/bash
+( perl -e '$x = 0; $x++ while (times)[0] < 0.5;' )
+echo grandchild-done
+EOS
+write_usage_job() {     # $1 run id, then the command words
+  local id="$1"; shift
+  cat > "$M/root/run/$id/job.sh" <<EOS
+JOB_RUN_ID='$id'
+JOB_ROOT='$M/root'
+JOB_WORKTREE='t'
+JOB_REF='wip/t'
+JOB_SLOTS=2
+JOB_AUTOCRLF='input'
+JOB_REPO_ID=''
+JOB_OWNER_PATH=''
+JOB_CLONE_PATH=''
+JOB_POLL_LIMIT=300
+JOB_SLOT_LIMIT=60
+JOB_CMD=($*)
+EOS
+}
+ufig() { sed -n "s/.*[ ^]$2=\([0-9.][0-9.]*\).*/\1/p" "$1" 2>/dev/null | head -1; }      # one figure of a usage file
+ubetween() { awk -v v="$1" -v lo="$2" -v hi="$3" 'BEGIN { exit !(v != "" && v + 0 >= lo && v + 0 <= hi) }'; }
+RDA="$M/root/run/20261214-120000-abcd"
+write_usage_job 20261214-120000-abcd bash "'$M/stub.sh'" "'$M/up'" "'$M/go'"
+bash "$REMOTE_DIR/runner.sh" "$RDA" </dev/null >/dev/null 2>&1 &
+track "$!"
+wait_for "$M/up" '.' 300
+wait_for "$RDA/usage" '^v=1 run_sec=[0-9]+ mem_mb=[0-9]+ mem_max60_mb=[0-9]+ peak_mb=[2-9][0-9][0-9] ' 300
+check "usage: a tick writes one whole line of key=value tokens (v=1, no final yet) with the peak at 200 MB or more" has "$RDA/usage" '^v=1 run_sec=[0-9]+ mem_mb=[0-9]+ mem_max60_mb=[0-9]+ peak_mb=[0-9]+ cores30=[0-9.]+ peak_cores=[0-9.]+ cpu_sec=[0-9.]+$'
+check "usage: the live tick has no final=1 and its peak_mb is 200 or more" bash -c "! grep -q final=1 '$RDA/usage' && [ \"\$(sed -n 's/.* peak_mb=\\([0-9]*\\) .*/\\1/p' '$RDA/usage')\" -ge 200 ]"
+env ACTION=probe ROOT="$M/root" bash "$REMOTE_DIR/agent.sh" > "$M/probe.out" 2>&1
+check "probe: a run= line for the live run with mem_mb, mem_max60_mb, peak_mb (200 or more), cores30 and run_sec" has "$M/probe.out" '^run=20261214-120000-abcd mem_mb=[0-9]+ mem_max60_mb=[0-9]+ peak_mb=([2-9][0-9][0-9]|[0-9]{4,}) cores30=[0-9.]+ run_sec=[0-9]+$'
+check "probe: mem_pressure is 1, 2 or 4" has "$M/probe.out" '^mem_pressure=(1|2|4)$'
+check "probe: runners counts the live run" has "$M/probe.out" '^runners=1$'
+: > "$M/go"
+wait_for "$RDA/exit" '^[0-9]+$' 300
+check "usage: the run ended with exit 0" has "$RDA/exit" '^0$'
+check "usage: the final line (before the exit file) says final=1 and carries avg_cores" has "$RDA/usage" '^v=1 final=1 run_sec=[0-9]+ mem_mb=[0-9]+ mem_max60_mb=[0-9]+ peak_mb=[0-9]+ cores30=[0-9.]+ peak_cores=[0-9.]+ cpu_sec=[0-9.]+ avg_cores=[0-9.]+$'
+check "usage: cpu_sec is 3 to 5 (4 s of one core, the grandchild's 0.5 s included)" ubetween "$(ufig "$RDA/usage" cpu_sec)" 3 5
+check "usage: peak_mb is 200 or more" ubetween "$(ufig "$RDA/usage" peak_mb)" 200 100000
+check "usage: peak_cores is at least avg_cores" bash -c "awk -v a='$(ufig "$RDA/usage" avg_cores)' -v p='$(ufig "$RDA/usage" peak_cores)' 'BEGIN { exit !(a > 0 && p >= a) }'"
+check "usage: no temp or lock folder is left in the run folder" lacks <(ls "$RDA") '^(usage\.tmp|ulock|times\.[01])$'
+env ACTION=poll ROOT="$M/root" RUN_ID=20261214-120000-abcd OFFSET=0 bash "$REMOTE_DIR/agent.sh" > "$M/poll.out" 2>&1
+check "poll: the 9th field is the final tokens joined by commas, the 8th is still the peak" bash -c "grep '^RC|' '$M/poll.out' | tail -1 | awk -F'|' 'NF == 9 && \$9 ~ /^v=1,final=1,run_sec=[0-9]+,.*,cpu_sec=[0-9.]+,avg_cores=[0-9.]+\$/ && \$8 ~ /^[0-9]+\$/ { ok = 1 } END { exit !ok }'"
+# B: only the short grandchild (under a second, between two ticks): its CPU is in cpu_sec all the same, and the sampler never saw it
+RDB="$M/root/run/20261214-120001-abcd"
+write_usage_job 20261214-120001-abcd bash "'$M/grandchild.sh'"
+bash "$REMOTE_DIR/runner.sh" "$RDB" </dev/null >/dev/null 2>&1 &
+track "$!"
+wait_for "$RDB/exit" '^[0-9]+$' 300
+check "grandchild: the run ended with exit 0" has "$RDB/exit" '^0$'
+check "grandchild: a grandchild that lived under 1 s still counts in cpu_sec (0.4 to 2)" ubetween "$(ufig "$RDB/usage" cpu_sec)" 0.4 2
+check "grandchild: the final line is there although no tick ran" has "$RDB/usage" '^v=1 final=1 '
+
 # ---- 6. every run keeps its own runner copy (<run>/bin/runner.sh): a runner waiting in it finishes its own text, whoever rewrites bin/runner.sh ----
 # Run A waits for a flag file inside its command. Run B starts with another runner text: the same up to the `wait` line, a different tail (`finish 42`).
 # Written in place (the same inode), bash would read A's next commands from B's text at the old offset: A would end with 42 and B's log line. A checkout

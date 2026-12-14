@@ -107,7 +107,8 @@ function Get-UserConfig([string]$MachinesPath = '') {
 }
 
 # ---- the project config ----
-$script:ProjectKeys = @('Name', 'Ranking', 'Limits', 'Hooks', 'Presets', 'Classify', 'CargoClasses', 'Cargo', 'Toolchain', 'SyncDenyPath', 'SyncMaxMb', 'Prefix', 'Dispatcher', 'MachineDefaults')
+$script:ProjectKeys = @('Name', 'Ranking', 'Limits', 'Hooks', 'Presets', 'Classify', 'CargoClasses', 'Cargo', 'Toolchain', 'SyncDenyPath', 'SyncMaxMb', 'Prefix', 'Dispatcher', 'MachineDefaults', 'NeedKey')
+$script:NeedKeyKeys = @('Wrappers', 'Window', 'MaxAgeDays', 'MaxEntries')
 $script:ClassifyKeys = @('Match', 'Part', 'Position', 'Env', 'Class', 'Reason')
 
 # Validates a raw project config. A key of the wrong type is an error; an unknown key is a warning (typo guard).
@@ -147,6 +148,17 @@ function Test-ProjectConfig($Raw) {
     }
     if ($Raw.ContainsKey('SyncDenyPath') -and -not (Test-MqStringList $Raw.SyncDenyPath)) { $err.Add('SyncDenyPath must be a list of non-empty strings') }
     if ($Raw.ContainsKey('SyncMaxMb') -and (-not (Test-MqInt $Raw.SyncMaxMb) -or $Raw.SyncMaxMb -lt 1)) { $err.Add('SyncMaxMb must be a whole number, 1 or more') }
+    # NeedKey: how the queue learns what a command needs (docs/needs.md): the scripts that only run the rest of their line, the samples kept per key
+    if ($Raw.ContainsKey('NeedKey')) {
+        if ($Raw.NeedKey -isnot [hashtable]) { $err.Add('NeedKey must be a hashtable') }
+        else {
+            foreach ($k in (Get-MqUnknownKeys $Raw.NeedKey $script:NeedKeyKeys)) { $warn.Add("NeedKey.$k is not a known key") }
+            if ($Raw.NeedKey.ContainsKey('Wrappers') -and -not (Test-MqStringList $Raw.NeedKey.Wrappers)) { $err.Add('NeedKey.Wrappers must be a list of script names') }
+            foreach ($k in 'Window', 'MaxAgeDays', 'MaxEntries') {
+                if ($Raw.NeedKey.ContainsKey($k) -and (-not (Test-MqInt $Raw.NeedKey[$k]) -or $Raw.NeedKey[$k] -lt 1)) { $err.Add("NeedKey.$k must be a whole number, 1 or more") }
+            }
+        }
+    }
     if ($Raw.ContainsKey('Dispatcher')) {
         $t = Test-DispatcherConfig $Raw.Dispatcher
         foreach ($e in $t.Errors) { $err.Add($e) }
@@ -157,7 +169,7 @@ function Test-ProjectConfig($Raw) {
 
 # The project config of the worktree holding $Dir (or of $Path), with defaults filled in:
 #   @{ Source; Top; Dir; Name; Ranking; Limits; Hooks; Presets; Classify; CargoClasses; Cargo; Toolchain; SyncDenyPath; SyncMaxMb; Prefix;
-#      Dispatcher; MachineDefaults; Warnings }
+#      Dispatcher; MachineDefaults; NeedKey; Warnings }
 # No config file is not an error (Source = ''): the defaults apply. A file that is unreadable or has a key of the wrong type throws.
 # Ranking, Limits and Hooks are paths, absolute or relative to the folder of the config file; they come back absolute ('' when unset).
 # $User is the Values table of Get-UserConfig: its Dispatcher.Wrapper and .Node override the project's.
@@ -198,6 +210,6 @@ function Get-ProjectConfig([string]$Path = '', [string]$Dir = '.', [hashtable]$U
         Presets = @(& $get 'Presets' @()); Classify = @(& $get 'Classify' @())
         CargoClasses = (& $get 'CargoClasses' @{}); Cargo = (& $get 'Cargo' @{}); Toolchain = (& $get 'Toolchain' '')
         SyncDenyPath = @(& $get 'SyncDenyPath' @()); SyncMaxMb = (& $get 'SyncMaxMb' $null); Prefix = (& $get 'Prefix' 'mq')
-        Dispatcher = $disp; MachineDefaults = (& $get 'MachineDefaults' @{}); Warnings = @($warn)
+        Dispatcher = $disp; MachineDefaults = (& $get 'MachineDefaults' @{}); NeedKey = (& $get 'NeedKey' @{}); Warnings = @($warn)
     }
 }

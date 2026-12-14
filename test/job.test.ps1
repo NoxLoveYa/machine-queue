@@ -144,6 +144,15 @@ CheckTry 'result: peakMemMb 412 gives 412; a missing field, "junk", 1e30, a frac
         ($r[1].Code -eq 1) -and ($r[2].Code -eq 0) -and ($r[3].Code -eq 0) -and ($r[6].Code -eq 3) -and $r[6].Abandoned -and ($r[6].Reason -eq 'busy now') -and -not $r[0].Abandoned -and ($r[0].PeakMb -is [long])
 }
 
+# ---- the CPU figures of a result file: peakCores, avgCores, cpuSec and runSec (doubles; 0 = not measured) ----
+CheckTry 'result: peakCores, avgCores, cpuSec and runSec are read as numbers; a missing field, junk, a negative, an exponent and an absurd value give 0; the older fields are read as before' {
+    $r = @('{"code":0,"infra":false,"reason":"","peakMemMb":412,"peakCores":1.4,"avgCores":0.93,"cpuSec":171.2,"runSec":184}', '{"code":0,"infra":false,"reason":"","peakMemMb":412}',
+        '{"code":0,"infra":false,"reason":"","peakCores":"junk","avgCores":-1,"cpuSec":1e30,"runSec":99999999999}', '{"code":0,"infra":false,"reason":"","peakCores":null,"cpuSec":"2.5"}') | ForEach-Object { ConvertTo-AttemptResult ($_ | ConvertFrom-Json) }
+    ($r[0].PeakCores -eq 1.4) -and ($r[0].AvgCores -eq 0.93) -and ($r[0].CpuSec -eq 171.2) -and ($r[0].RunSec -eq 184) -and ($r[0].PeakMb -eq 412) -and ($r[0].PeakCores -is [double]) -and
+        ($r[1].PeakCores -eq 0) -and ($r[1].AvgCores -eq 0) -and ($r[1].CpuSec -eq 0) -and ($r[1].RunSec -eq 0) -and ($r[1].PeakMb -eq 412) -and
+        ($r[2].PeakCores -eq 0) -and ($r[2].AvgCores -eq 0) -and ($r[2].CpuSec -eq 0) -and ($r[2].RunSec -eq 0) -and ($r[3].PeakCores -eq 0) -and ($r[3].CpuSec -eq 2.5)
+}
+
 # ---- the prune guard: the desktop's worktree list must name this worktree ----
 Check 'prune guard: refuses an empty list, or one without the current worktree' (
     (Test-PruneKeep @('e:\a', 'e:\b') 'e:\b') -and -not (Test-PruneKeep @() 'e:\b') -and -not (Test-PruneKeep @('e:\a') 'e:\b'))

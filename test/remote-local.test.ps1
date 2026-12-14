@@ -893,6 +893,57 @@ Start-Sleep -Seconds 600
     $key4 = Get-WorktreeKey $par4
     $r = Wait-Remote (Start-Remote $okRun $par4) 120
     Check "uninitialised submodule: not synced, said so, and the run is fine (exit $($r.Code))" ($r.Code -eq 0 -and $r.Out -match 'submodule libs/sub has no checkout here' -and (Test-Path "$root\wt\$key4\libs\sub") -and -not (Test-Path "$root\wt\$key4\libs\sub\.git") -and (Read-File "$root\wt\$key4\p.txt") -eq 'p1')
+
+    # 24. the usage of a run (docs/transport.md, "Usage"). The stub commits 200 MB and holds one core for 4 s (and, given a go file, until it exists).
+    # `<run>\usage` is rewritten every tick; its final line (cpu_sec exact, peak_mb, avg_cores) is written before `exit`; the poll carries it as the 9th field, the result file
+    # as peakCores, avgCores, cpuSec and runSec, the journal entry as attempts[].peakCores, avgCores, cpuSec; the probe has a `run=` line while it runs and `commit_free_gb`.
+    $burn = Join-Path $work 'burn.ps1'
+    Set-Content $burn '$b = New-Object byte[] (200MB); for ($i = 0; $i -lt $b.Length; $i += 4096) { $b[$i] = 1 }; [IO.File]::WriteAllText($args[0], "up"); $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt 4 -or ($args[1] -and -not [IO.File]::Exists($args[1]))) { $x = 1 + 1 }; Write-Output burned'
+    function Get-UsageFig([string]$line, [string]$key) { if ($line -match "(^|\s)$key=([0-9.]+)") { [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture) } else { -1 } }
+    # A: the hang rule on (the default), held by a go file so the probe can look at the live run
+    $up = Join-Path $work 'burn-up'; $go = Join-Path $work 'burn-go'
+    Remove-Item $up, $go -ErrorAction SilentlyContinue
+    $rf = Join-Path $work 'res-usage-a.json'
+    $watch = New-RunDirWatcher
+    $ua = Start-Remote @('-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-File', "`"$burn`"", "`"$up`"", "`"$go`"")
+    Check 'usage: the stub is running (it has committed its 200 MB)' (Wait-Until { Test-Path $up } 90)
+    $udir = (& $watch).FullName; $urun = Split-Path $udir -Leaf
+    $seen = New-Object Collections.ArrayList
+    Check 'usage: a usage file with a whole line of key=value tokens appears and is rewritten every tick (three different lines within 20 s)' (Wait-Until { $u = Read-File "$udir\usage"; if ($u -and $seen -notcontains $u) { [void]$seen.Add($u) }; $seen.Count -ge 3 } 20)
+    $live = $seen | Select-Object -Last 1
+    Check "usage: a tick has v=1 and no final=1, the committed memory is at least 150 MB and the CPU seconds grow ($live)" ($live -match '^v=1 run_sec=\d+ mem_mb=\d+ mem_max60_mb=\d+ peak_mb=\d+ cores30=[\d.]+ peak_cores=[\d.]+ cpu_sec=[\d.]+$' -and $live -notmatch 'final' -and (Get-UsageFig $live 'mem_mb') -ge 150 -and (Get-UsageFig $live 'peak_mb') -ge 200 -and (Get-UsageFig $seen[$seen.Count - 1] 'cpu_sec') -gt (Get-UsageFig $seen[0] 'cpu_sec'))
+    $pr = Invoke-Agent $m 'probe' @{} 90
+    $pkv = Read-ProbeOutput $pr.Out; $pruns = @(Read-ProbeRuns $pr.Out)
+    Check "probe: a run= line for the live run with its memory (got $(@($pruns | ForEach-Object { "$($_.Id) $($_.MemMb) MB" }) -join '; '))" ($pruns.Count -eq 1 -and $pruns[0].Id -eq $urun -and $pruns[0].MemMb -ge 150 -and $pruns[0].PeakMb -ge 200 -and $pruns[0].RunSec -gt 0 -and $pkv.runners -eq '1')
+    Check "probe: commit_free_gb is the commit headroom, a positive number (got '$($pkv.commit_free_gb)')" ([double]$pkv.commit_free_gb -gt 0)
+    Set-Content $go 'go'
+    $r = Wait-Remote $ua 90
+    $j = Get-Content $rf -Raw | ConvertFrom-Json
+    $fin = Read-File "$udir\usage"
+    Check "usage: the final line says final=1, the exact CPU seconds (3 or more), 200 MB or more of peak, and an average of about one core ($fin)" ($r.Code -eq 0 -and $fin -match '^v=1 final=1 ' -and (Get-UsageFig $fin 'cpu_sec') -ge 3 -and (Get-UsageFig $fin 'peak_mb') -ge 200 -and (Get-UsageFig $fin 'avg_cores') -ge 0.5 -and (Get-UsageFig $fin 'avg_cores') -le 1.3 -and (Get-UsageFig $fin 'peak_cores') -ge (Get-UsageFig $fin 'avg_cores') -and (Get-UsageFig $fin 'run_sec') -ge 4)
+    Check "usage: the result file carries peakMemMb, peakCores, avgCores, cpuSec and runSec ($($j.peakMemMb) MB, $($j.cpuSec) CPU s over $($j.runSec) s)" ([long]$j.peakMemMb -ge 200 -and [double]$j.cpuSec -ge 3 -and [double]$j.avgCores -ge 0.5 -and [double]$j.peakCores -ge [double]$j.avgCores -and [double]$j.runSec -ge 4)
+    $pp = Invoke-Agent $m 'poll' @{ RunId = $urun; Offset = '0' } 30
+    $pline = ($pp.Out -split "`r?`n" | Where-Object { $_ -like 'RC|*' } | Select-Object -Last 1)
+    $ppl = Read-PollLine $pline
+    Check "poll: the 9th field is the final tokens joined by `,` (cpu_sec $($ppl.CpuSec), avg_cores $($ppl.AvgCores)); the older fields are where they were" ($pline.Split('|').Count -eq 9 -and $pline.Split('|')[8] -match '^v=1,final=1,run_sec=\d+,' -and $ppl.CpuSec -ge 3 -and $ppl.AvgCores -ge 0.5 -and $ppl.PeakCores -gt 0 -and $ppl.RunSec -ge 4 -and $ppl.PeakMb -ge 200 -and $ppl.State -eq 'done' -and $ppl.Exit -eq 0)
+    $jent = Get-ChildItem $env:MQ_JOURNAL_DIR -Filter '*.json' | Sort-Object LastWriteTime | Select-Object -Last 1 | ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json }
+    $ja = @($jent.attempts)[0]
+    Check "journal: the attempt has peakMemMb, peakCores, avgCores and cpuSec ($($ja.peakMemMb) MB, $($ja.cpuSec) CPU s); the schema is still job-journal/1" ($jent.schema -eq 'job-journal/1' -and $ja.runId -eq $urun -and [long]$ja.peakMemMb -ge 200 -and [double]$ja.cpuSec -ge 3 -and [double]$ja.avgCores -ge 0.5 -and [double]$ja.peakCores -ge [double]$ja.avgCores)
+    # B: the hang rule off (-IdleLimit 0): the sampler runs all the same; a 4 s stub gives 3 to 5 CPU seconds
+    $rf = Join-Path $work 'res-usage-b.json'
+    $watch = New-RunDirWatcher
+    $ub = Start-Remote @('-IdleLimit', '0', '-NoProgress', '0', '-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-File', "`"$burn`"", "`"$(Join-Path $work 'burn-up-b')`"")
+    $seenB = New-Object Collections.ArrayList; $bst = @{ Dir = $null }
+    [void](Wait-Until { if (-not $bst.Dir) { $d = & $watch; if ($d) { $bst.Dir = $d.FullName } }; if ($bst.Dir) { $u = Read-File "$($bst.Dir)\usage"; if ($u -and $u -notmatch 'final=1' -and $seenB -notcontains $u) { [void]$seenB.Add($u) } }; $ub.P.HasExited } 90)
+    $r = Wait-Remote $ub 30
+    $j = Get-Content $rf -Raw | ConvertFrom-Json
+    $finB = Read-File "$($bst.Dir)\usage"
+    Check "usage, hang rule off: the sampler still wrote a tick before the end ($($seenB.Count) seen) and the final line has 3 to 5 CPU seconds and 200 MB or more (cpu_sec $(Get-UsageFig $finB 'cpu_sec'), peak_mb $(Get-UsageFig $finB 'peak_mb'))" ($r.Code -eq 0 -and $seenB.Count -ge 1 -and $finB -match '^v=1 final=1 ' -and (Get-UsageFig $finB 'cpu_sec') -ge 3 -and (Get-UsageFig $finB 'cpu_sec') -le 5 -and (Get-UsageFig $finB 'peak_mb') -ge 200 -and [double]$j.cpuSec -ge 3 -and [double]$j.cpuSec -le 5)
+    # a command that never started (cannot be found) has no usage line, and a worker's answer without the 9th field leaves the figures 0
+    $rf = Join-Path $work 'res-usage-c.json'
+    $r = Wait-Remote (Start-Remote @('-ResultFile', "`"$rf`"", '--', 'mq-no-such-program-here'))
+    $j = Get-Content $rf -Raw | ConvertFrom-Json
+    Check 'usage: a command that cannot be started leaves no final line and the result file says 0' ($r.Code -eq 127 -and [double]$j.cpuSec -eq 0 -and [double]$j.avgCores -eq 0 -and [double]$j.peakCores -eq 0 -and -not ((Get-ChildItem "$root\run" -Directory | Sort-Object CreationTime | Select-Object -Last 1 | ForEach-Object { Read-File "$($_.FullName)\usage" }) -match 'final=1'))
 } finally {
     foreach ($p in $started) { try { if (-not $p.HasExited) { $p.Kill() } } catch { } }     # only Process objects this test started
     foreach ($c in $cimStarted) { try { if ((Get-Process -Id $c.Id -ErrorAction SilentlyContinue) -and (Get-StartTicks $c.Id) -eq $c.Created) { Stop-Process -Id $c.Id -Force } } catch { } }
