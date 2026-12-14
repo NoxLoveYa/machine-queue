@@ -10,6 +10,7 @@ Start with the [README](../README.md) (what it is, the quick start) and [setup.m
 | [scheduler.md](scheduler.md) | Classes, the ranking, placement, the dispatcher (fallback, split), the hold, hooks, permanent and transient reasons, the `mq job` CLI and its self test |
 | [transport.md](transport.md) | How `mq remote` reaches a worker: calls, agent, runner, run folder, prefix, heavy, toolchain rule, hang rule, submodules |
 | [journal.md](journal.md) | The job journal: the `job-journal/1` entry, who writes it, the sweep, `mq job -History` and its counting rules |
+| [fault-injection.md](fault-injection.md) | The fault-injection suite (the release gate): one test per stall or crash item, how to run it (`-Fault`, `-Release`), and the KNOWN-FAIL work list |
 | [needs.md](needs.md) | Measured job use: the learning key (exact and family), the `job-needs/1` store, its limits and writers |
 | [continuous-integration.md](continuous-integration.md) | The planned GitHub Actions workflow |
 | [history.md](history.md) | Superseded designs |
