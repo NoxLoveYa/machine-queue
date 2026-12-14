@@ -431,7 +431,19 @@ function Invoke-MachineImport($o, [string]$Dir, [datetime]$Now) {
     if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { Write-Host "mq machine import: $src is not a file"; return 1 }
     $dest = Get-MachinesPath
     if (Test-Path -LiteralPath $dest -PathType Leaf) { Write-Host "mq machine import: the machines path $dest is a file; set MQ_MACHINES to a folder (or remove the variable) first"; return 1 }
-    $raw = Import-MqDataFile $src
+    # the legacy file is decoded as the rewrite decodes a machine file (a BOM, else UTF-8, else the ANSI code page) and read back from a BOM copy in the target folder: Windows
+    # PowerShell 5.1 would read a file without a BOM as the ANSI code page and keep a mangled Root or reason
+    $srcText = Read-MachineFileText $src
+    $legacyTmp = Join-Path $dest 'legacy.psd1.import.tmp'
+    $destNew = -not (Test-Path -LiteralPath $dest)
+    try {
+        [void](New-Item -ItemType Directory -Force $dest)
+        Write-MachineFile $legacyTmp $srcText
+        try { $raw = Import-MqDataFile $legacyTmp } catch { throw $_.Exception.Message.Replace('legacy.psd1.import.tmp', (Split-Path -Leaf $src)) }
+    } finally {
+        Remove-Item -LiteralPath $legacyTmp -Force -ErrorAction SilentlyContinue
+        if ($destNew -and (Test-Path -LiteralPath $dest) -and -not @(Get-ChildItem -LiteralPath $dest -Force).Count) { Remove-Item -LiteralPath $dest -ErrorAction SilentlyContinue }
+    }
     if ($raw.Machines -isnot [hashtable] -or -not $raw.Machines.Count) { Write-Host "mq machine import: $src has no Machines table (@{ Default = '...'; Machines = @{ name = @{ ... } } })"; return 1 }
     $pc = Get-ProjectConfig -Dir $Dir -User (Get-UserConfig $dest).Values
     $project = "$($pc.Name)"; $dn = "$($pc.Dispatcher.Name)"
