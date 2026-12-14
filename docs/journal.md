@@ -103,7 +103,7 @@ a split or with `-Local`, how many failed and how many ended in infrastructure; 
 
 `mq job -History -Needs [-Machine m] [-Class c]` reads `attempts[].peakMemMb` of the window (finished attempts only: `ok`, `failed`, `limit`) and prints per class and machine the
 runs and the p50, p90 and maximum in GB next to the ranking's value for the class (`Needs.<class>.MemGb`, a machine entry's `MemGb`, or `Jobs.Default.MemGb`), with a suggestion
-(`raise <key> to N GB`) where the p90 is more than 20 % above it. The metric is `commit` on Windows and `rss` on macOS. It writes nothing.
+(`raise <key> to N GB`, the maximum rounded up to a whole GB) where the maximum is more than 20 % above it: the learned estimate reserves for the heaviest run, so the suggestion does too (the p90 column is for reading only). The metric is `commit` on Windows and `rss` on macOS. It writes nothing.
 
 ## Environment
 

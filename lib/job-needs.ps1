@@ -379,7 +379,8 @@ function Initialize-NeedWriter($sample) {
 
 # Adds the sample of one attempt to the entry of its exact key and to the entry of its family key (docs/needs.md). $Sample: Machine (name), Os,
 # Class, Command, Worktree (the path), Config (Get-NeedKeyConfig; also Window, MaxAgeDays, MaxEntries, MaxBytes), Outcome (ok, failed, limit, infra, stopped), Sec (the
-# command's seconds), PeakMb, AvgCores, PeakCores, CpuSec; optional Key (@{ Exact; Family }, else computed), Now (epoch ms), LockSeconds. Returns $true when it was stored.
+# command's seconds), PeakMb, AvgCores, PeakCores, CpuSec; optional Key (@{ Exact; Family }, else computed), Now (epoch ms), LockSeconds, MemGb (the machine's memory: a peak
+# above 2 x MemGb is dropped with one warning, it is a measuring error). Returns $true when it was stored.
 # It stores only a usable sample: a measured peak, 2 s or more, and an outcome that counts: `ok` always, `failed` and `limit` only when the peak is above every one
 # the entry holds (a test that fails in 6 s must not drag down the figures of the 2-minute run), `infra` and `stopped` never. It never throws: no lock in 2 s, a
 # store that cannot be written cost this sample and nothing else. A file that exists but cannot be read (busy) or is of a schema this code does not know is never
@@ -391,11 +392,14 @@ function Add-NeedSample([string]$Dir, [hashtable]$Sample) { (Add-NeedSamples $Di
 function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
     $tmp = ''
     try {
-        $items = New-Object Collections.ArrayList; $lim = $null; $lockSec = 0.0
+        $items = New-Object Collections.ArrayList; $lim = $null; $lockSec = 0.0; $absurd = 0; $absurdTop = 0L; $absurdCap = 0.0
         foreach ($s in $Samples) {
             $cfg = if ($s.Config -is [hashtable]) { $s.Config } else { @{} }
             $outcome = "$($s.Outcome)"; $peak = [long]$s.PeakMb; $sec = [double]$s.Sec
             if ($peak -le 0 -or $sec -lt 2 -or $outcome -notin 'ok', 'failed', 'limit') { continue }
+            # a peak above twice the machine's memory is a measuring error (a junk 64 GB would make the command wait for an empty machine for 10 runs, or 30 days when later runs only fail)
+            $cap = ConvertTo-NeedNumber $s.MemGb
+            if ($null -ne $cap -and -not [double]::IsNaN($cap) -and $cap -gt 0 -and $peak -gt 2.0 * $cap * 1024) { $absurd++; if ($peak -gt $absurdTop) { $absurdTop = $peak; $absurdCap = $cap }; continue }
             $kc = @{} + $cfg; if ($s.Os) { $kc.Os = "$($s.Os)" }; if ($s.Worktree) { $kc.Worktree = "$($s.Worktree)" }
             $key = if ($s.Key) { $s.Key } else { Get-NeedKey $s.Command "$($s.Class)" $null $kc }
             if (-not "$($key.Exact)") { continue }
@@ -408,6 +412,7 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
                 avgCores = [Math]::Round([Math]::Max(0.0, [double]$s.AvgCores), 2); peakCores = [Math]::Round([Math]::Max(0.0, [double]$s.PeakCores), 2); cpuSec = [Math]::Round([Math]::Max(0.0, [double]$s.CpuSec), 2) })
             [void]$items.Add(@{ Machine = "$($s.Machine)"; Class = "$($s.Class)"; Key = $key; Now = $now; Outcome = $outcome; Peak = $peak; Sample = $sample })
         }
+        if ($absurd) { Write-Warning "needs: dropped $absurd sample(s) with a peak above 2 x the machine's memory (the largest: $absurdTop MB on a machine with $absurdCap GB)" }
         if (-not $items.Count) { return 0 }
         $now = [long]($items | ForEach-Object { $_.Now } | Measure-Object -Maximum).Maximum      # (the clock of the age rules below: the newest sample's)
         Initialize-NeedWriter $items[0].Sample      # (what a fresh process pays once, before the lock: the assembly and the first run of each step)
@@ -531,7 +536,7 @@ function Get-NeedSamples($entry, $Learn, [long]$Now) {
         if ($null -eq $t -or $null -eq $peak -or $null -eq $sec) { continue }
         $junk = $false; foreach ($d in $t, $peak, $sec, $avg, $pk, $cpu) { if ($null -ne $d -and [double]::IsNaN($d)) { $junk = $true } }
         if ($junk -or $peak -le 0 -or $sec -lt 2 -or "$(Get-NeedValue $x 'outcome')" -notin 'ok', 'failed', 'limit' -or $t -lt $oldest -or $t -gt $newest) { continue }
-        [void]$keep.Add([pscustomobject]@{ t = [long]$t; peakMemMb = [double]$peak; sec = [double]$sec
+        [void]$keep.Add([pscustomobject]@{ t = [long]$t; outcome = "$(Get-NeedValue $x 'outcome')"; peakMemMb = [double]$peak; sec = [double]$sec
             avgCores = $(if ($null -ne $avg) { [Math]::Max(0.0, $avg) } else { 0.0 }); peakCores = $(if ($null -ne $pk) { [Math]::Max(0.0, $pk) } else { 0.0 }); cpuSec = $(if ($null -ne $cpu) { [Math]::Max(0.0, $cpu) } else { 0.0 }) })
     }
     @($keep | Sort-Object { $_.t } | Select-Object -Last ([int]$Learn.Window))
@@ -565,7 +570,9 @@ function Get-NeedPercentile([double[]]$values, [double]$p) {
 #           would reserve for the cached one and let the cold one run out of memory; it lowers only as the heavy run leaves the window.
 #           MemGb = round_up_0.1(est x (1 + MemMarginPct, doubled below 3 samples) + MemPlusGb), at least MemMinGb.
 #   cores: ceil(p75 of avgCores x (1 + CoresMarginPct)), at least 1, over the samples that measured cores; 0 = none did (the grant stands).
-# The cap (a need above an empty machine becomes Whole) and the grant are Get-JobNeed's. Returns @{ From = 'history'; Match; Runs; MemGb; Cores; PeakMb } or $null.
+# The cap (a need above an empty machine becomes Whole) and the grant are Get-JobNeed's. Returns @{ From = 'history'; Match; Runs; OkRuns; MemGb; Cores; PeakMb } or $null.
+# OkRuns = the usable samples whose outcome is `ok`: with none (only a failed or limit run is stored), Get-JobNeed never reserves below the class table (a test that fails in 3 s
+# says nothing of the build that follows).
 function Get-NeedEstimate($Store, [string]$Machine, $Key, $Learn = $null, [long]$Now = 0) {
     if (-not $Store -or -not $Key) { return $null }
     if (-not $Learn) { $Learn = Get-LearnConfig $null }
@@ -590,14 +597,15 @@ function Get-NeedEstimate($Store, [string]$Machine, $Key, $Learn = $null, [long]
     $measured = @($s | Where-Object { [double]$_.avgCores -gt 0 -or [double]$_.peakCores -gt 0 -or [double]$_.cpuSec -gt 0 })
     $cores = 0
     if ($measured.Count) { $cores = [Math]::Max(1, [int][Math]::Ceiling((Get-NeedPercentile @($measured | ForEach-Object { [double]$_.avgCores }) 0.75) * (1.0 + [double]$Learn.CoresMarginPct / 100.0) - 1e-9)) }
-    @{ From = 'history'; Match = $hit.Match; Runs = $n; MemGb = $gb; Cores = $cores; PeakMb = $est }
+    $okRuns = @($s | Where-Object { $_.outcome -ceq 'ok' }).Count
+    @{ From = 'history'; Match = $hit.Match; Runs = $n; OkRuns = $okRuns; MemGb = $gb; Cores = $cores; PeakMb = $est }
 }
 # `mq job -History -Needs -Seed`: imports the peaks of the job journal's finished attempts as samples (memory only: no cores, so a seeded command keeps the class's thread reservation
 # until it has run once), so history counts on day one. $Entries: the journal's entries (Read-JournalEntries); $Machines: name -> machine object (a machine that is not there, or the
 # dispatcher, is not measured); $Config: Get-NeedKeyConfig's. The key is the command's (the journal keeps the command as one text and the worktree's name, not its path). Running it twice
 # adds nothing the second time. An attempt the runner measured (it carries cpuSec / avgCores) was sampled live when it ended, so it is not imported; any other is skipped when its exact
-# entry holds a sample within 10 minutes of its end with the same peak (one already imported, or a live one whose clock differs a little from the journal's). All the samples are
-# written in one locked batch. Returns the number of samples added.
+# entry in the STORE holds a sample with the same peak that ended within 5 s of it (one already imported, or a live one whose clock differs a little from the journal's). Attempts of the
+# same batch never count against each other: two runs with the same peak minutes apart are two runs. All the samples are written in one locked batch. Returns the number of samples added.
 function Import-NeedSeed([string]$Dir, [object[]]$Entries, $Machines, $Config) {
     $have = @{}      # machine, exact key -> the samples (t, peak) the store holds, and the ones queued here
     $note = { param($id, $t, $p) if (-not $have.ContainsKey($id)) { $have[$id] = New-Object Collections.ArrayList }; [void]$have[$id].Add(@($t, $p)) }
@@ -627,11 +635,11 @@ function Import-NeedSeed([string]$Dir, [object[]]$Entries, $Machines, $Config) {
             if (-not "$($key.Exact)") { continue }
             $id = $mn + $script:NeedSep + "$($key.Exact)"
             $dup = $false
-            if ($have.ContainsKey($id)) { foreach ($h in $have[$id]) { if ([Math]::Abs([double]$h[0] - [double][long]$ended) -le 600000 -and [double]$h[1] -eq [double][long]$peakMb) { $dup = $true; break } } }
+            if ($have.ContainsKey($id)) { foreach ($h in $have[$id]) { if ([Math]::Abs([double]$h[0] - [double][long]$ended) -le 5000 -and [double]$h[1] -eq [double][long]$peakMb) { $dup = $true; break } } }
             if ($dup) { continue }
-            [void]$batch.Add(@{ Machine = $mn; Os = $kc.Os; Class = "$($e.class)"; Command = $words; Config = $Config; Key = $key; Outcome = "$(Get-NeedValue $a 'outcome')"
+            [void]$batch.Add(@{ Machine = $mn; Os = $kc.Os; Class = "$($e.class)"; Command = $words; Config = $Config; Key = $key; Outcome = "$(Get-NeedValue $a 'outcome')"; MemGb = (Get-MachineProp $m 'MemGb')
                 Sec = ([long]$ended - [long]$started) / 1000.0; PeakMb = [long]$peakMb; AvgCores = 0.0; PeakCores = 0.0; CpuSec = 0.0; Now = [long]$ended })
-            & $note $id ([long]$ended) ([long]$peakMb)
+            # (the batch is not noted: two runs of one command with the same peak a few minutes apart are two runs; only what the store held before can be the same attempt)
         }
     }
     if (-not $batch.Count) { return 0 }
