@@ -190,8 +190,9 @@ function Add-JournalAttempt($e, [string]$machine, [string]$runId = '', [string]$
     } catch { Write-JournalWarning (Format-JournalError $_) }
 }
 # Ends the running attempt (the last one) with its outcome (Get-JournalOutcome), exit code and the reason of an infra end. $peakMb: the
-# command's peak memory in MB as the runner measured it (0 = not measured: no field).
-function Close-JournalAttempt($e, [string]$outcome, $exit = $null, [string]$reason = '', [long]$peakMb = 0) {
+# command's peak memory in MB as the runner measured it (0 = not measured: no field). $usage: @{ PeakCores; AvgCores; CpuSec } of the same measurement
+# (docs/transport.md, "Usage"); each is a field of the attempt only when above 0, rounded to 2 decimals.
+function Close-JournalAttempt($e, [string]$outcome, $exit = $null, [string]$reason = '', [long]$peakMb = 0, $usage = $null) {
     if ($null -eq $e) { return }
     try {
         $n = $e['attempts'].Count
@@ -202,16 +203,21 @@ function Close-JournalAttempt($e, [string]$outcome, $exit = $null, [string]$reas
         if ($null -ne $exit) { $a['exit'] = [int]$exit }
         if ($reason) { $a['reason'] = Limit-JournalText $reason 200 }
         if ($peakMb -gt 0) { $a['peakMemMb'] = $peakMb }      # optional field: what -History -Needs reads
+        if ($usage -is [System.Collections.IDictionary]) {
+            foreach ($k in 'PeakCores', 'AvgCores', 'CpuSec') {
+                $v = 0.0; if ($usage.Contains($k) -and [double]::TryParse("$($usage[$k])", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -and $v -gt 0 -and $v -le 1e7) { $a[$k.Substring(0, 1).ToLowerInvariant() + $k.Substring(1)] = [Math]::Round($v, 2) }
+            }
+        }
         if ($e['state'] -eq 'running') { $e['state'] = 'queued' }      # between attempts (a retry); the end of the job sets its own state
         Save-JournalEntry $e
     } catch { Write-JournalWarning (Format-JournalError $_) }
 }
 # The job is over: ended, exit ($null for stopped), outcome (ok failed limit infra stopped) and state; a still running attempt ends with it; then the prune.
-function Complete-JournalEntry($e, $exit, [string]$outcome, [string]$reason = '', [long]$peakMb = 0) {
+function Complete-JournalEntry($e, $exit, [string]$outcome, [string]$reason = '', [long]$peakMb = 0, $usage = $null) {
     if ($null -eq $e) { return }
     try {
         $n = $e['attempts'].Count
-        if ($n -gt 0 -and $e['attempts'][$n - 1]['outcome'] -eq 'running') { Close-JournalAttempt $e $outcome $exit $reason $peakMb }
+        if ($n -gt 0 -and $e['attempts'][$n - 1]['outcome'] -eq 'running') { Close-JournalAttempt $e $outcome $exit $reason $peakMb $usage }
         $e['times']['ended'] = Get-JournalNowMs
         $e['exit'] = $(if ($null -ne $exit) { [int]$exit } else { $null })
         $e['outcome'] = $outcome

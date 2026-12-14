@@ -1,6 +1,6 @@
 # runner.ps1 -- runs ONE job detached on a Windows build machine (PowerShell 5.1). agent.ps1 starts it with
 # Win32_Process.Create, so the end of the SSH session does not kill it. It reads <RunDir>\job.json (docs/transport.md) and writes
-# <RunDir>\{pid,state,heartbeat,polled,log,exit,infra,held,peak}. The exit file holds the command's exit code, or 3 when the runner itself
+# <RunDir>\{pid,state,heartbeat,polled,log,exit,infra,held,peak,usage}. The exit file holds the command's exit code, or 3 when the runner itself
 # ended the run (worktree locked, no slot, sync failed, stopped, busy flag, nobody polling, the job object helper or the runner's own start
 # time unusable): infrastructure, not a test result; then <RunDir>\infra holds the reason.
 # The command is STARTED inside a Windows Job Object (CreateProcess with PROC_THREAD_ATTRIBUTE_JOB_LIST; fallback: suspended, assign,
@@ -166,6 +166,23 @@ public static class MqJob {
                 return r;
             } finally { Marshal.FreeHGlobal(mem); }
         }
+    }
+    // The memory the job's processes hold now, in MB: the sum of PrivateUsage (committed, private bytes) over its pids. A process that cannot be opened
+    // (it ended, or another user's) counts 0. This is the Windows figure of the learning key (docs/transport.md, "Usage").
+    [StructLayout(LayoutKind.Sequential)] struct PMC { public uint cb; public uint PageFaultCount; public UIntPtr PeakWorkingSetSize; public UIntPtr WorkingSetSize; public UIntPtr QuotaPeakPagedPoolUsage; public UIntPtr QuotaPagedPoolUsage; public UIntPtr QuotaPeakNonPagedPoolUsage; public UIntPtr QuotaNonPagedPoolUsage; public UIntPtr PagefileUsage; public UIntPtr PeakPagefileUsage; public UIntPtr PrivateUsage; }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("psapi.dll", SetLastError = true)] static extern bool GetProcessMemoryInfo(IntPtr process, ref PMC counters, uint size);
+    public static long CommitMb() {
+        long total = 0;
+        foreach (int pid in Pids()) {
+            IntPtr h = OpenProcess(0x1000, false, pid);              // PROCESS_QUERY_LIMITED_INFORMATION
+            if (h == IntPtr.Zero) continue;
+            try {
+                PMC c = new PMC(); c.cb = (uint)Marshal.SizeOf(typeof(PMC));
+                if (GetProcessMemoryInfo(h, ref c, c.cb)) total += (long)(ulong)c.PrivateUsage;
+            } finally { CloseHandle(h); }
+        }
+        return total / 1048576;
     }
     // Ends every process in the job. The watchdog thread calls it, any time: before, during or after the command. The flag stays set, so a
     // command that is not started yet never starts (Run returns 3) and one that starts meanwhile is ended at once.
@@ -341,6 +358,9 @@ if (Test-Path "$RunDir\stop") {
 Set-State 'starting'
 
 # Heartbeat: a thread of its own, so a silent compile still beats. The poller reads the file's age (the machine's own clock).
+# $ux: what the usage sampler measured last (shared with it); $uxLock: held by the sampler while it writes `usage` and by this thread for the final line.
+$ux = [hashtable]::Synchronized(@{ Final = $false; Mem = 0; Max = 0; C30 = 0.0; PeakCores = 0.0 })
+$uxLock = New-Object object
 $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
 $ps = [powershell]::Create(); $ps.Runspace = $rs
 # The same thread is the watchdog. From the state `running` on it ends the command's Job Object (every process in it, within one loop of
@@ -355,8 +375,34 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
 #    in $idleSec s in a row (job file `idleSeconds` and `idleCpuSeconds`; 0 = off). Output is not progress here: only CPU is. The reason names
 #    the busiest processes of the tree (`hung: no CPU for N s (tree: cl.exe 4120 12.0 s, ...)`).
 [void]$ps.AddScript({
-    param($hb, $busy, $dir, $limit, $runLimit, $idleSec, $idleMs)
+    param($hb, $busy, $dir, $limit, $runLimit, $idleSec, $idleMs, $ux, $uxLock)
     $t0 = $null; $samples = New-Object Collections.ArrayList
+    # The usage sampler (docs/transport.md, "Usage"): every loop (2 s) while the state is `running`, whatever the hang rule says. It keeps the last 30 samples (60 s)
+    # of the command's tree: committed memory, the job's CPU time. `<RunDir>\usage` is one line of key=value tokens, rewritten whole through a rename. The numbers go to
+    # $ux (shared) so the main thread can write the final line from them; $uxLock keeps a late tick from overwriting that final line.
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $U = @{ T0 = $null; Pk = 0.0; S = New-Object Collections.ArrayList }
+    function Write-Usage([long]$cpu) {
+        $now = Get-Date
+        if (-not $U.T0) { $U.T0 = $now }
+        $mem = [MqJob]::CommitMb(); $pkMb = [MqJob]::PeakMb()
+        [void]$U.S.Add(@($now, $cpu, $mem)); while ($U.S.Count -gt 30) { $U.S.RemoveAt(0) }
+        $mx = 0; foreach ($s in $U.S) { if ($s[2] -gt $mx) { $mx = $s[2] } }
+        # cores30: the CPU over the newest sample at least 30 s back (the oldest one while the run is younger); peak_cores: the largest average over 10 s so far
+        $b = $U.S[0]; for ($i = $U.S.Count - 1; $i -ge 0; $i--) { if (($now - $U.S[$i][0]).TotalSeconds -ge 30) { $b = $U.S[$i]; break } }
+        $c30 = 0.0; $dt = ($now - $b[0]).TotalSeconds; if ($dt -ge 1) { $c30 = ($cpu - $b[1]) / 1000 / $dt }
+        $w = $U.S[0]; for ($i = $U.S.Count - 1; $i -ge 0; $i--) { if (($now - $U.S[$i][0]).TotalSeconds -ge 10) { $w = $U.S[$i]; break } }
+        $dw = ($now - $w[0]).TotalSeconds; if ($dw -ge 2) { $p10 = ($cpu - $w[1]) / 1000 / $dw; if ($p10 -gt $U.Pk) { $U.Pk = $p10 } }
+        $runSec = [int]($now - $U.T0).TotalSeconds
+        [Threading.Monitor]::Enter($uxLock)
+        try {
+            if ($ux.Final) { return }
+            $ux.Mem = $mem; $ux.Max = $mx; $ux.C30 = $c30; $ux.PeakCores = $U.Pk
+            $line = 'v=1 run_sec={0} mem_mb={1} mem_max60_mb={2} peak_mb={3} cores30={4} peak_cores={5} cpu_sec={6}' -f $runSec, $mem, $mx, $pkMb, $c30.ToString('0.00', $inv), $U.Pk.ToString('0.00', $inv), ($cpu / 1000.0).ToString('0.00', $inv)
+            [IO.File]::WriteAllText("$dir\usage.tmp", $line)
+            if (Test-Path "$dir\usage") { [IO.File]::Replace("$dir\usage.tmp", "$dir\usage", [NullString]::Value) } else { [IO.File]::Move("$dir\usage.tmp", "$dir\usage") }
+        } finally { [Threading.Monitor]::Exit($uxLock) }
+    }
     # `state` is read with every share mode the writer may need (the runner rewrites it; a read that denies it a write made a run end as a runner error)
     function Read-State([string]$p) {
         $f = New-Object IO.FileStream($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
@@ -367,6 +413,9 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
         try {
             if ((Read-State "$dir\state") -eq 'running') {
                 $why = ''
+                # one reading of the job's CPU per loop serves the usage and the hang rule (-1: the job object does not exist yet, the command has not started)
+                $cpuU = [MqJob]::CpuMs()
+                if ($cpuU -ge 0) { try { Write-Usage $cpuU } catch { } }
                 if (Test-Path "$dir\stop") { $why = 'stop' }
                 elseif ((Test-Path "$dir\preempted") -or (Test-Path "$dir\nopoller")) { $why = 'again' }
                 elseif (Test-Path $busy) {
@@ -388,7 +437,7 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
                     if ((Test-Path "$dir\hung") -or (Test-Path "$dir\limit")) { $why = 'again' }
                     elseif ($runLimit -gt 0 -and ($now - $t0).TotalSeconds -ge $runLimit) { [IO.File]::WriteAllText("$dir\limit", "time limit $runLimit s"); $why = 'limit' }
                     elseif ($idleSec -gt 0) {
-                        $cpu = [MqJob]::CpuMs()
+                        $cpu = $cpuU
                         if ($cpu -ge 0) {
                             [void]$samples.Add(@($now, $cpu))
                             while ($samples.Count -gt 1 -and ($now - $samples[1][0]).TotalSeconds -ge $idleSec) { $samples.RemoveAt(0) }
@@ -409,7 +458,7 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
         } catch { }
         Start-Sleep -Seconds 2
     }
-}).AddArgument("$RunDir\heartbeat").AddArgument("$root\busy").AddArgument($RunDir).AddArgument($pollLimit).AddArgument([int]$job.limit).AddArgument([int]$job.idleSeconds).AddArgument([double]$job.idleCpuSeconds * 1000)
+}).AddArgument("$RunDir\heartbeat").AddArgument("$root\busy").AddArgument($RunDir).AddArgument($pollLimit).AddArgument([int]$job.limit).AddArgument([int]$job.idleSeconds).AddArgument([double]$job.idleCpuSeconds * 1000).AddArgument($ux).AddArgument($uxLock)
 [void]$ps.BeginInvoke()
 
 # A lock is a folder made atomically with its owner `<pid> <start>` inside. Its owner is "gone" when the pid is dead or now has
@@ -556,6 +605,7 @@ try {
     # caps), then the job's own pairs (`mq remote -Env`), later ones winning; the command and everything it starts inherit them.
     if ($job.env) { foreach ($p in $job.env.PSObject.Properties) { [Environment]::SetEnvironmentVariable($p.Name, "$($p.Value)", 'Process') } }
     $cmd = @($job.command)
+    $cpu0 = [Math]::Max(0, [MqJob]::CpuMs())      # the job object is made by Run: before it there is none (-1), and the count starts at 0
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $threw = $false
     try {
@@ -577,6 +627,24 @@ try {
         }
     }
     Log ("command took {0:N1} s, exit {1}" -f $sw.Elapsed.TotalSeconds, $code)
+    # The usage file's final line (before the exit file: whoever sees the exit finds it): `final=1`, the exact CPU seconds of every process that was in the job
+    # (the job holds only this command's tree, so the count starts at 0), the average cores over the command's own run time, and the sampler's last figures.
+    # A run whose command never started (no job object) has none.
+    try {
+        $cpuEnd = [MqJob]::CpuMs()
+        if ($cpuEnd -ge 0) {
+            $inv = [Globalization.CultureInfo]::InvariantCulture
+            $cpuSec = [Math]::Max(0, $cpuEnd - $cpu0) / 1000.0; $runSec = $sw.Elapsed.TotalSeconds
+            $avg = if ($runSec -gt 0) { $cpuSec / $runSec } else { 0.0 }
+            [Threading.Monitor]::Enter($uxLock)
+            try {
+                $ux.Final = $true
+                $line = 'v=1 final=1 run_sec={0} mem_mb={1} mem_max60_mb={2} peak_mb={3} cores30={4} peak_cores={5} cpu_sec={6} avg_cores={7}' -f [int][Math]::Round($runSec), $ux.Mem, [Math]::Max([long]$ux.Max, [long]$ux.Mem), [MqJob]::PeakMb(), ([double]$ux.C30).ToString('0.00', $inv), [Math]::Max([double]$ux.PeakCores, $avg).ToString('0.00', $inv), $cpuSec.ToString('0.00', $inv), $avg.ToString('0.00', $inv)
+                [IO.File]::WriteAllText("$RunDir\usage.tmp", $line)
+                if (Test-Path "$RunDir\usage") { [IO.File]::Replace("$RunDir\usage.tmp", "$RunDir\usage", [NullString]::Value) } else { [IO.File]::Move("$RunDir\usage.tmp", "$RunDir\usage") }
+            } finally { [Threading.Monitor]::Exit($uxLock) }
+        }
+    } catch { }
     # The peak memory of the command's job object, in MB, for the journal (before the exit file: whoever sees the exit finds it). A run whose
     # command never started has no peak: no file.
     try { $pk = [MqJob]::PeakMb(); if ($pk -gt 0) { [IO.File]::WriteAllText("$RunDir\peak", "$pk") } } catch { }

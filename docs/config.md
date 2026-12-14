@@ -104,6 +104,7 @@ Every key is optional; paths are absolute or relative to the config file. The re
 | `SyncDenyPath`, `SyncMaxMb` | paths never synced to a worker, and the size limit of a sync |
 | `Dispatcher` | the controller as a machine: `Name` (default `desktop`), `Penalty` (60), `SplitWaitMinutes` (60), `Wrapper` (a program and its leading arguments that hold the controller's one slot; `{label}` in a word is replaced by `<prefix> job <class> <worktree>`), `Node` (the program that runs `lib/hidden-run.js`, default `node`), `Env` (variables set for a run on the dispatcher), `Required` (no wrapper = a job that could run there is refused, exit 1) |
 | `MachineDefaults` | keys every machine file gets when it does not set them. Never `Transport`, `Alias`, `Os`, `Root` or the state keys |
+| `NeedKey` | how the queue keys what it measures ([needs.md](needs.md)): `Wrappers` (file names of scripts that only run the rest of their line, such as `run-in-session.ps1`), and the samples kept: `Window` (10 per entry), `MaxAgeDays` (30), `MaxEntries` (1000) |
 
 A key of the wrong type stops the command with a message that names it. An unknown key is a warning. Which of these keys a
 command acts on grows with each release: this release reads and validates all of them.

@@ -90,13 +90,24 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
     # Every way out writes the result file first: infra = the infrastructure ended it (the caller may retry elsewhere), not the command.
     $st = @{ Run = ''; Machine = ''; Entry = $null; Done = $false; Code = 0 }
     if ($ResultFile) { Remove-Item -LiteralPath $ResultFile -ErrorAction SilentlyContinue }
-    function Exit-With([int]$code, [bool]$infra = $false, [string]$reason = '', [long]$peakMb = 0) {
+    function Exit-With([int]$code, [bool]$infra = $false, [string]$reason = '', [long]$peakMb = 0, $usage = $null) {
+        # the figures of the runner's usage line (docs/transport.md, "Usage"); 0 = not measured
+        $uf = @{ PeakCores = 0.0; AvgCores = 0.0; CpuSec = 0.0; RunSec = 0.0 }
+        if ($usage) { foreach ($k in @($uf.Keys)) { if ($usage.PSObject.Properties[$k]) { $uf[$k] = [double]$usage.$k } } }
         if ($ResultFile) {
-            # peakMemMb: the command's peak memory in MB as the runner measured it (0 = not measured; the journal keeps no field then)
-            $o = [ordered]@{ code = $code; infra = $infra; reason = $reason; runId = $st.Run; machine = $st.Machine; peakMemMb = $peakMb }
+            # peakMemMb: the command's peak memory in MB as the runner measured it (0 = not measured; the journal keeps no field then); peakCores, avgCores, cpuSec and
+            # runSec (the command's own seconds): the CPU it used, the same way
+            $o = [ordered]@{ code = $code; infra = $infra; reason = $reason; runId = $st.Run; machine = $st.Machine; peakMemMb = $peakMb; peakCores = $uf.PeakCores; avgCores = $uf.AvgCores; cpuSec = $uf.CpuSec; runSec = $uf.RunSec }
             try { [IO.File]::WriteAllText($ResultFile, (ConvertTo-Json $o -Compress), $utf8) } catch { }
         }
-        if ($st.Entry -and -not $st.Done) { $st.Done = $true; Complete-JournalEntry $st.Entry $code (Get-JournalOutcome $code $infra $reason) $reason $peakMb }
+        if ($st.Entry -and -not $st.Done) {
+            $st.Done = $true
+            $ja = @($st.Entry, $code, (Get-JournalOutcome $code $infra $reason), $reason, $peakMb)
+            if ($uf.PeakCores -gt 0 -or $uf.AvgCores -gt 0 -or $uf.CpuSec -gt 0) { $ja += @{ PeakCores = $uf.PeakCores; AvgCores = $uf.AvgCores; CpuSec = $uf.CpuSec } }
+            Complete-JournalEntry @ja
+            # a direct run with a class leaves a sample for the learning key (the queue's runs leave theirs in Invoke-JobQueue): never fails the run
+            if ($st.Need) { try { [void](Add-NeedSample (Get-JobsDir) ($st.Need + @{ Outcome = (Get-JournalOutcome $code $infra $reason); Sec = $uf.RunSec; PeakMb = $peakMb; PeakCores = $uf.PeakCores; AvgCores = $uf.AvgCores; CpuSec = $uf.CpuSec })) } catch { } }
+        }
         $st.Code = $code
         throw 'mq-remote-exit'
     }
@@ -110,6 +121,8 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             $libs = @('job-lib.ps1', 'job-queue.ps1', 'job-journal.ps1') | ForEach-Object { Join-Path $PSScriptRoot $_ }
             if (@($libs | Where-Object { Test-Path -LiteralPath $_ }).Count -eq $libs.Count) {
                 foreach ($l in $libs) { . $l }
+                # the learning key's store (optional: a checkout without it leaves no sample)
+                if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'job-needs.ps1')) { . (Join-Path $PSScriptRoot 'job-needs.ps1') }
                 $script:JournalWho = 'remote'
                 $journaling = $true
             }
@@ -160,7 +173,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             $runSw = $null; $lastGrow = Get-Date; $limited = $false; $limitWhy = ''
             $followLimit = if ($Limit -gt 0) { $Limit + 60 } else { 0 }      # (the runner has the limit too and ends the command at $Limit: this one is for a runner that is gone)
             $dec = $utf8.GetDecoder()
-            $res = { param($c, $i, $why, $peak = 0) [pscustomobject]@{ Code = $c; Infra = [bool]$i; Reason = "$why"; PeakMb = [long]$peak } }
+            $res = { param($c, $i, $why, $peak = 0, $poll = $null) [pscustomobject]@{ Code = $c; Infra = [bool]$i; Reason = "$why"; PeakMb = [long]$peak; Usage = $(if ($poll) { [pscustomobject]@{ PeakCores = $poll.PeakCores; AvgCores = $poll.AvgCores; CpuSec = $poll.CpuSec; RunSec = $poll.RunSec } } else { $null }) } }
             while ($true) {
                 $r = Invoke-Agent $m 'poll' ([ordered]@{ RunId = $runId; Offset = "$offset" }) 30
                 $s = $null
@@ -188,10 +201,10 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                     if ($null -ne $s.Exit) {
                         # the runner's own watchdog ended it (time limit, hung) or a person stopped it by hand: a result of its own, not infrastructure (never retried)
                         $end = Get-RunnerEnd $s.Exit $s.Infra
-                        if ($end) { Write-Host "remote: exit $($end.Code) ($($end.Reason); log: $local)"; return (& $res $end.Code $false $end.Reason $s.PeakMb) }
-                        if (Test-StoppedByLimit $limited $s.Infra) { Write-Host "remote: exit 124 ($limitWhy; log: $local)"; return (& $res 124 $false $limitWhy $s.PeakMb) }
+                        if ($end) { Write-Host "remote: exit $($end.Code) ($($end.Reason); log: $local)"; return (& $res $end.Code $false $end.Reason $s.PeakMb $s) }
+                        if (Test-StoppedByLimit $limited $s.Infra) { Write-Host "remote: exit 124 ($limitWhy; log: $local)"; return (& $res 124 $false $limitWhy $s.PeakMb $s) }
                         Write-Host "remote: exit $($s.Exit)$(if ($s.Infra) { " (infrastructure: $($s.Infra))" })  (log: $local)"
-                        return (& $res $s.Exit ([bool]$s.Infra) $s.Infra $s.PeakMb)
+                        return (& $res $s.Exit ([bool]$s.Infra) $s.Infra $s.PeakMb $s)
                     }
                     $stale = if ($s.Age -ge 0) { $s.Age -gt 30 } else { ((Get-Date) - $started).TotalSeconds -gt 60 }
                     if ($stale) {
@@ -211,7 +224,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             if ($journaling -and -not $JournalId) { $st.Entry = Resume-JournalEntry $Attach $machines[0].Name }
             try {
                 $w = Wait-Run $machines[0] $Attach
-                Exit-With $w.Code $w.Infra $w.Reason $w.PeakMb
+                Exit-With $w.Code $w.Infra $w.Reason $w.PeakMb $w.Usage
             } finally { if ($st.Entry -and -not $st.Done) { $st.Done = $true; Complete-JournalEntry $st.Entry $null 'stopped' } }
         }
         if ($StopId) {
@@ -334,11 +347,15 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 $jPref = $chosen.Name; try { if ($jRank) { $jPref = (Get-PlacementReason $jClass $chosen.Name @() @{} $jRank '' @()).preferred } } catch { }
                 Set-JournalPlacement $st.Entry ([ordered]@{ kind = 'direct'; machine = $chosen.Name; preferred = $jPref; reason = $(if ($MachineGiven) { "-Machine $($MachineNames -join ',') given" } else { "machines config default $($chosen.Name)" }); skipped = @() })
                 Add-JournalAttempt $st.Entry $chosen.Name $runId (Join-Path (Get-RemoteLogDir) "$($chosen.Name)-$runId.log") @($runId)
+                # what the sample of a direct run needs (Exit-With adds the outcome and the figures): only a run with a class, on the machine it ran on
+                if ($jClass -and (Get-Command Add-NeedSample -ErrorAction SilentlyContinue)) {
+                    $st.Need = @{ Machine = $chosen.Name; Os = "$($chosen.Os)"; Class = $jClass; Command = $Command; Worktree = $top; Config = (Get-NeedKeyConfig $project) }
+                }
             }
 
             # ---- 3. follow it ----
             $w = Wait-Run $chosen $runId
-            Exit-With $w.Code $w.Infra $w.Reason $w.PeakMb
+            Exit-With $w.Code $w.Infra $w.Reason $w.PeakMb $w.Usage
         } finally { if ($st.Entry -and -not $st.Done) { $st.Done = $true; Complete-JournalEntry $st.Entry $null 'stopped' } }
     } catch {
         if ($_.Exception.Message -ceq 'mq-remote-exit') { return $st.Code }

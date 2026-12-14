@@ -265,6 +265,16 @@ $pl = Read-PollLine 'RC|done|3|0|11||no poller for 300 s'
 Check 'poll line: the 7th field says why the runner set exit 3 (infrastructure); without it exit 3 is the command''s own' ($pl.Exit -eq 3 -and $pl.Infra -eq 'no poller for 300 s' -and (Read-PollLine 'RC|done|3|0|11|').Infra -eq '')
 $pl = Read-PollLine 'RC|done|0|0|11||x|412'
 Check 'poll line: the 8th field is the peak memory in MB; missing, empty or not a number is 0' ($pl.PeakMb -eq 412 -and (Read-PollLine 'RC|done|0|0|11||').PeakMb -eq 0 -and (Read-PollLine 'RC|done|0|0|11|||').PeakMb -eq 0 -and (Read-PollLine 'RC|done|0|0|11|||junk').PeakMb -eq 0 -and (Read-PollLine 'RC|done|0|0|11|||99999999999999999999999').PeakMb -eq 0)
+$pl = Read-PollLine 'RC|done|0|0|11||x|412|v=1,final=1,run_sec=184,mem_mb=402,peak_mb=1251,peak_cores=1.40,avg_cores=0.93,cpu_sec=171.20'
+Check 'poll line: the 9th field is the usage tokens joined by `,`: run_sec, peak_cores, avg_cores and cpu_sec become figures, the peak stays the 8th field''s' ($pl.PeakMb -eq 412 -and $pl.RunSec -eq 184 -and $pl.PeakCores -eq 1.4 -and $pl.AvgCores -eq 0.93 -and $pl.CpuSec -eq 171.2 -and $pl.Usage['peak_mb'] -eq 1251 -and $pl.Usage['final'] -eq 1)
+$pl = Read-PollLine 'RC|done|0|0|11||x|412'
+Check 'poll line: a worker of before sends no 9th field: nothing measured beyond the peak (an old agent''s answer still parses)' ($pl.PeakMb -eq 412 -and $pl.RunSec -eq 0 -and $pl.PeakCores -eq 0 -and $pl.AvgCores -eq 0 -and $pl.CpuSec -eq 0 -and $pl.Usage.Count -eq 0)
+$pl = Read-PollLine 'RC|done|0|0|11||x|412|'
+Check 'poll line: an empty 9th field is not measured' ($pl.CpuSec -eq 0 -and $pl.Usage.Count -eq 0)
+$pl = Read-PollLine 'RC|done|0|0|11||x|412|cpu_sec=junk,peak_cores=-2,avg_cores=1e30,run_sec=9,=5,x'
+Check 'poll line: garbled tokens (not a number, negative, an exponent, no name) are not measured, the good ones stay' ($pl.CpuSec -eq 0 -and $pl.PeakCores -eq 0 -and $pl.AvgCores -eq 0 -and $pl.RunSec -eq 9)
+$pr = @(Read-ProbeRuns "host=bld`nrun=20261214-100000-ab12 mem_mb=402 mem_max60_mb=455 peak_mb=1251 cores30=1.00 run_sec=184`nrun=20261214-100001-cd34 mem_mb=junk run_sec=7`nrunners=2`nnoise")
+Check 'probe: one run= line per live run becomes @{ Id; MemMb; MemMax60Mb; PeakMb; Cores30; RunSec }; a figure that is not a number is 0; Read-ProbeOutput still gives the other keys' ($pr.Count -eq 2 -and $pr[0].Id -eq '20261214-100000-ab12' -and $pr[0].MemMb -eq 402 -and $pr[0].MemMax60Mb -eq 455 -and $pr[0].PeakMb -eq 1251 -and $pr[0].Cores30 -eq 1 -and $pr[0].RunSec -eq 184 -and $pr[1].MemMb -eq 0 -and $pr[1].RunSec -eq 7 -and (Read-ProbeOutput "host=bld`nrunners=2").runners -eq '2' -and @(Read-ProbeRuns "host=bld`nrunners=0").Count -eq 0)
 Check 'poll line: noise and a short line are refused' ($null -eq (Read-PollLine 'garbage') -and $null -eq (Read-PollLine 'RC|x|1'))
 Check 'run id: date, time and 4 hex digits' ((New-RunId) -match '^\d{8}-\d{6}-[0-9a-f]{4}$')
 

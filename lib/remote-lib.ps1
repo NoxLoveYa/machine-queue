@@ -336,17 +336,32 @@ function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60) {
     [pscustomobject]@{ Code = $p.ExitCode; Out = $outTask.Result; Err = $err; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length }
 }
 
-# ---- poll line: RC|state|exit|age|offset|base64|infra|peak ----
+# ---- poll line: RC|state|exit|age|offset|base64|infra|peak|usage ----
 # infra (7th field, may be missing): the reason when the RUNNER set exit 3 itself (runner error, stopped, preempted, no poller);
 # empty = the exit code is the command's own. peak (8th, may be missing or empty): the command's peak memory in MB, once it has ended.
+# usage (9th, may be missing or empty): the final tokens of the runner's usage line joined by `,` (`final=1,run_sec=184,peak_mb=1251,peak_cores=1.4,cpu_sec=171.2,...`;
+# docs/transport.md, "Usage"), once the command has ended. A worker of before has no 9th field: nothing was measured.
+# Usage: the tokens that are numbers, by name; the four figures the queue keeps are 0 when absent, garbled or negative (0 = not measured).
+function ConvertFrom-UsageText([string]$text) {
+    $u = @{}
+    foreach ($t in ("$text" -split '[,\s]+')) {
+        if ($t -match '^([a-z][a-z0-9_]{0,30})=(\d{1,12}(\.\d{1,6})?)$') { $u[$Matches[1]] = [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture) }
+    }
+    $u
+}
+function Get-UsageFigure($usage, [string]$key) { if ($usage -is [hashtable] -and $usage.ContainsKey($key) -and $usage[$key] -gt 0) { [double]$usage[$key] } else { [double]0 } }
 function Read-PollLine([string]$line) {
     $p = $line.TrimEnd().Split('|')
     if ($p.Count -lt 6 -or $p[0] -ne 'RC') { return $null }
+    $usage = if ($p.Count -ge 9) { ConvertFrom-UsageText $p[8] } else { @{} }
+    $peak = $(if ($p.Count -ge 8 -and $p[7].Trim() -match '^\d{1,12}$') { [long]$p[7].Trim() } else { 0 })
     [pscustomobject]@{
         State = $p[1]; Exit = $(if ($p[2] -ne '') { [int]$p[2] } else { $null }); Age = [int]$p[3]; Offset = [long]$p[4]
         Bytes = $(if ($p[5]) { [Convert]::FromBase64String($p[5]) } else { [byte[]]@() })
         Infra = $(if ($p.Count -ge 7) { $p[6].Trim() } else { '' })
-        PeakMb = $(if ($p.Count -ge 8 -and $p[7].Trim() -match '^\d{1,12}$') { [long]$p[7].Trim() } else { 0 })
+        PeakMb = $peak
+        Usage = $usage
+        PeakCores = (Get-UsageFigure $usage 'peak_cores'); AvgCores = (Get-UsageFigure $usage 'avg_cores'); CpuSec = (Get-UsageFigure $usage 'cpu_sec'); RunSec = (Get-UsageFigure $usage 'run_sec')
     }
 }
 
@@ -482,6 +497,15 @@ function Read-ProbeOutput([string]$out) {
     $kv = @{}
     foreach ($l in ($out -split "`r?`n")) { if ($l -match '^(\w+)=(.*)$') { $kv[$Matches[1]] = $Matches[2].Trim() } }
     $kv
+}
+# The probe's `run=<run id> mem_mb=... mem_max60_mb=... peak_mb=... cores30=... run_sec=...` lines (one per live run that has a usage file) as
+# @{ Id; MemMb; MemMax60Mb; PeakMb; Cores30; RunSec } (a figure that is missing or not a number is 0). Read-ProbeOutput keeps only the last such line.
+function Read-ProbeRuns([string]$out) {
+    @(foreach ($l in ("$out" -split "`r?`n")) {
+        if ($l -notmatch '^run=(\S+)\s*(.*)$') { continue }
+        $u = ConvertFrom-UsageText $Matches[2]
+        [pscustomobject]@{ Id = $Matches[1]; MemMb = (Get-UsageFigure $u 'mem_mb'); MemMax60Mb = (Get-UsageFigure $u 'mem_max60_mb'); PeakMb = (Get-UsageFigure $u 'peak_mb'); Cores30 = (Get-UsageFigure $u 'cores30'); RunSec = (Get-UsageFigure $u 'run_sec') }
+    })
 }
 # The variables of a probe call: Channel = the project's `Toolchain` (no `Channel` at all when it names none: the agent then reports no `rustc=` line and
 # the controller compares nothing), and the extra items the caller asks for (`-ProbeItems msvc,xwin`: msvc is Windows', xwin macOS's; the other OS's is skipped).

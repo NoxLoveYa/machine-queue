@@ -205,7 +205,9 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
                         if ([long]$old.DownSince -le [long]$old.Time -and $probeStart -ge [long]$old.Time -and (($probeStart - $oldStart) / 1e7) -lt (Get-ProbeGapSeconds)) { $ds = [long]$old.DownSince }
                     }
                 }
-                $o = [ordered]@{ Time = (& $clock).Ticks; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; Rustc = "$($p.Rustc)"; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)" }
+                $o = [ordered]@{ Time = (& $clock).Ticks; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; Rustc = "$($p.Rustc)"; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)"
+                    # what the live runs there use (the probe's `run=` lines), the Windows commit headroom and the macOS memory pressure: measured, no decision reads them yet
+                    CommitFreeGb = "$($p.CommitFreeGb)"; MemPressure = "$($p.MemPressure)"; Runs = @($p.Runs | Where-Object { $_ } | ForEach-Object { [ordered]@{ Id = "$($_.Id)"; MemMb = [double]$_.MemMb; MemMax60Mb = [double]$_.MemMax60Mb; PeakMb = [double]$_.PeakMb; Cores30 = [double]$_.Cores30; RunSec = [double]$_.RunSec } }) }
                 # a write that keeps failing (a reader holds the file ~2 s) must not end the job: the probe answer is still good, only not shared
                 try { Write-AtomicText $path ($o | ConvertTo-Json -Compress) } catch { }
                 return [pscustomobject]$o
@@ -463,7 +465,26 @@ function Invoke-JobQueue([hashtable]$c) {
                         return 3
                     }
                     # a given-back attempt (Requeue) never ran: attempt outcome `abandoned`, no exit code, reason `requeued: <why>`; not `infra`, which reads like an outage
-                    if ($j) { try { if ($r.Requeue) { Close-JournalAttempt $j 'abandoned' $null "requeued: $($r.Reason)" } else { Close-JournalAttempt $j (Get-JournalOutcome $r.Code ([bool]$r.Abandoned) "$($r.Reason)") $r.Code "$($r.Reason)" ([long]$r.PeakMb) } } catch { Write-JournalWarning (Format-JournalError $_) } }
+                    # the figures the runner measured (peak cores, average cores, CPU seconds): journal fields only when measured, and (only then) one more argument, so a
+                    # replaced journal function that takes the older five still works
+                    if ($j) {
+                        try {
+                            if ($r.Requeue) { Close-JournalAttempt $j 'abandoned' $null "requeued: $($r.Reason)" }
+                            else {
+                                $ca = @($j, (Get-JournalOutcome $r.Code ([bool]$r.Abandoned) "$($r.Reason)"), $r.Code, "$($r.Reason)", ([long]$r.PeakMb))
+                                if ([double]$r.PeakCores -gt 0 -or [double]$r.AvgCores -gt 0 -or [double]$r.CpuSec -gt 0) { $ca += @{ PeakCores = [double]$r.PeakCores; AvgCores = [double]$r.AvgCores; CpuSec = [double]$r.CpuSec } }
+                                Close-JournalAttempt @ca
+                            }
+                        } catch { Write-JournalWarning (Format-JournalError $_) }
+                    }
+                    # the learning key's sample (job-needs.ps1): what this attempt used, under the key of its command, on this machine. Never fails or delays the job.
+                    if (-not $r.Requeue -and (Get-Command Add-NeedSample -CommandType Function -ErrorAction SilentlyContinue)) {
+                        try {
+                            [void](Add-NeedSample $dir @{ Machine = $m.Name; Os = "$(Get-MachineProp $m 'Os')"; Class = $ticket.Class; Command = $c.Command; Worktree = "$($c.WorktreePath)"; Config = (Get-NeedKeyConfig $c.Ranking)
+                                Outcome = (Get-JournalOutcome $r.Code ([bool]$r.Abandoned) "$($r.Reason)"); Sec = $(if ([double]$r.RunSec -gt 0) { [double]$r.RunSec } else { $sw.Elapsed.TotalSeconds }); PeakMb = [long]$r.PeakMb
+                                PeakCores = [double]$r.PeakCores; AvgCores = [double]$r.AvgCores; CpuSec = [double]$r.CpuSec })
+                        } catch { & $jWarn $_ }
+                    }
                     if ($r.Requeue) {
                         # given back, not abandoned: the split's dispatcher slot was taken between the admission and the start. No exclude and no retry
                         # count: the ticket waits again for the workers or for a free slot (the estimate decides again)

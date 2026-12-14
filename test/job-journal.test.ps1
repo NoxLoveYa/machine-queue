@@ -503,6 +503,29 @@ Write-Host "writer $Name done"
         $a1 = @((Read-Entry $pk1['id']).attempts); $a2 = @((Read-Entry $pk2['id']).attempts)
         $a1[0].peakMemMb -eq 99 -and $a1[1].peakMemMb -eq 4321 -and $null -eq $a2[0].PSObject.Properties['peakMemMb'] -and (Read-Entry $pk1['id']).schema -eq 'job-journal/1'
     }
+    # L1: attempts[].peakCores, avgCores and cpuSec (the runner's usage line): optional, only when measured (above 0), rounded to 2 decimals, the schema unchanged
+    Reset-Journal
+    $uc1 = New-JournalEntry @{ Class = 'test'; Command = @('cargo', 'test') }; Save-JournalEntry $uc1
+    Add-JournalAttempt $uc1 'builder' '20261214-100000-aaaa' '' @('20261214-100000-aaaa')
+    Close-JournalAttempt $uc1 'infra' 3 'push failed' 0 @{ PeakCores = 0; AvgCores = 0; CpuSec = 0 }
+    Add-JournalAttempt $uc1 'builder' '20261214-100001-bbbb' '' @('20261214-100001-bbbb')
+    Complete-JournalEntry $uc1 0 'ok' '' 1251 @{ PeakCores = 1.4567; AvgCores = 0.9333; CpuSec = 171.234 }
+    $uc2 = New-JournalEntry @{ Class = 'test'; Command = @('cargo', 'test') }; Save-JournalEntry $uc2
+    Add-JournalAttempt $uc2 'builder' '20261214-100002-cccc' '' @('20261214-100002-cccc')
+    Complete-JournalEntry $uc2 0 'ok' '' 500 @{ PeakCores = 'junk'; AvgCores = -1; CpuSec = 2.5 }
+    $uc3 = New-JournalEntry @{ Class = 'test'; Command = @('cargo', 'test') }; Save-JournalEntry $uc3
+    Add-JournalAttempt $uc3 'builder' '20261214-100003-dddd' '' @('20261214-100003-dddd')
+    Complete-JournalEntry $uc3 0 'ok' '' 500
+    CheckTry 'usage fields: measured figures are fields of the attempt (rounded to 2 decimals), zero ones are absent, the schema is still job-journal/1' {
+        $a1 = @((Read-Entry $uc1['id']).attempts)
+        $a1[1].peakCores -eq 1.46 -and $a1[1].avgCores -eq 0.93 -and $a1[1].cpuSec -eq 171.23 -and $a1[1].peakMemMb -eq 1251 -and
+            $null -eq $a1[0].PSObject.Properties['peakCores'] -and $null -eq $a1[0].PSObject.Properties['avgCores'] -and $null -eq $a1[0].PSObject.Properties['cpuSec'] -and (Read-Entry $uc1['id']).schema -eq 'job-journal/1'
+    }
+    CheckTry 'usage fields: a figure that is not a positive number leaves no field, the others stay; a close with no usage argument leaves none' {
+        $a2 = @((Read-Entry $uc2['id']).attempts)[0]; $a3 = @((Read-Entry $uc3['id']).attempts)[0]
+        $null -eq $a2.PSObject.Properties['peakCores'] -and $null -eq $a2.PSObject.Properties['avgCores'] -and $a2.cpuSec -eq 2.5 -and
+            $null -eq $a3.PSObject.Properties['peakCores'] -and $null -eq $a3.PSObject.Properties['avgCores'] -and $null -eq $a3.PSObject.Properties['cpuSec']
+    }
     # an entry file written by hand: one finished attempt per MB value of a class on a machine (kind test), plus noise the table must not count
     function Write-PeakEntry([string]$id, [string]$class, [string]$machine, $mb, [string]$outcome = 'ok', [string]$kind = 'test') {
         $att = [ordered]@{ n = 1; machine = $machine; started = 1000; ended = 2000; outcome = $outcome }

@@ -9,7 +9,7 @@
 # Keys of the ranking file (examples/ranking.example.psd1 explains each): Classes (class -> machine or os:<os> -> entry), Needs, Jobs, Free, Limit, First,
 # DefaultClass, FallbackSeconds. The old keys DesktopPenalty and DesktopWaitMinutes are read when no project config gives a Dispatcher section.
 # Import-Ranking returns the file's table with every missing key filled, plus what the project config adds (kept in the same table, so every function takes
-# one $Ranking): Dispatcher (Name, Penalty, SplitWaitMinutes, Required, Wrapper, Env), Classify, Presets, CargoClasses, Cargo, Toolchain, Hooks, ProjectName.
+# one $Ranking): Dispatcher (Name, Penalty, SplitWaitMinutes, Required, Wrapper, Env), Classify, Presets, CargoClasses, Cargo, Toolchain, Hooks, ProjectName, NeedKey.
 $script:RankingTableKeys = @('Free', 'Jobs', 'Limit')
 function Get-RankingDefaults {
     @{
@@ -40,9 +40,10 @@ function Import-Ranking([string]$Path = '', $Config = $null) {
         if ($r.Dispatcher -is [hashtable]) { foreach ($k in $r.Dispatcher.Keys) { $disp[$k] = $r.Dispatcher[$k] } }
     }
     $r.Dispatcher = $disp
-    $r.Classify = @(); $r.Presets = @(); $r.CargoClasses = @{}; $r.Cargo = @{}; $r.Toolchain = ''; $r.Hooks = @{}; $r.ProjectName = ''
+    $r.Classify = @(); $r.Presets = @(); $r.CargoClasses = @{}; $r.Cargo = @{}; $r.Toolchain = ''; $r.Hooks = @{}; $r.ProjectName = ''; $r.NeedKey = @{}
     if ($Config) {
         $r.Classify = @($Config.Classify); $r.Presets = @($Config.Presets); $r.CargoClasses = $Config.CargoClasses; $r.Cargo = $Config.Cargo
+        if ($Config.NeedKey -is [hashtable]) { $r.NeedKey = $Config.NeedKey }
         $r.Toolchain = "$($Config.Toolchain)"; $r.ProjectName = "$($Config.Name)"
         if ($Config.Hooks) { $r.Hooks = Import-ProjectHooks $Config.Hooks }
     }
@@ -647,8 +648,9 @@ function Get-RetryAfterAbandon([string]$transport, [bool]$isFallback, [int]$real
     if (Test-RetrySameMachine $transport 0 $retriesDone) { 'same' } else { 'move' }
 }
 
-# A remote result file ({code, infra, reason, peakMemMb, ...}) as an attempt's outcome. PeakMb is 0 (not measured) for a missing, non-numeric,
-# fractional, out-of-range or negative `peakMemMb`: the queue's journal write must never fail on a result it cannot read.
+# A remote result file ({code, infra, reason, peakMemMb, peakCores, avgCores, cpuSec, runSec, ...}) as an attempt's outcome. PeakMb is 0 (not measured) for
+# a missing, non-numeric, fractional, out-of-range or negative `peakMemMb`; PeakCores, AvgCores, CpuSec and RunSec (doubles) are 0 for a missing, non-numeric,
+# negative or absurd (over 10 million) value: the queue's journal write must never fail on a result it cannot read.
 function ConvertTo-AttemptResult($res) {
     $peak = [long]0
     $raw = if ($res -and $res.PSObject.Properties['peakMemMb']) { $res.peakMemMb } else { $null }
@@ -656,7 +658,14 @@ function ConvertTo-AttemptResult($res) {
         $v = [long]0
         if ([long]::TryParse("$raw", [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$v)) { $peak = [Math]::Max([long]0, $v) }
     }
-    @{ Code = [int]$res.code; Abandoned = [bool]$res.infra; Reason = "$($res.reason)"; PeakMb = $peak }
+    $fig = {
+        param($name)
+        $raw = if ($res -and $res.PSObject.Properties[$name]) { $res.$name } else { $null }
+        $d = [double]0
+        if ($null -ne $raw -and "$raw" -notmatch '[eE]' -and [double]::TryParse("$raw", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) -and $d -gt 0 -and $d -le 1e7) { $d } else { [double]0 }
+    }
+    @{ Code = [int]$res.code; Abandoned = [bool]$res.infra; Reason = "$($res.reason)"; PeakMb = $peak
+       PeakCores = (& $fig 'peakCores'); AvgCores = (& $fig 'avgCores'); CpuSec = (& $fig 'cpuSec'); RunSec = (& $fig 'runSec') }
 }
 
 # ---- prune guard ----

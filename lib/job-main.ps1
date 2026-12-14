@@ -33,6 +33,7 @@
 . (Join-Path $PSScriptRoot 'job-queue.ps1')
 . (Join-Path $PSScriptRoot 'job-journal.ps1')
 . (Join-Path $PSScriptRoot 'job-journal-history.ps1')
+. (Join-Path $PSScriptRoot 'job-needs.ps1')
 
 $script:JobMainRoot = Split-Path -Parent $PSScriptRoot      # the repo folder: bin\mq.ps1 and lib\hidden-run.js are found from it
 $script:JobWorktreeName = ''                                  # the name Add-JobHistory writes
@@ -129,7 +130,8 @@ function Invoke-RealProbe($S, $m) {
     $r = Invoke-AgentRetry $rm 'probe' (Get-ProbeVars $rm $S.Toolchain) 60 2 2
     if ($r.Code -ne 0) { return [pscustomobject]@{ Ok = $false; Error = "exit $($r.Code) $($r.Err.Trim())" } }
     $kv = Read-ProbeOutput $r.Out
-    [pscustomobject]@{ Ok = $true; Rustc = $kv.rustc; FreeGb = $kv.free_gb; MemFreeGb = $kv.mem_free_gb; CpuPct = $kv.cpu_pct; Busy = $kv.busy; Ac = $kv.ac; Runners = $kv.runners; Heavy = $kv.heavy; HeavyHeap = $kv.heavy_heap; HeavyCpu = $kv.heavy_cpu; Host = $kv.host; MemTotalGb = $kv.mem_total_gb; Cpus = $kv.cpus }
+    [pscustomobject]@{ Ok = $true; Rustc = $kv.rustc; FreeGb = $kv.free_gb; MemFreeGb = $kv.mem_free_gb; CpuPct = $kv.cpu_pct; Busy = $kv.busy; Ac = $kv.ac; Runners = $kv.runners; Heavy = $kv.heavy; HeavyHeap = $kv.heavy_heap; HeavyCpu = $kv.heavy_cpu; Host = $kv.host; MemTotalGb = $kv.mem_total_gb; Cpus = $kv.cpus
+        CommitFreeGb = $kv.commit_free_gb; MemPressure = $kv.mem_pressure; Runs = @(Read-ProbeRuns $r.Out) }
 }
 function Get-JobProbe($S, $m) {
     switch ($m.Transport) {
@@ -533,7 +535,7 @@ function Invoke-JobMainCore($o) {
         $reload.List
     }.GetNewClosure()
     $ctx = @{
-        Dir = $dir; Worktree = $worktreeName; Class = $info.Class; Command = $o.Command; Machines = $machines; Ranking = $ranking
+        Dir = $dir; Worktree = $worktreeName; WorktreePath = "$top"; Class = $info.Class; Command = $o.Command; Machines = $machines; Ranking = $ranking
         Toolchain = $toolchainId; Now = { Get-Date }; Probe = { param($m) Get-JobProbe $S $m }.GetNewClosure()
         Attempt = { param($m, $cmd, $ticket, $runId, $need, $placement) Invoke-JobAttempt $S $m $cmd $ticket $runId $need $placement }.GetNewClosure()
         Say = { param($t) Write-JobLine $t }; PollMs = $o.PollMs; Group = $o.Group; Only = $(if ($Local) { $dn } else { '' }); IdleMs = 30000

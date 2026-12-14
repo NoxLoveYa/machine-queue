@@ -208,6 +208,9 @@ poll)
   [ -n "$ex" ] && infra="$(small "$RD/infra" | tr '|' ' ')"
   peak=
   [ -n "$ex" ] && peak="$(small "$RD/peak" | tr -dc '0-9')"      # the command's peak memory in MB (the runner writes it before `exit`)
+  # the usage's final tokens (the runner writes the line before `exit`), joined by `,`: what the command's tree really used (docs/transport.md, "Usage")
+  usage=
+  if [ -n "$ex" ]; then u="$(small "$RD/usage")"; case "$u" in *final=1*) usage="$(printf %s "$u" | tr -cd 'A-Za-z0-9_.= ' | tr -s ' ' ',')" ;; esac; fi
   chunk=''; new=$OFFSET
   if [ -f "$RD/log" ]; then
     tmp="$RD/poll.tmp"
@@ -216,7 +219,7 @@ poll)
     if [ "$n" -gt 0 ]; then chunk="$(base64 < "$tmp" | tr -d '\n')"; new=$((OFFSET + n)); fi
     rm -f "$tmp"
   fi
-  echo "RC|$state|$ex|$age|$new|$chunk|$infra|$peak"
+  echo "RC|$state|$ex|$age|$new|$chunk|$infra|$peak|$usage"
   ;;
 stop)
   if [ ! -d "$RD" ]; then echo 'RC-STOPPED no such run'; exit 0; fi
@@ -334,9 +337,20 @@ probe)
   # Our own runs that are alive (a run folder without `exit` whose runner lives): the scheduler counts them as held slots.
   runners=0
   for r in "$ROOT"/run/*; do
-    if [ -d "$r" ] && [ ! -f "$r/exit" ]; then runner_state "$(small "$r/pid")" "$r"; [ $? -ne 1 ] && runners=$((runners + 1)); fi   # unreadable counts as alive
+    if [ -d "$r" ] && [ ! -f "$r/exit" ]; then
+      runner_state "$(small "$r/pid")" "$r"
+      if [ $? -ne 1 ]; then   # unreadable counts as alive
+        runners=$((runners + 1))
+        # what that run's tree uses now (its `usage` file, docs/transport.md "Usage"): one `run=` line per live run that has one
+        small "$r/usage" | tr ' ' '\n' | awk -F= -v id="$(basename "$r")" '
+          $1 ~ /^(mem_mb|mem_max60_mb|peak_mb|cores30|run_sec)$/ && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { v[$1] = $2 }
+          END { if ("mem_mb" in v) { s = "run=" id; n = split("mem_mb mem_max60_mb peak_mb cores30 run_sec", k, " "); for (i = 1; i <= n; i++) if (k[i] in v) s = s " " k[i] "=" v[k[i]]; print s } }'
+      fi
+    fi
   done
   echo "runners=$runners"
+  # the memory pressure level of macOS (1 normal, 2 warn, 4 critical): a machine can be idle in CPU and short of memory, whatever its free pages say
+  echo "mem_pressure=$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null)"
   # heavy=<name>: a heavy job runs here (a process whose command line matches the machine's `Heavy.Match` and not `Heavy.Ignore`): a busy machine.
   # A process that matches `Ignore` (a long-lived server, say) is not a job: its memory shows in mem_free_gb, so it never makes the machine "not free".
   # The patterns are read from the environment, not the command line, so no process of this probe matches itself. The value is HEAVY_NAME (default `yes`):
