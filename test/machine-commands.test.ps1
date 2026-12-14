@@ -521,5 +521,62 @@ Assert-True ((Format-MachineTime ([DateTimeOffset]$far.AddDays(2)) $far) -match 
 $sr = Wait-MqRemoteStop (Start-MqRemoteStop 'builder' 'run; evil' '')
 Assert-True (-not $sr.Ok -and $sr.Text -match 'not a run id') 'nice: Start-MqRemoteStop refuses a run id that is not a plain name'
 
+# ================= the QMF re-audit's findings: a machine file is decoded by its BOM, else UTF-8, else the ANSI code page, on both editions =================
+$cafe = "D:\Caf${e}"
+$qm = Join-Path (New-TestRoot) 'qm'; $env:MQ_MACHINES = $qm
+function New-QmFile([string]$Name, [byte[]]$Bytes) { $p = Join-Path $qm "machines\$Name.psd1"; [void](New-Item -ItemType Directory -Force (Split-Path -Parent $p)); [IO.File]::WriteAllBytes($p, $Bytes); $p }
+$qmText = "@{`r`n    Alias = 'qm'; Os = 'windows'; Root = '$cafe'`r`n}`r`n"
+$ansi = Get-MachineAnsiEncoding
+$cp1252 = [Text.Encoding]::GetEncoding(1252)
+
+# the decode function, by bytes (the same on both editions: the ANSI decoder is an argument)
+$nbBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($qmText)
+Assert-True ((ConvertFrom-MachineFileBytes $nbBytes $null 'x.psd1') -ceq $qmText) 'QMF decode: UTF-8 without a BOM is UTF-8 (no ANSI decoder needed)'
+Assert-True ((ConvertFrom-MachineFileBytes ([byte[]]((New-Object System.Text.UTF8Encoding($true)).GetPreamble() + $nbBytes)) $null 'x.psd1') -ceq $qmText) 'QMF decode: a UTF-8 BOM is dropped'
+foreach ($enc in @([Text.Encoding]::Unicode, [Text.Encoding]::BigEndianUnicode, [Text.Encoding]::UTF32, (New-Object System.Text.UTF32Encoding($true, $true)))) {
+    Assert-True ((ConvertFrom-MachineFileBytes ([byte[]]($enc.GetPreamble() + $enc.GetBytes($qmText))) $null 'x.psd1') -ceq $qmText) "QMF decode: $($enc.WebName) with its BOM"
+}
+$ansiBytes = $cp1252.GetBytes($qmText)
+Assert-True ((ConvertFrom-MachineFileBytes $ansiBytes $cp1252 'x.psd1') -ceq $qmText) 'QMF decode: cp1252 bytes are the ANSI code page when the decoder is given (the branch PowerShell 7 takes, whatever the edition running this)'
+Assert-Throws { ConvertFrom-MachineFileBytes $ansiBytes $null 'x.psd1' } 'x\.psd1 is neither UTF-8 nor marked by a BOM: save it as UTF-8' 'QMF decode: no ANSI decoder: the file is refused with the sentence'
+Assert-True ($null -ne $ansi -or $env:OS -ne 'Windows_NT') 'QMF: on Windows the ANSI code page has a decoder (PowerShell 7 included)'
+
+# F1: a cp1252 file without a BOM: the e-acute survives disable (the file gets a BOM)
+if ($ansi -and $ansi.GetString($ansi.GetBytes($cafe)) -ceq $cafe) {
+    $p = New-QmFile 'ansi' ($ansi.GetBytes($qmText))
+    $r = Invoke-MM 'disable', 'ansi', '--reason', 'x'
+    Assert-True ($r.Code -eq 0 -and (Test-Bom $p) -and (Import-MqDataFile $p).Root -ceq $cafe) "QMF F1 [$($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)]: an ANSI file (code page $($ansi.CodePage)) keeps its e-acute through disable and is written with a BOM"
+} else { Write-Host "SKIP QMF F1: this machine's ANSI code page cannot hold an e-acute" }
+
+# F2: UTF-16LE with a BOM (what Windows PowerShell 5.1's Out-File writes): disable, then remove
+$p = New-QmFile 'wide' ([byte[]]([Text.Encoding]::Unicode.GetPreamble() + [Text.Encoding]::Unicode.GetBytes($qmText)))
+$r = Invoke-MM 'disable', 'wide', '--reason', 'moving'
+Assert-True ($r.Code -eq 0 -and (Test-Bom $p) -and (Import-MqDataFile $p).Root -ceq $cafe -and (Import-MqDataFile $p).Enabled -eq $false) "QMF F2: a UTF-16LE file can be disabled: the Root keeps its e-acute and the file is UTF-8 with a BOM ($($r.Text))"
+$p = New-QmFile 'wide2' ([byte[]]([Text.Encoding]::Unicode.GetPreamble() + [Text.Encoding]::Unicode.GetBytes($qmText)))
+$r = Invoke-MM 'remove', 'wide2'
+Assert-True ($r.Code -eq 0 -and -not (Test-Path -LiteralPath $p)) "QMF F2: a UTF-16LE file can be removed ($($r.Text))"
+$p = New-QmFile 'wide3' ([byte[]]([Text.Encoding]::BigEndianUnicode.GetPreamble() + [Text.Encoding]::BigEndianUnicode.GetBytes($qmText)))
+[void](Invoke-MM 'disable', 'wide3', '--reason', 'moving')
+Assert-True ((Test-Bom $p) -and (Import-MqDataFile $p).Root -ceq $cafe) 'QMF F2: a UTF-16BE file can be disabled too'
+
+# F3: import of a legacy file without a BOM, UTF-8: the Root keeps its e-acute (Windows PowerShell 5.1 alone would read it as the ANSI code page)
+$qi = Join-Path (New-TestRoot) 'qi'; $env:MQ_MACHINES = $qi
+$legQ = Join-Path (New-TestRoot) 'leg-nobom.psd1'
+[IO.File]::WriteAllBytes($legQ, (New-Object System.Text.UTF8Encoding($false)).GetBytes("@{ Default = 'lap'; Machines = @{ lap = @{ Alias = 'lap'; Os = 'windows'; Root = '$cafe' } } }"))
+$r = Invoke-MM 'import', $legQ
+$qlp = Join-Path $qi 'machines\lap.psd1'
+Assert-True ($r.Code -eq 0 -and (Test-Path -LiteralPath $qlp) -and (Import-MqDataFile $qlp).Root -ceq $cafe -and (Test-Bom $qlp)) "QMF F3: import of a UTF-8 legacy file without a BOM keeps the e-acute ($($r.Text))"
+Assert-True (-not (Get-ChildItem $qi -Recurse -Filter '*.tmp')) 'QMF F3: import leaves no .tmp (the BOM copy of the legacy file is gone)'
+$qi2 = Join-Path (New-TestRoot) 'qi2'; $env:MQ_MACHINES = $qi2
+$legW = Join-Path (New-TestRoot) 'leg-wide.psd1'
+[IO.File]::WriteAllBytes($legW, [byte[]]([Text.Encoding]::Unicode.GetPreamble() + [Text.Encoding]::Unicode.GetBytes("@{ Machines = @{ lap = @{ Alias = 'lap'; Os = 'windows'; Root = '$cafe' } } }")))
+$r = Invoke-MM 'import', $legW
+Assert-True ($r.Code -eq 0 -and (Import-MqDataFile (Join-Path $qi2 'machines\lap.psd1')).Root -ceq $cafe) 'QMF F3: import of a UTF-16 legacy file keeps the e-acute'
+$qi3 = Join-Path (New-TestRoot) 'qi3'; $env:MQ_MACHINES = $qi3
+$legBad = Join-Path (New-TestRoot) 'leg-bad.psd1'
+Write-TestFile $legBad '@{ Machines = '
+$r = Invoke-MM 'import', $legBad
+Assert-True ($r.Code -eq 1 -and $r.Text -match 'leg-bad\.psd1 is not valid PowerShell data' -and $r.Text -notmatch 'legacy\.psd1\.import' -and -not (Test-Path $qi3)) 'QMF F3: a legacy file that does not parse is named by its own name, and no folder is left'
+
 foreach ($v in 'MQ_MACHINES', 'MQ_JOBS_DIR', 'MQ_PROJECT_CONFIG') { Remove-Item -Path "Env:$v" -ErrorAction SilentlyContinue }
 Complete-Tests

@@ -6,13 +6,36 @@ $script:StateKeys = @('Enabled', 'DisabledUntil', 'DisabledReason')
 # Every .psd1 the commands write is UTF-8 with a BOM: Windows PowerShell 5.1 reads a file without one as the ANSI code page, which turns an e-acute of a Root or a reason into two wrong characters.
 $script:MachineFileEncoding = New-Object System.Text.UTF8Encoding($true)
 function Write-MachineFile([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, $script:MachineFileEncoding) }
-# The text of a machine file as the rewrite sees it: a BOM says UTF-8; without one valid UTF-8 is UTF-8 (the file is written back with a BOM), anything else is the code
-# page PowerShell 5.1 itself would use (PowerShell 7 reads UTF-8).
+# The Windows ANSI code page as an encoding, or $null when there is none to use (not Windows, code page 0 or UTF-8). Windows PowerShell 5.1 has every code page; PowerShell 7
+# (.NET Core) needs the code-page provider, which it registers itself on Windows (registered here when it is not).
+function Get-MachineAnsiEncoding {
+    if ($env:OS -ne 'Windows_NT') { return $null }
+    $cp = [Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage
+    if ($cp -le 0 -or $cp -eq 65001) { return $null }
+    try { return [Text.Encoding]::GetEncoding($cp) } catch { }
+    try {
+        $provider = [Type]::GetType('System.Text.CodePagesEncodingProvider, System.Text.Encoding.CodePages', $false)
+        if (-not $provider) { $provider = [Text.Encoding].Assembly.GetType('System.Text.CodePagesEncodingProvider') }
+        if ($provider) { [Text.Encoding]::RegisterProvider($provider::Instance); return [Text.Encoding]::GetEncoding($cp) }
+    } catch { }
+    $null
+}
+# The text of the bytes of a machine file: a BOM names the encoding (UTF-8, UTF-16 either way, UTF-32 either way); without one, valid UTF-8 is UTF-8, anything else is
+# the ANSI code page ($Ansi, from Get-MachineAnsiEncoding; $null: no decoder, so the file is refused). The caller writes the file back as UTF-8 with a BOM.
+function ConvertFrom-MachineFileBytes([byte[]]$b, $Ansi, [string]$Name) {
+    $n = $b.Length
+    $dec = { param($enc, $skip) $enc.GetString($b, $skip, $n - $skip) }
+    if ($n -ge 4 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE -and $b[2] -eq 0 -and $b[3] -eq 0) { return (& $dec (New-Object System.Text.UTF32Encoding($false, $false)) 4) }
+    if ($n -ge 4 -and $b[0] -eq 0 -and $b[1] -eq 0 -and $b[2] -eq 0xFE -and $b[3] -eq 0xFF) { return (& $dec (New-Object System.Text.UTF32Encoding($true, $false)) 4) }
+    if ($n -ge 2 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE) { return (& $dec (New-Object System.Text.UnicodeEncoding($false, $false)) 2) }
+    if ($n -ge 2 -and $b[0] -eq 0xFE -and $b[1] -eq 0xFF) { return (& $dec (New-Object System.Text.UnicodeEncoding($true, $false)) 2) }
+    if ($n -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) { return (& $dec (New-Object System.Text.UTF8Encoding($false)) 3) }
+    try { return (& $dec (New-Object System.Text.UTF8Encoding($false, $true)) 0) } catch { }
+    if (-not $Ansi) { throw "$Name is neither UTF-8 nor marked by a BOM: save it as UTF-8" }
+    & $dec $Ansi 0
+}
 function Read-MachineFileText([string]$Path) {
-    $b = [IO.File]::ReadAllBytes($Path)
-    if ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) { return (New-Object System.Text.UTF8Encoding($false)).GetString($b, 3, $b.Length - 3) }
-    try { return (New-Object System.Text.UTF8Encoding($false, $true)).GetString($b) } catch { }
-    [Text.Encoding]::Default.GetString($b)
+    ConvertFrom-MachineFileBytes ([IO.File]::ReadAllBytes($Path)) (Get-MachineAnsiEncoding) ([IO.Path]::GetFileName($Path))
 }
 
 # Test hook: runs between two tries of the swap below (a scriptblock; the tests release their handle there). Default: a short pause.
