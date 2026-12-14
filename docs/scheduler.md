@@ -81,8 +81,10 @@ no entry for any enabled machine fails at once with exit 3 ([Jobs that can never
 
 - `Get-MachineFree`: reachable, a busy flag file (`drain` or `now`, optional `until=`; a flag with no `until=` has no end and is permanent, like a disable with no end), the toolchain (when the project sets `Toolchain`, the probe's must equal the controller's), disk, AC power,
   and, with none of our jobs there, the CPU under `Free.CpuIdle`. "Free" is binary.
-- `Get-MachineRoom` + `Test-JobFits`: memory and threads. A job's **need** (`Get-JobNeed`) is `Needs[class]` (or `Jobs.Default`), the class entry of the machine overriding `MemGb` or `Share`;
-  `Exclusive` takes the whole machine. The room is the smaller of the ledger (capacity less KeepFree less every lease at its reservation) and the probe (what is free now, counting the jobs
+- `Get-MachineRoom` + `Test-JobFits`: memory and threads. A job's **need** (`Get-JobNeed`) is `Needs[class]` (or `Jobs.Default`), the class entry of the machine overriding `MemGb`, `Share` or `Threads`;
+  `Exclusive` takes the whole machine. The threads are `Threads` (an absolute count, at most the machine's CPUs) or `Share` (`max(1, floor(Share x CPUs))`); `Threads` wins when both are given, and a later layer
+  (Default, `Needs`, the machine's entry) replaces an earlier one. The built-in `Jobs.Default` is `MemGb = 6; Threads = 2`: a class with no `Needs` entry, and an orphan with no usage sample, reserve 6 GB and 2 threads
+  (L2's correction raises a heavier one at the first probe that sees it). A ranking that sets `Jobs.Default.Share` keeps its old meaning. A light `DefaultClass` is a class with `Threads = 2` in `Needs`. The room is the smaller of the ledger (capacity less KeepFree less every lease at its reservation) and the probe (what is free now, counting the jobs
   admitted after the probe started). Unknown capacity means one job at a time. `MaxJobs` caps the jobs.
 - **Heavy.** A machine's `Heavy` key (`Match`, `Ignore`, `MemGb`, `Threads`, `StateGlob`) names a long run the queue leaves room for. The probe's `heavy` field says it is there (any value but empty, `0`, `no`,
   `none`, `false`); `heavy_heap` and `heavy_cpu` give what it really uses. Its memory and threads are reserved in the room (`Get-HeavyReserve`: the probe's values, then the machine's `Heavy.MemGb` /

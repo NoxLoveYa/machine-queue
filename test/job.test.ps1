@@ -1631,11 +1631,32 @@ CheckTry 'knobs: the hold time (MQ_HOLD_SECONDS over Jobs.HoldSeconds over 120),
     (Get-HoldSeconds $none) -eq 120 -and (Get-HoldSeconds $own) -eq 30 -and $envHold -eq 45 -and (Get-RampSeconds $none) -eq 120 -and (Get-RampSeconds $own) -eq 15 -and
         (Get-ThreadShare 0.5 $cap) -eq 16 -and (Get-ThreadShare 0.07 $cap) -eq 2 -and (Get-ThreadShare 0.001 $cap) -eq 1 -and (Get-ThreadLimit $cap $none) -eq 32 -and (Get-ThreadLimit $cap $own) -eq 48
 }
-CheckTry 'knobs: the Default need (6 GB and half the threads, or Jobs.Default), with unknown capacity no threads; Format-Gb prints one decimal at most; a number from a probe may be a string or empty' {
+CheckTry 'knobs: the Default need (6 GB and 2 threads, or Jobs.Default), with unknown capacity no threads; Format-Gb prints one decimal at most; a number from a probe may be a string or empty' {
     $c8 = @{ Cpus = 8 }; $c0 = @{ Cpus = $null }
     $d = Get-DefaultNeed $mBuilder $c8 @{ Jobs = @{} }; $d2 = Get-DefaultNeed $mBuilder $c8 @{ Jobs = @{ Default = @{ MemGb = 3; Share = 0.25 } } }; $d0 = Get-DefaultNeed $mBuilder $c0 @{ Jobs = @{} }
-    $d.MemGb -eq 6 -and $d.Threads -eq 4 -and $d2.MemGb -eq 3 -and $d2.Threads -eq 2 -and $d0.Threads -eq 0 -and (Format-Gb 6) -eq '6' -and (Format-Gb 5.5) -eq '5.5' -and (Format-Gb 4.04) -eq '4' -and
+    $d.MemGb -eq 6 -and $d.Threads -eq 2 -and $d2.MemGb -eq 3 -and $d2.Threads -eq 2 -and $d0.Threads -eq 0 -and (Format-Gb 6) -eq '6' -and (Format-Gb 5.5) -eq '5.5' -and (Format-Gb 4.04) -eq '4' -and
         (ConvertTo-OptionalNumber ' 12.5 ') -eq 12.5 -and $null -eq (ConvertTo-OptionalNumber '') -and $null -eq (ConvertTo-OptionalNumber 'junk') -and $null -eq (ConvertTo-OptionalNumber $null) -and (ConvertTo-OptionalTicks '123') -eq 123 -and (ConvertTo-OptionalTicks 'x') -eq 0
+}
+CheckTry 'threads: Threads = 2 is 2 on 32 and on 12 CPUs; Threads beats Share (in an entry, in a machine override and in Jobs.Default); 64 on 32 CPUs is capped at 32; Share = 0.5 is still 16; a machine override of Share replaces the entry''s Threads' {
+    $c32 = @{ Cpus = 32; MemGb = 64; KeepFreeGb = 2 }; $c12 = @{ Cpus = 12; MemGb = 64; KeepFreeGb = 2 }
+    $rk = @{ Jobs = @{}; Free = @{ MinFreeMemGb = 8 }
+        Needs = @{ t2 = @{ MemGb = 1; Threads = 2 }; both = @{ MemGb = 1; Share = 0.5; Threads = 2 }; big = @{ MemGb = 1; Threads = 64 }; half = @{ MemGb = 1; Share = 0.5 }; ovr = @{ MemGb = 1; Threads = 2 }; ovs = @{ MemGb = 1; Share = 0.25 } }
+        Classes = @{ t2 = @{}; both = @{}; big = @{}; half = @{}; ovr = @{ builder = @{ Share = 0.5 } }; ovs = @{ builder = @{ Threads = 3 } } } }
+    $n = { param($c, $cap, $r = $rk) Get-JobNeed $c $mBuilder $r $cap }
+    $dEx = Get-JobNeed 'none' $mBuilder @{ Jobs = @{ Default = @{ MemGb = 6; Threads = 64 } }; Needs = @{}; Classes = @{}; Free = @{ MinFreeMemGb = 8 } } $c32
+    $dSh = Get-JobNeed 'none' $mBuilder @{ Jobs = @{ Default = @{ MemGb = 6; Threads = 4; Share = 0.5 } }; Needs = @{}; Classes = @{}; Free = @{ MinFreeMemGb = 8 } } $c32
+    (& $n 't2' $c32).Threads -eq 2 -and (& $n 't2' $c12).Threads -eq 2 -and (& $n 'both' $c32).Threads -eq 2 -and (& $n 'both' $c12).Threads -eq 2 -and (& $n 'big' $c32).Threads -eq 32 -and
+        (& $n 'half' $c32).Threads -eq 16 -and (& $n 'half' $c12).Threads -eq 6 -and (& $n 'ovr' $c32).Threads -eq 16 -and (& $n 'ovs' $c32).Threads -eq 3 -and $dEx.Threads -eq 32 -and $dSh.Threads -eq 4 -and
+        (& $n 't2' $c32).Grant -eq 2 -and -not (& $n 't2' $c32).Whole
+}
+CheckTry 'threads: the built-in Jobs.Default (and a Default with no thread key) is 6 GB and 2 threads whatever the CPUs; a class with no Needs entry takes it; DefaultClass names a class with Threads = 2; an Exclusive class is unchanged (the whole machine, floor = its MemGb); Threads above the CPUs is capped at them' {
+    $c32 = @{ Cpus = 32; MemGb = 64; KeepFreeGb = 2 }; $c12 = @{ Cpus = 12; MemGb = 64; KeepFreeGb = 2 }; $c8 = @{ Cpus = 8; MemGb = 16; KeepFreeGb = 2 }
+    $dr = Import-Ranking; $dr.Needs['other'] = @{ MemGb = 6; Threads = 2 }; $dr.Needs['x'] = @{ Exclusive = $true; MemGb = 12 }; $dr.Needs['w'] = @{ MemGb = 4; Threads = 64 }; $dr.DefaultClass = 'other'
+    $nm = Get-JobNeed 'nothing' $mBuilder $dr $c32; $nm12 = Get-JobNeed 'nothing' $mBuilder $dr $c12; $oc = Get-JobNeed (Get-JobClass @('make') $dr).Class $mBuilder $dr $c32
+    $noThr = Get-JobNeed 'nothing' $mBuilder @{ Jobs = @{ Default = @{ MemGb = 3 } }; Needs = @{}; Classes = @{}; Free = @{ MinFreeMemGb = 8 } } $c12
+    $x = Get-JobNeed 'x' $mBuilder $dr $c32; $w = Get-JobNeed 'w' $mBuilder $dr $c8
+    $nm.MemGb -eq 6 -and $nm.Threads -eq 2 -and $nm12.Threads -eq 2 -and $nm.From -eq 'default' -and $oc.MemGb -eq 6 -and $oc.Threads -eq 2 -and $noThr.MemGb -eq 3 -and $noThr.Threads -eq 2 -and
+        $x.Exclusive -and $x.Threads -eq 32 -and $x.MemGb -eq 64 -and $x.MinMemGb -eq 12 -and -not $w.Exclusive -and $w.Threads -eq 8 -and -not $w.Whole -and $w.MinMemGb -eq 4 -and $w.MemGb -eq 4
 }
 CheckTry 'journal text: the need and the room as the journal keeps them: rounded to 0.1, an unknown value left out, no threads for a need without a grant' {
     $n = ConvertTo-JournalNeed @{ MemGb = 6.04; Threads = 16; Exclusive = $false }; $n0 = ConvertTo-JournalNeed @{ MemGb = $null; Threads = 0; Exclusive = $true }
@@ -1824,6 +1845,10 @@ CheckTry 'orphans: two runs the probe has no line for hold Default each (ledger 
 CheckTry 'orphans: an old agent (a runner count, no run= lines) is the same: Default each' {
     $r = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 2; Runs = @() }) @() $lapM $ranking
     $r.MemGb -eq 14 -and $r.Threads -eq 0 }
+CheckTry 'orphans: with the built-in Jobs.Default (6 GB, 2 threads) an unsampled orphan reserves 6 GB and 2 threads: 32 - 6 - 6 = 20 GB (ledger 32 free), 30 threads, 1 job; two reserve 12 GB and 4 threads' {
+    $dr = Import-Ranking
+    $r = Get-MachineRoom (& $lp @{ MemFreeGb = 32; Runners = 1 }) @() $lapM $dr; $r2 = Get-MachineRoom (& $lp @{ MemFreeGb = 32; Runners = 2; Runs = @() }) @() $lapM $dr
+    $r.Orphans -eq 1 -and $r.Jobs -eq 1 -and $r.MemGb -eq 20 -and $r.Threads -eq 30 -and $r2.Orphans -eq 2 -and $r2.MemGb -eq 14 -and $r2.Threads -eq 28 }
 CheckTry 'orphans: two runs with 0.5 GB and 1 core sampled reserve 2 x 0.575 GB and 2 x 2 threads: 32 - 6 - 1.15 = 24.85 GB and 28 threads, so four 2-thread, 1 GB jobs fit beside them (a builder with MaxJobs 6); unsampled they leave none' {
     $m6 = & $dyn 'builder' 32 32 6 6 16
     $s = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 2; Runs = $o2 }) @() $m6 $ranking

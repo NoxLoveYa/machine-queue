@@ -15,8 +15,8 @@
     # timing, window, stress, portable, check and lint decide first (docs/journal.md).
     Kinds = @{ 'prepared' = 'test' }
 
-    # The class of a command that no rule and no preset classifies. Empty (the default): such a command needs -Class.
-    DefaultClass = 'test'
+    # The class of a command that no rule and no preset classifies. Empty (the default): such a command needs -Class. 'other' (see Needs) is a light class: 6 GB, 2 threads.
+    DefaultClass = 'other'
 
     # "Free" = a probe says the machine is reachable, has disk, is not flagged busy, is on AC power, and (with none of our jobs there) its CPU is under CpuIdle.
     # KeepFreeGb = the memory left for the OS and the user, by the machine's Os; a machine file's KeepFreeGb wins. Whether one more job FITS is not part of "free".
@@ -24,7 +24,8 @@
 
     # HoldSeconds: a ticket that fits nowhere and has waited that long holds its first-choice machine: later tickets are not admitted there.
     # ThreadOvercommit: the threads the jobs of a machine may reserve together = floor(logical CPUs x this). RampSeconds: a job admitted less than this before a probe
-    # started has not reached its peak memory in that probe. Default: the need of a class with no entry in Needs.
+    # started has not reached its peak memory in that probe. Default: the need of a class with no entry in Needs, and of a run no lease knows (an orphan with no usage sample):
+    # MemGb and Threads (an absolute count, at most the machine's CPUs; Share, a fraction of the CPUs, is the other form and Threads wins when both are given). Without either: 2 threads.
     # ShortJobSeconds, JumpBudgetSeconds: a machine held for a waiting exclusive job still takes a non-exclusive job whose median there is under ShortJobSeconds, until such
     # jobs have added JumpBudgetSeconds of expected run time to the holder's wait. Heavy: what a heavy run (a machine's `Heavy` key) reserves when neither the probe nor
     # the machine's own Heavy.MemGb / Threads say.
@@ -37,11 +38,13 @@
     #   Learn = @{ Enabled = $true; Live = $true; ProbeTerms = $true; Window = 10; MaxAgeDays = 30; MemMarginPct = 20; MemPlusGb = 0.25; MemMinGb = 0.5; CoresMarginPct = 25; FirstRunFloor = 0.5; AdmitPerProbe = 2; CpuFullPct = 95 }
     # BlockedSeconds: a job that waits only for reasons that are not load (every machine it could use unreachable, disk low, a busy flag with an end, on battery, maintenance)
     # gives up (exit 3, infrastructure) after that long; MaxWaitSeconds: no job waits longer in all (a class may have its own, Needs.<class>.MaxWaitSeconds). Defaults 1800 and 21600.
-    Jobs = @{ BlockedSeconds = 1800; MaxWaitSeconds = 21600; HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Share = 0.5 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300; Heavy = @{ MemGb = 8; Threads = 4 } }
+    Jobs = @{ BlockedSeconds = 1800; MaxWaitSeconds = 21600; HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Threads = 2 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300; Heavy = @{ MemGb = 8; Threads = 4 } }
 
-    # What one job of a class reserves on a machine: MemGb, Share (the fraction of the machine's logical CPUs: its thread grant), Exclusive (the whole machine: nothing else
-    # runs there meanwhile; its MemGb is the free memory above KeepFreeGb it needs to start). A class entry of a machine may override MemGb or Share for that machine.
+    # What one job of a class reserves on a machine: MemGb, Share (the fraction of the machine's logical CPUs: its thread grant) or Threads (an absolute count, at most the
+    # machine's CPUs; it wins over Share), Exclusive (the whole machine: nothing else runs there meanwhile; its MemGb is the free memory above KeepFreeGb it needs to start).
+    # A class entry of a machine may override MemGb, Share or Threads for that machine.
     Needs = @{
+        'other'       = @{ MemGb = 6; Threads = 2 }
         'build'       = @{ MemGb = 4; Share = 0.5 }
         'test'        = @{ MemGb = 6; Share = 0.5 }
         'portable'    = @{ MemGb = 2; Share = 0.25 }
@@ -56,8 +59,8 @@
 
     # Class -> machine -> entry. A machine that is not listed under a class never gets it. The key is a machine's name or `os:windows` / `os:macos`: an entry named after the
     # machine wins, else its OS's os: entry (so a new worker of that OS takes the class with no edit here). The dispatcher takes a class only through an entry of its own name.
-    # Entry keys: Run (median seconds), Sync (seconds to copy the work there), Cold (seconds of the first build in a fresh folder; sets the limit), MemGb / Share (this
-    # machine's need), NoProgress (seconds without log output before the run is stopped), Lost (seconds without a poll answer before it is given up), Interactive (run in the
+    # Entry keys: Run (median seconds), Sync (seconds to copy the work there), Cold (seconds of the first build in a fresh folder; sets the limit), MemGb / Share / Threads
+    # (this machine's need), NoProgress (seconds without log output before the run is stopped), Lost (seconds without a poll answer before it is given up), Interactive (run in the
     # logged-on user's session), Env (variables for the command; {root} is the machine's root), and on the dispatcher's entry:
     #   Split    = the dispatcher takes the class only while every machine that could run it is full or held AND the estimated wait for them is over SplitWaitMinutes,
     #              or while they are all unreachable (the offline fallback);
@@ -66,6 +69,8 @@
     Classes = @{
         'build'       = @{ mini = @{ Run = 10; Sync = 3; Cold = 240; MemGb = 3 }; builder = @{ Run = 16; Sync = 3; Cold = 280 }; desktop = @{ Run = 12; Sync = 0; Split = $true } }
         'test'        = @{ builder = @{ Run = 100; Sync = 3; Cold = 360 }; desktop = @{ Run = 100; Sync = 0; Split = $true } }
+        # the DefaultClass: a command no rule classifies, light (6 GB, 2 threads) wherever it runs
+        'other'       = @{ 'os:windows' = @{ Run = 60; Sync = 3; Cold = 120 }; desktop = @{ Run = 60; Sync = 0; Split = $true } }
         'portable'    = @{ mini = @{ Run = 5; Sync = 3; Cold = 120 }; builder = @{ Run = 15; Sync = 3; Cold = 280 }; desktop = @{ Run = 10; Sync = 0; Split = $true } }
         # every Windows worker takes it, with no edit here: an os: entry only
         'script-test' = @{ 'os:windows' = @{ Run = 200; Sync = 3; Cold = 120 }; desktop = @{ Run = 200; Sync = 0; Split = $true } }

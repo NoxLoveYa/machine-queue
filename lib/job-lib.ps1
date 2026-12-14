@@ -14,7 +14,7 @@ $script:RankingTableKeys = @('Free', 'Jobs', 'Limit')
 function Get-RankingDefaults {
     @{
         Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; CpuIdle = 30; ProbeSeconds = 30 }
-        Jobs = @{ HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Share = 0.5 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300 }
+        Jobs = @{ HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Threads = 2 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300 }
         Limit = @{ Factor = 3; PlusSeconds = 120; ColdFactor = 2 }
         Needs = @{}; Classes = @{}; First = @(); Unforced = @(); DefaultClass = ''; FallbackSeconds = 180
     }
@@ -501,19 +501,40 @@ function Get-MachineCapacity($probe, $m, $Ranking) {
     }
     @{ MemGb = $mem; Cpus = $(if ($null -ne $cpu) { [int]$cpu } else { $null }); KeepFreeGb = [double]$keep }
 }
-function Get-ThreadShare([double]$share, $cap) { [Math]::Max(1, [int][Math]::Floor($share * [int]$cap.Cpus + 1e-9)) }
+# The threads of a need: $threads (an absolute count, at most the machine's CPUs) when given, else max(1, floor($share x the machine's CPUs)).
+function Get-ThreadShare([double]$share, $cap, $threads = $null) {
+    if ($null -ne $threads) { return [Math]::Min([int]$cap.Cpus, [Math]::Max(1, [int][Math]::Floor([double]$threads + 1e-9))) }
+    [Math]::Max(1, [int][Math]::Floor($share * [int]$cap.Cpus + 1e-9))
+}
+# The thread setting of a table entry layered on $spec (@{ Share; Threads }, one of them $null): the entry's Threads (an absolute count) wins over its Share, either
+# replaces what $spec held, an entry with neither leaves $spec as it was.
+function Update-ThreadSpec($spec, $entry) {
+    if (-not $entry) { return $spec }
+    $t = $entry.Threads; $s = $entry.Share
+    if ($null -ne $t) { return @{ Share = $null; Threads = [double]$t } }
+    if ($null -ne $s) { return @{ Share = [double]$s; Threads = $null } }
+    $spec
+}
+function Get-SpecThreads($spec, $cap) { if ($cap.Cpus) { Get-ThreadShare $(if ($null -ne $spec.Share) { $spec.Share } else { 0.0 }) $cap $spec.Threads } else { 0 } }
 function Get-ThreadLimit($cap, $Ranking) {
     $over = 1.0; if ($Ranking.Jobs -and $null -ne $Ranking.Jobs.ThreadOvercommit) { $over = [double]$Ranking.Jobs.ThreadOvercommit }
     [Math]::Max(1, [int][Math]::Floor([int]$cap.Cpus * $over + 1e-9))
 }
 # What the Default entry (a class without a Needs entry, a run no lease knows) reserves on the machine: @{ MemGb; Threads }.
 function Get-DefaultNeed($m, $cap, $Ranking) {
-    $mem = 6.0; $share = 0.5
-    if ($Ranking.Jobs -and $Ranking.Jobs.Default) { if ($null -ne $Ranking.Jobs.Default.MemGb) { $mem = [double]$Ranking.Jobs.Default.MemGb }; if ($null -ne $Ranking.Jobs.Default.Share) { $share = [double]$Ranking.Jobs.Default.Share } }
-    @{ MemGb = $mem; Threads = $(if ($cap.Cpus) { Get-ThreadShare $share $cap } else { 0 }) }
+    $mem = 6.0; $spec = Get-DefaultThreadSpec $Ranking
+    if ($Ranking.Jobs -and $Ranking.Jobs.Default -and $null -ne $Ranking.Jobs.Default.MemGb) { $mem = [double]$Ranking.Jobs.Default.MemGb }
+    @{ MemGb = $mem; Threads = Get-SpecThreads $spec $cap }
+}
+# Jobs.Default's thread setting: Threads (absolute) or Share (of the CPUs); with neither, 2 threads.
+function Get-DefaultThreadSpec($Ranking) {
+    $spec = @{ Share = $null; Threads = 2.0 }
+    if ($Ranking.Jobs -and $Ranking.Jobs.Default) { $spec = Update-ThreadSpec $spec $Ranking.Jobs.Default }
+    $spec
 }
 # What one job of $class reserves on machine $m: @{ MemGb; MinMemGb; Threads; Exclusive; Whole }. Needs[class] (Jobs.Default without one), the class's machine
-# entry overriding MemGb or Share; Threads = max(1, floor(Share x logical CPUs)), 0 = unknown capacity (no thread cap). Exclusive: the whole machine
+# entry overriding MemGb, Share or Threads; Threads = the entry's Threads (absolute, at most the CPUs; it wins over Share) else max(1, floor(Share x logical CPUs)), else
+# (Jobs.Default with neither) 2; 0 = unknown capacity (no thread cap). Exclusive: the whole machine
 # (MemGb = its memory, Threads = its CPUs). A need above the capacity (what an empty machine has room for) is clamped to it and marked Whole: it
 # fits only an empty machine, so it never waits for ever. A Whole or Exclusive job is not compared with the room (an empty machine has room for the
 # clamped need by definition), but it needs MinMemGb free memory. Exclusive: the class's MemGb (at most what an empty machine has room for, capacity minus
@@ -535,13 +556,12 @@ function Get-JobNeed([string]$class, $m, $Ranking, $cap = $null, $Estimate = $nu
         $xt = $(if ($cap.Cpus) { [int]$cap.Cpus } else { 0 })
         return @{ MemGb = $(if ($cap.MemGb) { [double]$cap.MemGb } else { 0.0 }); MinMemGb = [double]$floor; Threads = $xt; Grant = $xt; Exclusive = $true; Whole = $true; From = 'class'; Runs = 0; Match = '' }
     }
-    $mem = $def.MemGb; $share = 0.5; $from = if ($entry) { 'class' } else { 'default' }
-    if ($Ranking.Jobs -and $Ranking.Jobs.Default -and $null -ne $Ranking.Jobs.Default.Share) { $share = [double]$Ranking.Jobs.Default.Share }
-    if ($entry) { if ($entry.ContainsKey('MemGb')) { $mem = [double]$entry.MemGb }; if ($entry.ContainsKey('Share')) { $share = [double]$entry.Share } }
+    $mem = $def.MemGb; $spec = Get-DefaultThreadSpec $Ranking; $from = if ($entry) { 'class' } else { 'default' }
+    if ($entry) { if ($entry.ContainsKey('MemGb')) { $mem = [double]$entry.MemGb }; $spec = Update-ThreadSpec $spec $entry }
     $table = $Ranking.Classes[$class]
     $name = Get-MachineProp $m 'Name'
-    if ($table -and $name -and $table.ContainsKey($name)) { $e = $table[$name]; if ($e.ContainsKey('MemGb')) { $mem = [double]$e.MemGb; $from = 'class' }; if ($e.ContainsKey('Share')) { $share = [double]$e.Share; $from = 'class' } }
-    $threads = if ($cap.Cpus) { Get-ThreadShare $share $cap } else { 0 }
+    if ($table -and $name -and $table.ContainsKey($name)) { $e = $table[$name]; if ($e.ContainsKey('MemGb')) { $mem = [double]$e.MemGb; $from = 'class' }; if ($null -ne $e.Share -or $null -ne $e.Threads) { $from = 'class' }; $spec = Update-ThreadSpec $spec $e }
+    $threads = Get-SpecThreads $spec $cap
     # What the command used before (Get-NeedEstimate; the caller's, per ticket): its memory replaces the table's (it may be above it: reserving less than a job has used is how a
     # machine runs out of memory), its cores shrink the thread RESERVATION. The thread GRANT (CARGO_BUILD_JOBS, RUST_TEST_THREADS) is not learned: it stays the class's share.
     $learned = $false; $cores = 0
