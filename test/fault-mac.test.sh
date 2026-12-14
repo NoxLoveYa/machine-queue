@@ -88,6 +88,7 @@ JOB_RUN_ID='$2'
 JOB_ROOT='$1/root'
 JOB_WORKTREE='$3'
 JOB_REF='wip/t'
+JOB_COMMIT='$(git -C "$1/src" rev-parse HEAD)'
 JOB_SLOTS=1
 JOB_AUTOCRLF='input'
 JOB_REPO_ID=''

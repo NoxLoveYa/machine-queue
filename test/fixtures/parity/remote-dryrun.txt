@@ -3,7 +3,7 @@ args: -DryRun -RunId 20260101-000000-0000 -Machine builder,mini -- cargo test -p
 remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
 plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
   1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via builder:C:/mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
      the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
   4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
@@ -13,7 +13,9 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "runId":  "20260101-000000-0000",
         "root":  "C:\\mq",
         "worktree":  "app-<key>",
-        "ref":  "wip/app-<key>",
+        "ref":  "wip-run/20260101-000000-0000",
+        "commit":  "<sha40>",
+        "checkout":  "shared",
         "slots":  4,
         "interactive":  false,
         "autocrlf":  "true",
@@ -38,7 +40,7 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
     }
 plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
   1. prepare   : ~/mq/repo.git (bare), wt, run, bin, slot, lock; reads the busy flag ~/mq/busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via mini:mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via mini:mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
      the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
   4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
@@ -47,7 +49,9 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
     JOB_RUN_ID='20260101-000000-0000'
     JOB_ROOT="$HOME"'/mq'
     JOB_WORKTREE='app-<key>'
-    JOB_REF='wip/app-<key>'
+    JOB_REF='wip-run/20260101-000000-0000'
+    JOB_COMMIT='<sha40>'
+    JOB_CHECKOUT='shared'
     JOB_SLOTS=3
     JOB_AUTOCRLF='input'
     JOB_REPO_ID='<sha40>'
@@ -66,7 +70,7 @@ args: -DryRun -RunId 20260101-000000-0000 -Machine builder -- cargo test -p app-
 remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
 plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
   1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via builder:C:/mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
      the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
   4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
@@ -76,7 +80,9 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "runId":  "20260101-000000-0000",
         "root":  "C:\\mq",
         "worktree":  "app-<key>",
-        "ref":  "wip/app-<key>",
+        "ref":  "wip-run/20260101-000000-0000",
+        "commit":  "<sha40>",
+        "checkout":  "shared",
         "slots":  4,
         "interactive":  false,
         "autocrlf":  "true",
@@ -105,7 +111,7 @@ args: -DryRun -RunId 20260101-000000-0000 -Machine mini -- cargo xwin check -p a
 remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
 plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
   1. prepare   : ~/mq/repo.git (bare), wt, run, bin, slot, lock; reads the busy flag ~/mq/busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via mini:mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via mini:mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
      the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
   4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
@@ -114,7 +120,9 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
     JOB_RUN_ID='20260101-000000-0000'
     JOB_ROOT="$HOME"'/mq'
     JOB_WORKTREE='app-<key>'
-    JOB_REF='wip/app-<key>'
+    JOB_REF='wip-run/20260101-000000-0000'
+    JOB_COMMIT='<sha40>'
+    JOB_CHECKOUT='shared'
     JOB_SLOTS=3
     JOB_AUTOCRLF='input'
     JOB_REPO_ID='<sha40>'
@@ -133,7 +141,7 @@ args: -DryRun -RunId 20260101-000000-0000 -- cargo build
 remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
 plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
   1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via builder:C:/mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
      the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
   4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
@@ -143,7 +151,9 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "runId":  "20260101-000000-0000",
         "root":  "C:\\mq",
         "worktree":  "app-<key>",
-        "ref":  "wip/app-<key>",
+        "ref":  "wip-run/20260101-000000-0000",
+        "commit":  "<sha40>",
+        "checkout":  "shared",
         "slots":  4,
         "interactive":  false,
         "autocrlf":  "true",
@@ -170,7 +180,7 @@ args: -DryRun -RunId 20260101-000000-0000 -Machine builder,mini -- powershell -N
 remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
 plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
   1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via builder:C:/mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
      the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
   4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
@@ -180,7 +190,9 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "runId":  "20260101-000000-0000",
         "root":  "C:\\mq",
         "worktree":  "app-<key>",
-        "ref":  "wip/app-<key>",
+        "ref":  "wip-run/20260101-000000-0000",
+        "commit":  "<sha40>",
+        "checkout":  "shared",
         "slots":  4,
         "interactive":  false,
         "autocrlf":  "true",
@@ -205,7 +217,7 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
     }
 plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
   1. prepare   : ~/mq/repo.git (bare), wt, run, bin, slot, lock; reads the busy flag ~/mq/busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via mini:mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via mini:mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
      the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
   4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
@@ -214,7 +226,9 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
     JOB_RUN_ID='20260101-000000-0000'
     JOB_ROOT="$HOME"'/mq'
     JOB_WORKTREE='app-<key>'
-    JOB_REF='wip/app-<key>'
+    JOB_REF='wip-run/20260101-000000-0000'
+    JOB_COMMIT='<sha40>'
+    JOB_CHECKOUT='shared'
     JOB_SLOTS=3
     JOB_AUTOCRLF='input'
     JOB_REPO_ID='<sha40>'
@@ -233,7 +247,7 @@ args: -DryRun -RunId 20260101-000000-0000 -Machine builder,mini -- bash test/run
 remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
 plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
   1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via builder:C:/mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
      the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
   4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
@@ -243,7 +257,9 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "runId":  "20260101-000000-0000",
         "root":  "C:\\mq",
         "worktree":  "app-<key>",
-        "ref":  "wip/app-<key>",
+        "ref":  "wip-run/20260101-000000-0000",
+        "commit":  "<sha40>",
+        "checkout":  "shared",
         "slots":  4,
         "interactive":  false,
         "autocrlf":  "true",
@@ -266,7 +282,7 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
     }
 plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
   1. prepare   : ~/mq/repo.git (bare), wt, run, bin, slot, lock; reads the busy flag ~/mq/busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via mini:mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via mini:mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
      the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
   4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
@@ -275,7 +291,9 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
     JOB_RUN_ID='20260101-000000-0000'
     JOB_ROOT="$HOME"'/mq'
     JOB_WORKTREE='app-<key>'
-    JOB_REF='wip/app-<key>'
+    JOB_REF='wip-run/20260101-000000-0000'
+    JOB_COMMIT='<sha40>'
+    JOB_CHECKOUT='shared'
     JOB_SLOTS=3
     JOB_AUTOCRLF='input'
     JOB_REPO_ID='<sha40>'
@@ -294,7 +312,7 @@ args: -DryRun -RunId 20260101-000000-0000 -Machine builder,mini -- powershell -N
 remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
 plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
   1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via builder:C:/mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
      the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
   4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
@@ -304,7 +322,9 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "runId":  "20260101-000000-0000",
         "root":  "C:\\mq",
         "worktree":  "app-<key>",
-        "ref":  "wip/app-<key>",
+        "ref":  "wip-run/20260101-000000-0000",
+        "commit":  "<sha40>",
+        "checkout":  "shared",
         "slots":  4,
         "interactive":  false,
         "autocrlf":  "true",
@@ -329,7 +349,7 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
     }
 plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
   1. prepare   : ~/mq/repo.git (bare), wt, run, bin, slot, lock; reads the busy flag ~/mq/busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via mini:mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via mini:mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
      the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
   4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
@@ -338,7 +358,9 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
     JOB_RUN_ID='20260101-000000-0000'
     JOB_ROOT="$HOME"'/mq'
     JOB_WORKTREE='app-<key>'
-    JOB_REF='wip/app-<key>'
+    JOB_REF='wip-run/20260101-000000-0000'
+    JOB_COMMIT='<sha40>'
+    JOB_CHECKOUT='shared'
     JOB_SLOTS=3
     JOB_AUTOCRLF='input'
     JOB_REPO_ID='<sha40>'
@@ -357,7 +379,7 @@ args: -DryRun -RunId 20260101-000000-0000 -Machine builder -Interactive -Limit 6
 remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
 plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
   1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via builder:C:/mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
      the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
   4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
@@ -367,7 +389,9 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "runId":  "20260101-000000-0000",
         "root":  "C:\\mq",
         "worktree":  "app-<key>",
-        "ref":  "wip/app-<key>",
+        "ref":  "wip-run/20260101-000000-0000",
+        "commit":  "<sha40>",
+        "checkout":  "shared",
         "slots":  4,
         "interactive":  false,
         "autocrlf":  "true",
@@ -406,7 +430,7 @@ args: -DryRun -RunId 20260101-000000-0000 -Machine builder -- cargo test
 remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
 plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
   1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via builder:C:/mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
      the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
   4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
@@ -416,7 +440,9 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "runId":  "20260101-000000-0000",
         "root":  "C:\\mq",
         "worktree":  "app-<key>",
-        "ref":  "wip/app-<key>",
+        "ref":  "wip-run/20260101-000000-0000",
+        "commit":  "<sha40>",
+        "checkout":  "shared",
         "slots":  4,
         "interactive":  false,
         "autocrlf":  "true",
@@ -463,7 +489,7 @@ args: -DryRun -RunId 20260101-000000-0000 -Machine builder -AllowUntracked *.exe
 remote: worktree 'app-<key>', sync commit <sync10> (HEAD <head> + local changes), run id 20260101-000000-0000
 plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
   1. prepare   : C:\mq\repo.git (bare), wt, run, bin, slot, lock; reads the busy flag C:\mq\busy
-  2. push      : <sync10> -> refs/heads/wip/app-<key> via builder:C:/mq/repo.git
+  2. push      : <sync10> -> refs/heads/wip-run/20260101-000000-0000 via builder:C:/mq/repo.git
   3. start     : run id 20260101-000000-0000, runner detached (Win32_Process.Create), <n> script lines
      the runner: waits for slot 1..4, stops leftover processes under C:\mq\wt\app-<key>, fetch + checkout -f (true autocrlf), runs the command
   4. poll      : every 5 s, C:\mq\run\20260101-000000-0000\log|exit|heartbeat; exit 3 = infrastructure
@@ -473,7 +499,9 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "runId":  "20260101-000000-0000",
         "root":  "C:\\mq",
         "worktree":  "app-<key>",
-        "ref":  "wip/app-<key>",
+        "ref":  "wip-run/20260101-000000-0000",
+        "commit":  "<sha40>",
+        "checkout":  "shared",
         "slots":  4,
         "interactive":  false,
         "autocrlf":  "true",

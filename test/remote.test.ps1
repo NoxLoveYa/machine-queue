@@ -138,6 +138,21 @@ $one = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Com
 Check 'job file (Windows): a one-word command stays an array' (@($one.command).Count -eq 1 -and $one.command[0] -eq 'hostname')
 $ju = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = $cmd })
 Check 'job file (macOS): LF only, one JOB_CMD array' ($ju -notmatch "`r" -and $ju -match "(?m)^JOB_CMD=\('cargo' ")
+# the run's own refs, the commit the runner must find at HEAD, and the checkout mode (docs/transport.md "Sync", docs/scheduler.md "Checkout")
+$sha = 'ab' * 20
+$jk = (New-JobFile $a ([ordered]@{ RunId = '20261214-120000-ab12'; Worktree = 'w'; Ref = (Get-RunRef '20261214-120000-ab12'); Commit = $sha.ToUpperInvariant(); Command = @('x') })) | ConvertFrom-Json
+$jkp = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Commit = $sha; Checkout = 'per-run'; Command = @('x') })) | ConvertFrom-Json
+$jkm = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Commit = $sha; Checkout = 'per-run'; Command = @('x') })
+$jkd = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Commit = $sha; Checkout = 'anything'; Command = @('x') })
+Check 'run refs: wip-run/<run id> and wipsub-run/<run id>/<key> are two folders of the ref tree (no file/folder clash), and the worktree''s name is not in them' (
+    (Get-RunRef '20261214-120000-ab12') -eq 'wip-run/20261214-120000-ab12' -and (Get-SubRef '20261214-120000-ab12' 'libs/sub') -eq 'wipsub-run/20261214-120000-ab12/2848795fc7d0df61' -and
+    (Get-RunRef 'a') -notlike 'wip/*' -and (Get-SubRef 'a' 'x') -notlike 'wip-run*')
+Check 'job file: the commit (lower case) and the checkout mode reach the runner on both OS; the default and anything but per-run is shared' (
+    $jk.commit -eq $sha -and $jk.ref -eq 'wip-run/20261214-120000-ab12' -and $jk.checkout -eq 'shared' -and $jkp.checkout -eq 'per-run' -and $jkm -match "(?m)^JOB_COMMIT='$sha'$" -and $jkm -match "(?m)^JOB_CHECKOUT='per-run'$" -and $jkd -match "(?m)^JOB_CHECKOUT='shared'$")
+$rkTable = @{ Classes = @{ scr = @{ a = @{ Run = 10; Checkout = 'per-run' }; b = @{ Run = 10; Checkout = 'Shared' }; c = @{ Run = 10 }; d = @{ Run = 10; Checkout = 'PER-RUN' } }; plain = @{ a = @{ Run = 10 } } } }
+Check 'Get-ClassCheckout: per-run only where the class entry of that machine says so (any case); no entry, no class, no ranking, another value: shared' (
+    (Get-ClassCheckout 'scr' 'a' $rkTable) -eq 'per-run' -and (Get-ClassCheckout 'scr' 'd' $rkTable) -eq 'per-run' -and (Get-ClassCheckout 'scr' 'b' $rkTable) -eq 'shared' -and (Get-ClassCheckout 'scr' 'c' $rkTable) -eq 'shared' -and
+    (Get-ClassCheckout 'scr' 'zz' $rkTable) -eq 'shared' -and (Get-ClassCheckout 'plain' 'a' $rkTable) -eq 'shared' -and (Get-ClassCheckout 'nope' 'a' $rkTable) -eq 'shared' -and (Get-ClassCheckout '' 'a' $rkTable) -eq 'shared' -and (Get-ClassCheckout 'scr' 'a' $null) -eq 'shared')
 if ($bash) {
     $jf = Join-Path $work 'job.sh'; [IO.File]::WriteAllText($jf, $ju, (New-Object Text.UTF8Encoding $false))
     $r = Invoke-Bash @('-c', ". '$($jf.Replace('\', '/'))'; HOME=/h; printf '%s|' `"`$JOB_RUN_ID`" `"`${JOB_CMD[@]}`"; printf '%s' `"`$JOB_AUTOCRLF`"")
@@ -425,5 +440,7 @@ $pwin = (Format-Plan $a 'wt1' ('a' * 40) 'r1' @('cargo', 'test')) -join "`n"
 $pmac = (Format-Plan $b 'wt1' ('a' * 40) 'r1' @('cargo', 'xwin', 'check')) -join "`n"
 Check 'plan (Windows): prepare, push forms, Win32_Process.Create, slots, leftover folder, poll' ($pwin -match 'C:\\mq\\repo\.git \(bare\)' -and $pwin -match 'bld-a:C:/mq/repo\.git' -and $pwin -match 'Win32_Process\.Create' -and $pwin -match 'C:\\mq\\wt\\wt1' -and $pwin -match 'every 5 s' -and $pwin -match '"cargo"')
 Check 'plan (macOS): scp push, nohup caffeinate, LF job file, the command' ($pmac -match 'bld-b:mq/repo\.git' -and $pmac -match 'nohup caffeinate -i' -and $pmac -match "JOB_CMD=\('cargo' 'xwin' 'check'\)" -and $pmac -match '~/mq/wt/wt1')
+$pper = (Format-Plan $a 'wt1' ('a' * 40) '20261214-120000-ab12' @('x') '' '' '' 'per-run') -join "`n"
+Check 'plan: the push goes to the run''s own ref, the commit is in the job file, and a per-run checkout shows its folder <key>@<n>' ($pwin -match 'refs/heads/wip-run/r1' -and $pper -match 'refs/heads/wip-run/20261214-120000-ab12' -and $pper -match '"commit":\s+"a{40}"' -and $pper -match '"checkout":\s+"per-run"' -and $pper -match [regex]::Escape('C:\mq\wt\wt1@<n>') -and $pwin -notmatch '@<n>')
 
 Complete-Tests

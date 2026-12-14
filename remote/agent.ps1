@@ -144,6 +144,23 @@ function Lock-Dir([string]$dir) {
 # Deletes the worktree folder $name under the worktree's lock: 'deleted', 'locked' (a run holds the lock), 'failed' (not renamed: something
 # inside is open, or this process cannot name itself). The folder is renamed to wt\.trash-* first and the trash deleted after the lock is
 # released, so a run that starts later finds a clean place, and a half-failed delete never leaves a marker-less folder behind.
+function Remove-OldRunRefs([bool]$apply, [int]$maxAgeHours = 24) {
+    # The refs a run pushed to repo.git (wip-run/<run id>, wipsub-run/<run id>/<key>) are deleted by its runner once it has checked out. The ones that stay are those of a run that died or
+    # never started, and the single refs of the older layout (wip/<worktree key>, wipsub/<worktree key>/<key>: one per worktree, overwritten by every run). A ref goes when its commit
+    # (made by the controller just before the push) is older than $maxAgeHours: a run waits at most 10 + 10 minutes between the push and its fetch, so a younger one may still be wanted.
+    # Returns how many there are (deleted when $apply). A failure never fails the prune.
+    $gd = "$Root\repo.git"; $n = 0
+    try {
+        if (-not (Test-Path "$gd\HEAD")) { return 0 }
+        $cut = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $maxAgeHours * 3600
+        foreach ($l in @(& git --git-dir $gd for-each-ref '--format=%(refname) %(committerdate:unix)' refs/heads/wip-run refs/heads/wipsub-run refs/heads/wip refs/heads/wipsub 2>$null)) {
+            if ("$l" -notmatch '^(refs/heads/\S+) (\d+)$' -or [long]$Matches[2] -gt $cut) { continue }
+            $n++
+            if ($apply) { & git --git-dir $gd update-ref -d $Matches[1] 2>&1 | Out-Null }
+        }
+    } catch { }
+    $n
+}
 function Remove-Worktree([string]$name) {
     if ((Get-PidInfo $me).Start -le 0) { return 'failed' }
     $lock = "$Root\lock\$name"
@@ -415,7 +432,8 @@ switch ($Action) {
         # common dir); anything else is `foreign` and never touched nor counted. stale = ours, its controller worktree is gone; lru = over the
         # disk budget, least recently used first; locked (a live runner holds its lock, or leased, or a run took it meanwhile) is never
         # touched. A delete takes the worktree's lock first, renames the folder to wt\.trash-* (it fails when anything inside is open: the
-        # folder is skipped whole) and deletes the trash; every -Apply clears leftover trash.
+        # folder is skipped whole) and deletes the trash; every -Apply clears leftover trash. A per-run folder `<name>@<n>` has its own lock (`lock\<name>@<n>`)
+        # and is leased with its worktree `<name>`. `REFS|<n>|deleted` counts the refs of dead runs and of the older layout that -Apply deleted (Remove-OldRunRefs).
         $keep = @([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($KeepB64)) -split "`n" | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
         if ($keep.Count -eq 0 -or -not $Repo -or -not $Clone) { Out-Line 'RC-FAIL no worktree list, repository id or clone: nothing is ours to judge'; exit 3 }
         $cloneNorm = "$Clone".Trim().ToLowerInvariant()
@@ -423,6 +441,7 @@ switch ($Action) {
         foreach ($d in Get-ChildItem "$Root\lock" -Directory -ErrorAction SilentlyContinue) {
             if ($d.Name -notlike '*.stale.*' -and (Test-Alive (Read-Small "$($d.FullName)\pid"))) { $locked += $d.Name }
         }
+        $oldRefs = Remove-OldRunRefs ([int]$Apply -eq 1)
         if ([int]$Apply -eq 1) { foreach ($d in Get-ChildItem "$Root\wt" -Directory -Force -Filter '.trash-*' -ErrorAction SilentlyContinue) { & cmd.exe /c rd /s /q "`"$($d.FullName)`"" 2>&1 | Out-Null } }
         $rows = @(foreach ($d in Get-ChildItem "$Root\wt" -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.trash-*' }) {
             $mb = [long]((Get-TreeBytes $d.FullName) / 1MB)
@@ -435,7 +454,7 @@ switch ($Action) {
                     elseif ($l -like 'clone=*') { $mClone = $l.Substring(6).Trim().ToLowerInvariant() } elseif ($l -like 'name=*') { $mName = $l.Substring(5).Trim() }
                 }
             } catch { }
-            $st = if (-not $mRepo -or -not $mPath -or $mRepo -ne $Repo -or $mClone -ne $cloneNorm -or $mName -ne $d.Name) { 'foreign' } elseif ($locked -contains $d.Name) { 'locked' } elseif ($keep -notcontains $mPath) { 'stale' } else { 'keep' }
+            $st = if (-not $mRepo -or -not $mPath -or $mRepo -ne $Repo -or $mClone -ne $cloneNorm -or $mName -ne $d.Name) { 'foreign' } elseif ($locked -contains $d.Name -or $locked -contains ($d.Name -replace '@\d+$', '')) { 'locked' } elseif ($keep -notcontains $mPath) { 'stale' } else { 'keep' }
             [pscustomobject]@{ Name = $d.Name; Mb = $mb; Time = [DateTimeOffset]::new($t).ToUnixTimeSeconds(); Status = $st; Path = $d.FullName; Deleted = 0 }
         })
         $total = ($rows | Where-Object { $_.Status -ne 'foreign' } | Measure-Object Mb -Sum).Sum
@@ -457,6 +476,7 @@ switch ($Action) {
             }
             Out-Line "WT|$($r.Name)|$($r.Mb)|$($r.Time)|$($r.Status)|$($r.Deleted)"
         }
+        Out-Line "REFS|$oldRefs|$(if ([int]$Apply -eq 1) { 'deleted' } else { 'stale' })"
         Out-Line 'RC-OK pruned'
     }
     'probe' {

@@ -46,7 +46,7 @@ Actions and their answers (every answer is `RC...` lines; exit 3 with `RC-FAIL <
 | `start` | claims the run id (exclusive file), writes the job and the runner into the run folder, starts the runner detached (Windows: `Win32_Process.Create`, or a hidden scheduled task for `Interactive`; macOS: `nohup caffeinate -i bash`) | `RC-STARTED <pid>` (a repeated start of the same id answers the same pid) |
 | `poll` | records that somebody follows the run, returns the new log bytes | `RC\|state\|exit\|age\|offset\|base64 chunk\|infra\|peak\|usage` |
 | `stop` | writes `stop` (`hand` with `Why = hand`), waits for a live runner to end its job, else ends the command of a runner that is gone and closes the run | `RC-STOPPED ...` |
-| `prune` | lists the worktree folders of this repository and clone and deletes the stale ones (`Apply = 1`) | `WT\|name\|MB\|last use\|status\|deleted` lines, `RC-OK pruned` |
+| `prune` | lists the worktree folders of this repository and clone and deletes the stale ones (`Apply = 1`), and the refs of dead runs and of the older layout ([Sync](#sync-the-refs-and-the-checked-out-commit)) | `WT\|name\|MB\|last use\|status\|deleted` lines, `REFS\|n\|deleted` (`stale` without `Apply`), `RC-OK pruned` |
 | `probe` | what the queue needs to place a job | `key=value` lines |
 
 **Poll line.** `state` is `starting`, `waiting-worktree`, `waiting-slot`, `syncing`, `running`, `done` or `missing`. `exit` is empty until the run ends.
@@ -84,7 +84,8 @@ Another toolchain does not mend while a job waits, so the queue reports it as a 
 
 | Windows field / macOS variable | Meaning |
 |---|---|
-| `runId`, `root`, `worktree`, `ref`, `slots` / `JOB_RUN_ID`, `JOB_ROOT`, `JOB_WORKTREE`, `JOB_REF`, `JOB_SLOTS` | the run, the build root, the folder `wt/<worktree key>`, the pushed ref `wip/<key>`, the slot count (the machine's `MaxJobs`) |
+| `runId`, `root`, `worktree`, `ref`, `slots` / `JOB_RUN_ID`, `JOB_ROOT`, `JOB_WORKTREE`, `JOB_REF`, `JOB_SLOTS` | the run, the build root, the worktree key (its folder is `wt/<worktree key>`, or `wt/<worktree key>@<n>` for a per-run checkout), the pushed ref `wip-run/<run id>`, the slot count (the machine's `MaxJobs`) |
+| `commit`, `checkout` / `JOB_COMMIT`, `JOB_CHECKOUT` | the sha the runner must find at `HEAD` after its checkout (required: a job file without one ends as infrastructure); `per-run` or `shared` (default; anything but `per-run` is shared), see [Sync](#sync-the-refs-and-the-checked-out-commit) and [Folders](#folders-shared-and-per-run) |
 | `autocrlf`, `repoId`, `ownerPath`, `clonePath` / `JOB_AUTOCRLF`, `JOB_REPO_ID`, `JOB_OWNER_PATH`, `JOB_CLONE_PATH` | git setting and the data of the owner marker |
 | `pollLimit`, `slotLimit` / `JOB_POLL_LIMIT`, `JOB_SLOT_LIMIT` | seconds without a poll before the run stops (infra), and waiting for a free slot before it gives up (infra) |
 | `limit`, `idleSeconds`, `idleCpuSeconds` / `JOB_LIMIT`, `JOB_IDLE_SECONDS`, `JOB_IDLE_CPU` | the time limit and the hang rule (below); 0 = off |
@@ -93,10 +94,35 @@ Another toolchain does not mend while a job waits, so the queue reports it as a 
 | `prefix` / `JOB_PREFIX` | the project's `Prefix`; absent in an old job file means `mq` |
 | `interactive`, `test*` / `JOB_TEST_*` | Windows interactive run; test hooks, one table (`RunnerHooks` in `lib/remote-lib.ps1`, set through `MQ_REMOTE_TEST_<NAME>`; a runner ignores the ones it has no use for): `testDelayInSyncMs` / `JOB_TEST_DELAY_IN_SYNC_MS` (the runner's sync is a call that hangs for that long, a stop or a dead runner ends it); Windows: `testSyncChild` / `testSyncCaptureChild` (a `ping` of that packet size starts during the sync as a hung git would, through the logged / the captured call; the sync job must take it); macOS only: `testDelayInTickMs` / `JOB_TEST_DELAY_IN_TICK_MS` (the first usage tick stalls while it holds the usage lock), `testDelayInSpawnMs` (a command's or sync call's own registration waits that long before it writes `<pid> <start>`), `testSamplePsFail` (the watchdog's sample cannot read the process list), `testNoPerl` (the `date` fallback of the command's seconds) |
 
-The runner takes the worktree lock, a slot, syncs (`git fetch` of the ref from `<root>/repo.git`, `checkout -f --detach`), writes `.<prefix>-owner`
-(`repo`, `path`, `clone`, `name`), then runs the command with `MQ_REMOTE_RUN=<run id>` set. Windows starts the command **inside a Job Object** (the sync's git calls in another one), macOS in
+The runner takes the worktree lock (a shared checkout) or a slot and then a folder lock (a per-run checkout), syncs (`git fetch` of the run's ref from `<root>/repo.git`, `checkout -f --detach`, `HEAD` = `commit`), writes `.<prefix>-owner`
+(`repo`, `path`, `clone`, `name` = the folder's own name), then runs the command with `MQ_REMOTE_RUN=<run id>` set. Windows starts the command **inside a Job Object** (the sync's git calls in another one), macOS in
 its own process group; the run's watchdog samples only that run's processes and ends only those. No tool path is hard-coded: a tool folder is a
 `PathAppend` entry of the machine (for example `%USERPROFILE%\.cargo\bin`).
+
+### Sync: the refs and the checked-out commit
+
+A run tests exactly the code it was given. Every run pushes to refs of its own in `<root>/repo.git`: the worktree's sync commit to `refs/heads/wip-run/<run id>`, a submodule's to
+`refs/heads/wipsub-run/<run id>/<key>` ([Submodules](#submodules)). The run id (not the worktree key, which may hold `..`) names them: it is unique per run, so a second run of the same
+worktree, another machine's run or a retry never overwrites what a run that is pushed but not yet fetched is about to check out (before this, every run pushed `wip/<worktree key>` and
+the first run could test the second one's tree). `wip-run/<id>` and `wipsub-run/<id>/<key>` are two folders of the ref tree, so no ref is a file and a folder at once, and the older
+`wip/*` branches cannot clash with them.
+
+The job file carries the sync commit's sha. After `checkout -f --detach` the runner reads `HEAD` and compares: a different one (the ref was overwritten, or it is not this run's) ends the run as
+infrastructure, `runner error: the checkout is at '<sha>', not at the commit this run was given ('<sha>'; ref <ref>)`, before the command starts; the queue moves the job on. The runner
+deletes the run's refs once the checkout (submodules included) has read them, and again on every way out, and deletes its own tracking ref in the folder. A run that dies leaves its refs: the
+agent's `prune` (`Apply = 1`) deletes `wip-run`, `wipsub-run` and the older layout's `wip` and `wipsub` refs whose commit is more than 24 hours old (a run waits at most 10 + 10
+minutes between its push and its fetch) and prints `REFS|<n>|deleted` (`stale` without `Apply`). Test hook: `testHoldSync` / `JOB_TEST_HOLD_SYNC` keeps a run pushed and started but not
+fetched until `<run folder>/sync-go` exists (60 s at most).
+
+### Folders: shared and per-run
+
+`checkout` = `shared` (the default): the folder is `wt/<worktree key>`, the worktree's one build folder (its build output is kept between runs); a run takes `lock/<worktree key>` first, so
+the runs of one worktree on one machine run one after the other (waiting longer than 10 minutes ends the run as infrastructure). `checkout` = `per-run` (the class entry's `Checkout`,
+`mq remote -Checkout per-run`; [scheduler.md](scheduler.md#checkout)): the run takes a slot, then the lowest `n` whose lock `lock/<worktree key>@<n>` is free, and runs in
+`wt/<worktree key>@<n>` (its own `.git`, its own owner marker `name=<folder name>`); two runs of one worktree run side by side. A run that ends frees its lock, so `n` is reused and the number of
+folders is the most runs that ever ran together; a lock whose owner is gone (a killed runner) is taken over like any other lock. The folders are pruned like the shared ones (the lock of
+`<worktree key>@<n>` is the folder's; a controller lease of the worktree covers its folders). A per-run folder is a full checkout: it suits a class that builds nothing (scripts, text tests), not
+a class whose build output must survive between runs.
 
 **Run folder** `<root>/run/<id>/`: `job.json|job.sh`, `bin/runner.*`, `claim`, `pid` (`<pid> <start>`), `state`, `heartbeat`, `polled`, `log`, `exit`
 (written last, whole), `infra`, `peak`, `usage`, `held` (the locks the runner holds), `stop`, `hung`, `limit`, `preempted`, `nopoller`, `blind` (macOS). This layout is frozen:
@@ -224,7 +250,7 @@ A worktree with submodules (a project that uses `machine-queue` as a submodule, 
 - **What is sent.** Every submodule that is initialised on the controller (its folder has a `.git`), nested ones to any depth, gets a sync commit of
   its own: its HEAD plus every uncommitted and untracked file, built in a temporary index like the parent's. The commit of a submodule becomes the
   gitlink in the temporary index of its parent, so the parent's sync commit names exactly the files that were on disk. Children are built first.
-- **Where it goes.** The same bare repository as the parent, `<root>/repo.git`, one ref per submodule: `refs/heads/wipsub/<worktree key>/<key>`, where `<key>`
+- **Where it goes.** The same bare repository as the parent, `<root>/repo.git`, one ref per submodule and run: `refs/heads/wipsub-run/<run id>/<key>` ([Sync](#sync-the-refs-and-the-checked-out-commit)), where `<key>`
   is the first 8 bytes (16 hex) of the SHA-1 of the submodule's path from the worktree's top (forward slashes; `libs/sub` is `2848795fc7d0df61`, pinned
   by the tests). The runner derives the same ref from the gitlinks of the tree it checked out. One `git push` per repository, the parent's last; a failed push
   of any of them is the same retry (three tries) and failure as the parent's alone.

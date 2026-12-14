@@ -16,7 +16,7 @@ $job = $null; $jobProblem = ''
 try { $job = Get-Content -Raw -LiteralPath "$RunDir\job.json" -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { $jobProblem = "job.json cannot be read ($($_.Exception.Message))" }
 if (-not $jobProblem) {
     $missing = @()
-    foreach ($f in 'root', 'worktree', 'runId', 'ref') { if (-not "$($job.$f)".Trim()) { $missing += $f } }
+    foreach ($f in 'root', 'worktree', 'runId', 'ref', 'commit') { if (-not "$($job.$f)".Trim()) { $missing += $f } }
     if (-not @($job.command).Count -or -not "$(@($job.command)[0])") { $missing += 'command' }
     if ($missing.Count) { $jobProblem = "job.json is incomplete (no $($missing -join ', '))" }
     elseif (-not [IO.Path]::IsPathRooted("$($job.root)") -or "$($job.root)".TrimEnd('\', '/').Length -le 2) { $jobProblem = "job.json names no usable root folder ('$($job.root)')" }
@@ -32,6 +32,9 @@ foreach ($pa in @($job.pathAppend)) {
 # the name prefix of the project (default mq): the owner marker `.<prefix>-owner`. Absent in a job file of before the prefix existed.
 $prefix = if ($job.prefix) { "$($job.prefix)" } else { 'mq' }
 $root = $job.root
+# The folder the command runs in: `wt\<worktree key>` (the worktree's one build folder, shared by its runs, which take its lock one at a time), or for a `per-run` checkout
+# `wt\<worktree key>@<n>` (the lowest n whose lock is free: runs of one worktree run side by side, each in its own folder; chosen below).
+$perRun = "$($job.checkout)" -eq 'per-run'
 $wt = "$root\wt\$($job.worktree)"
 $pollLimit = if ($job.pollLimit) { [int]$job.pollLimit } else { 300 }
 $slotLimit = if ($job.slotLimit) { [int]$job.slotLimit } else { 600 }
@@ -702,7 +705,7 @@ function Remove-StaleIndexLock([string]$dir) {
     } catch { Log "index.lock in $dir not removed: $($_.Exception.Message)" }
 }
 # Submodules (docs/transport.md, "Submodules"): the controller pushed each initialised submodule's sync commit to this machine's repo.git as
-# refs/heads/wipsub/<worktree key>/<key of the submodule's path>, and the checked-out tree names that commit as the gitlink. Nothing here reads the
+# refs/heads/wipsub-run/<run id>/<key of the submodule's path> (refs of this run alone), and the checked-out tree names that commit as the gitlink. Nothing here reads the
 # submodule's URL or the network: each one is a repository of its own in its folder whose origin is repo.git. A gitlink whose commit was not pushed
 # (a submodule the controller had not initialised) stays an empty folder; a pushed one that cannot be fetched or checked out fails the run (infrastructure).
 # The key is the first 8 bytes of the SHA-1 of the path from the worktree's top, with forward slashes (the controller computes the same).
@@ -713,7 +716,7 @@ function Sync-Submodules([string]$dir, [string]$relPrefix) {
         if (-not ($entry -cmatch '^160000 ([0-9a-f]{40}) \d\t(.+)$')) { continue }
         $want = $Matches[1]; $path = $Matches[2]
         $full = "$relPrefix$path"
-        $subRef = "wipsub/$($job.worktree)/$(Get-SubKey $full)"
+        $subRef = "wipsub-run/$($job.runId)/$(Get-SubKey $full)"
         $have = (Invoke-Captured git @('--git-dir', $repo, 'rev-parse', '--verify', '-q', "refs/heads/$subRef")).Trim()
         if ($have -ne $want) { Log "submodule $full not synced (the controller sent no commit for it); its folder stays empty"; continue }
         $sd = Join-Path $dir $path.Replace('/', '\')
@@ -722,22 +725,46 @@ function Sync-Submodules([string]$dir, [string]$relPrefix) {
         [void](Invoke-Logged git @('-C', $sd, 'config', 'core.autocrlf', $job.autocrlf))
         if ((Invoke-Logged git @('-C', $sd, 'fetch', '-q', '--no-recurse-submodules', 'origin', "+refs/heads/${subRef}:refs/remotes/origin/$subRef")) -ne 0) { throw "git fetch of submodule $full failed" }
         if ((Invoke-Logged git @('-C', $sd, 'checkout', '-q', '-f', '--detach', "refs/remotes/origin/$subRef")) -ne 0) { throw "git checkout of submodule $full failed" }
+        [void](Invoke-Logged git @('-C', $sd, 'update-ref', '-d', "refs/remotes/origin/$subRef"))
         Log "submodule $full at $($want.Substring(0, 10))"
         Sync-Submodules $sd "$full/"
     }
+}
+
+# The run's own refs in repo.git (the worktree's commit and each submodule's) are deleted once the checkout has read them, and again on every way out: a run that dies leaves
+# them to the agent's prune. Bounded (a git that hangs is killed after 20 s), and a failure here never fails the run.
+function Remove-RunRefs {
+    try {
+        $git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        $gd = "$root\repo.git"
+        if (-not (Test-Path "$gd\HEAD")) { return }
+        $run = { param([string[]]$a)
+            $psi = New-Object Diagnostics.ProcessStartInfo
+            $psi.FileName = $git.Source; $psi.Arguments = (($a | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_.Replace('"', '\"') + '"' } else { $_ } }) -join ' ')
+            $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+            $p = [Diagnostics.Process]::Start($psi)
+            $o = $p.StandardOutput.ReadToEndAsync(); [void]$p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(20000)) { try { $p.Kill() } catch { }; return '' }
+            $o.Result
+        }
+        $names = @((& $run @('--git-dir', $gd, 'for-each-ref', '--format=%(refname)', "refs/heads/wip-run/$($job.runId)", "refs/heads/wipsub-run/$($job.runId)")) -split "`r?`n" | Where-Object { $_ })
+        foreach ($n in $names) { [void](& $run @('--git-dir', $gd, 'update-ref', '-d', $n)) }
+    } catch { }
 }
 
 $code = 3
 try {
     Log "run $($job.runId) on $env:COMPUTERNAME, worktree $($job.worktree)"
     New-Item -ItemType Directory -Force "$root\lock", "$root\slot" | Out-Null
-    # One run per worktree at a time (a build tool's own lock would serialise them anyway).
-    Set-State 'waiting-worktree'
-    $t0 = [Diagnostics.Stopwatch]::StartNew()
-    while (-not (Lock-Dir "$root\lock\$($job.worktree)")) {
-        Test-Abort
-        if ($t0.Elapsed.TotalSeconds -gt 600) { throw 'the worktree is busy with another run for 10 minutes' }
-        Start-Sleep -Seconds 2
+    if (-not $perRun) {
+        # One run per worktree at a time: the runs of a worktree share its one folder (its build output, kept between runs).
+        Set-State 'waiting-worktree'
+        $t0 = [Diagnostics.Stopwatch]::StartNew()
+        while (-not (Lock-Dir "$root\lock\$($job.worktree)")) {
+            Test-Abort
+            if ($t0.Elapsed.TotalSeconds -gt 600) { throw 'the worktree is busy with another run for 10 minutes' }
+            Start-Sleep -Seconds 2
+        }
     }
     Set-State 'waiting-slot'
     $slot = 0; $told = $false; $t0 = [Diagnostics.Stopwatch]::StartNew()
@@ -750,8 +777,25 @@ try {
             Start-Sleep -Seconds 2
         }
     }
+    if ($perRun) {
+        # A folder of this run's own: the lowest n whose lock is free (a run that ended frees its n, so the number of folders stays at the most runs that were ever side by side).
+        # Every run holds a slot, so at most `slots` run at once: the few more tried leave room for the agent's prune, which takes a folder's lock for an instant.
+        $t0 = [Diagnostics.Stopwatch]::StartNew(); $folder = ''
+        while (-not $folder) {
+            for ($n = 1; $n -le ([int]$job.slots + 8) -and -not $folder; $n++) { if (Lock-Dir "$root\lock\$($job.worktree)@$n") { $folder = "$($job.worktree)@$n" } }
+            if (-not $folder) {
+                Test-Abort
+                if ($t0.Elapsed.TotalSeconds -gt 600) { throw 'no per-run folder of this worktree was free for 10 minutes' }
+                Start-Sleep -Seconds 2
+            }
+        }
+        $wt = "$root\wt\$folder"
+        Log "per-run folder $folder"
+    }
     Set-State 'syncing'
     if ($job.testDelayInSyncMs) { Start-Sleep -Milliseconds ([int]$job.testDelayInSyncMs) }      # test hook: a sync that hangs (git fetch, checkout, the process list)
+    # test hook: the run is pushed and started but fetches nothing until `sync-go` exists in its run folder (60 s at most): what the controller or another run does to the refs meanwhile
+    if ($job.testHoldSync) { for ($i = 0; $i -lt 600 -and -not [IO.File]::Exists("$RunDir\sync-go"); $i++) { Test-Abort; Start-Sleep -Milliseconds 100 } }
     if ([int]$job.testWatchdogExit -eq 1) { for ($i = 0; $i -lt 300 -and -not (Get-WatchdogDeath); $i++) { Start-Sleep -Milliseconds 100 } }      # test hook: go on once the thread has ended
     # test hook: a child that hangs during the sync, as a hung git would (a ping of the given packet size, 300 echoes), run like the sync's own calls; a -Stop by pid must take it down
     if ($job.testSyncChild) { [void](Invoke-Logged ping @('-n', '300', '-l', "$($job.testSyncChild)", '127.0.0.1')) }
@@ -766,10 +810,16 @@ try {
     [void](Invoke-Logged git @('-C', $wt, 'config', 'core.autocrlf', $job.autocrlf))
     if ((Invoke-Logged git @('-C', $wt, 'fetch', '-q', '--no-recurse-submodules', 'origin', "+refs/heads/${ref}:refs/remotes/origin/$ref")) -ne 0) { throw 'git fetch failed' }
     if ((Invoke-Logged git @('-C', $wt, 'checkout', '-q', '-f', '--detach', "refs/remotes/origin/$ref")) -ne 0) { throw 'git checkout failed' }
+    # The run tests exactly the commit it was given: what the ref held at the fetch must be it (a ref is only a name; the controller's push may have been overwritten or the
+    # ref is not this run's). Infrastructure, with the two shas: the job moves on.
+    $head = (Invoke-Captured git @('-C', $wt, 'rev-parse', 'HEAD')).Trim().ToLowerInvariant()
+    if ($head -ne "$($job.commit)".Trim().ToLowerInvariant()) { throw "the checkout is at '$head', not at the commit this run was given ('$($job.commit)'; ref $ref)" }
+    [void](Invoke-Logged git @('-C', $wt, 'update-ref', '-d', "refs/remotes/origin/$ref"))      # the folder keeps no tracking ref per run (HEAD is detached at the commit)
     Sync-Submodules $wt ''
+    Remove-RunRefs
     [MqJob]::EndSync()      # the sync is over: nothing of it stays in its job (a detached git gc, a child that left its parent)
     # (written after the checkout: a tracked or synced copy of an owner marker, e.g. from a run inside a remote worktree, must not overwrite it)
-    [IO.File]::WriteAllText("$wt\.$prefix-owner", "repo=$($job.repoId)`npath=$($job.ownerPath)`nclone=$($job.clonePath)`nname=$($job.worktree)`n")
+    [IO.File]::WriteAllText("$wt\.$prefix-owner", "repo=$($job.repoId)`npath=$($job.ownerPath)`nclone=$($job.clonePath)`nname=$(Split-Path $wt -Leaf)`n")
     Test-Abort
     # A watchdog that is gone bounds nothing (no limit, no hang rule, no busy flag, no stop): the command does not start. Infrastructure (exit 3): the job moves to another machine.
     $gone = Get-WatchdogDeath
@@ -866,6 +916,7 @@ try {
     elseif ($m -like 'stopped by hand*') { Log $m; Set-Infra $m; $code = 130 }
     else { Log "runner error: $m"; Set-Infra "runner error: $m"; $code = 3 }
 } finally {
+    Remove-RunRefs
     foreach ($d in $held) { if ((Get-Content "$d\pid" -ErrorAction SilentlyContinue) -eq $me) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue } }
 }
 Write-Done $code

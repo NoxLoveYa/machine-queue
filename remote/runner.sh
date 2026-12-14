@@ -53,6 +53,8 @@ if [ -n "$ENV_PATH_SET" ]; then
   JOB_ENV+=("PATH=$(append_path "$ENV_PATH")")
 fi
 export MQ_REMOTE_RUN="$JOB_RUN_ID"                         # the command knows it runs under a remote runner (the self test refuses elsewhere)
+# The folder the command runs in: wt/<worktree key> (the worktree's one build folder, shared by its runs, which take its lock one at a time), or for a `per-run` checkout
+# wt/<worktree key>@<n> (the lowest n whose lock is free: runs of one worktree run side by side, each in its own folder; chosen below).
 WT="$JOB_ROOT/wt/$JOB_WORKTREE"
 POLL_LIMIT="${JOB_POLL_LIMIT:-300}"
 SLOT_LIMIT="${JOB_SLOT_LIMIT:-600}"
@@ -177,6 +179,7 @@ kill_sync() {
 }
 finish() {
   local code=$1 d
+  type remove_run_refs >/dev/null 2>&1 && remove_run_refs      # (an early finish, before the sync code is read, has none)
   for d in "${HELD[@]}"; do [ "$(cat "$d/pid" 2>/dev/null)" = "$ME" ] && rm -rf "$d"; done
   state done
   put_file "$RUNDIR/exit" "$code"
@@ -430,7 +433,7 @@ check_poller() {
   fi
 }
 # Submodules (docs/transport.md, "Submodules"): the controller pushed each initialised submodule's sync commit to repo.git as
-# refs/heads/wipsub/<worktree key>/<key of the submodule's path>, and the checked-out tree names that commit as the gitlink. Nothing here reads the
+# refs/heads/wipsub-run/<run id>/<key of the submodule's path> (refs of this run alone), and the checked-out tree names that commit as the gitlink. Nothing here reads the
 # submodule's URL or the network: each one is a repository of its own in its folder whose origin is repo.git. A gitlink whose commit was not pushed
 # (a submodule the controller had not initialised) stays an empty folder; a pushed one that cannot be fetched or checked out fails the run (infrastructure).
 # The key is the first 8 bytes (16 hex) of the SHA-1 of the path from the worktree's top, with forward slashes (the controller computes the same).
@@ -441,7 +444,7 @@ sync_subs() {
   [ -n "$listed" ] || return 0
   while IFS= read -r line <&3; do
     want="${line:7:40}"; path="${line#*$'\t'}"
-    full="$pre$path"; ref="wipsub/$JOB_WORKTREE/$(sub_key "$full")"
+    full="$pre$path"; ref="wipsub-run/$JOB_RUN_ID/$(sub_key "$full")"
     have="$(git --git-dir "$JOB_ROOT/repo.git" rev-parse --verify -q "refs/heads/$ref" 2>/dev/null)"
     if [ "$have" != "$want" ]; then log "submodule $full not synced (the controller sent no commit for it); its folder stays empty"; continue; fi
     sd="$dir/$path"
@@ -450,22 +453,36 @@ sync_subs() {
     check_poller
     run_sync git -C "$sd" fetch -q --no-recurse-submodules origin "+refs/heads/$ref:refs/remotes/origin/$ref" || fail "git fetch of submodule $full failed"
     run_sync git -C "$sd" checkout -q -f --detach "refs/remotes/origin/$ref" || fail "git checkout of submodule $full failed"
+    git -C "$sd" update-ref -d "refs/remotes/origin/$ref" 2>/dev/null
     log "submodule $full at ${want:0:10}"
     sync_subs "$sd" "$full/"
   done 3<<EOF
 $listed
 EOF
 }
+# The run's own refs in repo.git (the worktree's commit and each submodule's) are deleted once the checkout has read them: a run that dies leaves them to the agent's prune.
+# Never fails the run; a git that hangs on it is no worse than one in the sync (the stop ends the runner by pid).
+remove_run_refs() {
+  local r
+  [ -f "$JOB_ROOT/repo.git/HEAD" ] || return 0
+  git --git-dir "$JOB_ROOT/repo.git" for-each-ref --format='%(refname)' "refs/heads/wip-run/$JOB_RUN_ID" "refs/heads/wipsub-run/$JOB_RUN_ID" 2>/dev/null | while read -r r; do
+    [ -n "$r" ] && git --git-dir "$JOB_ROOT/repo.git" update-ref -d "$r" 2>/dev/null
+  done
+  return 0
+}
 
 log "run $JOB_RUN_ID on $(hostname -s), worktree $JOB_WORKTREE"
 mkdir -p "$JOB_ROOT/lock" "$JOB_ROOT/slot"
-state waiting-worktree
-t0=$(date +%s)
-until lock_dir "$JOB_ROOT/lock/$JOB_WORKTREE"; do
-  check_poller
-  [ $(( $(date +%s) - t0 )) -gt 600 ] && fail "the worktree is busy with another run for 10 minutes"
-  sleep 2
-done
+if [ "$JOB_CHECKOUT" != per-run ]; then
+  # One run per worktree at a time: the runs of a worktree share its one folder (its build output, kept between runs).
+  state waiting-worktree
+  t0=$(date +%s)
+  until lock_dir "$JOB_ROOT/lock/$JOB_WORKTREE"; do
+    check_poller
+    [ $(( $(date +%s) - t0 )) -gt 600 ] && fail "the worktree is busy with another run for 10 minutes"
+    sleep 2
+  done
+fi
 state waiting-slot
 slot=0; told=0; t0=$(date +%s)
 while [ "$slot" = 0 ]; do
@@ -478,19 +495,43 @@ while [ "$slot" = 0 ]; do
     sleep 2
   fi
 done
+if [ "$JOB_CHECKOUT" = per-run ]; then
+  # A folder of this run's own: the lowest n whose lock is free (a run that ended frees its n, so the number of folders stays at the most runs that were ever side by side).
+  # Every run holds a slot, so at most JOB_SLOTS run at once: the few more tried leave room for the agent's prune, which takes a folder's lock for an instant.
+  t0=$(date +%s); folder=
+  while [ -z "$folder" ]; do
+    n=1
+    while [ "$n" -le $((JOB_SLOTS + 8)) ] && [ -z "$folder" ]; do lock_dir "$JOB_ROOT/lock/$JOB_WORKTREE@$n" && folder="$JOB_WORKTREE@$n"; n=$((n + 1)); done
+    if [ -z "$folder" ]; then
+      check_poller
+      [ $(( $(date +%s) - t0 )) -gt 600 ] && fail "no per-run folder of this worktree was free for 10 minutes"
+      sleep 2
+    fi
+  done
+  WT="$JOB_ROOT/wt/$folder"
+  log "per-run folder $folder"
+fi
 state syncing
 # test hook: a sync that hangs (a `git fetch` or `checkout` that never answers), as a sync call: it has its `sync` file and its group, and a stop or a dead runner ends it
 [ -n "$JOB_TEST_DELAY_IN_SYNC_MS" ] && run_sync sleep "$(awk -v ms="$JOB_TEST_DELAY_IN_SYNC_MS" 'BEGIN { print ms / 1000 }')"
+# test hook: the run is pushed and started but fetches nothing until `sync-go` exists in its run folder (60 s at most): what the controller or another run does to the refs meanwhile
+if [ -n "$JOB_TEST_HOLD_SYNC" ]; then i=0; while [ ! -f "$RUNDIR/sync-go" ] && [ "$i" -lt 600 ]; do check_poller; sleep 0.1; i=$((i + 1)); done; fi
 check_poller
 stop_leftovers
 if [ ! -d "$WT/.git" ]; then mkdir -p "$WT"; git init -q "$WT" && git -C "$WT" remote add origin "$JOB_ROOT/repo.git" || fail "git init failed"; fi
 # The owner marker: prune deletes a folder only when it carries this repository's marker and the controller's worktree is gone.
-printf 'repo=%s\npath=%s\nclone=%s\nname=%s\n' "$JOB_REPO_ID" "$JOB_OWNER_PATH" "$JOB_CLONE_PATH" "$JOB_WORKTREE" > "$WT/.$PFX-owner"
+printf 'repo=%s\npath=%s\nclone=%s\nname=%s\n' "$JOB_REPO_ID" "$JOB_OWNER_PATH" "$JOB_CLONE_PATH" "$(basename "$WT")" > "$WT/.$PFX-owner"
 git -C "$WT" config core.autocrlf "$JOB_AUTOCRLF"
 check_poller
 run_sync git -C "$WT" fetch -q --no-recurse-submodules origin "+refs/heads/$JOB_REF:refs/remotes/origin/$JOB_REF" || fail "git fetch failed"
 run_sync git -C "$WT" checkout -q -f --detach "refs/remotes/origin/$JOB_REF" || fail "git checkout failed"
+# The run tests exactly the commit it was given: what the ref held at the fetch must be it (a ref is only a name; the controller's push may have been overwritten or the
+# ref is not this run's). Infrastructure, with the two shas: the job moves on.
+head_sha="$(git -C "$WT" rev-parse HEAD 2>/dev/null)"
+[ -n "$JOB_COMMIT" ] && [ "$head_sha" = "$JOB_COMMIT" ] || fail "the checkout is at '$head_sha', not at the commit this run was given ('$JOB_COMMIT'; ref $JOB_REF)"
+git -C "$WT" update-ref -d "refs/remotes/origin/$JOB_REF" 2>/dev/null      # the folder keeps no tracking ref per run (HEAD is detached at the commit)
 sync_subs "$WT" ""
+remove_run_refs
 check_poller
 state running
 cd "$WT" || fail "no worktree folder"

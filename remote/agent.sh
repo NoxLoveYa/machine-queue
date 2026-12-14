@@ -380,6 +380,21 @@ prune)
   # is gone; lru = over the disk budget, least recently used first; locked (a live runner holds its lock, or leased) is never touched.
   # A delete takes the worktree's lock first (a run that starts after the scan keeps its folder), renames the folder to wt/.trash-*
   # (it fails when anything inside is open: the folder is skipped whole) and deletes the trash; every -Apply clears leftover trash.
+  # A per-run folder `<name>@<n>` has its own lock (`lock/<name>@<n>`) and is leased with its worktree `<name>`. `REFS|<n>|deleted` counts the refs that -APPLY deleted: those of dead
+  # runs (wip-run/<run id>, wipsub-run/<run id>/<key>: the runner deletes them after its checkout) and of the older layout (wip/<worktree key>, wipsub/<worktree key>/<key>: one per
+  # worktree, overwritten by every run), when the commit (made by the controller just before the push) is older than 24 h: a run waits at most 10 + 10 minutes between push and fetch.
+  OLD_REFS=0
+  if [ -f "$ROOT/repo.git/HEAD" ]; then
+    REF_CUT=$(( $(date +%s) - 86400 ))
+    REF_LIST="$(git --git-dir "$ROOT/repo.git" for-each-ref '--format=%(refname) %(committerdate:unix)' refs/heads/wip-run refs/heads/wipsub-run refs/heads/wip refs/heads/wipsub 2>/dev/null)"
+    while read -r rname rts; do
+      [ -n "$rname" ] && [ "${rts:-0}" -le "$REF_CUT" ] 2>/dev/null || continue
+      OLD_REFS=$((OLD_REFS + 1))
+      [ "${APPLY:-0}" = 1 ] && git --git-dir "$ROOT/repo.git" update-ref -d "$rname" 2>/dev/null
+    done <<EOF
+$REF_LIST
+EOF
+  fi
   KEEPFILE="$(mktemp)"
   printf %s "$KEEP_B64" | base64 -D | tr 'A-Z' 'a-z' | tr -d '\r' > "$KEEPFILE"
   if [ ! -s "$KEEPFILE" ] || [ -z "$REPO" ]; then rm -f "$KEEPFILE"; echo 'RC-FAIL no worktree list or repository id: nothing is ours to judge'; exit 3; fi
@@ -406,7 +421,7 @@ prune)
     if [ -z "$mrepo" ] || [ -z "$mpath" ] || [ "$mrepo" != "$REPO" ] || [ -z "$CLONE" ] || [ "$mclone" != "$(printf %s "$CLONE" | tr 'A-Z' 'a-z')" ] || [ "$mname" != "$n" ]; then st=foreign
     else
       case "$LOCKED" in
-      *",$n,"*) st=locked ;;
+      *",$n,"*|*",${n%@*},"*) st=locked ;;
       *) if grep -qxF -- "$mpath" "$KEEPFILE"; then st=keep; else st=stale; fi ;;
       esac
     fi
@@ -427,6 +442,7 @@ prune)
     echo "WT|$n|$mb|$t|$st|$del"
   done
   rm -f "$TMP" "$KEEPFILE"
+  echo "REFS|$OLD_REFS|$([ "${APPLY:-0}" = 1 ] && echo deleted || echo stale)"
   echo "RC-OK pruned"
   ;;
 probe)
