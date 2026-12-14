@@ -1,0 +1,162 @@
+# The queue: classes, placement, the dispatcher, reasons
+
+How `lib/job-lib.ps1` (pure functions), `lib/job-queue.ps1` (files and the wait loop) and `lib/presets/cargo.ps1` decide where a job runs. The CLI that calls
+them (`mq job`) arrives in a later release; the functions and their arguments are listed at the end. Machines are
+[`docs/config.md`](config.md)'s; names here are invented: workers `builder` (Windows) and `mini` (macOS), the dispatcher `desktop`.
+
+## The model
+
+- A **job** is a command with a **class**. The ranking says which machines may run a class and what a run costs. A machine that the ranking does not list under a
+  class never gets it.
+- A **ticket** is a waiting job (a file in `<jobs dir>/queue`). A **lease** is a running job's slot on a machine (a file `<jobs dir>/lease/<machine>-<n>.lease` held
+  open by the job's process: the OS frees it when the process dies). There is no daemon: every waiting process reads the same files each second and works out the
+  same assignment (`Get-Assignments`), then takes its machine's admission lock and re-checks before it writes its lease.
+- The **dispatcher** is this controller as a machine (`Dispatcher` in the project config: `Name`, `Penalty`, `SplitWaitMinutes`, `Wrapper`, `Required`). It has no
+  resource model: one job at a time, run through the `self` transport.
+
+## The class of a command
+
+`Get-JobClass` returns `@{ Class; Reason; Warning; Force; Source }`, in this order:
+
+1. The hook `Get-ProjectJobClass($Command)`. `$null` passes. `@{ Class; Reason; Force }` decides. `@{ Warning }` alone adds the warning to the class the rest decides.
+2. The project's `Classify` rules, in order, first match. A rule needs a `Class` and any of these conditions; all it has must hold:
+   - `Match`: a regular expression on the whole command (words joined by a space), or with `Part = 'head'` on the words before the first ` -- `.
+   - `Position`: wildcard patterns for the command's first words (`@('bash', 'test/*.sh')`); word 0 is compared by its file name without `.exe`. It never sees text inside an argument.
+   - `Env`: the name of a variable that must be set and not empty in this process. A rule with `Env` **forces** its class: `-Class` does not replace it.
+3. The presets the project lists (`Presets = @('cargo')`).
+4. The ranking's `DefaultClass`. With none the class is `''` and the caller must give `-Class`.
+
+`Resolve-JobInfo` applies `-Class`: it replaces the class unless the class is forced (an `Env` rule, or a hook that said `Force`).
+
+### The cargo preset
+
+`Get-CargoJobClass` knows cargo's command line (global flags, `+toolchain`, `xwin`, `--`). Kinds: `build` (compile only), `release` (a release-profile build or
+`test --no-run`), `test` (runs tests), `portable` (`cargo fmt`, or only the test binaries listed in `Cargo.Portable`), `other`. `CargoClasses` maps a kind to a class name
+(`@{ build = 'build'; test = 'test'; ... }`); a kind with no entry is `cargo-<kind>`. A command with no cargo word gets no class from the preset.
+
+`Cargo.Cross = @{ Tool = 'xwin'; Target = '...' }`: a Windows worker runs plain `cargo` (the tool word and `--target <Target>` are dropped); another OS runs a class of
+`Cross.Classes` (default: the build and release classes) as `cargo <Tool> ... --target <Target>`. The preset also gives the thread variables (`CARGO_BUILD_JOBS`,
+`RUST_TEST_THREADS`: the job's thread grant, at most the machine's `CargoBuildJobs` / `TestThreads`) and exports `Get-CargoCall`, `Get-CargoSubcommand`,
+`Test-CargoCompileOnly` and `Test-TrustedProgram` for a project's hooks.
+
+## The command on a machine
+
+`Convert-CommandForMachine` applies, in order: the hook `Convert-ProjectCommand($Command, $Machine, $Class, $Context)` (for every machine, the dispatcher included;
+`$Context = @{ Owner; Fake }`; `$null` leaves the command); the first word `bash` on a Windows machine becomes the machine's `Bash` key (default
+`C:\Program Files\Git\bin\bash.exe`); the presets' rewrite (cargo's `Cross`).
+
+## The ranking file
+
+`examples/ranking.example.psd1` has every key. In short: `Classes` (class -> machine -> entry), `Needs`, `Jobs`, `Free`, `Limit`, `First`, `DefaultClass`, `FallbackSeconds`.
+`Import-Ranking $path $projectConfig` fills the keys a file lacks and adds the project config's `Dispatcher`, `Classify`, `Presets`, `CargoClasses`, `Cargo`, `Toolchain`, `Hooks`.
+The old keys `DesktopPenalty` and `DesktopWaitMinutes` are read when no project config is given.
+
+**`os:` entries.** A class table may hold `os:windows` or `os:macos` besides machine names. `Expand-RankingForMachines` turns them into one entry per machine: an entry named after
+the machine wins, else the entry of its OS (a copy), so a new worker of that OS takes the class with no ranking edit. The dispatcher takes a class only through an entry of its own
+name. A machine whose `Classes` key does not name a class loses its entry for it. Run the queue on the expanded ranking; keep a class that needs a prepared machine free of `os:` entries.
+
+## Is a machine free, and does the job fit
+
+- `Get-MachineFree`: reachable, a busy flag file (`drain` or `now`, optional `until=`), the toolchain (when the project sets `Toolchain`, the probe's must equal the controller's), disk, AC power,
+  and, with none of our jobs there, the CPU under `Free.CpuIdle`. "Free" is binary.
+- `Get-MachineRoom` + `Test-JobFits`: memory and threads. A job's **need** (`Get-JobNeed`) is `Needs[class]` (or `Jobs.Default`), the class entry of the machine overriding `MemGb` or `Share`;
+  `Exclusive` takes the whole machine. The room is the smaller of the ledger (capacity less KeepFree less every lease at its reservation) and the probe (what is free now, counting the jobs
+  admitted after the probe started). Unknown capacity means one job at a time. `MaxJobs` caps the jobs.
+- **Heavy.** A machine's `Heavy` key (`Match`, `Ignore`, `MemGb`, `Threads`, `StateGlob`) names a long run the queue leaves room for. The probe's `heavy` field says it is there (any value but empty, `0`, `no`,
+  `none`, `false`); `heavy_heap` and `heavy_cpu` give what it really uses. Its memory and threads are reserved in the room (`Get-HeavyReserve`: the probe's values, then the machine's `Heavy.MemGb` /
+  `Threads`, then `Jobs.Heavy`, then 8 GB and 4 threads), and only a job that needs the whole machine waits for it.
+
+## Placement
+
+`Get-Placement` picks the free capable machine with the lowest `Run + Sync` (+ the dispatcher's `Penalty`), in two passes: the workers first, the Split entry of the dispatcher only if none of
+them took the job. A machine that holds the same worktree is skipped (cargo's build lock). Pinned jobs (`-Machine`, `-Local`) use only their machines.
+
+### Fallback and Split (the dispatcher policy)
+
+A class entry of the dispatcher is plain, `Fallback` or `Split`. The dispatcher is never a first choice.
+
+- **Plain**: the dispatcher's own class; nothing else runs it.
+- **`Fallback`**: the dispatcher takes the class only while every other machine of the class is unreachable for `FallbackSeconds` (180), or **absent** (below). Busy, full, held, excluded and
+  "dropped a job" all still mean alive: the job waits.
+- **`Split`**: the same, and also when every machine that could take the job is *full or held* (room, cap, an exclusive job's hold) and the estimated wait for them is over `SplitWaitMinutes`
+  (60; `MQ_SPLIT_WAIT_MINUTES` overrides it). A machine that is busy-flagged, too busy on CPU, not yet probed, or running this worktree is not "full": the job waits.
+- **The wait estimate** (`Get-MachineWaitSeconds`) simulates the machine: the running jobs end after their class's p90 less the time they have run (at least 60 s; past the p90, the class limit),
+  the queued tickets ahead start in order when they fit, an exclusive job keeps everything else out. The statistics come from the job journal (`Get-RunStats`: median, p90, limit), else the
+  entry's `Run`. The shortest wait of the full machines counts; a machine that can never fit the job gives none. A placement of this kind has `kind = split`, reason `builder wait ~75 min > 60: desktop`.
+- **Admission.** The hook `Test-DispatcherAdmission($Ticket, $Fresh)` says whether the dispatcher may take a job now: `$true` admits, a text is the reason it may not, anything else refuses.
+  It is asked fresh under the dispatcher's admission lock and again just before the run. A refusal before the run gives the attempt back (`Requeue`, journal `abandoned`) and the
+  ticket waits again. It guards only the Split path: `-Local` and the offline fallback ignore it. No hook admits.
+
+### Short jobs jump a held exclusive job
+
+A ticket that fits nowhere and has waited `Jobs.HoldSeconds` (120; `MQ_HOLD_SECONDS`) **holds** its first-choice machine: later tickets are not admitted there. A non-exclusive job whose class median
+there is under `Jobs.ShortJobSeconds` (120; `MQ_SHORT_SECONDS`) still goes first when the holder is an exclusive class and the machine has room, until the jumpers have added
+`Jobs.JumpBudgetSeconds` (300) of expected run time (their p90) to the holder's wait (`lease/<machine>.jumps`, under the admission lock). A hold is made only when the ticket would fit
+an emptied machine. Tickets of the `First` classes go first; those that have waited the hold time go before younger ones.
+
+## Machines as the queue sees them
+
+| State | Placement |
+|---|---|
+| `enabled` | normal |
+| `maintenance` (inside a window) | normal when it answers; **unreachable counts as busy** (reason `maintenance: <why>`): the job waits and the dispatcher does not take over |
+| `disabled` | **absent**: no new admission, reason `disabled: <reason>`, its classes fall back to the dispatcher at once (its `Fallback` or `Split` entry), under the dispatcher's rules |
+| `invalid` (the machine file fails validation) | absent, reason `invalid config: <why>`; the rest of the queue works |
+| `disabled` with `DisabledUntil` in the past | enabled (no daemon: every round reads the clock) |
+
+Running jobs keep their leases and finish. The machine list is re-read each round when the caller gives `MachinesNow`, so `mq machine disable` is seen by a waiting job.
+
+## Jobs that can never be placed
+
+A job that no machine will ever take **fails at once with exit 3** and a line that names every machine's reason (`job: no machine can ever take class X: builder: ...; mini: ...`). It never waits
+for ever. `Get-JobBlockers` decides, each round, before and after the probes.
+
+**Permanent reasons** (waiting will not change them):
+
+| Reason | Text |
+|---|---|
+| the job is pinned elsewhere (`-Local`, `-Machine`) | `the job is pinned to <m> (-Local)`, `not named by -Machine` |
+| the machine dropped the job (an abandoned attempt) | `dropped the job` |
+| the machine's `Classes` list does not name the class | `class X is not in the machine's Classes list` |
+| the ranking has no entry for the machine or its `os:` entry | `class X is not offered here (the ranking has no entry for <m> or os:<os>)` |
+| the machine file is invalid | `invalid config: <why>` |
+| disabled with no end, or an end later than the give-up window (`MQ_UNREACHABLE_SECONDS`, 600 s) | `disabled: <reason>` |
+| the probe says the toolchain is missing or differs from the controller's (when the project sets `Toolchain`) | `toolchain missing`, `toolchain differs from the controller` |
+
+**Transient reasons** (the job waits): unreachable or offline, busy flag, CPU busy, on battery, disk low, full or held (room, cap, an exclusive job, a hold), a maintenance window, a disable that
+ends within the give-up window.
+
+A machine blocked for good by its config or probe is also removed from the machines placement may use (`Get-PlacementNames`), so a class's `Fallback` or `Split` dispatcher entry takes
+over at once instead of waiting for it. If every machine is blocked for good, `Placeable` is false and the job fails. Separately, a job whose usable machines are all unreachable
+for `UnreachableSeconds` (600) also ends with exit 3.
+
+## Limits, retries, state files
+
+- `Get-AttemptLimit` (`max(Factor x Run + PlusSeconds, ColdFactor x Cold)`, 0 = none), `Get-AttemptNoProgress`, `Get-AttemptLost`, `Get-AttemptInteractive`, `Get-AttemptEnv` read the class entry. The limit
+  lookup is one function so a limits file can replace it later.
+- An abandoned attempt: `Get-RetryAfterAbandon` says `same` (the machine again, up to 6 times when only a Fallback machine is left, else 2), `move` (the next capable machine) or `giveup` (exit 3).
+- Files in the jobs dir: `queue/<id>.json`, `lease/<machine>-<n>.lease`, `lease/<machine>.admit` (lock), `lease/<machine>.jumps`, `probe-<machine>.json` (+ `.lock`; shared by all sessions, 30 s).
+- Environment: `MQ_UNREACHABLE_SECONDS`, `MQ_FALLBACK_SECONDS`, `MQ_HOLD_SECONDS`, `MQ_SHORT_SECONDS`, `MQ_SPLIT_WAIT_MINUTES`, `MQ_ADMIT_DELAY_MS` (a test hook), `MQ_REMOTE_RUN` (set by the runners; the self test reads it).
+
+## Hooks
+
+`Import-ProjectHooks` dot-sources the project's hooks file and keeps the three functions it defines (`Get-ProjectJobClass`, `Convert-ProjectCommand`, `Test-DispatcherAdmission`); a function of the
+same name from elsewhere is not taken. An error in a hook names the hook. `examples/hooks.example.ps1`.
+
+## Functions a caller uses
+
+```
+Import-Ranking [path] [projectConfig]            Expand-RankingForMachines ranking machines        Get-RankingWarnings ranking machines
+Import-ProjectHooks path                         Get-JobClass command ranking                      Resolve-JobInfo command ranking [classArg]
+Convert-CommandForMachine command m class [owner] [fake] [ranking]                                 Get-JobThreadEnv need m [ranking]
+Get-DispatcherName ranking                       New-DispatcherMachine ranking [root]              Get-DispatcherRefusal ranking ticket [fresh]
+Get-MachineFree probe toolchain held ranking now [m]                                               Get-MachineRoom probe leases m ranking [closed]
+Get-JobNeed class m ranking [cap]                Test-JobFits need room                            Get-Placement class states ranking [exclude worktree only names held why ticketId pinned splitWait durations]
+Get-Assignments tickets states ranking [names now durations estCache freshFor]                     Get-PlacementReason class chosen states why ranking [only pinned down need room exclude]
+Get-PlacementNames machines [free now giveUp]    Get-JobBlockers class machines ranking [free exclude only pinned now giveUp]                    Get-MachineAbsence m [now giveUp]
+Get-AttemptLimit | NoProgress | Lost | Interactive | Env class machine ranking                       Get-RetryAfterAbandon transport isFallback realLeft fallbackLeft retriesDone
+Invoke-JobQueue ctx                              Invoke-Admission ctx ticket m probe states names now [afterRead lockWaitMs]
+Initialize-JobsDir dir   New-Ticket dir fields   Get-Tickets dir   Open-Lease dir machine slots info   Close-Lease lease   Get-HeldLeases dir machine   Get-ProbeCached dir m ranking probeFn
+```
+
+`Invoke-JobQueue`'s context table is described above the function in `lib/job-queue.ps1` (`Machines`, `MachinesNow`, `Ranking`, `Toolchain`, `Probe`, `Attempt`, `DispatcherAdmission`, `Durations`, ...).

@@ -1,0 +1,63 @@
+# Example of a project's ranking (project config key Ranking): which machines may run each class of job, what a job of a class needs, how long one takes.
+# Machines named here are the file names of ~/.machine-queue/machines/ (builder, mini); `desktop` is the dispatcher, this controller as a machine (the Dispatcher
+# section of the project config). Every key is optional. docs/scheduler.md explains the rules; the numbers below are guesses to replace with measured ones.
+@{
+    # Seconds the other machines of a class must have been unreachable before a Fallback or Split dispatcher entry may take a job.
+    FallbackSeconds = 180
+
+    # Classes that go first in the queue (something else waits on them). A class the dispatcher alone can run is the usual case.
+    First = @('desktop-only')
+
+    # The class of a command that no rule and no preset classifies. Empty (the default): such a command needs -Class.
+    DefaultClass = 'test'
+
+    # "Free" = a probe says the machine is reachable, has disk, is not flagged busy, is on AC power, and (with none of our jobs there) its CPU is under CpuIdle.
+    # KeepFreeGb = the memory left for the OS and the user, by the machine's Os; a machine file's KeepFreeGb wins. Whether one more job FITS is not part of "free".
+    Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; CpuIdle = 30; ProbeSeconds = 30 }
+
+    # HoldSeconds: a ticket that fits nowhere and has waited that long holds its first-choice machine: later tickets are not admitted there.
+    # ThreadOvercommit: the threads the jobs of a machine may reserve together = floor(logical CPUs x this). RampSeconds: a job admitted less than this before a probe
+    # started has not reached its peak memory in that probe. Default: the need of a class with no entry in Needs.
+    # ShortJobSeconds, JumpBudgetSeconds: a machine held for a waiting exclusive job still takes a non-exclusive job whose median there is under ShortJobSeconds, until such
+    # jobs have added JumpBudgetSeconds of expected run time to the holder's wait. Heavy: what a heavy run (a machine's `Heavy` key) reserves when neither the probe nor
+    # the machine's own Heavy.MemGb / Threads say.
+    Jobs = @{ HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Share = 0.5 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300; Heavy = @{ MemGb = 8; Threads = 4 } }
+
+    # What one job of a class reserves on a machine: MemGb, Share (the fraction of the machine's logical CPUs: its thread grant), Exclusive (the whole machine: nothing else
+    # runs there meanwhile; its MemGb is the free memory above KeepFreeGb it needs to start). A class entry of a machine may override MemGb or Share for that machine.
+    Needs = @{
+        'build'       = @{ MemGb = 4; Share = 0.5 }
+        'test'        = @{ MemGb = 6; Share = 0.5 }
+        'portable'    = @{ MemGb = 2; Share = 0.25 }
+        'script-test' = @{ MemGb = 1.5; Share = 0.07 }
+        'gate'        = @{ Exclusive = $true; MemGb = 12 }
+        'timing'      = @{ Exclusive = $true }
+    }
+
+    # The time limit of one attempt on a remote machine: max(Factor x the class median there (Run) + PlusSeconds, ColdFactor x the cold build there (Cold)), counted from the
+    # moment the command runs. Past it the run is stopped and the job ends with exit 124, never retried.
+    Limit = @{ Factor = 3; PlusSeconds = 120; ColdFactor = 2 }
+
+    # Class -> machine -> entry. A machine that is not listed under a class never gets it. The key is a machine's name or `os:windows` / `os:macos`: an entry named after the
+    # machine wins, else its OS's os: entry (so a new worker of that OS takes the class with no edit here). The dispatcher takes a class only through an entry of its own name.
+    # Entry keys: Run (median seconds), Sync (seconds to copy the work there), Cold (seconds of the first build in a fresh folder; sets the limit), MemGb / Share (this
+    # machine's need), NoProgress (seconds without log output before the run is stopped), Lost (seconds without a poll answer before it is given up), Interactive (run in the
+    # logged-on user's session), Env (variables for the command; {root} is the machine's root), and on the dispatcher's entry:
+    #   Split    = the dispatcher takes the class only while every machine that could run it is full or held AND the estimated wait for them is over SplitWaitMinutes,
+    #              or while they are all unreachable (the offline fallback);
+    #   Fallback = the dispatcher takes the class only while the other machines are unreachable (never because they are busy), for classes that must stay on the workers.
+    # An entry without either (the last class below) is the dispatcher's own class: it runs nowhere else.
+    Classes = @{
+        'build'       = @{ mini = @{ Run = 10; Sync = 3; Cold = 240; MemGb = 3 }; builder = @{ Run = 16; Sync = 3; Cold = 280 }; desktop = @{ Run = 12; Sync = 0; Split = $true } }
+        'test'        = @{ builder = @{ Run = 100; Sync = 3; Cold = 360 }; desktop = @{ Run = 100; Sync = 0; Split = $true } }
+        'portable'    = @{ mini = @{ Run = 5; Sync = 3; Cold = 120 }; builder = @{ Run = 15; Sync = 3; Cold = 280 }; desktop = @{ Run = 10; Sync = 0; Split = $true } }
+        # every Windows worker takes it, with no edit here: an os: entry only
+        'script-test' = @{ 'os:windows' = @{ Run = 200; Sync = 3; Cold = 120 }; desktop = @{ Run = 200; Sync = 0; Split = $true } }
+        'gate'        = @{ builder = @{ Run = 900; Sync = 3; Cold = 1200; NoProgress = 900; Interactive = $true; Lost = 600 }; desktop = @{ Run = 900; Sync = 0; Split = $true } }
+        # alone on a machine, never split to the dispatcher: a Fallback entry
+        'timing'      = @{ builder = @{ Run = 900; Sync = 3; Cold = 1200; NoProgress = 900; Interactive = $true; Lost = 600 }; desktop = @{ Run = 600; Sync = 0; Fallback = $true } }
+        # a class that needs a prepared machine names it and gets no os: entry, so a new worker never takes it
+        'prepared'    = @{ builder = @{ Run = 60; Sync = 3; Cold = 360; Env = @{ APP_DATA = '{root}\data' } } }
+        'desktop-only' = @{ desktop = @{ Run = 60; Sync = 0 } }
+    }
+}

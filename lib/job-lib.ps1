@@ -1,0 +1,1241 @@
+# The pure parts of the queue (docs/scheduler.md): the ranking (classes, needs, limits), the class of a command, the command as one machine needs it,
+# the busy flag, "is this machine free", resources (needs, room, fits), placement with the dispatcher policy (fallback, split), the short-job jumps, the
+# hold, the fairness order, and the "can this job ever be placed" analysis. No network, no files, no clock of its own (the time is a parameter).
+# Dot-source it after lib/config.ps1 and lib/machines.ps1; lib/job-queue.ps1 (the files and the loop) needs it. Windows PowerShell 5.1 and pwsh 7.
+
+. (Join-Path $PSScriptRoot 'presets\cargo.ps1')
+
+# ---- the ranking: the project's class table and the queue's numbers ----
+# Keys of the ranking file (examples/ranking.example.psd1 explains each): Classes (class -> machine or os:<os> -> entry), Needs, Jobs, Free, Limit, First,
+# DefaultClass, FallbackSeconds. The old keys DesktopPenalty and DesktopWaitMinutes are read when no project config gives a Dispatcher section.
+# Import-Ranking returns the file's table with every missing key filled, plus what the project config adds (kept in the same table, so every function takes
+# one $Ranking): Dispatcher (Name, Penalty, SplitWaitMinutes, Required, Wrapper, Env), Classify, Presets, CargoClasses, Cargo, Toolchain, Hooks, ProjectName.
+$script:RankingTableKeys = @('Free', 'Jobs', 'Limit')
+function Get-RankingDefaults {
+    @{
+        Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; CpuIdle = 30; ProbeSeconds = 30 }
+        Jobs = @{ HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Share = 0.5 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300 }
+        Limit = @{ Factor = 3; PlusSeconds = 120; ColdFactor = 2 }
+        Needs = @{}; Classes = @{}; First = @(); DefaultClass = ''; FallbackSeconds = 180
+    }
+}
+# $Path '' = no ranking file (every key at its default, no class). $Config = Get-ProjectConfig's result (or $null: the ranking file alone).
+function Import-Ranking([string]$Path = '', $Config = $null) {
+    $r = @{}
+    if ($Path) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "ranking file $Path not found" }
+        $r = Import-MqDataFile $Path
+    }
+    $def = Get-RankingDefaults
+    foreach ($k in $def.Keys) {
+        if (-not $r.ContainsKey($k)) { $r[$k] = $def[$k] }
+        elseif ($script:RankingTableKeys -contains $k -and $r[$k] -is [hashtable]) { foreach ($s in $def[$k].Keys) { if (-not $r[$k].ContainsKey($s)) { $r[$k][$s] = $def[$k][$s] } } }
+    }
+    $r.First = @($r.First | Where-Object { $_ } | ForEach-Object { "$_" })
+    $disp = Get-DispatcherDefaults
+    if ($Config) { foreach ($k in $Config.Dispatcher.Keys) { $disp[$k] = $Config.Dispatcher[$k] } }
+    else {
+        if ($r.ContainsKey('DesktopPenalty')) { $disp.Penalty = $r.DesktopPenalty }
+        if ($r.ContainsKey('DesktopWaitMinutes')) { $disp.SplitWaitMinutes = $r.DesktopWaitMinutes }
+        if ($r.Dispatcher -is [hashtable]) { foreach ($k in $r.Dispatcher.Keys) { $disp[$k] = $r.Dispatcher[$k] } }
+    }
+    $r.Dispatcher = $disp
+    $r.Classify = @(); $r.Presets = @(); $r.CargoClasses = @{}; $r.Cargo = @{}; $r.Toolchain = ''; $r.Hooks = @{}; $r.ProjectName = ''
+    if ($Config) {
+        $r.Classify = @($Config.Classify); $r.Presets = @($Config.Presets); $r.CargoClasses = $Config.CargoClasses; $r.Cargo = $Config.Cargo
+        $r.Toolchain = "$($Config.Toolchain)"; $r.ProjectName = "$($Config.Name)"
+        if ($Config.Hooks) { $r.Hooks = Import-ProjectHooks $Config.Hooks }
+    }
+    $r
+}
+# The ranking with its `os:<os>` entries turned into one entry per machine, so every function below finds an entry by the machine's name: a class entry named
+# after a machine wins, else the class's `os:<that machine's Os>` entry (a copy). The dispatcher takes a class only through an entry of its own name. A machine
+# whose `Classes` list does not name the class loses its entry. $Machines: the machine objects of Get-MachinesConfig (disabled and invalid ones too: they are
+# only absent for placement, not for the table). Returns a copy; the argument is not changed.
+function Expand-RankingForMachines($Ranking, [object[]]$Machines) {
+    $out = @{}; foreach ($k in $Ranking.Keys) { $out[$k] = $Ranking[$k] }
+    $disp = Get-DispatcherName $Ranking
+    $classes = @{}
+    foreach ($cn in $Ranking.Classes.Keys) {
+        $tbl = $Ranking.Classes[$cn]; $new = @{}
+        if ($tbl -isnot [hashtable]) { $classes[$cn] = $new; continue }
+        foreach ($k in $tbl.Keys) { if ("$k" -notlike 'os:*') { $new[$k] = $tbl[$k] } }
+        foreach ($m in @($Machines | Where-Object { $_ })) {
+            $n = "$($m.Name)"; $os = "$(Get-MachineProp $m 'Os')"
+            if ($n -eq $disp -or -not $os -or $new.ContainsKey($n)) { continue }
+            $e = $tbl["os:$os"]
+            if ($e -is [hashtable]) { $new[$n] = @{} + $e }
+        }
+        foreach ($m in @($Machines | Where-Object { $_ })) {
+            $n = "$($m.Name)"; $allow = Get-MachineClassList $m
+            if ($n -ne $disp -and $allow.Count -and $allow -notcontains $cn) { $new.Remove($n) }
+        }
+        $classes[$cn] = $new
+    }
+    $out.Classes = $classes
+    $out
+}
+# The class names a machine's Classes key allows (an empty list: every class). A hand-made machine object may have none.
+function Get-MachineClassList($m) { @(Get-MachineProp $m 'Classes' | Where-Object { $_ } | ForEach-Object { "$_" }) }
+# Warnings about the ranking against the machines that exist (shown by -Status): a class entry that names a machine that is not configured (it is ignored).
+function Get-RankingWarnings($Ranking, [object[]]$Machines) {
+    $known = @($Machines | Where-Object { $_ } | ForEach-Object { "$($_.Name)" }) + @(Get-DispatcherName $Ranking)
+    $w = @()
+    foreach ($cn in ($Ranking.Classes.Keys | Sort-Object)) {
+        $tbl = $Ranking.Classes[$cn]
+        if ($tbl -isnot [hashtable]) { continue }
+        foreach ($k in ($tbl.Keys | Sort-Object)) { if ("$k" -notlike 'os:*' -and $known -notcontains "$k") { $w += "ranking: class $cn names the machine $k, which is not configured: ignored" } }
+    }
+    $w
+}
+
+# ---- hooks: the project's functions (lib/config.ps1 gives the file) ----
+# The hook file defines any of these functions (examples/hooks.example.ps1):
+#   Get-ProjectJobClass($Command)                                      -> $null (pass), or @{ Class; Reason; Warning; Force } (a Class decides; only a Warning is added to the class the rules decide)
+#   Convert-ProjectCommand($Command, $Machine, $Class, $Context)     -> $null (unchanged) or the new command; $Context = @{ Owner; Fake }; runs for every machine, the dispatcher included, before the core's own changes
+#   Test-DispatcherAdmission($Ticket, $Fresh)                          -> $true to admit; a reason text (or $false) to refuse; asked fresh under the dispatcher's admission lock and just before the run
+$script:HookNames = @('Get-ProjectJobClass', 'Convert-ProjectCommand', 'Test-DispatcherAdmission')
+# The hook functions of $Path as a table name -> script block. Only a function the file itself defines counts (a function of the same name from elsewhere does not).
+function Import-ProjectHooks([string]$Path) {
+    $hooks = @{}
+    if (-not $Path) { return $hooks }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "hooks file $Path not found" }
+    $tokens = $null; $errs = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errs)
+    if ($errs -and $errs.Count) { throw "hooks file $(Split-Path -Leaf $Path) does not parse: $($errs[0].Message)" }
+    $defined = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
+    . $Path
+    foreach ($n in $script:HookNames) {
+        if ($defined -notcontains $n) { continue }
+        $f = Get-Item -LiteralPath "function:$n" -ErrorAction SilentlyContinue
+        if ($f) { $hooks[$n] = $f.ScriptBlock }
+    }
+    $hooks
+}
+function Get-ProjectHook($Ranking, [string]$Name) {
+    if ($Ranking -is [hashtable] -and $Ranking.Hooks -is [hashtable] -and $Ranking.Hooks.ContainsKey($Name)) { $Ranking.Hooks[$Name] } else { $null }
+}
+# A field of a hashtable or an object, $null when it has none.
+function Get-Field($o, [string]$name) {
+    if ($null -eq $o) { return $null }
+    if ($o -is [System.Collections.IDictionary]) { if ($o.Contains($name)) { return $o[$name] } else { return $null } }
+    if ($o.PSObject.Properties[$name]) { return $o.$name }
+    $null
+}
+function Test-PresetOn($Ranking, [string]$name) { $Ranking -is [hashtable] -and @($Ranking.Presets) -contains $name }
+
+# Arguments as one command-line string for a process started with ProcessStartInfo / Start-Process (Windows PowerShell 5.1 has no ArgumentList list).
+function Join-QuotedArgs([string[]]$a) { ($a | ForEach-Object { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }) -join ' ' }
+# The last part of a path or program name (Split-Path -Leaf throws on some command words, a whole `cargo test ...` string among them in Windows PowerShell 5.1).
+function Get-LeafName([string]$s) { "$s" -replace '^.*[\\/]', '' }
+
+# ---- class of a command ----
+# The class of a command: @{ Class; Reason; Warning; Force; Source }. Order: the hook Get-ProjectJobClass, then the project's Classify rules in order (first match),
+# then the presets (cargo), then the ranking's DefaultClass ('' = the command has no class: the caller needs -Class). Force: the class is not replaced by -Class
+# (an Env rule, or a hook that says Force). Source: hook, rule, preset, default, none. Warning: text for the caller to show (a hook's).
+function Get-JobClass([string[]]$Command, $Ranking) {
+    $cmd = @($Command | ForEach-Object { "$_" })
+    $text = $cmd -join ' '
+    $mk = { param($c, $why, $warn, $force, $src) [pscustomobject]@{ Class = "$c"; Reason = "$why"; Warning = "$warn"; Force = [bool]$force; Source = $src } }
+    $warning = ''
+    $hook = Get-ProjectHook $Ranking 'Get-ProjectJobClass'
+    if ($hook) {
+        try { $h = & $hook $cmd } catch { throw "hook Get-ProjectJobClass failed: $($_.Exception.Message)" }
+        if ($h) {
+            $hw = "$(Get-Field $h 'Warning')"; if ($hw) { $warning = $hw }
+            $hc = "$(Get-Field $h 'Class')"
+            if ($hc) { return (& $mk $hc $(if ("$(Get-Field $h 'Reason')") { Get-Field $h 'Reason' } else { 'decided by the project hook' }) $warning ([bool](Get-Field $h 'Force')) 'hook') }
+        }
+    }
+    $rules = @(); if ($Ranking -is [hashtable]) { $rules = @($Ranking.Classify) }
+    for ($i = 0; $i -lt $rules.Count; $i++) {
+        $rule = $rules[$i]
+        if ($rule -isnot [hashtable] -or -not (Test-ClassifyRule $rule $cmd $text)) { continue }
+        $why = if ("$($rule.Reason)") { "$($rule.Reason)" } else { "Classify rule $($i + 1)" }
+        return (& $mk $rule.Class $why $warning ($rule.ContainsKey('Env')) 'rule')
+    }
+    if (Test-PresetOn $Ranking 'cargo') {
+        $c = Get-CargoJobClass $cmd $Ranking.Cargo $Ranking.CargoClasses
+        if ($c) { return (& $mk $c.Class $c.Reason $warning $false 'preset') }
+    }
+    if ($Ranking -is [hashtable] -and "$($Ranking.DefaultClass)") { return (& $mk $Ranking.DefaultClass 'no rule matched: the default class' $warning $false 'default') }
+    & $mk '' 'no rule matched and the ranking has no DefaultClass' $warning $false 'none'
+}
+# Does one Classify rule match? Every condition the rule has must hold: Match (a regular expression on the whole command, or with Part = 'head' on the words
+# before the first ` -- `), Position (wildcard patterns for the first words: word 0 by its file name without .exe; a pattern never matches text inside an argument),
+# Env (the name of a variable that is set and not empty in this process).
+function Test-ClassifyRule($rule, [string[]]$cmd, [string]$text) {
+    if ($rule.ContainsKey('Match')) {
+        $subject = if ("$($rule.Part)" -eq 'head') { ($text -split ' -- ', 2)[0] } else { $text }
+        if ($subject -notmatch $rule.Match) { return $false }
+    }
+    if ($rule.ContainsKey('Position')) {
+        $pats = @($rule.Position | ForEach-Object { "$_" })
+        if (-not $pats.Count -or $cmd.Count -lt $pats.Count) { return $false }
+        for ($i = 0; $i -lt $pats.Count; $i++) {
+            $w = "$($cmd[$i])"
+            if ($i -eq 0) { $w = (Get-LeafName $w) -replace '(?i)\.exe$', '' }
+            if ($w -notlike $pats[$i]) { return $false }
+        }
+    }
+    if ($rule.ContainsKey('Env') -and -not [Environment]::GetEnvironmentVariable("$($rule.Env)")) { return $false }
+    $true
+}
+# The class of a job as job-main starts it: the command's (Get-JobClass), replaced by -Class ($ClassArg) unless the command's class is forced (an Env rule or a hook
+# said so: a timing run that must be alone on a machine keeps its class whatever -Class says).
+function Resolve-JobInfo([string[]]$Command, $Ranking, [string]$ClassArg = '') {
+    $info = Get-JobClass $Command $Ranking
+    if (-not $ClassArg) { return $info }
+    if ($info.Force -and $info.Class -ne $ClassArg) {
+        return [pscustomobject]@{ Class = $info.Class; Reason = "$($info.Reason) (forced: -Class $ClassArg is ignored)"; Warning = $info.Warning; Force = $true; Source = $info.Source }
+    }
+    [pscustomobject]@{ Class = $ClassArg; Reason = 'given with -Class'; Warning = $info.Warning; Force = $false; Source = 'arg' }
+}
+
+# ---- the command on a machine ----
+# The command as machine $m needs it: first the project's hook Convert-ProjectCommand (it runs for every machine, the dispatcher included), then the core's own
+# changes: the first word `bash` on a Windows machine becomes that machine's `Bash` key (Git's bash.exe by default: `bash` can be a WSL launcher there), then the
+# presets' (cargo: the cross-compile rewrite of Cargo.Cross). $Owner: the caller asked for the dispatcher itself (job -Local); $Fake: the self test's machines.
+function Convert-CommandForMachine([string[]]$Command, $m, [string]$Class, [bool]$Owner = $false, [bool]$Fake = $false, $Ranking = $null) {
+    $cmd = @($Command | ForEach-Object { "$_" })
+    $hook = Get-ProjectHook $Ranking 'Convert-ProjectCommand'
+    if ($hook) {
+        try { $h = & $hook $cmd $m $Class @{ Owner = $Owner; Fake = $Fake } } catch { throw "hook Convert-ProjectCommand failed: $($_.Exception.Message)" }
+        if ($null -ne $h -and @($h).Count) { $cmd = @($h | ForEach-Object { "$_" }) }
+    }
+    if ("$(Get-MachineProp $m 'Os')" -eq 'windows' -and $cmd.Count -gt 0 -and $cmd[0] -eq 'bash') {
+        $bash = "$(Get-MachineProp $m 'Bash')"
+        if (-not $bash) { $x = Get-MachineProp $m 'Extra'; if ($x -is [hashtable] -and $x['Bash']) { $bash = "$($x['Bash'])" } }
+        if (-not $bash) { $bash = 'C:\Program Files\Git\bin\bash.exe' }
+        $cmd = @($bash) + @($cmd | Select-Object -Skip 1)
+    }
+    if (Test-PresetOn $Ranking 'cargo') { $cmd = @(Convert-CargoCommand $cmd $m $Class $Ranking.Cargo $Ranking.CargoClasses) }
+    $cmd
+}
+
+# ---- the dispatcher: this controller as a machine ----
+# The project's Dispatcher section (config.ps1): Name (default desktop), Penalty (added to its score), SplitWaitMinutes, Wrapper, Env, Required. A ranking without
+# one (a test's hand-made table) has the defaults.
+function Get-DispatcherInfo($Ranking) {
+    $d = Get-DispatcherDefaults
+    if ($Ranking -is [hashtable] -and $Ranking.Dispatcher -is [hashtable]) { foreach ($k in $Ranking.Dispatcher.Keys) { $d[$k] = $Ranking.Dispatcher[$k] } }
+    $d
+}
+function Get-DispatcherName($Ranking) { "$((Get-DispatcherInfo $Ranking).Name)" }
+# The machine object of the dispatcher: this controller, run through the `self` transport (no ssh), one job at a time, no resource model.
+function New-DispatcherMachine($Ranking, [string]$Root = '') {
+    [pscustomobject]@{
+        Name = (Get-DispatcherName $Ranking); Transport = 'self'; Alias = ''; Os = 'windows'; Root = $Root; MaxJobs = 1; IsDispatcher = $true
+        Classes = @(); Env = @{}; PathAppend = @(); Heavy = @{}; Maintenance = @(); Enabled = $true; State = 'enabled'; Why = ''
+    }
+}
+# Asks the project hook Test-DispatcherAdmission whether the dispatcher may take $Ticket now: '' = yes (or the project has no such hook), else the reason it may not.
+# Only a hook that returns $true admits; a text is the reason, any other answer (or an error) is a refusal with a generic text. $Fresh: the caller needs a new answer.
+function Get-DispatcherRefusal($Ranking, $Ticket, [bool]$Fresh = $false) {
+    $hook = Get-ProjectHook $Ranking 'Test-DispatcherAdmission'
+    if (-not $hook) { return '' }
+    try { $r = & $hook $Ticket $Fresh } catch { return "admission hook failed: $(Format-MqOneLine $_.Exception.Message)" }
+    if ($r -is [bool] -and $r) { return '' }
+    if ($r -is [string] -and $r.Trim()) { return $r.Trim() }
+    'the dispatcher does not admit the job now'
+}
+
+# ---- machine state for placement (lib/machines.ps1 gives the states) ----
+# The state of $m at $now: @{ State = enabled|maintenance|disabled|invalid; Why; Until (DateTimeOffset or $null) }. A hand-made machine object (the dispatcher, a
+# test's) with none of the config fields is enabled. An expired disable reads as enabled (Get-MachineState).
+function Get-PlacementState($m, [datetime]$Now = (Get-Date)) {
+    if ($m -and $m.PSObject.Properties['Errors'] -and $m.PSObject.Properties['Enabled'] -and $m.PSObject.Properties['Maintenance']) { return (Get-MachineState $m $Now) }
+    @{ State = 'enabled'; Why = ''; Until = $null; Expired = $false }
+}
+# $null when the machine may take jobs (enabled, or in a maintenance window), else @{ Reason; Permanent }: why it is absent for placement. A disabled machine
+# is absent: its classes fall back to the dispatcher at once. Permanent = it will not come back by itself soon: invalid config, a disable with no end, or one that
+# ends later than $GiveUpSeconds from now (the queue's give-up for an unreachable machine); else the job may wait for it.
+function Get-MachineAbsence($m, [datetime]$Now = (Get-Date), [int]$GiveUpSeconds = 600) {
+    $st = Get-PlacementState $m $Now
+    if ($st.State -eq 'invalid') { return @{ Reason = "$($st.Why)"; Permanent = $true } }
+    if ($st.State -ne 'disabled') { return $null }
+    $permanent = $true
+    if ($st.Until) { $permanent = (($st.Until - [DateTimeOffset]$Now).TotalSeconds -gt $GiveUpSeconds) }
+    @{ Reason = "disabled: $($st.Why)"; Permanent = $permanent; Until = $st.Until }
+}
+
+# ---- is a machine free ----
+# $probe: Ok, Rustc (the worker's toolchain id), FreeGb, MemFreeGb, CpuPct, Busy, Ac, Runners (our runs alive there), Heavy (non-empty: a heavy run is there)
+# ($null or Ok = $false: unreachable). $toolchain: the controller's toolchain id, '' = the toolchains are not compared. $held = how many of our jobs run there by
+# this controller's leases; runs the machine itself reports (other sessions, a drained job) count too: held = the larger of the two. "Free" is binary and says
+# only that the machine may take jobs at all; whether one more job FITS (memory, threads, MaxJobs) is Get-MachineRoom + Test-JobFits. The CPU limit applies only
+# while none of our jobs run there (then a busy CPU is somebody at work); with jobs there the thread room (Get-MachineRoom) accounts for it.
+# Returns @{ Free; Reason; Permanent }. Permanent: waiting will not change the answer (the toolchain is missing or differs): the queue does not wait for the machine.
+function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [datetime]$now, $m = $null) {
+    $t = $Ranking.Free
+    $no = { param($why, $perm = $false) [pscustomobject]@{ Free = $false; Reason = $why; Permanent = [bool]$perm } }
+    if (-not $probe -or -not $probe.Ok) { return (& $no "unreachable$(if ($probe -and $probe.Error) { ': ' + $probe.Error })") }
+    $b = Get-BusyState $probe.Busy $now
+    if ($b.Active) { return (& $no "busy flag ($($b.Mode))") }
+    if ($toolchain) {
+        if (-not $probe.Rustc) { return (& $no 'toolchain missing' $true) }
+        if ($probe.Rustc -ne $toolchain) { return (& $no 'toolchain differs from the controller' $true) }
+    }
+    if ($probe.FreeGb -ne $null -and "$($probe.FreeGb)" -ne '' -and [int]$probe.FreeGb -lt [int]$t.MinFreeGb) { return (& $no "disk: $($probe.FreeGb) GB free") }
+    # A heavy run there (the machine's `Heavy` key) does not make the machine not free: its memory and threads are RESERVED in the room (Get-MachineRoom), and
+    # only a job that needs the whole machine waits for it (Test-JobFits).
+    if ($probe.Ac -eq 'no') { return (& $no 'on battery') }
+    if ($probe.Runners -ne $null -and "$($probe.Runners)" -ne '') { $held = [Math]::Max($held, [int]$probe.Runners) }
+    $limit = [int]$t.CpuIdle
+    $cpu = if ($probe.CpuPct -ne $null -and "$($probe.CpuPct)" -ne '') { [double]$probe.CpuPct } else { $null }
+    # the heavy run's own threads are not "somebody at work": take their share off the CPU the idle rule looks at
+    if ($null -ne $cpu -and (Test-HeavyProbe $probe)) { $jt = Get-HeavyReserve $Ranking $probe $m; $cpus = ConvertTo-OptionalNumber (Get-MachineProp $probe 'Cpus'); if ($cpus -and $cpus -ge 1) { $cpu = [Math]::Max(0.0, $cpu - 100.0 * [double]$jt.Threads / [double]$cpus) } }
+    if ($held -eq 0 -and $null -ne $cpu -and [int][Math]::Round($cpu) -ge $limit) { return (& $no "cpu $([int][Math]::Round($cpu)) % (limit $limit)") }
+    [pscustomobject]@{ Free = $true; Reason = ''; Permanent = $false }
+}
+# The probe says a heavy run is there: its `heavy` field is not empty and not a "no".
+function Test-HeavyProbe($probe) { $h = "$(Get-MachineProp $probe 'Heavy')".Trim().ToLowerInvariant(); [bool]($h -and $h -notin '0', 'no', 'none', 'false') }
+
+# ---- busy flag ----
+# `<root>\busy` holds `drain` (default for an empty file: no new job, running ones finish) or `now` (our process tree there is
+# stopped within 10 s), optional `until=<yyyy-MM-ddTHH:mm[:ss][Z]>` (local time without Z); after that time the flag is ignored.
+function Get-BusyState([string]$text, [datetime]$now) {
+    $t = "$text".Trim()
+    if (-not $t -or $t -eq 'none') { return [pscustomobject]@{ Mode = 'none'; Active = $false; Until = $null } }
+    $mode = if ($t -match '^now\b') { 'now' } else { 'drain' }
+    $until = $null
+    if ($t -match 'until=(\S+)') {
+        $u = $Matches[1]
+        $s = [Globalization.DateTimeStyles]::AssumeLocal
+        if ($u.EndsWith('Z')) { $s = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal }
+        $d = [datetime]::MinValue
+        if ([datetime]::TryParse($u, [Globalization.CultureInfo]::InvariantCulture, $s, [ref]$d)) { $until = $d }
+    }
+    $active = $true
+    if ($until) { $cmp = if ($until.Kind -eq 'Utc') { $now.ToUniversalTime() } else { $now }; if ($cmp -ge $until) { $active = $false } }
+    [pscustomobject]@{ Mode = $(if ($active) { $mode } else { 'none' }); Active = $active; Until = $until }
+}
+
+# ---- resources: what a job needs, what a machine has room for (docs/scheduler.md "Needs, room, fits") ----
+# A machine object is New-MachineObject's (lib/machines.ps1), or a hand-made one (tests): any property may be missing.
+function Get-MachineProp($m, [string]$name) { if ($m -and $m.PSObject.Properties[$name]) { $m.$name } else { $null } }
+# A number from a probe, a lease or the machines file (a string, '' = unknown): $null when it is none.
+function ConvertTo-OptionalNumber($v) {
+    if ($null -eq $v) { return $null }
+    $s = "$v".Trim(); if (-not $s) { return $null }
+    $d = 0.0
+    if ([double]::TryParse($s, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { return $d }
+    $null
+}
+function ConvertTo-OptionalTicks($v) { if ($null -ne $v -and "$v" -match '^\d{1,19}$') { [long]"$v" } else { [long]0 } }
+function Format-Gb([double]$v) { ([Math]::Round($v, 1)).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture) }
+# The most jobs a machine runs at once (the machines file's MaxJobs; its older name Slots counts as MaxJobs; else 1).
+function Get-MachineCap($m) {
+    foreach ($k in 'MaxJobs', 'Slots') { $v = ConvertTo-OptionalNumber (Get-MachineProp $m $k); if ($null -ne $v -and $v -ge 1) { return [int]$v } }
+    1
+}
+# The dispatcher has no resource model: one job (its admission hook is the slot), Needs are ignored there.
+# The queue's self test runs real processes: it is refused on the dispatcher unless a remote runner started it (the runners set MQ_REMOTE_RUN to the run id) or the
+# caller asked for the dispatcher (-Local).
+function Test-SelfTestAllowed([bool]$local) { $local -or [bool]"$env:MQ_REMOTE_RUN" }
+function Test-NoResourceModel($m) { (-not $m) -or (Get-MachineProp $m 'Transport') -eq 'self' -or [bool](Get-MachineProp $m 'IsDispatcher') }
+function Get-HoldSeconds($Ranking) {
+    if ($env:MQ_HOLD_SECONDS) { return [double]$env:MQ_HOLD_SECONDS }
+    if ($Ranking.Jobs -and $null -ne $Ranking.Jobs.HoldSeconds) { return [double]$Ranking.Jobs.HoldSeconds }
+    120.0
+}
+# Seconds a job needs to reach its peak memory: a job admitted that recently before a probe started is not yet at its reservation in that probe.
+# What a running heavy run (the probe's `heavy` field is not empty) reserves on the machine: MemGb and Threads. Counted in the room like a job of ours that nobody asked
+# for; the probe's free memory and CPU already show what it uses now, the reservation is what it may still grow into.
+# What the run really uses comes first: the probe's HeavyHeap and HeavyCpu (the agent reads them from the newest file of the machine's Heavy.StateGlob), else the
+# machine's own Heavy.MemGb / Heavy.Threads, else the ranking's Jobs.Heavy entry, else 8 GB and 4 threads.
+function Get-HeavyReserve($Ranking, $probe = $null, $m = $null) {
+    $mh = Get-MachineProp $m 'Heavy'; if ($mh -isnot [hashtable]) { $mh = @{} }
+    $g = $null; if ($Ranking.Jobs -and $Ranking.Jobs.Heavy -is [hashtable]) { $g = $Ranking.Jobs.Heavy }
+    $pick = { param($key, $dflt) if ($mh.ContainsKey($key) -and $null -ne $mh[$key]) { return [double]$mh[$key] }; if ($g -and $g.ContainsKey($key) -and $null -ne $g[$key]) { return [double]$g[$key] }; [double]$dflt }
+    $mem = & $pick 'MemGb' 8.0; $thr = & $pick 'Threads' 4
+    $ph = ConvertTo-OptionalNumber (Get-MachineProp $probe 'HeavyHeap'); $pc = ConvertTo-OptionalNumber (Get-MachineProp $probe 'HeavyCpu')
+    if ($null -ne $ph -and $ph -gt 0) { $mem = [double]$ph }
+    if ($null -ne $pc -and $pc -ge 1) { $thr = [double]$pc }
+    @{ MemGb = $mem; Threads = [int]$thr }
+}
+function Get-RampSeconds($Ranking) {
+    if ($Ranking.Jobs -and $null -ne $Ranking.Jobs.RampSeconds) { return [double]$Ranking.Jobs.RampSeconds }
+    120.0
+}
+# The capacity of a machine: @{ MemGb; Cpus; KeepFreeGb } (MemGb, Cpus: $null = unknown). The machines file's MemGb / Threads win over what the
+# probe reports (MemTotalGb, Cpus); KeepFreeGb = the file's, else the default of the machine's OS (Free.KeepFreeGb: macos 2,
+# windows 6), else Free.MinFreeMemGb.
+function Get-MachineCapacity($probe, $m, $Ranking) {
+    $mem = ConvertTo-OptionalNumber (Get-MachineProp $m 'MemGb'); if ($null -eq $mem) { $mem = ConvertTo-OptionalNumber (Get-MachineProp $probe 'MemTotalGb') }
+    $cpu = ConvertTo-OptionalNumber (Get-MachineProp $m 'Threads'); if ($null -eq $cpu) { $cpu = ConvertTo-OptionalNumber (Get-MachineProp $probe 'Cpus') }
+    if ($null -ne $mem -and $mem -le 0) { $mem = $null }
+    if ($null -ne $cpu -and $cpu -lt 1) { $cpu = $null }
+    $keep = ConvertTo-OptionalNumber (Get-MachineProp $m 'KeepFreeGb')
+    if ($null -eq $keep) {
+        $byOs = $Ranking.Free.KeepFreeGb; $os = "$(Get-MachineProp $m 'Os')"
+        $keep = if ($byOs -and $os -and $byOs.ContainsKey($os)) { [double]$byOs[$os] } else { [double]$Ranking.Free.MinFreeMemGb }
+    }
+    @{ MemGb = $mem; Cpus = $(if ($null -ne $cpu) { [int]$cpu } else { $null }); KeepFreeGb = [double]$keep }
+}
+function Get-ThreadShare([double]$share, $cap) { [Math]::Max(1, [int][Math]::Floor($share * [int]$cap.Cpus + 1e-9)) }
+function Get-ThreadLimit($cap, $Ranking) {
+    $over = 1.0; if ($Ranking.Jobs -and $null -ne $Ranking.Jobs.ThreadOvercommit) { $over = [double]$Ranking.Jobs.ThreadOvercommit }
+    [Math]::Max(1, [int][Math]::Floor([int]$cap.Cpus * $over + 1e-9))
+}
+# What the Default entry (a class without a Needs entry, a run no lease knows) reserves on the machine: @{ MemGb; Threads }.
+function Get-DefaultNeed($m, $cap, $Ranking) {
+    $mem = 6.0; $share = 0.5
+    if ($Ranking.Jobs -and $Ranking.Jobs.Default) { if ($null -ne $Ranking.Jobs.Default.MemGb) { $mem = [double]$Ranking.Jobs.Default.MemGb }; if ($null -ne $Ranking.Jobs.Default.Share) { $share = [double]$Ranking.Jobs.Default.Share } }
+    @{ MemGb = $mem; Threads = $(if ($cap.Cpus) { Get-ThreadShare $share $cap } else { 0 }) }
+}
+# What one job of $class reserves on machine $m: @{ MemGb; MinMemGb; Threads; Exclusive; Whole }. Needs[class] (Jobs.Default without one), the class's machine
+# entry overriding MemGb or Share; Threads = max(1, floor(Share x logical CPUs)), 0 = unknown capacity (no thread cap). Exclusive: the whole machine
+# (MemGb = its memory, Threads = its CPUs). A need above the capacity (what an empty machine has room for) is clamped to it and marked Whole: it
+# fits only an empty machine, so it never waits for ever. A Whole or Exclusive job is not compared with the room (an empty machine has room for the
+# clamped need by definition), but it needs MinMemGb free memory. Exclusive: the class's MemGb (at most what an empty machine has room for, capacity minus
+# KeepFreeGb), else Jobs.Default.MemGb. Whole: the wanted MemGb when it fits an empty machine (a clamp by the threads only), else, when the memory forced
+# the clamp, at most Jobs.Default.MemGb (a probe under the capacity could not satisfy more, so the job would wait for ever). Not Whole: MinMemGb is MemGb.
+# $cap: the machine's capacity (Get-MachineCapacity), else the machines file's.
+function Get-JobNeed([string]$class, $m, $Ranking, $cap = $null) {
+    if (Test-NoResourceModel $m) { return @{ MemGb = 0.0; MinMemGb = 0.0; Threads = 0; Exclusive = $false; Whole = $false } }
+    if (-not $cap) { $cap = Get-MachineCapacity $null $m $Ranking }
+    $entry = $null; if ($Ranking.Needs -and $Ranking.Needs.ContainsKey($class)) { $entry = $Ranking.Needs[$class] }
+    $def = Get-DefaultNeed $m $cap $Ranking
+    if ($entry -and $entry.ContainsKey('Exclusive') -and $entry.Exclusive) {
+        $floor = $def.MemGb
+        if ($entry.ContainsKey('MemGb')) { $floor = [double]$entry.MemGb; if ($cap.MemGb) { $floor = [Math]::Min($floor, [Math]::Max(0.0, [double]$cap.MemGb - [double]$cap.KeepFreeGb)) } }
+        return @{ MemGb = $(if ($cap.MemGb) { [double]$cap.MemGb } else { 0.0 }); MinMemGb = [double]$floor; Threads = $(if ($cap.Cpus) { [int]$cap.Cpus } else { 0 }); Exclusive = $true; Whole = $true }
+    }
+    $mem = $def.MemGb; $share = 0.5
+    if ($Ranking.Jobs -and $Ranking.Jobs.Default -and $null -ne $Ranking.Jobs.Default.Share) { $share = [double]$Ranking.Jobs.Default.Share }
+    if ($entry) { if ($entry.ContainsKey('MemGb')) { $mem = [double]$entry.MemGb }; if ($entry.ContainsKey('Share')) { $share = [double]$entry.Share } }
+    $table = $Ranking.Classes[$class]
+    $name = Get-MachineProp $m 'Name'
+    if ($table -and $name -and $table.ContainsKey($name)) { $e = $table[$name]; if ($e.ContainsKey('MemGb')) { $mem = [double]$e.MemGb }; if ($e.ContainsKey('Share')) { $share = [double]$e.Share } }
+    $threads = if ($cap.Cpus) { Get-ThreadShare $share $cap } else { 0 }
+    $whole = $false; $wanted = $mem; $memClamped = $false
+    if ($cap.MemGb) { $empty = [Math]::Max(0.0, [double]$cap.MemGb - [double]$cap.KeepFreeGb); if ($mem -gt $empty + 1e-9) { $mem = $empty; $whole = $true; $memClamped = $true } }
+    if ($cap.Cpus) { $lim = Get-ThreadLimit $cap $Ranking; if ($threads -gt $lim) { $threads = $lim; $whole = $true } }
+    # a need clamped by the threads only still needs all its memory; one clamped by the memory needs at most Default's (more could never be free)
+    $min = if ($memClamped) { [Math]::Min($wanted, $def.MemGb) } else { $wanted }
+    @{ MemGb = $mem; MinMemGb = $(if ($whole) { $min } else { $mem }); Threads = $threads; Exclusive = $false; Whole = $whole }
+}
+# Where the memory of one job of $class on machine $m comes from, as the files say it (mq job -History -Needs prints it): @{ Gb; Key; Metric; Whole; Default }.
+# Gb is the RAW table value (not Get-JobNeed's, which clamps it to the machine and gives an Exclusive class a floor), Key the place to edit it:
+# Classes.<class>.<machine>.MemGb (the machine's override), Needs.<class>.MemGb, else Jobs.Default.MemGb (Default true: the class has no value of its own).
+# Exclusive: no value (Gb $null, Whole true, Key 'whole machine'); a machine without the resource model (the dispatcher): Gb $null, Key '-'.
+# Metric is what the runner measures there: 'commit' (Windows: the job object's peak committed memory), 'rss' (macOS: the resident size of the process group).
+function Get-NeedTableEntry([string]$class, $m, $Ranking) {
+    $os = "$(Get-MachineProp $m 'Os')"
+    $metric = if ($os -eq 'macos') { 'rss' } elseif ($os -eq 'windows') { 'commit' } else { '-' }
+    if (Test-NoResourceModel $m) { return @{ Gb = $null; Key = '-'; Metric = $metric; Whole = $false; Default = $false } }
+    $entry = $null; if ($Ranking.Needs -and $Ranking.Needs.ContainsKey($class)) { $entry = $Ranking.Needs[$class] }
+    if ($entry -and $entry.ContainsKey('Exclusive') -and $entry.Exclusive) { return @{ Gb = $null; Key = 'whole machine'; Metric = $metric; Whole = $true; Default = $false } }
+    $gb = 6.0; if ($Ranking.Jobs -and $Ranking.Jobs.Default -and $null -ne $Ranking.Jobs.Default.MemGb) { $gb = [double]$Ranking.Jobs.Default.MemGb }
+    $key = 'Jobs.Default.MemGb'; $isDefault = $true
+    if ($entry -and $entry.ContainsKey('MemGb')) { $gb = [double]$entry.MemGb; $key = "Needs.$class.MemGb"; $isDefault = $false }
+    $table = $null; if ($Ranking.Classes -and $Ranking.Classes.ContainsKey($class)) { $table = $Ranking.Classes[$class] }
+    $name = Get-MachineProp $m 'Name'
+    if ($table -and $name -and $table.ContainsKey($name) -and $table[$name].ContainsKey('MemGb')) { $gb = [double]$table[$name].MemGb; $key = "Classes.$class.$name.MemGb"; $isDefault = $false }
+    @{ Gb = $gb; Key = $key; Metric = $metric; Whole = $false; Default = $isDefault }
+}
+# What a machine has room for now. $probe (cached): MemFreeGb, CpuPct, Runners, ProbeStart (UTC ticks; none = the probe is "now"), MemTotalGb, Cpus.
+# $leases: Get-HeldLeases (memGb, threads, exclusive, admitted (UTC ticks); a lease without them (an older queue version) counts as its class's need, Default without a class).
+# Returns @{ MemGb; Threads; Jobs; Cap; Exclusive; Orphans; Known; MemFreeGb; Capacity; ThreadLimit; EmptyMemGb; EmptyThreads } where MemGb and Threads are the room left ($null = not
+# limited, the capacity is unknown); EmptyMemGb and EmptyThreads are the room with none of our leases there (what the hold may count on). Section 2.2 of the plan: the ledger term (every job at its full reservation) against the probe term (what others use),
+# the leases admitted after the probe started (the probe could not see them), the runs no lease explains (orphans: each reserves Default), and
+# the CPU the probe saw that none of our jobs explains (foreign threads).
+# A job admitted less than Get-RampSeconds before the probe started has not reached its peak when the probe looks, so it counts as unseen in the probe
+# term (its full reservation comes off the probe's free memory as well). $closed: Get-ClosedLeases (jobs that ended lately, their runner may still show in a
+# cached probe): those the probe saw explain the runs it counted, so a hand-off does not wait for the next probe to drop an "orphan".
+# Unknown capacity (no MemGb or no Cpus, neither from the file nor the probe): no ledger term and no thread room, so nothing caps the jobs' threads: the
+# machine then runs one job (Cap = min(MaxJobs, 1)), as a default, until the file or the probe gives the capacity.
+function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$closed = @()) {
+    $leases = @($leases | Where-Object { $_ })
+    $cap = Get-MachineCapacity $probe $m $Ranking
+    $max = Get-MachineCap $m
+    if (-not (Test-NoResourceModel $m) -and ($null -eq $cap.MemGb -or -not $cap.Cpus)) { $max = [Math]::Min($max, 1) }
+    $probeStart = [long]::MaxValue; $ps = ConvertTo-OptionalTicks (Get-MachineProp $probe 'ProbeStart'); if ($ps -gt 0) { $probeStart = $ps }
+    $rampFrom = if ($ps -gt 0) { $ps - [long]((Get-RampSeconds $Ranking) * 1e7) } else { [long]::MaxValue }
+    $runners = ConvertTo-OptionalNumber (Get-MachineProp $probe 'Runners'); $runners = if ($null -ne $runners) { [int]$runners } else { 0 }
+    $def = Get-DefaultNeed $m $cap $Ranking
+    # a lease with threads = 0 was admitted while the capacity was unknown (no thread grant: cargo takes every CPU): with the capacity known now it holds all CPUs
+    # A lease with no `exclusive` field was written by an older queue version (which dispatches jobs here beside this one): its need is derived from its class
+    # (Needs: an Exclusive class holds the whole machine), the memory and threads it lacks too. Without a class: Default.
+    $row = { param($l) $mem = ConvertTo-OptionalNumber (Get-MachineProp $l 'memGb'); $thr = ConvertTo-OptionalNumber (Get-MachineProp $l 'threads')
+        $cls = "$(Get-MachineProp $l 'class')"; $old = $null
+        if ($cls -and $null -eq (Get-MachineProp $l 'exclusive') -and -not (Test-NoResourceModel $m)) { $old = Get-JobNeed $cls $m $Ranking $cap }
+        if ($null -eq $mem -and $old) { $mem = $old.MemGb }
+        if ($null -eq $thr -and $old) { $thr = $old.Threads }
+        $thrN = if ($null -eq $thr) { $def.Threads } elseif ([int]$thr -le 0 -and $cap.Cpus -and -not (Test-NoResourceModel $m)) { [int]$cap.Cpus } else { [int]$thr }
+        [pscustomobject]@{
+            Mem = $(if ($null -ne $mem) { $mem } else { $def.MemGb }); Thr = $thrN
+            Excl = $(if ($old) { [bool]$old.Exclusive } else { [bool](Get-MachineProp $l 'exclusive') }); Adm = (ConvertTo-OptionalTicks (Get-MachineProp $l 'admitted')); Closed = (ConvertTo-OptionalTicks (Get-MachineProp $l 'closed'))
+        } }
+    $rows = @($leases | ForEach-Object { & $row $_ })
+    $seen = @($rows | Where-Object { $_.Adm -le $probeStart }); $unseen = @($rows | Where-Object { $_.Adm -gt $probeStart })
+    $ramping = @($seen | Where-Object { $_.Adm -gt $rampFrom })
+    $closedSeen = @(@($closed | Where-Object { $_ } | ForEach-Object { & $row $_ }) | Where-Object { $_.Adm -le $probeStart -and $_.Closed -gt $probeStart })
+    $orphans = [Math]::Max(0, $runners - $seen.Count - $closedSeen.Count)
+    $room = @{ MemGb = $null; Threads = $null; Jobs = ($rows.Count + $orphans); Cap = $max; Exclusive = (@($rows | Where-Object { $_.Excl }).Count -gt 0); Orphans = $orphans; Known = $false
+        MemFreeGb = (ConvertTo-OptionalNumber (Get-MachineProp $probe 'MemFreeGb')); Capacity = $cap; ThreadLimit = $null; EmptyMemGb = $null; EmptyThreads = $null; Heavy = $false }
+    if (Test-NoResourceModel $m) { return $room }
+    # a heavy run there (the probe's `heavy` field; the machine's `Heavy` key): its memory and threads are reserved, a job that needs the whole machine waits for it (Test-JobFits), the others fit around it
+    $gh = @{ MemGb = 0.0; Threads = 0 }
+    if (Test-HeavyProbe $probe) { $gh = Get-HeavyReserve $Ranking $probe $m; $room.Heavy = $true }
+    $sum = { param($set, $f) $t = 0.0; foreach ($r in $set) { $t += $r.$f }; $t }
+    $rMem = (& $sum $rows 'Mem') + $orphans * $def.MemGb + $gh.MemGb
+    $rThr = (& $sum $rows 'Thr') + $orphans * $def.Threads + $gh.Threads
+    $terms = @()
+    if ($null -ne $cap.MemGb) { $terms += ([double]$cap.MemGb - $cap.KeepFreeGb - $rMem) }
+    if ($null -ne $room.MemFreeGb) { $terms += ($room.MemFreeGb - $cap.KeepFreeGb - (& $sum $unseen 'Mem') - (& $sum $ramping 'Mem')) }
+    if ($terms.Count) { $room.MemGb = [double]($terms | Measure-Object -Minimum).Minimum }
+    # the room the machine would have with none of OUR leases (the orphans stay): what a hold may count on, since a ticket that would not fit
+    # an emptied machine (a load that is not ours holds the memory) must not hold it against jobs that do fit
+    $emptyTerms = @()
+    if ($null -ne $cap.MemGb) { $emptyTerms += ([double]$cap.MemGb - $cap.KeepFreeGb - $orphans * $def.MemGb - $gh.MemGb) }
+    if ($null -ne $room.MemFreeGb) { $emptyTerms += ($room.MemFreeGb - $cap.KeepFreeGb + (& $sum $seen 'Mem')) }
+    if ($emptyTerms.Count) { $room.EmptyMemGb = [double]($emptyTerms | Measure-Object -Minimum).Minimum }
+    if ($cap.Cpus) {
+        $foreign = 0
+        $cpuPct = ConvertTo-OptionalNumber (Get-MachineProp $probe 'CpuPct')
+        if ($null -ne $cpuPct) {
+            $busy = [int][Math]::Round($cpuPct / 100.0 * $cap.Cpus, [MidpointRounding]::AwayFromZero)
+            $explained = (& $sum $seen 'Thr') + (& $sum $closedSeen 'Thr') + $orphans * $def.Threads + $gh.Threads
+            $foreign = [Math]::Max(0, [int]($busy - $explained))
+        }
+        $room.ThreadLimit = Get-ThreadLimit $cap $Ranking
+        $room.Threads = [int]($room.ThreadLimit - $rThr - $foreign)
+        $room.EmptyThreads = [int]($room.ThreadLimit - $foreign - $gh.Threads)
+    }
+    $room.Known = ($null -ne $room.MemGb) -or ($null -ne $room.Threads)
+    $room
+}
+# Does a job with $need fit the room? @{ Fits; Why } (Why: the short text of the journal's wait and skipped lists, at most 60 characters). Order: the
+# machine's exclusive job, the cap, memory, threads. An exclusive (or whole-machine) job needs an empty machine and the free memory of its MinMemGb (not a
+# comparison of its clamped need with the room: an empty machine has room for that by definition), and no thread test.
+function Test-JobFits($need, $room) {
+    if (-not $room -or -not $need) { return @{ Fits = $true; Why = '' } }
+    $no = { param($w) @{ Fits = $false; Why = $w } }
+    $whole = $need.Exclusive -or $need.Whole
+    if ($whole) {
+        if ([int]$room.Jobs -gt 0) { return (& $no 'waits for the machine to empty') }
+        if ($room.Heavy) { return (& $no 'a heavy run is there') }      # only a job that needs the whole machine waits for the heavy run
+    }
+    elseif ($room.Exclusive) { return (& $no 'exclusive job there') }
+    if ([int]$room.Jobs -ge [int]$room.Cap) { return (& $no ("full: {0} of {1} jobs" -f $room.Jobs, $room.Cap)) }
+    if ($whole) {
+        $min = [double]$need.MinMemGb
+        if ($null -ne $room.MemGb -and $min -gt 0 -and [double]$room.MemGb + 1e-9 -lt $min) { return (& $no ("full: {0} GB free, needs {1}" -f (Format-Gb ([Math]::Max(0.0, [double]$room.MemGb))), (Format-Gb $min))) }
+        return @{ Fits = $true; Why = '' }
+    }
+    if ($null -ne $room.MemGb -and [double]$need.MemGb -gt 0 -and [double]$room.MemGb + 1e-9 -lt [double]$need.MemGb) { return (& $no ("full: {0} GB free, needs {1}" -f (Format-Gb ([Math]::Max(0.0, [double]$room.MemGb))), (Format-Gb ([double]$need.MemGb)))) }
+    if ($null -ne $room.Threads -and [int]$need.Threads -gt 0 -and [int]$room.Threads -lt [int]$need.Threads) { return (& $no ("full: {0} threads free, needs {1}" -f [Math]::Max(0, [int]$room.Threads), [int]$need.Threads)) }
+    @{ Fits = $true; Why = '' }
+}
+# The variables that carry an attempt's thread grant, from the presets the project lists (cargo: CARGO_BUILD_JOBS and RUST_TEST_THREADS, at most the machine's own
+# CargoBuildJobs / TestThreads when set). No grant (0: unknown capacity, the dispatcher): the machine's own values; none: no key. Without a ranking there are no presets.
+function Get-JobThreadEnv($need, $m, $Ranking = $null) {
+    $out = [ordered]@{}
+    if (Test-PresetOn $Ranking 'cargo') { $e = Get-CargoThreadEnv $need $m; foreach ($k in $e.Keys) { $out[$k] = $e[$k] } }
+    $out
+}
+# ---- is a machine reachable (the Fallback rule) ----
+# How old a probe may be (seconds) and still say something about now.
+function Get-ProbeTrustSeconds { 120 }
+# How far a probe file's Time may lie in the future (seconds) before it counts as a clock that stepped back: such a file is not trusted.
+function Get-ProbeClockSlackSeconds { 5 }
+# The longest gap (seconds) from the START of one failed probe to the start of the next that still makes them one outage: a stalled probe takes
+# ~125 s and one waiter probes the remotes in turn, so each remote comes round every ~250 s.
+function Get-ProbeGapSeconds { 300 }
+
+# Whether a machine counts as reachable for a class's Fallback (the dispatcher takes the job only when it does not): $probe is the cached answer
+# (Ok, Time, DownSince, Stale), $nowT the time in UTC ticks, $fb the seconds of outage the Fallback needs, $downAt this process's own first
+# failure (UTC ticks, 0 = none) for a probe that carries no DownSince (fake machines). The outage is measured up to the LAST PROBE (`Time`),
+# not up to now: a probe file that stopped being written (another process held the lock, nobody polled) says nothing about the time since.
+# A probe older than Get-ProbeTrustSeconds, or one marked `Stale`, is not trusted: the machine counts as reachable and the job waits.
+function Test-MachineReachable($probe, [long]$nowT, [int]$fb, [long]$downAt = 0) {
+    if ($probe -and $probe.Ok) { return $true }
+    $num = { param($n) if ($probe -and $probe.PSObject.Properties[$n] -and "$($probe.$n)" -match '^\d+$') { [long]"$($probe.$n)" } else { [long]0 } }
+    if ($probe -and $probe.PSObject.Properties['Stale'] -and $probe.Stale) { return $true }
+    $time = & $num 'Time'; $since = & $num 'DownSince'
+    if ($time -gt 0 -and (($nowT - $time) / 1e7) -gt (Get-ProbeTrustSeconds)) { return $true }
+    if ($time -gt 0 -and (($nowT - $time) / 1e7) -lt -(Get-ProbeClockSlackSeconds)) { return $true }     # from the future: the clock stepped back
+    if ($since -gt 0) {
+        $end = if ($time -gt 0) { $time } else { $nowT }
+        return ((($end - $since) / 1e7) -lt $fb)
+    }
+    if ($downAt -le 0) { return $true }
+    (($nowT - $downAt) / 1e7) -lt $fb
+}
+
+# ---- time limit of an attempt ----
+# max(3 x the class median on that machine + 120 s, 2 x the cold build there) (ranking Limit and Cold); 0 = none (the machine is not in the
+# class table). the remote runner counts it from the moment the command runs. A hang past it is a completed, failed attempt (exit 124): never retried.
+function Get-AttemptLimit([string]$class, [string]$machine, $Ranking) {
+    $table = $Ranking.Classes[$class]
+    if (-not $table -or -not $table.ContainsKey($machine)) { return 0 }
+    $e = $table[$machine]
+    $limit = [double]$Ranking.Limit.Factor * [double]$e.Run + [double]$Ranking.Limit.PlusSeconds
+    if ($e.ContainsKey('Cold')) { $limit = [Math]::Max($limit, [double]$Ranking.Limit.ColdFactor * [double]$e.Cold) }
+    [int]$limit
+}
+
+# Seconds without any new log output after which a remote run is stopped (remote -NoProgress): the class entry's NoProgress (a long step prints
+# output when the step ends, and a cold compile is silent for minutes); 0 = the remote runner's default (300 s).
+function Get-AttemptNoProgress([string]$class, [string]$machine, $Ranking) {
+    $table = $Ranking.Classes[$class]
+    if (-not $table -or -not $table.ContainsKey($machine) -or -not $table[$machine].ContainsKey('NoProgress')) { return 0 }
+    [int]$table[$machine].NoProgress
+}
+
+# How many times an abandoned attempt is tried again on the same machine (the attempts are one more): 6 when the class's Fallback machine (the
+# dispatcher) is left and the job waits for the real machine, else 2. The queue's messages and the decisions below use this one number.
+function Get-SameRetryLimit([bool]$fallbackLeft) { if ($fallbackLeft) { 6 } else { 2 } }
+
+# An abandoned attempt is tried again on the same machine (twice at most) only when it was a remote one (`ssh`: a dropped or stalled
+# connection) and no other machine can run the class (an exclusive class with one worker). Never the dispatcher's (a missing admission stays missing).
+function Test-RetrySameMachine([string]$transport, [int]$othersLeft, [int]$retriesDone) {
+    $transport -eq 'ssh' -and $othersLeft -eq 0 -and $retriesDone -lt (Get-SameRetryLimit $false)
+}
+
+# Seconds without a poll answer after which a remote run is given up (remote -Lost): the class entry's `Lost`, else 60. A long run
+# keeps going on the machine through a stalled SSH connection (its runner is detached), so it waits longer there.
+function Get-AttemptLost([string]$class, [string]$machine, $Ranking) {
+    $table = $Ranking.Classes[$class]
+    if (-not $table -or -not $table.ContainsKey($machine) -or -not $table[$machine].ContainsKey('Lost')) { return 0 }
+    [int]$table[$machine].Lost
+}
+
+# Whether the class runs in the logged-on user's session of that machine (mq remote -Interactive: a hidden scheduled task): the class
+# entry's `Interactive`. A class that opens windows (window tests, an exclusive timing run) fails in the SSH session and passes there.
+function Get-AttemptInteractive([string]$class, [string]$machine, $Ranking) {
+    $table = $Ranking.Classes[$class]
+    [bool]($table -and $table.ContainsKey($machine) -and $table[$machine].ContainsKey('Interactive') -and $table[$machine].Interactive)
+}
+
+# The environment the runner sets for the command (mq remote -Env, the job file's `env`): the class entry's `Env`, `{root}` replaced by the
+# machine's root: a class entry's `Env` is how a project points a job at a prepared folder on that machine (`{root}\data`) and says the job needs it.
+# The runner sets the variables for the command only.
+function Get-AttemptEnv([string]$class, [string]$machine, $m, $Ranking) {
+    $table = $Ranking.Classes[$class]
+    $out = [ordered]@{}
+    if (-not $table -or -not $table.ContainsKey($machine) -or -not $table[$machine].ContainsKey('Env')) { return $out }
+    $root = if ($m -and $m.PSObject.Properties['Root']) { "$($m.Root)".TrimEnd('\', '/') } else { '' }
+    foreach ($k in @($table[$machine].Env.Keys | Sort-Object)) { $out[$k] = "$($table[$machine].Env[$k])".Replace('{root}', $root) }
+    $out
+}
+
+# A class entry marked `Split`: the dispatcher of the classes that build or test. It takes the class only when every machine that
+# could take the job is full or held (Test-SplitOpen), or, like a Fallback entry, while they are all unreachable.
+function Test-SplitEntry([string]$class, [string]$machine, $Ranking) {
+    $table = $Ranking.Classes[$class]
+    [bool]($table -and $table.ContainsKey($machine) -and $table[$machine].ContainsKey('Split') -and $table[$machine].Split)
+}
+# A class entry marked `Fallback` (the dispatcher of a class that stays on the workers) or `Split`: never a first choice, never the answer to an abandoned attempt (the
+# retry rules below and the hold count it as "the dispatcher"); a plain Fallback entry runs the class only while every other machine of the class is unreachable or absent.
+function Test-FallbackEntry([string]$class, [string]$machine, $Ranking) {
+    $table = $Ranking.Classes[$class]
+    if (Test-SplitEntry $class $machine $Ranking) { return $true }
+    [bool]($table -and $table.ContainsKey($machine) -and $table[$machine].ContainsKey('Fallback') -and $table[$machine].Fallback)
+}
+
+# What follows an abandoned attempt: 'same' (the machine again), 'move' (the machine is excluded, the next capable one takes the job) or
+# 'giveup' (exit 3). $realLeft = capable machines that are not Fallback entries, $fallbackLeft = the Fallback ones (the dispatcher).
+# A Fallback machine runs a class only while the others are UNREACHABLE for FallbackSeconds, not because one attempt there was abandoned
+# (busy now, a stalled push, nobody logged on, a 600 s slot wait, a lost poll): so with only Fallback machines left the job stays on its
+# machine, a bounded number of times, and the offline rule decides when the dispatcher may take it.
+function Get-RetryAfterAbandon([string]$transport, [bool]$isFallback, [int]$realLeft, [int]$fallbackLeft, [int]$retriesDone) {
+    if ($transport -eq 'self' -or $isFallback -or $realLeft -gt 0) { return 'move' }
+    if ($fallbackLeft -gt 0) { if ($retriesDone -lt (Get-SameRetryLimit $true)) { return 'same' } else { return 'giveup' } }
+    if (Test-RetrySameMachine $transport 0 $retriesDone) { 'same' } else { 'move' }
+}
+
+# A remote result file ({code, infra, reason, peakMemMb, ...}) as an attempt's outcome. PeakMb is 0 (not measured) for a missing, non-numeric,
+# fractional, out-of-range or negative `peakMemMb`: the queue's journal write must never fail on a result it cannot read.
+function ConvertTo-AttemptResult($res) {
+    $peak = [long]0
+    $raw = if ($res -and $res.PSObject.Properties['peakMemMb']) { $res.peakMemMb } else { $null }
+    if ($null -ne $raw) {
+        $v = [long]0
+        if ([long]::TryParse("$raw", [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$v)) { $peak = [Math]::Max([long]0, $v) }
+    }
+    @{ Code = [int]$res.code; Abandoned = [bool]$res.infra; Reason = "$($res.reason)"; PeakMb = $peak }
+}
+
+# ---- prune guard ----
+# The controller's worktree list (normalised paths) must name the current worktree; an empty or wrong list would make every remote folder
+# look orphaned.
+function Test-PruneKeep([string[]]$keep, [string]$current) {
+    @($keep | Where-Object { $_ }).Count -gt 0 -and (@($keep) -contains $current)
+}
+# ---- placement ----
+# $states: Name, Free, FreeSlots, Worktrees (worktrees running or assigned there), and optionally Machine and Room (Get-MachineRoom: the job must
+# FIT it, Test-JobFits; a state without a Room is full when FreeSlots < 1). The best free capable machine for the class:
+# lowest Run + Sync (+ the dispatcher's penalty). A machine that holds the same worktree is skipped (cargo's build lock would serialise
+# them). $only forces one machine whatever the class (job -Local). Returns $null when none: wait in the queue.
+# $names (optional): the machines that may take jobs (the enabled ones + the dispatcher). A machine of the class table that is not among them cannot be
+# alive (it is not configured, or disabled, or invalid); without $names every machine of the table counts as possibly alive.
+# $held (optional): machine -> @{ Id; Class } of the ticket that holds it (Get-Assignments); a machine held by another ticket is skipped. $why
+# (optional hashtable, filled): machine -> the short text of why the job does not fit or is held there. $ticketId: the caller's own ticket.
+# $pinned (optional): the machines the caller named (mq job -Machine a,b; kept in the ticket, so every dispatcher sees the pin): no other machine takes the job.
+# $splitWait (optional scriptblock machines -> @{ Machine; Seconds }): the wait for the machines that are full (Get-Assignments makes it from the queue's state); a Split
+# entry (the dispatcher) takes a job from them only when that wait is over SplitWaitMinutes (60). Without it nothing splits.
+# `$why['_split']` gets the reason text ("builder wait ~75 min > 60") of a job that went to the dispatcher that way.
+function Get-Placement([string]$class, [object[]]$states, $Ranking, [string[]]$exclude = @(), [string]$worktree = '', [string]$only = '', $names = $null, $held = $null, $why = $null, [string]$ticketId = '', [string[]]$pinned = @(), [scriptblock]$splitWait = $null, $Durations = $null) {
+    $table = $Ranking.Classes[$class]
+    $pinned = @($pinned | Where-Object { $_ })
+    $best = $null; $bestScore = [double]::MaxValue
+    $jumps = @{}
+    # Two passes: the machines that are not a `Split` entry first; the Split entry (the dispatcher) only when none of them took the job, and then only
+    # when Test-SplitOpen says every machine that could take it is full, held or gone, and (for full ones) the wait for them is over the limit. So a dispatcher
+    # that is free never takes a job while a worker has room, or will have it within the hour.
+    foreach ($pass in 1, 2) {
+        if ($pass -eq 2 -and $best) { break }
+        foreach ($s in $states) {
+            $splitText = ''
+            $isSplit = (-not $only) -and (Test-SplitEntry $class $s.Name $Ranking)
+            if (($pass -eq 2) -ne $isSplit) { continue }
+            if (-not $s.Free) { continue }
+            $room = if ($s.PSObject.Properties['Room']) { $s.Room } else { $null }
+            if (-not $room -and $s.FreeSlots -lt 1) { continue }
+            if ($exclude -contains $s.Name) { continue }
+            if ($pinned.Count -and $pinned -notcontains $s.Name) { continue }
+            if ($only) { if ($s.Name -ne $only) { continue } }
+            elseif (-not ($table -and $table.ContainsKey($s.Name))) { continue }
+            if ($worktree -and @($s.Worktrees) -contains $worktree) { continue }
+            if ($isSplit) {
+                $open = Test-SplitOpen $class $states $Ranking $exclude $worktree $names $pinned
+                if (-not $open.Open) { continue }
+                if ($open.Split) {
+                    $w = $null; if ($splitWait) { $w = & $splitWait @($open.Machines) }
+                    if ($null -eq $w) { continue }
+                    $limit = Get-SplitWaitSeconds $Ranking
+                    $lim = Format-WaitMinutes $limit
+                    if ([double]$w.Seconds -le $limit) {
+                        if ($why -is [hashtable]) { $why[$s.Name] = "$($w.Machine) wait ~$(Format-WaitMinutes ([double]$w.Seconds)) min <= $lim" }
+                        continue
+                    }
+                    $splitText = "$($w.Machine) wait ~$(Format-WaitMinutes ([double]$w.Seconds) $true) min > $lim"
+                }
+                # the dispatcher's slot is shared (its admission hook, DispatcherHold): a split job does not queue behind a run
+                # that is not ours (the state's DispatcherHold is the reason text, '' = free); the offline fallback does not look at it (nothing else can run the job)
+                if ($open.Split -and $s.PSObject.Properties['DispatcherHold'] -and "$($s.DispatcherHold)") {
+                    if ($why -is [hashtable]) { $why[$s.Name] = "$($s.DispatcherHold)" }
+                    continue
+                }
+            }
+            # A class entry marked `Fallback` (the dispatcher of a class that must stay on the workers): the machine runs it only while every other machine of the class is
+            # unreachable or absent (a state's `Reachable` = $false; a state without one is reachable, and a machine of the class that exists ($names) but has no
+            # state at all, a machine nobody probed, counts as alive). Busy, excluded, "dropped a job" or without a slot all still mean ALIVE: the job
+            # waits, it does not run on the dispatcher (remote by default; the dispatcher only when the workers are gone). A disabled or invalid machine is not in $names: gone.
+            elseif (-not $only -and (Test-FallbackEntry $class $s.Name $Ranking)) {
+                $alive = @($table.Keys | Where-Object {
+                    $n = $_
+                    if ($n -eq $s.Name -or (Test-FallbackEntry $class $n $Ranking)) { return $false }
+                    if ($null -ne $names -and @($names) -notcontains $n) { return $false }
+                    $st = @($states | Where-Object { $_.Name -eq $n }) | Select-Object -First 1
+                    (-not $st) -or ($null -eq $st.PSObject.Properties['Reachable']) -or [bool]$st.Reachable
+                })
+                if ($alive.Count -gt 0) { continue }
+            }
+            # a machine held for an earlier ticket (it has waited too long and fits nowhere) takes no later one, except a SHORT job inside the holder's jump budget
+            # (Test-ShortJobMayJump; the caller records the jump, `$why['_jump']`)
+            if ($held -and $held.ContainsKey($s.Name) -and "$($held[$s.Name].Id)" -ne $ticketId) {
+                $jump = Test-ShortJobMayJump $class $s $held[$s.Name] $Ranking $Durations
+                if (-not $jump.Allowed) {
+                    if ($why -is [hashtable]) { $why[$s.Name] = "held for $($held[$s.Name].Class)" }
+                    continue
+                }
+                $jumps[$s.Name] = @{ Holder = "$($held[$s.Name].Id)"; Seconds = [double]$jump.Seconds; Total = [double]$jump.Total; Machine = $s.Name }
+            }
+            if ($room) {
+                $fit = Test-JobFits (Get-JobNeed $class $s.Machine $Ranking $room.Capacity) $room
+                if (-not $fit.Fits) { if ($why -is [hashtable]) { $why[$s.Name] = $fit.Why }; continue }
+            }
+            if ($splitText -and $why -is [hashtable]) { $why['_split'] = $splitText }
+            $score = 0.0
+            if ($table -and $table.ContainsKey($s.Name)) { $score = [double]$table[$s.Name].Run + [double]$table[$s.Name].Sync }
+            if ($s.Name -eq (Get-DispatcherName $Ranking)) { $score += [double](Get-DispatcherInfo $Ranking).Penalty }
+            if ($score -lt $bestScore -or ($score -eq $bestScore -and $best -and $s.Name -lt $best.Name)) { $best = $s; $bestScore = $score }
+        }
+    }
+    if ($best -and $jumps.ContainsKey($best.Name) -and $why -is [hashtable]) { $why['_jump'] = $jumps[$best.Name] }
+    if ($best) { $best.Name } else { $null }
+}
+# May a SHORT job go onto machine state $s although it is held for $holder (@{ Id; Class })? A job that has waited holds a machine, and with several
+# exclusive jobs queued the holds chain, so a 30 s job waited behind all of them. So when the machine has room (the caller's fit
+# test follows), a non-exclusive job whose class median there is under Jobs.ShortJobSeconds (120) goes first, never an exclusive class, and only
+# before a holder that is an exclusive class, and only while the jumpers have added less than Jobs.JumpBudgetSeconds (300) of expected run time (their p90, not the
+# median) to the holder's wait (`$s.Jumps` = @{ Id; Seconds }, the queue's lease\<machine>.jumps file, counted for this holder only): then the holder runs and no new
+# short job jumps it, so a holder waits at most the budget longer. Pure.
+# @{ Allowed; Seconds (this job's p90: what it adds to the holder's wait); Total (the holder's jump seconds with this job) }.
+function Test-ShortJobMayJump([string]$class, $s, $holder, $Ranking, $Durations = $null) {
+    $no = @{ Allowed = $false; Seconds = 0.0; Total = 0.0 }
+    if ($Ranking.Needs -and $Ranking.Needs.ContainsKey($class) -and $Ranking.Needs[$class].ContainsKey('Exclusive') -and $Ranking.Needs[$class].Exclusive) { return $no }
+    # only a held EXCLUSIVE job is jumped: a holder that is a plain job (one that fits nowhere for its memory) keeps its strict hold
+    $hc = if ($holder) { "$($holder.Class)" } else { '' }
+    if (-not ($hc -and $Ranking.Needs -and $Ranking.Needs.ContainsKey($hc) -and $Ranking.Needs[$hc].ContainsKey('Exclusive') -and $Ranking.Needs[$hc].Exclusive)) { return $no }
+    $room = if ($s.PSObject.Properties['Room']) { $s.Room } else { $null }
+    $m = if ($s.PSObject.Properties['Machine']) { $s.Machine } else { $null }
+    $need = Get-JobNeed $class $m $Ranking $(if ($room) { $room.Capacity } else { $null })
+    if ($need.Exclusive -or $need.Whole) { return $no }
+    $short = 120.0; $budget = 300.0
+    if ($Ranking.Jobs -and $null -ne $Ranking.Jobs.ShortJobSeconds) { $short = [double]$Ranking.Jobs.ShortJobSeconds }
+    if ("$env:MQ_SHORT_SECONDS" -match '^\d+(\.\d+)?$') { $short = [double]$env:MQ_SHORT_SECONDS }      # (the self test's knob: 0 = no job is short, the strict hold)
+    if ($Ranking.Jobs -and $null -ne $Ranking.Jobs.JumpBudgetSeconds) { $budget = [double]$Ranking.Jobs.JumpBudgetSeconds }
+    $stats = Get-RunStats $class "$($s.Name)" $Ranking $Durations
+    if ([double]$stats.Median -ge $short) { return $no }
+    # the budget counts the jumper's p90 (a slow run of a usually short job delays the holder by that, not by its median)
+    $cost = [double]$stats.P90
+    $used = 0.0
+    if ($s.PSObject.Properties['Jumps'] -and $s.Jumps -and "$($s.Jumps.Id)" -eq "$($holder.Id)") { $used = [double]$s.Jumps.Seconds }
+    if ($used + $cost -gt $budget + 1e-9) { return $no }
+    @{ Allowed = $true; Seconds = $cost; Total = ($used + $cost) }
+}
+# May the Split entry (the dispatcher) of $class take a job now? @{ Open; Split }. Called only when no other machine could place the job. The machines that
+# could ever run it (the class's other entries, the ones that exist, those the caller pinned) are looked at one by one:
+#   unreachable for FallbackSeconds (a state's `Reachable` = $false)   -> gone: the dispatcher may take the job (the offline fallback; Split = $false)
+#   no state (never probed), or not free (busy flag, CPU, battery, disk)  -> the job waits: somebody's call or an unknown, never "full"
+#   free but running this worktree (cargo's lock would serialise)        -> the job waits for it
+#   free but it did not take the job (no room, at its cap, held for an exclusive job) -> FULL: the dispatcher may take it (Split = $true)
+# A machine the ticket was dropped from (exclude) is not looked at, unless every machine of the class is in that case: then an abandoned attempt
+# is not "full" and the old rule holds (alive means wait). Pure.
+function Test-SplitOpen([string]$class, [object[]]$states, $Ranking, [string[]]$exclude = @(), [string]$worktree = '', $names = $null, [string[]]$pinned = @()) {
+    $table = $Ranking.Classes[$class]
+    $pinned = @($pinned | Where-Object { $_ })
+    $real = @($table.Keys | Where-Object { -not (Test-FallbackEntry $class $_ $Ranking) -and ($null -eq $names -or @($names) -contains $_) -and (-not $pinned.Count -or $pinned -contains $_) })
+    $stateOf = { param($n) @($states | Where-Object { $_.Name -eq $n }) | Select-Object -First 1 }
+    $alive = { param($n) $st = & $stateOf $n; (-not $st) -or ($null -eq $st.PSObject.Properties['Reachable']) -or [bool]$st.Reachable }
+    $live = @($real | Where-Object { $exclude -notcontains $_ })
+    if ($live.Count -eq 0) { return @{ Open = (@($real | Where-Object { & $alive $_ }).Count -eq 0); Split = $false; Machines = @() } }
+    $full = @()
+    foreach ($n in $live) {
+        if (-not (& $alive $n)) { continue }
+        $st = & $stateOf $n
+        if (-not $st -or -not $st.Free) { return @{ Open = $false; Split = $false; Machines = @() } }
+        if ($worktree -and @($st.Worktrees) -contains $worktree) { return @{ Open = $false; Split = $false; Machines = @() } }
+        $full += $n
+    }
+    @{ Open = $true; Split = ($full.Count -gt 0); Machines = $full }
+}
+# ---- the wait for the other machines (the dispatcher takes a job only when it would otherwise wait longer than SplitWaitMinutes) ----
+# The Dispatcher's SplitWaitMinutes (60), in seconds; MQ_SPLIT_WAIT_MINUTES overrides it (0 = any wait).
+function Get-SplitWaitSeconds($Ranking) {
+    if ("$env:MQ_SPLIT_WAIT_MINUTES" -match '^\d+(\.\d+)?$') { return [double]$env:MQ_SPLIT_WAIT_MINUTES * 60.0 }
+    $w = (Get-DispatcherInfo $Ranking).SplitWaitMinutes; if ($null -ne $w) { return [double]$w * 60.0 }
+    3600.0
+}
+# The seconds one job of $class is expected to run on $machine: the measured median ($Durations: "<class>|<machine>" -> seconds, from the job journal's
+# finished jobs, Get-JournalRunStats), else the ranking's `Run`, else 300. Pure.
+function Get-ExpectedRunSeconds([string]$class, [string]$machine, $Ranking, $Durations = $null) { (Get-RunStats $class $machine $Ranking $Durations).Median }
+# @{ Median; P90; Limit } in seconds for one job of $class on $machine. $Durations: "<class>|<machine>" -> @{ Median; P90 } (Get-JournalRunStats: ALL the finished runs of
+# the class there, the ones that failed or hit the time limit as well as the passing ones: a failure is a run too, and a slow gate that fails is still a gate that took
+# its time) or a plain number (the median and the p90 both: tests). No history: the ranking's `Run` for both, else 300. Limit = the class's time limit on that machine
+# (Get-AttemptLimit: max(Factor x Run + Plus, ColdFactor x Cold); 0 when the machine is not in the class table: 3 x the p90), never under the p90.
+function Get-RunStats([string]$class, [string]$machine, $Ranking, $Durations = $null) {
+    $med = $null; $p90 = $null
+    if ($Durations -and $Durations.ContainsKey("$class|$machine")) {
+        $v = $Durations["$class|$machine"]
+        if ($v -is [Collections.IDictionary]) { $med = ConvertTo-OptionalNumber $v['Median']; $p90 = ConvertTo-OptionalNumber $v['P90'] } else { $med = ConvertTo-OptionalNumber $v; $p90 = $med }
+    }
+    if ($null -eq $med -or $med -le 0) {
+        $t = $Ranking.Classes[$class]
+        $med = if ($t -and $t.ContainsKey($machine) -and $t[$machine].ContainsKey('Run')) { [double]$t[$machine].Run } else { 300.0 }
+        $p90 = $med
+    }
+    if ($null -eq $p90 -or $p90 -lt $med) { $p90 = $med }
+    $limit = [double](Get-AttemptLimit $class $machine $Ranking)
+    if ($limit -le 0) { $limit = 3.0 * $p90 }
+    @{ Median = [double]$med; P90 = [double]$p90; Limit = [Math]::Max($limit, [double]$p90) }
+}
+# Seconds a RUNNING job still has: its p90 less the time it has run (at least 60 s: it is still running); past its p90 it is slower than nine in ten of its kind, so the
+# only bound left is the class's time limit, which stops it: limit less the time it has run (at least 60 s). A hung or slow gate never looks nearly done.
+function Get-RemainingSeconds($stats, [double]$elapsed) {
+    if ($elapsed -le [double]$stats.P90) { return [Math]::Max(60.0, [double]$stats.P90 - $elapsed) }
+    [Math]::Max(60.0, [double]$stats.Limit - $elapsed)
+}
+# Seconds until $ticket could be admitted on machine state $s: a small simulation of the machine. Running: its leases ($s.Leases: class, admitted), each with its
+# remaining time (Get-RemainingSeconds: the p90 of its class there less the time it has run, at least 60 s; past the p90 the class's time limit less the time it has
+# run); a room that shows jobs no lease explains (other sessions') counts them as half a run of the ticket's class. Queue: the tickets $ahead (the waiting ones
+# before it that would take this machine) in order, then $ticket. Only QUEUED tickets count: a gate nobody has started yet is invisible to the estimate.
+# Each start needs the job to FIT the room that is left (Test-JobFits: memory, threads, cap, and the exclusive classes need the empty machine and keep everything
+# else out while they run: gates are serial); a normal job that does not fit lets the later ones try (list scheduling), an exclusive or whole-machine one that
+# does not fit stops the line (the hold). [double]::PositiveInfinity = it can never start here. Pure: $now is a parameter.
+# $Cache (optional hashtable, shared by the calls of one round of Get-Assignments): the need and the run statistics of a class on this machine do not change within the
+# round, so they are worked out once per class and machine, not once per simulated start.
+function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durations, [datetime]$now, $Cache = $null) {
+    $name = "$($s.Name)"; $nowT = $now.ToUniversalTime().Ticks
+    $room = if ($s.PSObject.Properties['Room']) { $s.Room } else { $null }
+    $m = if ($s.PSObject.Properties['Machine']) { $s.Machine } else { $null }
+    $cap = if ($room) { $room.Capacity } else { $null }
+    $needOf = { param($cls)
+        $k = "n|$name|$cls"
+        if ($null -ne $Cache -and $Cache.ContainsKey($k)) { return $Cache[$k] }
+        $v = Get-JobNeed "$cls" $m $Ranking $cap
+        if ($null -ne $Cache) { $Cache[$k] = $v }
+        $v }
+    $statsOf = { param($cls)
+        $k = "s|$name|$cls"
+        if ($null -ne $Cache -and $Cache.ContainsKey($k)) { return $Cache[$k] }
+        $v = Get-RunStats "$cls" $name $Ranking $Durations
+        if ($null -ne $Cache) { $Cache[$k] = $v }
+        $v }
+    $run = New-Object Collections.ArrayList
+    $leases = @(); if ($s.PSObject.Properties['Leases'] -and $s.Leases) { $leases = @($s.Leases) }
+    foreach ($l in $leases) {
+        $cls = "$(Get-MachineProp $l 'class')"; $adm = ConvertTo-OptionalTicks (Get-MachineProp $l 'admitted')
+        $el = if ($adm -gt 0) { [Math]::Max(0.0, ($nowT - $adm) / 1e7) } else { 0.0 }
+        # what the lease reserved (memGb, threads, exclusive), else its class's need
+        $ln = & $needOf $cls
+        $lm = ConvertTo-OptionalNumber (Get-MachineProp $l 'memGb'); $lt = ConvertTo-OptionalNumber (Get-MachineProp $l 'threads'); $lx = Get-MachineProp $l 'exclusive'
+        $need = @{ MemGb = $(if ($null -ne $lm) { $lm } else { $ln.MemGb }); Threads = $(if ($null -ne $lt) { [int]$lt } else { $ln.Threads }); Exclusive = $(if ($null -ne $lx) { [bool]$lx } else { [bool]$ln.Exclusive }); Whole = [bool]$ln.Whole }
+        [void]$run.Add(@{ End = (Get-RemainingSeconds (& $statsOf $cls) $el); Need = $need })
+    }
+    if ($room) { for ($i = $leases.Count; $i -lt [int]$room.Jobs; $i++) { [void]$run.Add(@{ End = 60.0 + 0.5 * [double](& $statsOf "$($ticket.Class)").Median; Need = (& $needOf '') }) } }
+    $cap1 = if ($room) { [int]$room.Cap } else { 1 }
+    $roomAt = {
+        $mem = $null; $thr = $null; $ex = $false
+        if ($room -and $null -ne $room.EmptyMemGb) { $mem = [double]$room.EmptyMemGb }
+        if ($room -and $null -ne $room.EmptyThreads) { $thr = [int]$room.EmptyThreads }
+        foreach ($r in $run) { if ($null -ne $mem) { $mem -= [double]$r.Need.MemGb }; if ($null -ne $thr) { $thr -= [int]$r.Need.Threads }; if ($r.Need.Exclusive) { $ex = $true } }
+        @{ Jobs = $run.Count; Cap = $cap1; Exclusive = $ex; MemGb = $mem; Threads = $thr; Heavy = [bool]($room -and $room.Heavy) }      # (a running heavy job stays: an exclusive job never starts beside it, so its wait there is infinite)
+    }
+    $queue = @(@($ahead | Where-Object { $_ }) + @($ticket))
+    $t = 0.0
+    for ($guard = 0; $guard -lt 1000; $guard++) {
+        $left = @(); $stop = $false
+        foreach ($q in $queue) {
+            if ($stop) { $left += $q; continue }
+            $need = & $needOf "$($q.Class)"
+            if ((Test-JobFits $need (& $roomAt)).Fits) {
+                if ("$($q.Id)" -eq "$($ticket.Id)") { return $t }
+                [void]$run.Add(@{ End = $t + [double](& $statsOf "$($q.Class)").Median; Need = $need })
+            } else { $left += $q; if ($need.Exclusive -or $need.Whole) { $stop = $true } }
+        }
+        $queue = $left
+        if ($run.Count -eq 0) { return [double]::PositiveInfinity }
+        $t = [double](($run | ForEach-Object { $_.End } | Measure-Object -Minimum).Minimum)
+        $done = @($run | Where-Object { $_.End -le $t + 1e-9 }); foreach ($d in $done) { [void]$run.Remove($d) }
+    }
+    [double]::PositiveInfinity
+}
+# Minutes as the reasons print them ("~75"), "999+" for a machine that can never take the job.
+# $up: round up (the text of a wait OVER the limit: 3601 to 3629 s must never read "~60 min > 60").
+function Format-WaitMinutes([double]$seconds, [bool]$up = $false) {
+    if ([double]::IsInfinity($seconds) -or $seconds -ge 59940) { return '999+' }
+    if ($up) { return [string][int][Math]::Ceiling($seconds / 60.0 - 1e-9) }
+    [string][int][Math]::Round($seconds / 60.0, [MidpointRounding]::AwayFromZero)
+}
+# Does ticket $a count toward the queue of machine $n? Its class can run there, it was not dropped there or pinned away, it is no -Local ticket, and $n is its first
+# choice among the machines that are free now (a build ticket is the first machine's, the next only when the first is not an option).
+# $FirstChoice: the ticket's first choice when the caller has worked it out already (Get-Assignments: once per ticket and round); '?' = work it out here.
+function Test-TicketLeansOn($a, [string]$n, [object[]]$states, $Ranking, [string]$FirstChoice = '?') {
+    $tb = $Ranking.Classes["$($a.Class)"]
+    if (-not $tb -or -not $tb.ContainsKey($n) -or "$($a.Only)") { return $false }
+    if (@($a.Exclude) -contains $n) { return $false }
+    $pin = @(Get-TicketPinned $a); if ($pin.Count -and $pin -notcontains $n) { return $false }
+    $fc = if ($FirstChoice -eq '?') { Get-FirstChoice $a $states $Ranking } else { $FirstChoice }
+    "$fc" -eq $n
+}
+# Machines that could ever run the class (not excluded): zero means the job can never be placed.
+function Get-CapableMachines([string]$class, [string[]]$machineNames, $Ranking, [string[]]$exclude = @(), [string]$only = '', [string[]]$pinned = @()) {
+    $pinned = @($pinned | Where-Object { $_ })
+    if ($only) { return @($machineNames | Where-Object { $_ -eq $only -and $exclude -notcontains $_ }) }
+    $table = $Ranking.Classes[$class]
+    if (-not $table) { return @() }
+    @($machineNames | Where-Object { $table.ContainsKey($_) -and $exclude -notcontains $_ -and (-not $pinned.Count -or $pinned -contains $_) })
+}
+# The machines a ticket is pinned to (mq job -Machine a,b): the ticket's `Pinned`; none for a ticket without one (an older queue version, tests).
+function Get-TicketPinned($t) { if ($t -and $t.PSObject.Properties['Pinned'] -and $null -ne $t.Pinned) { @(@($t.Pinned) | Where-Object { $_ } | ForEach-Object { "$_" }) } else { @() } }
+
+# ---- fairness ----
+# Tickets: Id, Time (UTC ticks), Worktree, Class, Group, Exclude, Only, Turn. Turn = how many older tickets of the same worktree
+# were alive (waiting or running) when this one was made (the atoms of one `-Spread` check share a Group and count as one); it is
+# fixed in the ticket, so a worktree's second job still waits for the other worktrees' first jobs after its first one ended
+# (round robin). A ticket without Turn (tests) gets it from the older tickets that are in the list. Order = (turn, time, id).
+function Get-NewTicketTurn([object[]]$live, [string]$worktree, [string]$group) {
+    $mine = @($live | Where-Object { "$($_.Worktree)" -eq $worktree })
+    if ($group) { $g = $mine | Where-Object { "$($_.Group)" -eq $group } | Select-Object -First 1; if ($g -and $null -ne $g.Turn) { return [int]$g.Turn } }
+    @($mine | ForEach-Object { if ($_.Group) { "g:$($_.Group)" } else { "t:$($_.Id)" } } | Select-Object -Unique).Count
+}
+function Get-TicketOrder([object[]]$tickets) {
+    $sorted = @($tickets | Sort-Object { [long]$_.Time }, { "$($_.Id)" })
+    $seen = @{}; $out = @()
+    foreach ($t in $sorted) {
+        $key = if ($t.Group) { "g:$($t.Group)" } else { "t:$($t.Id)" }
+        $wt = "$($t.Worktree)"
+        if (-not $seen.ContainsKey($wt)) { $seen[$wt] = New-Object Collections.ArrayList }
+        if ($seen[$wt] -notcontains $key) { [void]$seen[$wt].Add($key) }
+        $turn = if ($null -ne $t.PSObject.Properties['Turn'] -and $null -ne $t.Turn) { [int]$t.Turn } else { $seen[$wt].IndexOf($key) }
+        $out += [pscustomobject]@{ Ticket = $t; Turn = $turn }
+    }
+    @($out | Sort-Object { $_.Turn }, { [long]$_.Ticket.Time }, { "$($_.Ticket.Id)" })
+}
+# Who gets which machine now: the tickets in fairness order take their best free machine from a copy of the states, the classes of Ranking.First
+# tickets first (something else waits on them: a class that only the dispatcher can run). Every waiting process computes the same answer: the states come
+# from the shared probe cache, whose `DownSince` (not a per-process clock) decides each state's `Reachable`.
+# A state carries Machine and Room (Get-MachineRoom) when the caller knows the resources: each placement then takes the job's need from the room of the
+# working copy, so the next ticket sees what is left. A state without a Room counts slots (FreeSlots), as before.
+# The hold (docs/scheduler.md "The hold"): a ticket that fits nowhere and has waited Get-HoldSeconds holds its first-choice machine (the lowest score among
+# the machines that are free, reachable and not a Fallback entry, where only room, cap or exclusivity stop it); the tickets after it in the order are not
+# placed there. Only the first holder of a machine counts. The order: the Ranking.First classes, then those that have waited the hold time, then the younger ones (a
+# holder must come before every ticket it holds against), each in fairness order. A ticket's `Pinned` machines are the only ones it uses or holds. $now is the clock (UTC ticks of the ticket's Time are compared with it).
+# Returns @{ Assign = ticket id -> machine name (absent = keeps waiting); Hold = machine -> @{ Id; Class }; Why = ticket id -> (machine -> short text) }.
+#
+# Cost: the wait estimate of the split is the one expensive step. Per round, each waiting ticket's first choice is worked out once and the needs and run statistics once
+# per class and machine ($round). $EstCache (optional hashtable ticket id|machines -> the estimate, filled here) and $FreshFor (a ticket id): the admission under the
+# machine's lock passes the estimates of the round outside the lock and the id of the ticket it admits, so under the lock only that ticket's estimate is computed again.
+function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names = $null, [datetime]$now = [datetime]::MinValue, $Durations = $null, $EstCache = $null, [string]$FreshFor = '') {
+    if ($now -eq [datetime]::MinValue) { $now = Get-Date }
+    $round = @{}; $fcOf = @{}
+    $copy = @($states | ForEach-Object {
+        $room = $null
+        if ($_.PSObject.Properties['Room'] -and $_.Room) { $room = @{} + $_.Room }
+        [pscustomobject]@{ Name = $_.Name; Free = $_.Free; FreeSlots = [int]$_.FreeSlots; Reachable = $(if ($null -eq $_.PSObject.Properties['Reachable']) { $true } else { [bool]$_.Reachable })
+            Machine = $(if ($_.PSObject.Properties['Machine']) { $_.Machine } else { $null }); Room = $room; Worktrees = New-Object Collections.ArrayList(, @($_.Worktrees))
+            DispatcherHold = $(if ($_.PSObject.Properties['DispatcherHold']) { "$($_.DispatcherHold)" } else { '' })
+            Jumps = $(if ($_.PSObject.Properties['Jumps'] -and $_.Jumps) { @{ Id = "$($_.Jumps.Id)"; Seconds = [double]$_.Jumps.Seconds } } else { $null })
+            Leases = New-Object Collections.ArrayList(, @($(if ($_.PSObject.Properties['Leases'] -and $_.Leases) { @($_.Leases) } else { @() }))) } })
+    $ordered = @(Get-TicketOrder $tickets)
+    $nowT = $now.ToUniversalTime().Ticks; $holdSec = Get-HoldSeconds $Ranking
+    $isOld = { param($o) (($nowT - [long]$o.Ticket.Time) / 1e7) -ge $holdSec }
+    # the classes of Ranking.First first; then the tickets that have waited the hold time (they may hold a machine, so every younger ticket must come after them: an
+    # exclusive job's turn is usually 1, behind the first jobs of other worktrees, and would never hold a machine against them); each group in fairness order
+    $first = @($ordered | Where-Object { @($Ranking.First) -contains "$($_.Ticket.Class)" }); $rest = @($ordered | Where-Object { @($Ranking.First) -notcontains "$($_.Ticket.Class)" })
+    # the old group goes by age (time, id), not by turn: the oldest waiter is the one that is owed the machine, and a turn-0 ticket that is only a little
+    # older than the hold time must not pass a holding gate; the young group keeps the fairness order
+    # A waiting ticket without `Pinned` was made by an older queue version (New-Ticket always writes it). Its dispatcher knows only the fairness order, so it
+    # waits for the tickets before it in that order. If this process put an older ticket first, each would wait for the other for ever and the machine would idle
+    # (seen 2026-12-13 with old and new dispatchers side by side). While such a ticket waits, the fairness order is the only order.
+    $legacy = @($tickets | Where-Object { $null -eq $_.PSObject.Properties['Pinned'] }).Count -gt 0
+    if (-not $legacy) {
+        $old = @($rest | Where-Object { & $isOld $_ } | Sort-Object { [long]$_.Ticket.Time }, { "$($_.Ticket.Id)" })
+        $rest = @($old + @($rest | Where-Object { -not (& $isOld $_) }))
+    }
+    $out = @{}; $holds = @{}; $whys = @{}; $jumped = @{}
+    $waitingAhead = @()      # the tickets before this one that got no machine: the queue the wait estimate counts
+    foreach ($o in ($first + $rest)) {
+        $t = $o.Ticket
+        $w = @{}
+        # the wait for the machines that are full, for a Split entry (the dispatcher): Get-MachineWaitSeconds on each of them, the shortest counts. The queue before the
+        # ticket is the waiting tickets ahead that lean on the machine (Test-TicketLeansOn), the leases are the running jobs plus the ones placed in this round.
+        $est = { param($machines)
+            $ck = "$($t.Id)|$(@($machines) -join ',')"
+            if ($null -ne $EstCache -and "$($t.Id)" -ne $FreshFor -and $EstCache.ContainsKey($ck)) { return $EstCache[$ck] }
+            $bestW = $null
+            foreach ($mn in @($machines)) {
+                $ms = $copy | Where-Object { $_.Name -eq $mn } | Select-Object -First 1
+                if (-not $ms) { continue }
+                $ahead = @($waitingAhead | Where-Object { Test-TicketLeansOn $_ $mn $copy $Ranking $fcOf["$($_.Id)"] })
+                $sec = Get-MachineWaitSeconds $t $ms $ahead $Ranking $Durations $now $round
+                # a machine the job cannot fit even empty (a load that is not ours holds the memory) gives no estimate: that load passes, the job waits for it
+                if ([double]::IsInfinity($sec)) { continue }
+                if ($null -eq $bestW -or $sec -lt $bestW.Seconds) { $bestW = @{ Machine = $mn; Seconds = $sec } }
+            }
+            if ($null -ne $EstCache) { $EstCache[$ck] = $bestW }
+            $bestW
+        }      # (no GetNewClosure: a closure cannot see the functions the script dot-sourced; it is called from Get-Placement, inside this function's dynamic scope)
+        $name = Get-Placement $t.Class $copy $Ranking @($t.Exclude) "$($t.Worktree)" "$($t.Only)" $names $holds $w "$($t.Id)" (Get-TicketPinned $t) $est $Durations
+        $whys["$($t.Id)"] = $w
+        if (-not $name) { $waitingAhead += $t; $fcOf["$($t.Id)"] = [string](Get-FirstChoice $t $copy $Ranking) }
+        if ($name) {
+            $s = $copy | Where-Object { $_.Name -eq $name }
+            # a short job that went first on a machine held for a gate: the jump counts against the holder's budget (the next ticket of this round sees it)
+            if ($w.ContainsKey('_jump')) { $jp = $w['_jump']; $jumped["$($t.Id)"] = $jp; $s.Jumps = @{ Id = "$($jp.Holder)"; Seconds = [double]$jp.Total } }
+            $s.FreeSlots--; [void]$s.Worktrees.Add("$($t.Worktree)")
+            [void]$s.Leases.Add([pscustomobject]@{ class = "$($t.Class)"; admitted = $nowT })
+            if ($s.Room) {
+                $need = Get-JobNeed $t.Class $s.Machine $Ranking $s.Room.Capacity
+                $s.Room.Jobs = [int]$s.Room.Jobs + 1
+                if ($null -ne $s.Room.MemGb) { $s.Room.MemGb = [double]$s.Room.MemGb - [double]$need.MemGb }
+                if ($null -ne $s.Room.Threads) { $s.Room.Threads = [int]$s.Room.Threads - [int]$need.Threads }
+                if ($need.Exclusive) { $s.Room.Exclusive = $true }
+            }
+            $out["$($t.Id)"] = $name
+            continue
+        }
+        if ((($nowT - [long]$t.Time) / 1e7) -ge $holdSec) {
+            $fc = $fcOf["$($t.Id)"]
+            if ($fc -and -not $holds.ContainsKey($fc)) {
+                # a hold keeps the machine free for the ticket: only worth it when the ticket would fit with none of our jobs there; when what stops it is
+                # foreign use (a load on the machine that is not ours) a hold would only idle the machine
+                $could = $true
+                $fs = $copy | Where-Object { $_.Name -eq $fc } | Select-Object -First 1
+                if ($fs -and $fs.Room) {
+                    $need = Get-JobNeed $t.Class $fs.Machine $Ranking $fs.Room.Capacity
+                    $could = (Test-JobFits $need @{ Jobs = 0; Cap = $fs.Room.Cap; Exclusive = $false; MemGb = $fs.Room.EmptyMemGb; Threads = $fs.Room.EmptyThreads }).Fits
+                }
+                if ($could) { $holds[$fc] = @{ Id = "$($t.Id)"; Class = "$($t.Class)" } }
+            }
+        }
+    }
+    @{ Assign = $out; Hold = $holds; Why = $whys; Jumped = $jumped }
+}
+# The machine a waiting ticket holds: the lowest score among the machines of its class that are free, reachable, not a Fallback entry, not excluded and not
+# running the ticket's worktree (a ticket pinned with -Local holds nothing: the dispatcher is its only machine). $null = none.
+function Get-FirstChoice($t, [object[]]$states, $Ranking) {
+    if ("$($t.Only)") { return $null }
+    $table = $Ranking.Classes["$($t.Class)"]
+    if (-not $table) { return $null }
+    $best = $null; $bestScore = [double]::MaxValue
+    $pinned = @(Get-TicketPinned $t)
+    foreach ($s in $states) {
+        if (-not $s.Free -or -not $s.Reachable -or -not $table.ContainsKey($s.Name)) { continue }
+        if ($pinned.Count -and $pinned -notcontains $s.Name) { continue }
+        if (@($t.Exclude) -contains $s.Name -or (Test-FallbackEntry "$($t.Class)" $s.Name $Ranking)) { continue }
+        if ("$($t.Worktree)" -and @($s.Worktrees) -contains "$($t.Worktree)") { continue }
+        $score = [double]$table[$s.Name].Run + [double]$table[$s.Name].Sync
+        if ($score -lt $bestScore -or ($score -eq $bestScore -and $best -and $s.Name -lt $best)) { $best = $s.Name; $bestScore = $score }
+    }
+    $best
+}
+
+# ---- why a job runs where it runs (the job journal's `placement`, docs/journal.md) ----
+# A not-free reason (Get-MachineFree's text) as the short words the journal's `wait` and `skipped` carry: "busy flag", "cpu 85 %", "unreachable".
+function Get-ShortWhy([string]$reason) {
+    $r = "$reason".Trim()
+    if (-not $r) { return 'slot taken' }
+    if ($r -match '^busy flag') { return 'busy flag' }
+    if ($r -match '^unreachable') { return 'unreachable' }
+    if ($r -match '^cpu (\d+) %') { return "cpu $($Matches[1]) %" }
+    # (the texts of Test-JobFits and the hold pass as they are: `full: 4 GB free, needs 6`, `full: 8 threads free, needs 16`, `full: 4 of 4 jobs`,
+    # `exclusive job there`, `waits for the machine to empty`, `held for gate`; none is longer than 60 characters)
+    if ($r.Length -gt 60) { $r = $r.Substring(0, 60) }
+    $r
+}
+# The need and the room as the journal keeps them (placement.need, placement.room): numbers rounded to 0.1, a value that is unknown left out.
+function ConvertTo-JournalNeed($need) {
+    $o = [ordered]@{}
+    if ($null -ne $need.MemGb) { $o['memGb'] = [Math]::Round([double]$need.MemGb, 1) }
+    if ([int]$need.Threads -gt 0) { $o['threads'] = [int]$need.Threads }
+    $o['exclusive'] = [bool]$need.Exclusive
+    $o
+}
+function ConvertTo-JournalRoom($room) {
+    $o = [ordered]@{}
+    if ($null -ne $room.MemGb) { $o['memGb'] = [Math]::Round([double]$room.MemGb, 1) }
+    if ($null -ne $room.Threads) { $o['threads'] = [int]$room.Threads }
+    $o['jobs'] = [int]$room.Jobs; $o['cap'] = [int]$room.Cap
+    if ($null -ne $room.MemFreeGb) { $o['memFreeGb'] = [Math]::Round([double]$room.MemFreeGb, 1) }
+    $o
+}
+# Pure. The placement of the machine $chosen: @{ kind; machine; preferred; reason; skipped }. kind: owner (-Local: $only), split (the class's Split entry,
+# the dispatcher, took it because the other machines were full or held: reason `builder full: <why>`), fallback (the class's Fallback or Split entry took it:
+# the others were unreachable or absent), fixed (a dispatcher-only class), pinned (the caller named machines: -Machine), only (the class has
+# one machine that is not a Fallback), fastest (the best score among the free capable machines). $states: Name, Free, FreeSlots; $why: machine ->
+# the not-free reason of Get-MachineFree; $down: machine -> UTC ticks since when it has been unreachable (for the fallback's "since HH:mm:ss").
+# `preferred` is the class's first-choice machine (lowest Run + Sync among the entries that are not Fallback); `skipped` lists the capable machines that were
+# passed over, with the short reason.
+# $need / $room (optional): what the job reserves and the chosen machine's room before it (Get-JobNeed, Get-MachineRoom): the entry's `need` and `room`.
+# $why also carries the texts of a machine that is free but full (Test-JobFits), so the reason reads `fastest free (mini full: 3 GB free, needs 4)`.
+function Get-PlacementReason([string]$class, [string]$chosen, [object[]]$states, $why, $Ranking, [string]$only = '', [string[]]$pinned = @(), $down = @{}, $need = $null, $room = $null, [string[]]$exclude = @()) {
+    $table = $Ranking.Classes[$class]
+    $pinned = @($pinned | Where-Object { $_ })
+    $real = @(); if ($table) { $real = @($table.Keys | Where-Object { -not (Test-FallbackEntry $class $_ $Ranking) } | Sort-Object { [double]$table[$_].Run + [double]$table[$_].Sync }, { "$_" }) }
+    $preferred = if ($real.Count) { "$($real[0])" } else { $chosen }
+    $skipped = @()
+    foreach ($n in $real) {
+        if ($n -eq $chosen) { continue }
+        $st = @($states | Where-Object { $_.Name -eq $n }) | Select-Object -First 1
+        if (-not $st) { continue }
+        $w = if ($why -and $why.ContainsKey($n) -and "$($why[$n])") { Get-ShortWhy "$($why[$n])" } elseif ($st.Free -and [int]$st.FreeSlots -lt 1) { 'slot taken' } elseif (-not $st.Free) { 'busy' } else { 'slower' }
+        $skipped += [ordered]@{ machine = $n; why = $w }
+        if ($skipped.Count -ge 8) { break }
+    }
+    $kind = 'fastest'; $reason = 'fastest free'
+    if ($only) { $kind = 'owner'; $reason = 'owner asked (-Local)' }
+    elseif ($pinned.Count) { $kind = 'pinned'; $reason = "-Machine $($pinned -join ',') given" }       # the caller named the machine: not the scheduler's fallback, whatever the class's table says
+    elseif (Test-FallbackEntry $class $chosen $Ranking) {
+        $kind = 'fallback'
+        $parts = @()
+        # a Split entry (the dispatcher) that took the job while some capable machine was free but could not take it is a `split`: "builder full: 4 of 4 jobs"
+        # (the machines that are gone, if any, are named too); with no such machine the others were unreachable: the old fallback
+        $freeReal = @($real | Where-Object { $n = $_; $st = @($states | Where-Object { $_.Name -eq $n }) | Select-Object -First 1; $st -and $st.Free -and (@($exclude) -notcontains $n) })
+        $split = (Test-SplitEntry $class $chosen $Ranking) -and $freeReal.Count -gt 0
+        foreach ($n in $real) {
+            if ($split -and $freeReal -contains $n) {
+                $w = if ($why -and $why.ContainsKey($n) -and "$($why[$n])") { "$($why[$n])" -replace '^full: ', '' } else { 'no slot' }
+                $parts += "$n full: $w"
+                continue
+            }
+            if ($split -and @($exclude) -contains $n) { $parts += "$n dropped the job"; continue }
+            $since = ''
+            if ($down -and $down.ContainsKey($n) -and "$($down[$n])" -match '^[1-9]\d*$') { $since = ' since ' + ([DateTime]::new([long]"$($down[$n])", [DateTimeKind]::Utc).ToLocalTime().ToString('HH:mm:ss')) }
+            $parts += "$n unreachable$since"
+        }
+        if ($split) { $kind = 'split' }
+        $reason = if ($parts.Count) { $parts -join $(if ($split) { '; ' } else { ', ' }) } else { 'no other machine of the class' }
+        # the placement's own text, from the wait estimate: `builder wait ~75 min > 60: desktop` (the per-machine parts above are the fallback when a caller has none)
+        if ($split -and $why -and $why.ContainsKey('_split') -and "$($why['_split'])") { $reason = "$($why['_split']): $(Get-DispatcherName $Ranking)" }
+    }
+    elseif ($real.Count -eq 1 -and $real[0] -eq (Get-DispatcherName $Ranking)) { $kind = 'fixed'; $reason = "class $class runs on the dispatcher ($($real[0])) only" }
+    elseif ($real.Count -le 1) { $kind = 'only'; $reason = "class $class has one machine: $preferred" }
+    elseif ($chosen -ne $preferred) {
+        $why1 = @($skipped | Where-Object { $_.machine -eq $preferred }) | Select-Object -First 1
+        $reason = if ($why1) { "fastest free ($preferred $($why1.why))" } else { 'fastest free' }
+    }
+    $p = [ordered]@{ kind = $kind; machine = $chosen; preferred = $preferred; reason = $reason; skipped = $skipped }
+    if ($need) { $p['need'] = ConvertTo-JournalNeed $need }
+    if ($room) { $p['room'] = ConvertTo-JournalRoom $room }
+    $p
+}
+
+# ---- can this job ever be placed? (docs/scheduler.md "Permanent and transient reasons") ----
+# Why machine $m cannot take jobs at all now, or $null: @{ Reason; Permanent }. $free: the machine's Get-MachineFree answer, or $null (not probed). Machine level only: a
+# disabled or invalid machine (Get-MachineAbsence), or a probe that says the toolchain is missing or differs. Not permanent: busy, offline, battery, disk, CPU.
+function Get-MachineBlock($m, $free = $null, [datetime]$Now = (Get-Date), [int]$GiveUpSeconds = 600) {
+    $abs = Get-MachineAbsence $m $Now $GiveUpSeconds
+    if ($abs) { return $abs }
+    # (the dispatcher is this controller: its toolchain is the controller's by definition, no probe blocks it)
+    if ($free -and -not $free.Free -and "$($free.Reason)" -and -not (Test-NoResourceModel $m)) { return @{ Reason = "$($free.Reason)"; Permanent = [bool]$free.Permanent } }
+    $null
+}
+# The names of the machines that may take jobs now: enabled (or in a maintenance window), and not blocked for good by their probe. These are the `$names` of
+# Get-Placement and Get-Assignments: a machine that is not among them is absent, so a class's Fallback or Split dispatcher entry takes over at once. $Free: machine name ->
+# Get-MachineFree answer (a machine not probed has none). The dispatcher machine is never blocked by a probe.
+function Get-PlacementNames([object[]]$Machines, [hashtable]$Free = @{}, [datetime]$Now = (Get-Date), [int]$GiveUpSeconds = 600) {
+    $names = @()
+    foreach ($m in @($Machines | Where-Object { $_ })) {
+        $n = "$($m.Name)"
+        if (Get-MachineAbsence $m $Now $GiveUpSeconds) { continue }
+        $fr = if ($Free.ContainsKey($n)) { $Free[$n] } else { $null }
+        if ($fr -and -not $fr.Free -and $fr.Permanent -and -not (Test-NoResourceModel $m)) { continue }
+        $names += $n
+    }
+    $names
+}
+# Can the job of $class ever get a machine? The reason each machine cannot take it, and whether that reason is permanent (waiting will not change it):
+#   permanent: the job is pinned elsewhere (-Local, -Machine), the machine dropped the job, the machine's Classes list or the ranking does not offer the class there,
+#              the config is invalid, the machine is disabled with no end (or one later than $GiveUpSeconds from now), the toolchain is missing or differs;
+#   transient: the machine is offline, busy, full, held, on battery, in a maintenance window, or disabled for less than $GiveUpSeconds. The job waits for those.
+# $Ranking is the expanded one (Expand-RankingForMachines). $Machines: every machine, disabled and invalid ones and the dispatcher included. $Free: name -> Get-MachineFree
+# answer. Returns @{ Placeable (some machine is not blocked for good); Blockers = @( @{ Machine; Reason; Permanent } ); Text (every reason, "name: reason; ...") }.
+function Get-JobBlockers([string]$class, [object[]]$Machines, $Ranking, [hashtable]$Free = @{}, [string[]]$exclude = @(), [string]$only = '', [string[]]$pinned = @(), [datetime]$Now = (Get-Date), [int]$GiveUpSeconds = 600) {
+    $table = $Ranking.Classes[$class]
+    $pinned = @($pinned | Where-Object { $_ })
+    $list = @()
+    foreach ($m in @($Machines | Where-Object { $_ } | Sort-Object { "$($_.Name)" })) {
+        $n = "$($m.Name)"
+        $b = $null
+        $allow = Get-MachineClassList $m
+        if ($only -and $n -ne $only) { $b = @{ Reason = "the job is pinned to $only (-Local)"; Permanent = $true } }
+        elseif ($pinned.Count -and $pinned -notcontains $n) { $b = @{ Reason = 'not named by -Machine'; Permanent = $true } }
+        elseif ($exclude -contains $n) { $b = @{ Reason = 'dropped the job'; Permanent = $true } }
+        elseif (-not $only -and $allow.Count -and $allow -notcontains $class) { $b = @{ Reason = "class $class is not in the machine's Classes list"; Permanent = $true } }
+        elseif (-not $only -and -not ($table -and $table.ContainsKey($n))) {
+            $os = "$(Get-MachineProp $m 'Os')"
+            $b = @{ Reason = "class $class is not offered here (the ranking has no entry for $n$(if ($os) { " or os:$os" }))"; Permanent = $true }
+        }
+        else {
+            $fr = if ($Free.ContainsKey($n)) { $Free[$n] } else { $null }
+            $blk = Get-MachineBlock $m $fr $Now $GiveUpSeconds
+            if ($blk) { $b = @{ Reason = "$($blk.Reason)"; Permanent = [bool]$blk.Permanent } }
+            else {
+                $st = Get-PlacementState $m $Now
+                $why = if ($st.State -eq 'maintenance') { "maintenance: $($st.Why)" } else { '' }
+                $b = @{ Reason = $why; Permanent = $false }
+            }
+        }
+        if ($null -eq $b) { $b = @{ Reason = ''; Permanent = $false } }
+        $list += [pscustomobject]@{ Machine = $n; Reason = "$($b.Reason)"; Permanent = [bool]$b.Permanent }
+    }
+    $text = (@($list | Where-Object { $_.Reason } | ForEach-Object { "$($_.Machine): $($_.Reason)" })) -join '; '
+    [pscustomobject]@{ Placeable = (@($list | Where-Object { -not $_.Permanent }).Count -gt 0); Blockers = $list; Text = $text }
+}
