@@ -365,6 +365,99 @@ function Get-RunnerEnd($exit, [string]$infra) {
     $null
 }
 
+# ---- the sync commit, submodules included (docs/transport.md, "Submodules") ----
+# A submodule's files travel as a sync commit of its own (its HEAD + every change, in a temporary index), pushed to the machine's repo.git as
+# refs/heads/wipsub/<worktree key>/<key of its path>, and the parent's commit names it as the gitlink: the machine never reads the submodule's URL.
+# Key: the first 8 bytes (16 hex) of the SHA-1 of the path from the worktree's top, forward slashes; remote/runner.* compute the same.
+function Get-SubKey([string]$rel) { (([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($rel)) | Select-Object -First 8 | ForEach-Object { '{0:x2}' -f $_ }) -join '') }
+function Get-SubRef([string]$worktree, [string]$rel) { "wipsub/$worktree/$(Get-SubKey $rel)" }
+
+# The repositories one sync covers: the worktree's top and, below it, every initialised submodule (nested ones too). @{ Dir; Rel; Subs; Skipped }:
+# Rel is the path from the top ('' for the top), each sub is @{ Path (from its parent); Repo }, Skipped the gitlinks of this repository with no
+# checkout here (they are not sent, and stay empty folders on the machine). Throws when an initialised submodule has no commit.
+function Get-SyncRepo([string]$dir, [string]$rel) {
+    $subs = @(); $skipped = @()
+    $listed = (@(git -c core.quotepath=false -C $dir ls-files -s -z) -join '')
+    if ($LASTEXITCODE -ne 0) { throw "git ls-files failed in '$dir': cannot list the submodules" }
+    foreach ($entry in ($listed -split "`0" | Where-Object { $_ })) {
+        if (-not ($entry -cmatch '^160000 [0-9a-f]{40} \d\t(.+)$')) { continue }
+        $path = $Matches[1]; $full = $(if ($rel) { "$rel/$path" } else { $path })
+        $sd = Join-Path $dir $path
+        if (-not (Test-Path -LiteralPath (Join-Path $sd '.git'))) { $skipped += $full; continue }
+        git -C $sd rev-parse --verify -q 'HEAD^{commit}' 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "submodule '$full' has no commit (or is not a usable repository): commit in it ('git -C $full commit'), or leave it uninitialised ('git submodule deinit $full')" }
+        $subs += [pscustomobject]@{ Path = $path; Repo = (Get-SyncRepo $sd $full) }
+    }
+    [pscustomobject]@{ Dir = $dir; Rel = $rel; Subs = $subs; Skipped = $skipped }
+}
+function Get-SkippedSubmodules($repo) { @($repo.Skipped) + @($repo.Subs | ForEach-Object { Get-SkippedSubmodules $_.Repo }) }
+# Untracked files that must not travel, in this repository and every submodule below it: @("  <path from the top> (<why>)", ...). A deny or allow glob
+# matches the file's leaf, its path inside its own repository or its path from the top. `ls-files --others --exclude-standard` runs in each repository, so a
+# submodule's own .gitignore applies.
+function Get-SyncRefusals($repo, [string[]]$deny, [int]$maxMb, [string[]]$allow) {
+    $raw = (@(git -c core.quotepath=false -C $repo.Dir ls-files --others --exclude-standard -z) -join '')
+    if ($LASTEXITCODE -ne 0) { throw "git ls-files failed$(if ($repo.Rel) { " in submodule '$($repo.Rel)'" }): cannot list the untracked files" }
+    $refused = @()
+    foreach ($f in ($raw -split "`0" | Where-Object { $_ })) {
+        $full = $(if ($repo.Rel) { "$($repo.Rel)/$f" } else { $f })
+        $leaf = Split-Path $f -Leaf
+        if (@($allow | Where-Object { $f -like $_ -or $full -like $_ -or $leaf -like $_ }).Count) { continue }
+        $why = ''
+        foreach ($p in $deny) { if ($leaf -like $p -or $f -like $p -or $full -like $p) { $why = "matches $p"; break } }
+        if (-not $why) { try { $len = (Get-Item -LiteralPath (Join-Path $repo.Dir $f) -Force -ErrorAction Stop).Length; if ($len -gt ($maxMb * 1MB)) { $why = "$([int]($len / 1MB)) MB, over $maxMb MB" } } catch { } }
+        if ($why) { $refused += "  $full ($why)" }
+    }
+    foreach ($s in $repo.Subs) { $refused += @(Get-SyncRefusals $s.Repo $deny $maxMb $allow) }
+    $refused
+}
+# One repository's sync commit (HEAD + every uncommitted and untracked, not ignored, file, built in a temporary index: the real index, files and branch stay
+# untouched), the submodules' first: each one's commit becomes the gitlink in this temporary index. $acc (an ArrayList) receives @{ Dir; Rel; Commit } for every
+# repository, children before parents, the top last. Returns this repository's commit. Throws with a message when git cannot make it.
+function New-SyncCommit($repo, [string]$name, $acc) {
+    $kids = @{}
+    foreach ($s in $repo.Subs) { $kids[$s.Path] = New-SyncCommit $s.Repo $name $acc }
+    $dir = $repo.Dir
+    $what = $(if ($repo.Rel) { "submodule '$($repo.Rel)'" } else { 'the worktree' })
+    $index = Join-Path ([IO.Path]::GetTempPath()) ("mq-remote-index-" + [Guid]::NewGuid().ToString('N'))
+    # The temporary index starts as a copy of the real one: its stat cache lets `git add -A` skip hashing every unchanged file.
+    # (Starting from `read-tree HEAD` loses that and rehashes the whole tree; it is the fallback when the copy cannot be written.)
+    $realIndex = (git -C $dir rev-parse --git-path index)
+    if ($realIndex -and -not [IO.Path]::IsPathRooted($realIndex)) { $realIndex = Join-Path $dir $realIndex }
+    $commit = $null
+    foreach ($attempt in 'copy', 'read-tree') {
+        $env:GIT_INDEX_FILE = $index
+        try {
+            Remove-Item $index -ErrorAction SilentlyContinue
+            if ($attempt -eq 'copy') {
+                if (-not ($realIndex -and (Test-Path $realIndex))) { continue }
+                Copy-Item $realIndex $index
+            } else {
+                git -C $dir read-tree HEAD
+                if ($LASTEXITCODE -ne 0) { throw "git read-tree HEAD failed in $what" }
+            }
+            $addOut = git -C $dir add -A 2>&1
+            if ($LASTEXITCODE -ne 0) { if ($attempt -eq 'copy') { continue }; throw "git add -A failed in ${what}: $($addOut | Out-String)" }
+            $badKid = ''
+            foreach ($k in $kids.Keys) {
+                git -C $dir update-index --add --cacheinfo "160000,$($kids[$k]),$k" 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0) { $badKid = $k; break }
+            }
+            if ($badKid) { if ($attempt -eq 'copy') { continue }; throw "git update-index failed for the submodule '$badKid' of $what" }
+            $tree = (git -C $dir write-tree)
+            if ($LASTEXITCODE -ne 0 -or -not $tree) { if ($attempt -eq 'copy') { continue }; throw "git write-tree failed in $what" }
+            $commit = (git -C $dir -c user.name=mq-remote -c user.email=remote@localhost commit-tree $tree -p HEAD -m "remote sync of $name")
+            if ($LASTEXITCODE -ne 0) { $commit = $null; if ($attempt -eq 'copy') { continue } }
+            break
+        } finally {
+            Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue
+            Remove-Item $index -ErrorAction SilentlyContinue
+        }
+    }
+    if (-not $commit) { throw "could not make the sync commit of $what" }
+    [void]$acc.Add([pscustomobject]@{ Dir = $dir; Rel = $repo.Rel; Commit = "$commit".Trim() })
+    "$commit".Trim()
+}
+
 # ---- plan (-DryRun) ----
 function Format-Plan($m, [string]$worktree, [string]$commit, [string]$runId, [string[]]$command, [string]$repoId = '', [string]$owner = '', [string]$clone = '') {
     $ref = "wip/$worktree"

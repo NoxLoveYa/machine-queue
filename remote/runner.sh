@@ -202,6 +202,33 @@ check_poller() {
     log "stopped: the busy flag says '$b'; the job moves to another machine"; infra "preempted: the busy flag says '$b'"; finish 3
   fi
 }
+# Submodules (docs/transport.md, "Submodules"): the controller pushed each initialised submodule's sync commit to repo.git as
+# refs/heads/wipsub/<worktree key>/<key of the submodule's path>, and the checked-out tree names that commit as the gitlink. Nothing here reads the
+# submodule's URL or the network: each one is a repository of its own in its folder whose origin is repo.git. A gitlink whose commit was not pushed
+# (a submodule the controller had not initialised) stays an empty folder; a pushed one that cannot be fetched or checked out fails the run (infrastructure).
+# The key is the first 8 bytes (16 hex) of the SHA-1 of the path from the worktree's top, with forward slashes (the controller computes the same).
+sub_key() { printf %s "$1" | shasum | cut -c1-16; }
+sync_subs() {
+  local dir="$1" pre="$2" listed line want path full ref have sd
+  listed="$(git -c core.quotepath=false -C "$dir" ls-files -s 2>/dev/null | grep '^160000 ')"
+  [ -n "$listed" ] || return 0
+  while IFS= read -r line <&3; do
+    want="${line:7:40}"; path="${line#*$'\t'}"
+    full="$pre$path"; ref="wipsub/$JOB_WORKTREE/$(sub_key "$full")"
+    have="$(git --git-dir "$JOB_ROOT/repo.git" rev-parse --verify -q "refs/heads/$ref" 2>/dev/null)"
+    if [ "$have" != "$want" ]; then log "submodule $full not synced (the controller sent no commit for it); its folder stays empty"; continue; fi
+    sd="$dir/$path"
+    if [ ! -d "$sd/.git" ]; then mkdir -p "$sd"; git init -q "$sd" && git -C "$sd" remote add origin "$JOB_ROOT/repo.git" || fail "git init of submodule $full failed"; fi
+    git -C "$sd" config core.autocrlf "$JOB_AUTOCRLF"
+    check_poller
+    git -C "$sd" fetch -q --no-recurse-submodules origin "+refs/heads/$ref:refs/remotes/origin/$ref" </dev/null || fail "git fetch of submodule $full failed"
+    git -C "$sd" checkout -q -f --detach "refs/remotes/origin/$ref" </dev/null || fail "git checkout of submodule $full failed"
+    log "submodule $full at ${want:0:10}"
+    sync_subs "$sd" "$full/"
+  done 3<<EOF
+$listed
+EOF
+}
 
 log "run $JOB_RUN_ID on $(hostname -s), worktree $JOB_WORKTREE"
 mkdir -p "$JOB_ROOT/lock" "$JOB_ROOT/slot"
@@ -232,8 +259,9 @@ if [ ! -d "$WT/.git" ]; then mkdir -p "$WT"; git init -q "$WT" && git -C "$WT" r
 printf 'repo=%s\npath=%s\nclone=%s\nname=%s\n' "$JOB_REPO_ID" "$JOB_OWNER_PATH" "$JOB_CLONE_PATH" "$JOB_WORKTREE" > "$WT/.$PFX-owner"
 git -C "$WT" config core.autocrlf "$JOB_AUTOCRLF"
 check_poller
-git -C "$WT" fetch -q origin "+refs/heads/$JOB_REF:refs/remotes/origin/$JOB_REF" || fail "git fetch failed"
+git -C "$WT" fetch -q --no-recurse-submodules origin "+refs/heads/$JOB_REF:refs/remotes/origin/$JOB_REF" || fail "git fetch failed"
 git -C "$WT" checkout -q -f --detach "refs/remotes/origin/$JOB_REF" || fail "git checkout failed"
+sync_subs "$WT" ""
 check_poller
 state running
 cd "$WT" || fail "no worktree folder"

@@ -484,6 +484,31 @@ function Invoke-Logged([string]$exe, [string[]]$a) {
     & $exe @a 2>&1 | ForEach-Object { $log.WriteLine("$_") }
     $LASTEXITCODE
 }
+# Submodules (docs/transport.md, "Submodules"): the controller pushed each initialised submodule's sync commit to this machine's repo.git as
+# refs/heads/wipsub/<worktree key>/<key of the submodule's path>, and the checked-out tree names that commit as the gitlink. Nothing here reads the
+# submodule's URL or the network: each one is a repository of its own in its folder whose origin is repo.git. A gitlink whose commit was not pushed
+# (a submodule the controller had not initialised) stays an empty folder; a pushed one that cannot be fetched or checked out fails the run (infrastructure).
+# The key is the first 8 bytes of the SHA-1 of the path from the worktree's top, with forward slashes (the controller computes the same).
+function Get-SubKey([string]$rel) { (([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($rel)) | Select-Object -First 8 | ForEach-Object { '{0:x2}' -f $_ }) -join '') }
+function Sync-Submodules([string]$dir, [string]$relPrefix) {
+    try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { }
+    $listed = (& git -c core.quotepath=false -C $dir ls-files -s -z 2>$null) -join ''
+    foreach ($entry in ($listed -split "`0" | Where-Object { $_ })) {
+        if (-not ($entry -cmatch '^160000 ([0-9a-f]{40}) \d\t(.+)$')) { continue }
+        $want = $Matches[1]; $path = $Matches[2]
+        $full = "$relPrefix$path"
+        $subRef = "wipsub/$($job.worktree)/$(Get-SubKey $full)"
+        $have = "$(& git --git-dir $repo rev-parse --verify -q "refs/heads/$subRef" 2>$null)".Trim()
+        if ($have -ne $want) { Log "submodule $full not synced (the controller sent no commit for it); its folder stays empty"; continue }
+        $sd = Join-Path $dir $path.Replace('/', '\')
+        if (-not (Test-Path "$sd\.git")) { New-Item -ItemType Directory -Force $sd | Out-Null; [void](Invoke-Logged git @('init', '-q', $sd)); [void](Invoke-Logged git @('-C', $sd, 'remote', 'add', 'origin', $repo)) }
+        [void](Invoke-Logged git @('-C', $sd, 'config', 'core.autocrlf', $job.autocrlf))
+        if ((Invoke-Logged git @('-C', $sd, 'fetch', '-q', '--no-recurse-submodules', 'origin', "+refs/heads/${subRef}:refs/remotes/origin/$subRef")) -ne 0) { throw "git fetch of submodule $full failed" }
+        if ((Invoke-Logged git @('-C', $sd, 'checkout', '-q', '-f', '--detach', "refs/remotes/origin/$subRef")) -ne 0) { throw "git checkout of submodule $full failed" }
+        Log "submodule $full at $($want.Substring(0, 10))"
+        Sync-Submodules $sd "$full/"
+    }
+}
 
 $code = 3
 try {
@@ -515,8 +540,9 @@ try {
     # The owner marker: prune deletes a folder only when it carries this repository's marker, this clone of it (the controller's
     # common git dir) and this very folder name (a hand copy keeps another one), and the controller's worktree is gone.
     [void](Invoke-Logged git @('-C', $wt, 'config', 'core.autocrlf', $job.autocrlf))
-    if ((Invoke-Logged git @('-C', $wt, 'fetch', '-q', 'origin', "+refs/heads/${ref}:refs/remotes/origin/$ref")) -ne 0) { throw 'git fetch failed' }
+    if ((Invoke-Logged git @('-C', $wt, 'fetch', '-q', '--no-recurse-submodules', 'origin', "+refs/heads/${ref}:refs/remotes/origin/$ref")) -ne 0) { throw 'git fetch failed' }
     if ((Invoke-Logged git @('-C', $wt, 'checkout', '-q', '-f', '--detach', "refs/remotes/origin/$ref")) -ne 0) { throw 'git checkout failed' }
+    Sync-Submodules $wt ''
     # (written after the checkout: a tracked or synced copy of an owner marker, e.g. from a run inside a remote worktree, must not overwrite it)
     [IO.File]::WriteAllText("$wt\.$prefix-owner", "repo=$($job.repoId)`npath=$($job.ownerPath)`nclone=$($job.clonePath)`nname=$($job.worktree)`n")
     Test-Abort
