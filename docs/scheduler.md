@@ -169,11 +169,12 @@ to place the next job within these bounds, with the cause in the job journal and
 | `git push` of the sync | 300 s per try (three tries) | `MQ_PUSH_LIMIT_SECONDS` |
 | a call to a machine | its timeout, the write of the script included | |
 | a project hook (`Get-ProjectJobClass`, `Convert-ProjectCommand`, `Test-DispatcherAdmission`) | 10 s in a runspace of its own; a timeout is an error (class, command) or a refusal (admission) with the reason `timed out after 10 s` | |
-| a ticket or lease whose holder cannot be read from the process list | a lease is judged by the hold on its file; a ticket lives 6 h after it was last written; a ticket file that is not valid JSON goes after 10 minutes | |
+| a ticket or lease whose holder cannot be read from the process list | a lease is judged by the hold on its file; a ticket lives 6 h after it was last written; a ticket file that is not valid JSON is named in one `WARNING` line, kept 60 s, then set aside as `<name>.bad` (kept a week); deleted when it is over 10 minutes old | |
 | `mq job` itself dying | the dispatcher's wrapper and the `mq remote` it started end with it (a Windows job object with `KILL_ON_JOB_CLOSE`) | |
 
 A duration inside one process is a Stopwatch and an age across processes is UTC against UTC (`Get-AgeSeconds`), so a step of the clock, the daylight-saving change included, moves neither.
-Queue state that cannot be written (the disk is full) ends the job with `cannot write queue state: <why>`. The workers' side is in [transport.md](transport.md#a-runner-that-dies).
+Queue state that cannot be written (the disk is full) ends the job with `cannot write queue state: <why>`; a lease (or its `<machine>.admit` lock) that cannot be written ends it with `cannot write the lease: <why>`
+(exit 3): only a sharing or lock violation, another process holding the file, is a wait. A closed lease stamped more than 60 s in the future (the clock stepped back) is no recent close. The workers' side is in [transport.md](transport.md#a-runner-that-dies).
 
 ## Limits, retries, state files
 

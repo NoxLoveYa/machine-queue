@@ -243,6 +243,14 @@ try {
     Write-TestEntry 'skew-10s' 'running' 0 ($nowMs - 20 * 60000) ([ordered]@{ pid = $PID; pidStart = (Get-ProcessStartMs $PID) + 10000 })
     Write-TestEntry 'skew-60s' 'running' 0 ($nowMs - 20 * 60000) ([ordered]@{ pid = $PID; pidStart = (Get-ProcessStartMs $PID) + 60000 })
     Check 'sweep: an entry whose owner pid lives with a start 10 s off is left alone (node''s own start), one 60 s off is a reused pid and is swept' ((Invoke-JournalSweep) -eq 1 -and (Read-Entry 'skew-10s').state -eq 'running' -and (Read-Entry 'skew-60s').state -eq 'stopped')
+    # a file that is no whole JSON object is set aside by the sweep with one WARNING; a whole entry of another schema is left alone
+    $jd = Get-JournalDir
+    [IO.File]::WriteAllText("$jd\bad-cut.json", '{"schema":"job-journal/1","id":"x'); [IO.File]::WriteAllText("$jd\bad-text.json", 'not json'); [IO.File]::WriteAllText("$jd\bad-empty.json", '')
+    [IO.File]::WriteAllText("$jd\other-schema.json", '{"schema":"job-journal/9","id":"y"}')
+    $sw1 = & { [void](Invoke-JournalSweep) } 6>&1 | Out-String
+    $sw2 = & { [void](Invoke-JournalSweep) } 6>&1 | Out-String
+    Check 'sweep: a cut-off, a non-JSON and an empty entry file each give one WARNING and become <name>.bad; a second sweep is silent; an entry of another schema stays' (@([regex]::Matches($sw1, 'WARNING: journal entry')).Count -eq 3 -and @(Get-ChildItem $jd -Filter '*.bad').Count -eq 3 -and -not (Test-Path "$jd\bad-cut.json") -and (Test-Path "$jd\other-schema.json") -and -not $sw2.Trim())
+    Remove-Item "$jd\*.bad", "$jd\other-schema.json" -Force
     # the entry is read again before it is overwritten: one adopted (a new owner) between the two reads is not stopped
     Write-TestEntry 'adopted-mid' 'running' 0 ($nowMs - 20 * 60000) $deadOwner
     $aliveOwner = [ordered]@{ pid = $PID; pidStart = (Get-ProcessStartMs $PID) }

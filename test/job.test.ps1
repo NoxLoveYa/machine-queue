@@ -878,6 +878,43 @@ try {
     Remove-Item -Recurse -Force $dd -ErrorAction SilentlyContinue
 }
 
+# F-fixes: a lease that cannot be written is a failure, not a wait; a closed stamp in the future counts for nothing; a bad ticket is set aside with one warning
+$fx = Join-Path ([IO.Path]::GetTempPath()) ('mq-job-fx-' + [Guid]::NewGuid().ToString('N'))
+try {
+    Initialize-JobsDir $fx
+    CheckTry 'admit lock: contention (a held lock) is a wait (null after the wait), a lease folder that is gone is a failure "cannot write the lease: ..." (not a wait)' {
+        $held = Enter-AdmitLock $fx 'builder'
+        $busy = Enter-AdmitLock $fx 'builder' 100
+        $held.Dispose()
+        $msg = ''; try { [void](Enter-AdmitLock (Join-Path $fx 'no-such-folder') 'builder' 100) } catch { $msg = $_.Exception.Message }
+        $null -ne $held -and $null -eq $busy -and $msg -like 'cannot write the lease: *'
+    }
+    CheckTry 'open lease: a lease file that cannot be created ends in "cannot write the lease", it is not skipped as a taken slot' {
+        $msg = ''; try { [void](Open-Lease (Join-Path $fx 'no-such-folder') 'builder' 2 ([ordered]@{ pid = $PID; start = 1; slot = 0 })) } catch { $msg = $_.Exception.Message }
+        $msg -like 'cannot write the lease: *'
+    }
+    CheckTry 'closed leases: a closed stamp a day in the future is no recent close; one just now is; one 30 s ahead (skew) is' {
+        $now = [DateTime]::UtcNow.Ticks
+        foreach ($t in @(@(1, ($now + 864000000000)), @(2, $now), @(3, ($now + 300000000)))) {
+            Write-AtomicText (Get-LeasePath $fx 'skew' $t[0]) (([ordered]@{ pid = 4; start = 1; slot = $t[0]; closed = $t[1] } | ConvertTo-Json -Compress))
+        }
+        (@(Get-ClosedLeases $fx 'skew' | ForEach-Object { [int]$_.slot } | Sort-Object) -join ',') -eq '2,3'
+    }
+    CheckTry 'tickets: a truncated, an invalid and an empty ticket file give one WARNING each (once) and stay while young; after the grace they are set aside as <name>.bad; a good ticket stays' {
+        $q = Join-Path $fx 'queue'
+        $tk = New-Ticket $fx @{ Worktree = 'w'; Class = 'test'; Command = @('x') }
+        $names = '2026121400000001-1-a.json', '2026121400000002-1-b.json', '2026121400000003-1-c.json'
+        [IO.File]::WriteAllText("$q\$($names[0])", '{"Id":"2026121400'); [IO.File]::WriteAllText("$q\$($names[1])", 'not json {{{'); [IO.File]::WriteAllText("$q\$($names[2])", '')
+        $out = & { $script:tkList = @(Get-Tickets $fx) } 6>&1 | Out-String
+        $again = & { [void](Get-Tickets $fx) } 6>&1 | Out-String
+        $young = @($names | Where-Object { Test-Path "$q\$_" }).Count -eq 3
+        foreach ($n in $names) { (Get-Item "$q\$n").LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-3) }
+        $later = & { [void](Get-Tickets $fx) } 6>&1 | Out-String
+        Remove-Ticket $fx $tk
+        $script:tkList.Count -eq 1 -and $young -and @([regex]::Matches($out, 'WARNING: ticket file')).Count -eq 3 -and -not $again.Trim() -and -not $later.Trim() -and @(Get-ChildItem $q -Filter '*.bad').Count -eq 3 -and -not (Test-Path "$q\$($names[0])")
+    }
+} finally { Remove-Item -Recurse -Force $fx -ErrorAction SilentlyContinue }
+
 # M5 and L2: Invoke-Admission (the admission under the machine's lock). The builder has room for ONE test (14 GB free, 6 kept, a test takes 6).
 # Dispatcher "racer" is first in the order, "outer" second. While outer holds the lock after reading the leases, racer is admitted (the window another
 # process has between the read and the write): with the lock racer cannot enter, without it racer's lease is written and outer, whose room is stale

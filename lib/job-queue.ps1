@@ -12,6 +12,8 @@ function Remove-StaleTemp([string]$dir) {
     foreach ($d in $dir, (Join-Path $dir 'queue')) {
         Get-ChildItem -LiteralPath $d -Filter '*.tmp' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.tmp$' -and (Get-AgeSeconds $now $_.LastWriteTimeUtc) -gt 600 } | Remove-Item -Force -ErrorAction SilentlyContinue
     }
+    # the ticket files set aside as corrupt (Set-AsideBadTicket) are kept a week for a look
+    Get-ChildItem -LiteralPath (Join-Path $dir 'queue') -Filter '*.bad' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.bad$' -and (Get-AgeSeconds $now $_.LastWriteTimeUtc) -gt 604800 } | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 # The age in seconds of something stamped $fileUtc (a file's LastWriteTimeUtc, a time another process wrote), at $nowUtc: both UTC, so a change of the local clock (the
 # daylight-saving step, a time zone) never moves it. Local time minus local time is wrong across that step by an hour. A stamp from the future (a clock that stepped back)
@@ -78,10 +80,24 @@ function Enter-AdmitLock([string]$dir, [string]$machine, [int]$waitMs = 2000) {
     $path = Join-Path $dir "lease\$machine.admit"
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
-        try { return (New-Object IO.FileStream $path, 'OpenOrCreate', 'ReadWrite', 'None') } catch { }
+        try { return (New-Object IO.FileStream $path, 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch { if (-not (Test-FileContention $_)) { throw (New-LeaseWriteError $_) } }
         if ($sw.ElapsedMilliseconds -ge $waitMs) { return $null }
         Start-Sleep -Milliseconds 50
     }
+}
+# Is this error another process holding the file (a sharing or lock violation)? That is contention: the caller waits. Anything else (access denied, no space, no such folder)
+# is a failure that no wait ends.
+function Test-FileContention($err) {
+    $e = if ($err -is [Management.Automation.ErrorRecord]) { $err.Exception } else { $err }
+    while ($e.InnerException -and $e -isnot [IO.IOException] -and $e -isnot [UnauthorizedAccessException]) { $e = $e.InnerException }
+    ($e -is [IO.IOException]) -and $e -isnot [IO.FileNotFoundException] -and $e -isnot [IO.DirectoryNotFoundException] -and ((([int]$e.HResult) -band 0xFFFF) -in 32, 33)
+}
+# The error of a lease or admission file that cannot be written: Invoke-JobQueue ends the job on it (infrastructure, exit 3), with the cause in the text.
+function New-LeaseWriteError($err) {
+    $e = if ($err -is [Management.Automation.ErrorRecord]) { $err.Exception } else { $err }
+    while ($e.InnerException -and $e -is [Management.Automation.MethodInvocationException]) { $e = $e.InnerException }
+    New-Object IO.IOException ("cannot write the lease: " + (Format-MqOneLine $e.Message))
 }
 # The short-job jump account of a machine (R3, dynamic-jobs.md "Short jobs before a waiting gate"): `lease\<machine>.jumps` = { id, seconds }: the expected run seconds of the
 # short jobs that went first on the machine while it was held for the ticket `id`. Written only under the machine's admission lock. $null = none.
@@ -101,15 +117,18 @@ function Open-Lease([string]$dir, [string]$machine, [int]$slots, $info) {
     $keep = [long]((Get-ClosedKeepSeconds) * 1e7); $nowT = [DateTime]::UtcNow.Ticks
     foreach ($pass in 1, 2) {
         for ($n = 1; $n -le $slots; $n++) {
-            try { $fs = New-Object IO.FileStream (Get-LeasePath $dir $machine $n), 'OpenOrCreate', 'ReadWrite', 'Read' } catch [IO.IOException] { continue }
+            try { $fs = New-Object IO.FileStream (Get-LeasePath $dir $machine $n), 'OpenOrCreate', 'ReadWrite', 'Read' }
+            catch { if (Test-FileContention $_) { continue }; throw (New-LeaseWriteError $_) }
             if ($pass -eq 1 -and $fs.Length -gt 0) {
                 $text = ''; try { $text = (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8, $false, 1024, $true)).ReadToEnd() } catch { }
                 $rec = $null; try { $rec = $text | ConvertFrom-Json } catch { }
-                if ($rec -and $rec.PSObject.Properties['closed'] -and ($nowT - (ConvertTo-OptionalTicks $rec.closed)) -lt $keep) { $fs.Dispose(); continue }
+                $age = if ($rec -and $rec.PSObject.Properties['closed']) { $nowT - (ConvertTo-OptionalTicks $rec.closed) } else { [long]::MaxValue }
+                if ($age -lt $keep -and $age -ge -[long]((Get-ClosedSkewSeconds) * 1e7)) { $fs.Dispose(); continue }
             }
             $info.slot = $n
             $bytes = (New-Object Text.UTF8Encoding $false).GetBytes(($info | ConvertTo-Json -Compress))
-            $fs.SetLength(0); $fs.Position = 0; $fs.Write($bytes, 0, $bytes.Length); $fs.Flush()
+            try { $fs.SetLength(0); $fs.Position = 0; $fs.Write($bytes, 0, $bytes.Length); $fs.Flush() }
+            catch { $fs.Dispose(); throw (New-LeaseWriteError $_) }
             return @{ Stream = $fs; Slot = $n; Info = $info }
         }
     }
@@ -164,9 +183,13 @@ function Get-HeldLeases([string]$dir, [string]$machine) {
 }
 # The leases of the machine that were closed in the last Get-ClosedKeepSeconds (Get-MachineRoom's $closed).
 function Get-ClosedLeases([string]$dir, [string]$machine) {
-    $from = [DateTime]::UtcNow.Ticks - [long]((Get-ClosedKeepSeconds) * 1e7)
-    @(Read-LeaseRecords $dir $machine | Where-Object { $_.PSObject.Properties['closed'] -and (ConvertTo-OptionalTicks $_.closed) -gt $from })
+    $nowT = [DateTime]::UtcNow.Ticks
+    $from = $nowT - [long]((Get-ClosedKeepSeconds) * 1e7)
+    # a stamp in the future (the clock stepped back) is no recent close: it would reserve room until the clock caught up. A skew of a minute is allowed (two clocks' rounding).
+    $to = $nowT + [long]((Get-ClosedSkewSeconds) * 1e7)
+    @(Read-LeaseRecords $dir $machine | Where-Object { $_.PSObject.Properties['closed'] -and (ConvertTo-OptionalTicks $_.closed) -gt $from -and (ConvertTo-OptionalTicks $_.closed) -le $to })
 }
+function Get-ClosedSkewSeconds { 60 }
 # Puts the run id (and the folder the job was started from) into the lease the holder still has open, so `mq machine disable --now` can stop the run. The new text is
 # longer than the old (it only adds fields) and is written over it before the length is set, so a reader never sees an empty or cut file.
 function Set-LeaseRun($lease, [string]$run, [string]$cwd) {
@@ -227,15 +250,36 @@ function Get-Tickets([string]$dir) {
     $out = @()
     $nowUtc = [DateTime]::UtcNow
     foreach ($f in Get-ChildItem (Join-Path $dir 'queue') -Filter '*.json' -ErrorAction SilentlyContinue) {
-        $t = Read-JsonFile $f.FullName
+        # a file that cannot be read now (its writer swaps it in) is skipped for this round, never judged bad
+        $text = $null; try { $text = [IO.File]::ReadAllText($f.FullName) } catch { continue }
+        $t = $null; try { $t = $text | ConvertFrom-Json } catch { }
         $age = Get-AgeSeconds $nowUtc $f.LastWriteTimeUtc
-        if (-not $t -or -not $t.Id) { if ($age -gt 600) { Remove-Item -Force $f.FullName -ErrorAction SilentlyContinue }; continue }
+        if (-not $t -or -not $t.Id) { Set-AsideBadTicket $f $age; continue }
         $hs = Get-HolderState ([int]$t.Pid) ([long]$t.Start)
         if ($hs -eq 'gone' -or ($hs -eq 'unknown' -and $age -gt (Get-UnknownHolderSeconds))) { Remove-Item -Force $f.FullName -ErrorAction SilentlyContinue; continue }
         $out += $t
     }
     $out
 }
+# One line `<tool>: WARNING: <text>` for a state file that is bad (the tool name is the journal's: `job`, or `mq remote`'s own).
+function Write-StateWarning([string]$text) { Write-Host "$(if ($script:JournalWho) { $script:JournalWho } else { 'job' }): WARNING: $text" }
+# A file in the queue folder that is no ticket (empty, cut off, not JSON, no Id): one WARNING for it (once per file and process); it is kept while young, set aside as
+# `<name>.bad` once it is older than Get-BadTicketGraceSeconds (kept for a look; Remove-StaleTemp deletes it after a week), and deleted when it is older than 10 minutes
+# (its waiter, if it lives, wrote it again long before).
+$script:BadTicketSeen = @{}
+function Set-AsideBadTicket($file, [double]$age) {
+    $name = $file.Name
+    $how = ''
+    if ($age -gt 600) { Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath $file.FullName)) { $how = 'removed' } }
+    elseif ($age -gt (Get-BadTicketGraceSeconds)) { try { Move-Item -LiteralPath $file.FullName -Destination "$($file.FullName).bad" -Force -ErrorAction Stop; $how = "set aside as $name.bad" } catch { } }
+    if (-not $how) { $how = "skipped (set aside as $name.bad if it stays $(Get-BadTicketGraceSeconds) s)" }
+    if (-not $script:BadTicketSeen.ContainsKey($name)) {
+        $script:BadTicketSeen[$name] = $true
+        Write-StateWarning "ticket file $name is corrupt (unreadable, not a ticket); $how"
+    }
+}
+# A young bad file is kept in place (its owner, if it lives, writes it again at its next round: Test-OwnTicketIntact); one that stays this long is set aside.
+function Get-BadTicketGraceSeconds { 60 }
 # Is the ticket file on disk this job's own, whole ticket? (Another process deletes a ticket whose holder it cannot read; a torn or corrupt file is no ticket.)
 function Test-OwnTicketIntact([string]$dir, $ticket) {
     $t = Read-JsonFile (Join-Path $dir "queue\$($ticket.Id).json")
@@ -539,7 +583,13 @@ function Invoke-JobQueue([hashtable]$c) {
             if ($mine) {
                 $m = $c.Machines | Where-Object { $_.Name -eq $mine } | Select-Object -First 1
                 if (-not $m) { $m = $all | Where-Object { $_.Name -eq $mine } | Select-Object -First 1 }
-                $adm = Invoke-Admission $c $ticket $m $probes[$m.Name] $states $names $now $c.AfterRead
+                # a lease (or its admission lock) that cannot be written is no contention, no wait ends it: infrastructure, exit 3 (any other error is not ours)
+                try { $adm = Invoke-Admission $c $ticket $m $probes[$m.Name] $states $names $now $c.AfterRead }
+                catch {
+                    if ("$($_.Exception.Message)" -notlike 'cannot write the lease:*') { throw }
+                    $lm = "$($_.Exception.Message)"
+                    & $say "job: ${lm} (infrastructure, exit 3)"; & $jEnd 3 'infra' $lm; return 3
+                }
                 $lease = $adm.Lease; $need = $adm.Need; $room2 = $adm.Room; $res2 = $adm.Res
                 if ($adm.Stale) { $reloadNow = $true }     # the machine was disabled after the list was read (the admission saw it under the lock): read the list again
                 # the second look under the lock is the newer one: when it found no room (another dispatcher took it), that is the reason the job waits

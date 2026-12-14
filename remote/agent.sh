@@ -181,6 +181,12 @@ prepare)
   # it is never pruned. A runner that lives, or that ps cannot tell apart (runner_state 2), is left alone.
   for rd0 in "$ROOT"/run/*; do
     [ -d "$rd0" ] && [ ! -f "$rd0/exit" ] || continue
+    # A folder no start ever got going (a start refused by a full disk or a missing permission leaves it): no claim, no pid, no job, and not touched for 2 minutes (a start
+    # makes its claim within a second of the folder). Nothing can follow it: dropped.
+    if [ ! -e "$rd0/claim" ] && [ ! -e "$rd0/pid" ] && [ ! -e "$rd0/job.sh" ]; then
+      m0="$(stat -f %m "$rd0" 2>/dev/null)"
+      if [ -n "$m0" ] && [ $(( $(date +%s) - m0 )) -gt 120 ]; then rm -rf "$rd0"; continue; fi
+    fi
     pl="$(sed -n "s/^JOB_POLL_LIMIT=['\"]*\([0-9][0-9]*\).*/\1/p" "$rd0/job.sh" 2>/dev/null | head -1)"; : "${pl:=300}"
     if [ -f "$rd0/heartbeat" ]; then hb0="$(stat -f %m "$rd0/heartbeat" 2>/dev/null)"; else hb0="$(stat -f %m "$rd0" 2>/dev/null)"; fi
     [ -n "$hb0" ] && [ $(( $(date +%s) - hb0 )) -gt $(( 2 * pl )) ] || continue
@@ -216,6 +222,9 @@ start)
   # The claim: only the call whose mkdir succeeds starts a runner. `mq remote` repeats `start` with the same run id when ssh ends with 255 (the
   # answer of the first call was lost while it still ran): that call finds the claim, waits for the runner's pid and answers with it.
   if ! mkdir "$RD/claim" 2>/dev/null; then
+    # mkdir fails because the claim EXISTS (an earlier start made it), or for another reason (the run folder refuses new files: no room, no permission): the other reason
+    # ends at once, there is nobody to wait for. An empty folder this call made is removed.
+    if [ ! -d "$RD/claim" ]; then rmdir "$RD" 2>/dev/null; echo "RC-FAIL cannot write the run folder $RD (no room or no permission)"; exit 3; fi
     if w="$(wait_runner_pid 150)"; then echo "RC-STARTED $w"; exit 0; fi
     echo 'RC-FAIL this run id was claimed by an earlier start that got no runner going (stopped, or no pid within 45 s)'; exit 3
   fi
@@ -245,6 +254,8 @@ poll)
   ex="$(small "$RD/exit")"          # read before the log: the runner writes `exit` after the last log byte
   infra=
   [ -n "$ex" ] && infra="$(small "$RD/infra" | tr '|' ' ')"
+  # only a whole integer is relayed as the exit code: a damaged `exit` file (garbage, cut off) is an infrastructure end, exit 3, with its own reason
+  if [ -n "$ex" ] && ! [[ $ex =~ ^-?[0-9]{1,9}$ ]]; then ex=3; infra='runner exit file unreadable'; fi
   peak=
   [ -n "$ex" ] && peak="$(small "$RD/peak" | tr -dc '0-9')"      # the command's peak memory in MB (the runner writes it before `exit`)
   # the usage's final tokens (the runner writes the line before `exit`), joined by `,`: what the command's tree really used (docs/transport.md, "Usage")

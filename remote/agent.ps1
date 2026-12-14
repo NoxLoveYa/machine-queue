@@ -201,6 +201,11 @@ switch ($Action) {
             try {
                 $r2 = $dd.FullName
                 if (Test-Path "$r2\exit") { continue }
+                # A folder no start ever got going (a start refused by a full disk or a missing permission leaves it): no claim, no pid, no job, and not touched for 2 minutes (a
+                # start makes its claim within a second of the folder). Nothing can follow it: dropped.
+                if (-not (Test-Path "$r2\claim") -and -not (Test-Path "$r2\pid") -and -not (Test-Path "$r2\job.json") -and (Get-AgeSeconds ([DateTime]::UtcNow) $dd.LastWriteTimeUtc) -gt 120) {
+                    Remove-Item -LiteralPath $r2 -Recurse -Force -ErrorAction SilentlyContinue; continue
+                }
                 $pl = 300; try { $jb = Get-Content -Raw -LiteralPath "$r2\job.json" -ErrorAction Stop | ConvertFrom-Json; if ($jb.pollLimit) { $pl = [int]$jb.pollLimit } } catch { }
                 $since = if (Test-Path "$r2\heartbeat") { (Get-Item "$r2\heartbeat").LastWriteTimeUtc } else { $dd.LastWriteTimeUtc }
                 if ((Get-AgeSeconds ([DateTime]::UtcNow) $since) -le 2 * $pl) { continue }
@@ -249,7 +254,14 @@ switch ($Action) {
         # The claim: only the call that creates this file starts a runner. A second call with the same run id (the first one's answer was lost and
         # it is still waiting for the runner's pid) must not start another one: it waits for the pid and answers with it.
         $claimed = $false
-        try { $cf = [IO.File]::Open("$rd\claim", [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read); $cf.Dispose(); $claimed = $true } catch [IO.IOException] { }
+        $claimErr = ''
+        try { $cf = [IO.File]::Open("$rd\claim", [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read); $cf.Dispose(); $claimed = $true } catch { $claimErr = $_.Exception.Message }
+        # A claim that is not there after a failed create was not made by an earlier start: the folder refuses new files (no room, no permission). Nobody is to be waited for;
+        # the empty folder this call made goes (a non-recursive delete only removes an empty one), and the start ends with the reason.
+        if (-not $claimed -and -not (Test-Path -LiteralPath "$rd\claim")) {
+            try { [IO.Directory]::Delete($rd) } catch { }
+            Out-Line "RC-FAIL cannot write the run folder $rd`: $(($claimErr -replace '\s+', ' ').Trim())"; exit 3
+        }
         if (-not $claimed) {
             $w = Wait-RunnerPid 45
             if ($w) { Out-Line "RC-STARTED $w"; exit 0 }
@@ -257,9 +269,17 @@ switch ($Action) {
         }
         # One runner copy per run: a shared file rewritten by every start collides (a sharing violation) with another runner's powershell.exe reading it.
         $rp = "$rd\bin\runner.ps1"
-        New-Item -ItemType Directory -Force "$rd\bin" | Out-Null
-        [IO.File]::WriteAllBytes($rp, [Convert]::FromBase64String($RunnerB64))
-        [IO.File]::WriteAllBytes("$rd\job.json", [Convert]::FromBase64String($JobB64))
+        # (a write that fails here, the disk filled after the claim: the claim goes too, so a repeated start may try again, and what is empty goes with it)
+        try {
+            New-Item -ItemType Directory -Force "$rd\bin" | Out-Null
+            [IO.File]::WriteAllBytes($rp, [Convert]::FromBase64String($RunnerB64))
+            [IO.File]::WriteAllBytes("$rd\job.json", [Convert]::FromBase64String($JobB64))
+        } catch {
+            $wm = ($_.Exception.Message -replace '\s+', ' ').Trim()
+            foreach ($rm in $rp, "$rd\job.json", "$rd\claim") { try { Remove-Item -LiteralPath $rm -Force -ErrorAction SilentlyContinue } catch { } }
+            foreach ($rm in "$rd\bin", $rd) { try { [IO.Directory]::Delete($rm) } catch { } }
+            Out-Line "RC-FAIL cannot write the run folder $rd`: $wm"; exit 3
+        }
         # Win32_Process.Create: the new process belongs to the WMI service, not to this SSH session's job object, so closing the
         # session does not kill it (a Start-Process child dies with the session).
         if ($Interactive) {
@@ -308,12 +328,15 @@ switch ($Action) {
         if (Test-Path $hb) { $age = [int](Get-AgeSeconds ([DateTime]::UtcNow) ([IO.File]::GetLastWriteTimeUtc($hb))) }
         $state = Read-Small "$rd\state"
         $exit = Read-Small "$rd\exit"       # read before the log: the runner writes `exit` after the last log byte
+        # only a whole integer is relayed as the exit code: a damaged `exit` file (garbage, cut off) is an infrastructure end, exit 3, with its own reason
+        $exitBad = $false; $en = 0
+        if ($exit -and -not [int]::TryParse($exit, [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$en)) { $exitBad = $true; $exit = '3' }
         # an interactive run's scheduled task is deleted once the run is over (it has nothing left to do after `exit`)
         if ($exit -and (Test-Path "$rd\task")) {
             try { Unregister-ScheduledTask -TaskName (Read-Small "$rd\task") -Confirm:$false -ErrorAction Stop } catch { }
             Remove-Item "$rd\task" -Force -ErrorAction SilentlyContinue
         }
-        $infra = if ($exit) { (Read-Small "$rd\infra") -replace '[|\r\n]', ' ' } else { '' }
+        $infra = if ($exitBad) { 'runner exit file unreadable' } elseif ($exit) { (Read-Small "$rd\infra") -replace '[|\r\n]', ' ' } else { '' }
         $peak = if ($exit) { (Read-Small "$rd\peak") -replace '\D', '' } else { '' }     # the command's peak memory in MB (the runner writes it before `exit`)
         $chunk = ''; $new = [long]$Offset
         $lp = "$rd\log"

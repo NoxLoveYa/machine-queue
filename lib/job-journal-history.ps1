@@ -18,6 +18,7 @@ function Read-JournalEntries([string]$dir = (Get-JournalDir)) {
     foreach ($f in (Get-JournalFiles $dir)) {
         $j = Read-JsonFile $f
         if ($j -and $j.schema -eq 'job-journal/1' -and $j.id) { $out += $j }
+        elseif (-not $j) { [void](Set-AsideBadJournalFile $f) }      # unreadable as JSON: set aside with a warning (a file merely held is left alone)
     }
     $out
 }

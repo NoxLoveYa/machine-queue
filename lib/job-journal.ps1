@@ -288,6 +288,28 @@ function Resume-JournalEntry([string]$runId, [string]$machine) {
 }
 
 # ---- the cap and the sweep ----
+# A journal file that is not a whole JSON object (empty, cut off, not JSON) is no entry and never will be (a writer swaps a whole file in): it is set aside as `<name>.bad`
+# with one WARNING line, so the folder does not keep it for ever and the reader does not skip it in silence. A schema it does not know is not bad. A file that cannot be read
+# (a writer holds it) or moved is left alone; the warning is printed once per file and process. Returns $true when the file was bad.
+$script:JournalBadSeen = @{}
+function Set-AsideBadJournalFile([string]$path) {
+    try {
+        $t = ''
+        try { $t = [IO.File]::ReadAllText($path).Trim() } catch { return $false }
+        $why = ''
+        if (-not $t) { $why = 'empty' }
+        elseif (-not $t.StartsWith('{') -or -not $t.EndsWith('}')) { $why = 'cut off (not a whole JSON object)' }
+        else { try { [void]($t | ConvertFrom-Json) } catch { $why = 'not valid JSON' } }
+        if (-not $why) { return $false }
+        $moved = $false
+        try { if (Test-Path -LiteralPath "$path.bad") { [IO.File]::Delete("$path.bad") }; [IO.File]::Move($path, "$path.bad"); $moved = $true } catch { }
+        if ($moved -or -not $script:JournalBadSeen.ContainsKey($path)) {
+            $script:JournalBadSeen[$path] = $true
+            Write-StateWarning "journal entry $([IO.Path]::GetFileName($path)) is corrupt: $why$(if ($moved) { '; set aside as ' + [IO.Path]::GetFileName($path) + '.bad' } else { '; skipped' })"
+        }
+        $true
+    } catch { $false }
+}
 # The state and the end time of an entry file without parsing it (a prune reads 100 files; ConvertFrom-Json is slow). Our writers print compact JSON.
 function Read-JournalSummary([string]$path) {
     try {
@@ -315,6 +337,8 @@ function Invoke-JournalPrune([int]$keep = 100) {
         $old = (Get-Date).AddMinutes(-10)
         $oldDay = (Get-Date).AddDays(-1)
         foreach ($tmp in (Get-JournalFiles $dir '*.tmp')) { try { if (Test-JournalStaleTemp $tmp $old) { [IO.File]::Delete($tmp) } } catch { } }
+        # the files set aside as corrupt (Set-AsideBadJournalFile) are kept a week for a look, then go
+        foreach ($bad in (Get-JournalFiles $dir '*.bad')) { try { if (Test-JournalStaleTemp $bad (Get-Date).AddDays(-7)) { [IO.File]::Delete($bad) } } catch { } }
         $files = @(Get-JournalFiles $dir)
         if ($files.Count -le $keep) { return }
         $fin = @()
@@ -362,7 +386,8 @@ function Invoke-JournalSweep([int]$ageSeconds = -1) {
         foreach ($f in @(Get-JournalFiles $dir)) {
             if ($clock.ElapsedMilliseconds -gt $script:JournalBudgetMs) { break }
             $s = Read-JournalSummary $f
-            if (-not $s -or $s.State -notin 'queued', 'waiting', 'running') { continue }
+            if (-not $s) { [void](Set-AsideBadJournalFile $f); continue }
+            if ($s.State -notin 'queued', 'waiting', 'running') { continue }
             $j = $null; try { $j = $s.Text | ConvertFrom-Json } catch { continue }
             if (-not $j.updated -or ($nowMs - [long]$j.updated) -lt ($ageSeconds * 1000)) { continue }
             if (Test-JournalOwnerAlive $j.owner 30000) { continue }

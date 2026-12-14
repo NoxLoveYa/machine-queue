@@ -275,6 +275,10 @@ $pl = Read-PollLine 'RC|done|0|0|11||x|412|cpu_sec=junk,peak_cores=-2,avg_cores=
 Check 'poll line: garbled tokens (not a number, negative, an exponent, no name) are not measured, the good ones stay' ($pl.CpuSec -eq 0 -and $pl.PeakCores -eq 0 -and $pl.AvgCores -eq 0 -and $pl.RunSec -eq 9)
 $pr = @(Read-ProbeRuns "host=bld`nrun=20261214-100000-ab12 mem_mb=402 mem_max60_mb=455 peak_mb=1251 cores30=1.00 run_sec=184`nrun=20261214-100001-cd34 mem_mb=junk run_sec=7`nrunners=2`nnoise")
 Check 'probe: one run= line per live run becomes @{ Id; MemMb; MemMax60Mb; PeakMb; Cores30; RunSec }; a figure that is not a number is 0; Read-ProbeOutput still gives the other keys' ($pr.Count -eq 2 -and $pr[0].Id -eq '20261214-100000-ab12' -and $pr[0].MemMb -eq 402 -and $pr[0].MemMax60Mb -eq 455 -and $pr[0].PeakMb -eq 1251 -and $pr[0].Cores30 -eq 1 -and $pr[0].RunSec -eq 184 -and $pr[1].MemMb -eq 0 -and $pr[1].RunSec -eq 7 -and (Read-ProbeOutput "host=bld`nrunners=2").runners -eq '2' -and @(Read-ProbeRuns "host=bld`nrunners=0").Count -eq 0)
+$pg = Read-PollLine 'RC|done|garbage|0|11||'
+$pg2 = Read-PollLine 'RC|done|1x|0|11||old reason'
+$pg3 = Read-PollLine 'RC|done|99999999999|0|11||'
+Check 'poll line: an exit field that is no integer (garbage, cut off, too big) is infrastructure: exit 3, "runner exit file unreadable", never a cast error; a negative one is a number' ($pg.Exit -eq 3 -and $pg.Infra -eq 'runner exit file unreadable' -and $pg2.Exit -eq 3 -and $pg2.Infra -eq 'runner exit file unreadable' -and $pg3.Exit -eq 3 -and $pg3.Infra -eq 'runner exit file unreadable' -and (Read-PollLine 'RC|done|-1073741819|0|11||').Exit -eq -1073741819 -and $null -eq (Read-PollLine 'RC|running||0|11||').Exit)
 Check 'poll line: noise and a short line are refused' ($null -eq (Read-PollLine 'garbage') -and $null -eq (Read-PollLine 'RC|x|1'))
 Check 'run id: date, time and 4 hex digits' ((New-RunId) -match '^\d{8}-\d{6}-[0-9a-f]{4}$')
 
