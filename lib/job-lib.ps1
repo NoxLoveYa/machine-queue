@@ -16,7 +16,7 @@ function Get-RankingDefaults {
         Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; CpuIdle = 30; ProbeSeconds = 30 }
         Jobs = @{ HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Share = 0.5 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300 }
         Limit = @{ Factor = 3; PlusSeconds = 120; ColdFactor = 2 }
-        Needs = @{}; Classes = @{}; First = @(); DefaultClass = ''; FallbackSeconds = 180
+        Needs = @{}; Classes = @{}; First = @(); Unforced = @(); DefaultClass = ''; FallbackSeconds = 180
     }
 }
 # $Path '' = no ranking file (every key at its default, no class). $Config = Get-ProjectConfig's result (or $null: the ranking file alone).
@@ -32,6 +32,7 @@ function Import-Ranking([string]$Path = '', $Config = $null) {
         elseif ($script:RankingTableKeys -contains $k -and $r[$k] -is [hashtable]) { foreach ($s in $def[$k].Keys) { if (-not $r[$k].ContainsKey($s)) { $r[$k][$s] = $def[$k][$s] } } }
     }
     $r.First = @($r.First | Where-Object { $_ } | ForEach-Object { "$_" })
+    $r.Unforced = @($r.Unforced | Where-Object { $_ } | ForEach-Object { "$_" })
     $disp = Get-DispatcherDefaults
     if ($Config) {
         foreach ($k in $Config.Dispatcher.Keys) { $disp[$k] = $Config.Dispatcher[$k] }
@@ -113,9 +114,11 @@ function Import-ProjectHooks([string]$Path) {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errs)
     if ($errs -and $errs.Count) { throw "hooks file $(Split-Path -Leaf $Path) does not parse: $($errs[0].Message)" }
     $defined = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
-    # a function the file defines that the core already has is not taken: the hooks file can never replace one of the core's functions
-    # (the helpers of an earlier hooks file in this process are ours to replace)
-    $taken = @($defined | Where-Object { (Test-Path -LiteralPath "function:$_") -and $script:HookHelpers -notcontains $_ })
+    # a function the file defines that the core already has is an error: a helper that shares a core function's name would replace it for the core, or be replaced by it
+    # later, and no hook could tell which one it calls (the helpers of an earlier hooks file in this process are ours to replace)
+    foreach ($n in $defined) {
+        if ((Test-Path -LiteralPath "function:$n") -and $script:HookHelpers -notcontains $n) { throw "hooks file $(Split-Path -Leaf $Path) defines $n, which machine-queue already has: rename it" }
+    }
     . $Path
     foreach ($n in $script:HookNames) {
         if ($defined -notcontains $n) { continue }
@@ -125,7 +128,6 @@ function Import-ProjectHooks([string]$Path) {
     # The file's other functions are the hooks' helpers. They were defined in this function's scope, which ends with it: a hook called later would not find them. Put them in the
     # script scope (the scope of the code that calls the hooks).
     foreach ($n in $defined) {
-        if ($taken -contains $n) { continue }
         $f = Get-Item -LiteralPath "function:$n" -ErrorAction SilentlyContinue
         if ($f) { Set-Item -Path "function:script:$n" -Value $f.ScriptBlock; if ($script:HookHelpers -notcontains $n) { $script:HookHelpers += $n } }
     }
@@ -274,11 +276,12 @@ function Test-ClassifyRule($rule, [string[]]$cmd, [string]$text) {
     $true
 }
 # The class of a job as job-main starts it: the command's (Get-JobClass), replaced by -Class ($ClassArg) unless the command's class is forced (an Env rule or a hook
-# said so: a timing run that must be alone on a machine keeps its class whatever -Class says).
+# said so: a timing run that must be alone on a machine keeps its class whatever -Class says), except a -Class the ranking lists in `Unforced` (the caller who names it
+# knows better: a run that needs the desktop must not be moved off it by a variable).
 function Resolve-JobInfo([string[]]$Command, $Ranking, [string]$ClassArg = '') {
     $info = Get-JobClass $Command $Ranking
     if (-not $ClassArg) { return $info }
-    if ($info.Force -and $info.Class -ne $ClassArg) {
+    if ($info.Force -and $info.Class -ne $ClassArg -and @($Ranking.Unforced) -notcontains $ClassArg) {
         return [pscustomobject]@{ Class = $info.Class; Reason = "$($info.Reason) (forced: -Class $ClassArg is ignored)"; Warning = $info.Warning; Force = $true; Source = $info.Source }
     }
     [pscustomobject]@{ Class = $ClassArg; Reason = 'given with -Class'; Warning = $info.Warning; Force = $false; Source = 'arg' }

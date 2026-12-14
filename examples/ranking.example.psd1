@@ -5,6 +5,9 @@
     # Seconds the other machines of a class must have been unreachable before a Fallback or Split dispatcher entry may take a job.
     FallbackSeconds = 180
 
+    # Classes that a forced class never replaces: a job given one of them with -Class keeps it, even when an Env rule or a hook forces another class for its command.
+    Unforced = @()
+
     # Classes that go first in the queue (something else waits on them). A class the dispatcher alone can run is the usual case.
     First = @('desktop-only')
 

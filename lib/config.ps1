@@ -185,7 +185,7 @@ function Get-CargoToolchainDefault([string]$Top) {
     $f = Join-Path $Top 'rust-toolchain.toml'
     if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { return '' }
     try { $t = [IO.File]::ReadAllText($f) } catch { return '' }
-    if ($t -match '(?m)^\s*channel\s*=\s*"([^"]+)"') { return $Matches[1] }
+    if ($t -match '(?m)^\s*channel\s*=\s*["'']([^"'']+)["'']') { return $Matches[1] }
     'stable'
 }
 

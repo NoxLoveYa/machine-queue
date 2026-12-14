@@ -26,7 +26,7 @@ them, `mq job` (`lib/job-main.ps1`), starts a job. The functions and their argum
 3. The presets the project lists (`Presets = @('cargo')`).
 4. The ranking's `DefaultClass`. With none the class is `''` and the caller must give `-Class`.
 
-`Resolve-JobInfo` applies `-Class`: it replaces the class unless the class is forced (an `Env` rule, or a hook that said `Force`).
+`Resolve-JobInfo` applies `-Class`: it replaces the class unless the class is forced (an `Env` rule, or a hook that said `Force`). A `-Class` the ranking lists in `Unforced` wins over a forced class.
 
 ### The cargo preset
 
@@ -47,7 +47,7 @@ them, `mq job` (`lib/job-main.ps1`), starts a job. The functions and their argum
 
 ## The ranking file
 
-`examples/ranking.example.psd1` has every key. In short: `Classes` (class -> machine -> entry), `Needs`, `Jobs`, `Free`, `Limit`, `First`, `DefaultClass`, `FallbackSeconds`, and `Kinds` (class -> `test`, `build` or `run`: the journal's job kind for a class whose name does not say it, [journal.md](journal.md)).
+`examples/ranking.example.psd1` has every key. In short: `Classes` (class -> machine -> entry), `Needs`, `Jobs`, `Free`, `Limit`, `First`, `Unforced`, `DefaultClass`, `FallbackSeconds`, and `Kinds` (class -> `test`, `build` or `run`: the journal's job kind for a class whose name does not say it, [journal.md](journal.md)).
 `Import-Ranking $path $projectConfig` fills the keys a file lacks and adds the project config's `Dispatcher`, `Classify`, `Presets`, `CargoClasses`, `Cargo`, `Toolchain`, `Hooks`.
 The old keys `DesktopPenalty` and `DesktopWaitMinutes` are read when no project config is given.
 
@@ -310,7 +310,7 @@ invalid machines, the admission lock, exclusive drains, short-job jumps, thread 
 ## Hooks
 
 `Import-ProjectHooks` dot-sources the project's hooks file and keeps the three functions it defines (`Get-ProjectJobClass`, `Convert-ProjectCommand`, `Test-DispatcherAdmission`); a function of the
-same name from elsewhere is not taken. An error in a hook names the hook. A hook runs in a runspace of its own that has loaded the hooks file (its helper functions are there; script
+same name from elsewhere is not taken. A hooks file that defines a function machine-queue already has is refused (`hooks file X defines Y, which machine-queue already has: rename it`). An error in a hook names the hook. A hook runs in a runspace of its own that has loaded the hooks file (its helper functions are there; script
 variables of the file keep their values between calls) and ends after 10 s (`timed out after 10 s`). `examples/hooks.example.ps1`.
 
 ## Functions a caller uses

@@ -202,6 +202,8 @@ Write-TestFile (Join-Path $d 'machine-queue.psd1') "@{ Presets = @('cargo') }"
 Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain '' 'cargo preset, no rust-toolchain.toml: no toolchain rule (nothing is compared)'
 Write-TestFile (Join-Path $d 'rust-toolchain.toml') "[toolchain]`nchannel = `"nightly-2026-01-01`"`ncomponents = [`"rustfmt`"]"
 Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'nightly-2026-01-01' 'cargo preset: the channel of rust-toolchain.toml'
+Write-TestFile (Join-Path $d 'rust-toolchain.toml') "[toolchain]`nchannel = 'nightly-2026-02-02'"
+Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'nightly-2026-02-02' 'cargo preset: a channel in single quotes (a TOML literal string) counts too'
 Write-TestFile (Join-Path $d 'rust-toolchain.toml') "[toolchain]`ncomponents = [`"rustfmt`"]"
 Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'stable' 'cargo preset: a rust-toolchain.toml with no channel is stable'
 Write-TestFile (Join-Path $d 'machine-queue.psd1') "@{ Presets = @('cargo'); Toolchain = 'beta' }"

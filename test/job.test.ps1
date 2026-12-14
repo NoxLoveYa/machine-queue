@@ -1091,7 +1091,10 @@ CheckTry 'class: an Env rule forces its class when the variable is set (not empt
     $env:MQ_TEST_TIMING = ''
     try { $empty = ClassOf 'cargo test -p x' } finally { Remove-Item Env:MQ_TEST_TIMING -ErrorAction SilentlyContinue }
     $arg = Resolve-JobInfo @('cargo', 'test') $pr 'build'; $tg = Resolve-JobInfo @('x', '-TimingGate') $pr 'build'
-    $before.Class -eq 'test' -and $on.Class -eq 'timing' -and $on.Force -and $forced.Class -eq 'timing' -and $forced.Reason -match 'forced' -and $same.Class -eq 'timing' -and $empty.Class -eq 'test' -and $arg.Class -eq 'build' -and $arg.Reason -eq 'given with -Class' -and $tg.Class -eq 'build'
+    $pru = @{} + $pr; $pru.Unforced = @('build')
+    $env:MQ_TEST_TIMING = '1'
+    try { $uf = Resolve-JobInfo @('cargo', 'test') $pru 'build'; $ufo = Resolve-JobInfo @('cargo', 'test') $pru 'gate' } finally { Remove-Item Env:MQ_TEST_TIMING -ErrorAction SilentlyContinue }
+    $before.Class -eq 'test' -and $on.Class -eq 'timing' -and $on.Force -and $forced.Class -eq 'timing' -and $forced.Reason -match 'forced' -and $same.Class -eq 'timing' -and $empty.Class -eq 'test' -and $arg.Class -eq 'build' -and $arg.Reason -eq 'given with -Class' -and $tg.Class -eq 'build' -and $uf.Class -eq 'build' -and -not $uf.Force -and $ufo.Class -eq 'timing' -and @($pr.Unforced).Count -eq 0
 }
 # a hooks file for the tests: the three hooks, and a helper function that is not one
 $hooksFile = Join-Path $xRoot 'hooks.ps1'
@@ -1125,12 +1128,15 @@ CheckTry 'hooks: Import-ProjectHooks takes the three hook functions the file def
     $thrown = 0; try { Import-ProjectHooks (Join-Path $xRoot 'missing.ps1') } catch { $thrown++ }; try { Import-ProjectHooks $bad } catch { $thrown++ }
     (@($h.Keys | Sort-Object) -join ',') -eq 'Convert-ProjectCommand,Get-ProjectJobClass,Test-DispatcherAdmission' -and $h2.Count -eq 0 -and $thrown -eq 2 -and $hr.Hooks.Count -eq 3
 }
-CheckTry 'hooks: the other functions of the hooks file are helpers the hooks can call after the import (they are put in the script scope); a name the core already has is not taken' {
+CheckTry 'hooks: the other functions of the hooks file are helpers the hooks can call after the import (they are put in the script scope); a name the core already has is refused, and the core''s function stays as it was' {
     $hf = Join-Path $xRoot 'helperhooks.ps1'
-    Write-TestFile $hf "function Get-HookTestHelper { 'helped' }`nfunction Get-LeafName { 'stolen' }`nfunction Get-ProjectJobClass(`$Command) { @{ Class = (Get-HookTestHelper); Reason = (Get-LeafName 'a\b') } }"
+    Write-TestFile $hf "function Get-HookTestHelper { 'helped' }`nfunction Get-ProjectJobClass(`$Command) { @{ Class = (Get-HookTestHelper); Reason = (Get-LeafName 'a\b') } }"
     $hk = Import-ProjectHooks $hf
     $r = & $hk['Get-ProjectJobClass'] @('x')
-    $r.Class -eq 'helped' -and $r.Reason -eq 'b'
+    $clash = Join-Path $xRoot 'clashhooks.ps1'
+    Write-TestFile $clash "function Get-LeafName { 'stolen' }`nfunction Get-ProjectJobClass(`$Command) { @{ Class = 'x' } }"
+    $m = ''; try { Import-ProjectHooks $clash | Out-Null } catch { $m = $_.Exception.Message }
+    $r.Class -eq 'helped' -and $r.Reason -eq 'b' -and $m -eq 'hooks file clashhooks.ps1 defines Get-LeafName, which machine-queue already has: rename it' -and (Get-LeafName 'a\b') -eq 'b'
 }
 CheckTry 'hooks: Get-ProjectJobClass runs first: a Class decides (Force: -Class cannot replace it), a result with only a Warning adds the warning to the class the rules decide, $null passes' {
     $a = ClassOf 'special-tool run' $hr; $b = ClassOf 'cargo test -p app-core' $hr; $c = ClassOf 'cargo test -p x' $hr
