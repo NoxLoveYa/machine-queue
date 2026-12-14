@@ -191,7 +191,7 @@ function Get-CargoToolchainDefault([string]$Top) {
 
 # The project config of the worktree holding $Dir (or of $Path), with defaults filled in:
 #   @{ Source; Top; Dir; Name; Ranking; Limits; Hooks; Presets; Classify; CargoClasses; Cargo; Toolchain; SyncDenyPath; SyncMaxMb; Prefix;
-#      Dispatcher; MachineDefaults; NeedKey; Warnings }
+#      Dispatcher; DispatcherSet (the Dispatcher keys the project or the user config set itself); MachineDefaults; NeedKey; Warnings }
 # No config file is not an error (Source = ''): the defaults apply. A file that is unreadable or has a key of the wrong type throws.
 # Ranking, Limits and Hooks are paths, absolute or relative to the folder of the config file; they come back absolute ('' when unset).
 # $User is the Values table of Get-UserConfig: its Dispatcher.Wrapper and .Node override the project's.

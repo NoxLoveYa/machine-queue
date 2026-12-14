@@ -204,7 +204,7 @@ invalid machines, the admission lock, exclusive drains, short-job jumps, thread 
 ## Hooks
 
 `Import-ProjectHooks` dot-sources the project's hooks file and keeps the three functions it defines (`Get-ProjectJobClass`, `Convert-ProjectCommand`, `Test-DispatcherAdmission`); a function of the
-same name from elsewhere is not taken. An error in a hook names the hook. `examples/hooks.example.ps1`.
+same name from elsewhere is not taken. Its other functions are the hooks' helpers: they go to the script scope, so a hook can call them after the import (a name the core already has is not taken). An error in a hook names the hook. `examples/hooks.example.ps1`.
 
 ## Functions a caller uses
 

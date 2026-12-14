@@ -183,4 +183,30 @@ Assert-Equal $p.Dispatcher.Name 'desktop' 'the example dispatcher'
 Assert-Equal $p.Classify[0].Class 'script-test' 'the example Classify rule'
 Assert-Equal $p.MachineDefaults.KeepFreeGb 4 'the example MachineDefaults'
 
+# ---- the dispatcher's program words: %NAME% is the environment variable ----
+$d = New-TestRoot
+$env:MQ_TEST_PROGRAM = 'C:\tools\helper.exe'
+Write-TestFile (Join-Path $d 'machine-queue.psd1') "@{ Dispatcher = @{ Wrapper = @('%MQ_TEST_PROGRAM%', '--label', '{label}', '--'); Node = '%MQ_TEST_PROGRAM%'; Penalty = 9 } }"
+$p = Get-ProjectConfig -Dir $d
+Assert-Equal @($p.Dispatcher.Wrapper) @('C:\tools\helper.exe', '--label', '{label}', '--') 'Dispatcher.Wrapper expands %NAME% and keeps {label}'
+Assert-Equal $p.Dispatcher.Node 'C:\tools\helper.exe' 'Dispatcher.Node expands %NAME%'
+Remove-Item Env:MQ_TEST_PROGRAM
+$p = Get-ProjectConfig -Dir $d
+Assert-Equal $p.Dispatcher.Node '%MQ_TEST_PROGRAM%' 'a variable that is not set stays as written (the program is then not found, and the job says so)'
+Assert-Equal @($p.DispatcherSet | Sort-Object) @('Node', 'Penalty', 'Wrapper') 'DispatcherSet lists the Dispatcher keys the project set itself'
+Assert-Equal @((Get-ProjectConfig -Dir (New-TestRoot)).DispatcherSet).Count 0 'with no config nothing is set'
+
+# ---- the cargo preset's default Toolchain: the channel of rust-toolchain.toml ----
+$d = New-TestRoot
+Write-TestFile (Join-Path $d 'machine-queue.psd1') "@{ Presets = @('cargo') }"
+Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain '' 'cargo preset, no rust-toolchain.toml: no toolchain rule (nothing is compared)'
+Write-TestFile (Join-Path $d 'rust-toolchain.toml') "[toolchain]`nchannel = `"nightly-2026-01-01`"`ncomponents = [`"rustfmt`"]"
+Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'nightly-2026-01-01' 'cargo preset: the channel of rust-toolchain.toml'
+Write-TestFile (Join-Path $d 'rust-toolchain.toml') "[toolchain]`ncomponents = [`"rustfmt`"]"
+Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'stable' 'cargo preset: a rust-toolchain.toml with no channel is stable'
+Write-TestFile (Join-Path $d 'machine-queue.psd1') "@{ Presets = @('cargo'); Toolchain = 'beta' }"
+Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'beta' 'a Toolchain in the project config wins over the file'
+Write-TestFile (Join-Path $d 'machine-queue.psd1') "@{ }"
+Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain '' 'without the cargo preset the file is not read'
+
 Complete-Tests

@@ -968,6 +968,12 @@ $pr = Import-Ranking $cfg.Ranking $cfg
 
 # ---- the ranking with the project config ----
 Check 'ranking: the project config gives the ranking its Dispatcher, Classify, Presets, CargoClasses, Cargo and name' ($pr.Dispatcher.Name -eq 'desktop' -and $pr.Classify.Count -eq 5 -and @($pr.Presets) -contains 'cargo' -and $pr.CargoClasses.build -eq 'build' -and $pr.Cargo.Cross.Tool -eq 'xwin' -and $pr.ProjectName -eq 'app' -and $pr.Classes.ContainsKey('gate'))
+CheckTry 'ranking: under a project config the old ranking keys DesktopPenalty and DesktopWaitMinutes fill what its Dispatcher section does not set (DispatcherSet) and lose to what it sets' {
+    $rf = Join-Path $xRoot 'oldkeys.psd1'; Write-TestFile $rf "@{ DesktopPenalty = 7; DesktopWaitMinutes = 15; Classes = @{} }"
+    $mk = { param($set) [pscustomobject]@{ Dispatcher = @{ Name = 'desktop'; Penalty = 60; SplitWaitMinutes = 60; Wrapper = @(); Env = @{}; Required = $false; Node = '' }; DispatcherSet = $set; Classify = @(); Presets = @(); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'x'; Hooks = '' } }
+    $a = Import-Ranking $rf (& $mk @()); $b = Import-Ranking $rf (& $mk @('Penalty', 'SplitWaitMinutes'))
+    $a.Dispatcher.Penalty -eq 7 -and (Get-SplitWaitSeconds $a) -eq 900 -and $b.Dispatcher.Penalty -eq 60 -and (Get-SplitWaitSeconds $b) -eq 3600
+}
 CheckTry 'ranking: a Dispatcher section sets the name, the penalty and the split wait: the placement score and the limit follow; the old ranking keys DesktopPenalty and DesktopWaitMinutes still work without one' {
     $r = Import-Ranking $rankingFile ([pscustomobject]@{ Dispatcher = @{ Name = 'edge'; Penalty = 5; SplitWaitMinutes = 10; Wrapper = @(); Env = @{}; Required = $false; Node = '' }; Classify = @(); Presets = @(); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'x'; Hooks = '' })
     $r2 = Import-Ranking; $r2 = $null
@@ -1062,6 +1068,13 @@ CheckTry 'hooks: Import-ProjectHooks takes the three hook functions the file def
     $bad = Join-Path $xRoot 'badhooks.ps1'; Write-TestFile $bad 'function Broken( { '
     $thrown = 0; try { Import-ProjectHooks (Join-Path $xRoot 'missing.ps1') } catch { $thrown++ }; try { Import-ProjectHooks $bad } catch { $thrown++ }
     (@($h.Keys | Sort-Object) -join ',') -eq 'Convert-ProjectCommand,Get-ProjectJobClass,Test-DispatcherAdmission' -and $h2.Count -eq 0 -and $thrown -eq 2 -and $hr.Hooks.Count -eq 3
+}
+CheckTry 'hooks: the other functions of the hooks file are helpers the hooks can call after the import (they are put in the script scope); a name the core already has is not taken' {
+    $hf = Join-Path $xRoot 'helperhooks.ps1'
+    Write-TestFile $hf "function Get-HookTestHelper { 'helped' }`nfunction Get-LeafName { 'stolen' }`nfunction Get-ProjectJobClass(`$Command) { @{ Class = (Get-HookTestHelper); Reason = (Get-LeafName 'a\b') } }"
+    $hk = Import-ProjectHooks $hf
+    $r = & $hk['Get-ProjectJobClass'] @('x')
+    $r.Class -eq 'helped' -and $r.Reason -eq 'b'
 }
 CheckTry 'hooks: Get-ProjectJobClass runs first: a Class decides (Force: -Class cannot replace it), a result with only a Warning adds the warning to the class the rules decide, $null passes' {
     $a = ClassOf 'special-tool run' $hr; $b = ClassOf 'cargo test -p app-core' $hr; $c = ClassOf 'cargo test -p x' $hr
