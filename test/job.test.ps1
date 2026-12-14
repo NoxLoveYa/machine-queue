@@ -1164,6 +1164,42 @@ CheckTry 'hooks: a hook starts in the caller''s current folder (the runspace is 
     } finally { Set-Location $here }
     $a -eq $d1 -and $b -eq $d2
 }
+CheckTry 'hooks (Q4G2): a hook calls Convert-CargoCommand and Get-CargoThreadEnv with the machine it is given: a Windows machine gets the plain command (it used to get the macOS cross build, silently: Get-MachineProp and Get-NeedGrant were not in the runspace), a macOS machine the cross build, and the thread grant is capped by the machine' {
+    $cf = Join-Path $xRoot 'cargo-in-hook.ps1'
+    Write-TestFile $cf "function Get-ProjectJobClass(`$Command, `$m, `$cargo, `$need) { @{ Class = 'c'; Reason = ((Convert-CargoCommand @('cargo', 'build') `$m 'cargo-build' `$cargo @{}) -join ' ') + '|' + (((Get-CargoThreadEnv `$need `$m).GetEnumerator() | ForEach-Object { `$_.Key + '=' + `$_.Value }) -join ',') } }"
+    $cc = [pscustomobject]@{ Dispatcher = @{ Name = 'desktop' }; Classify = @(); Presets = @('cargo'); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'app'; Hooks = $cf }
+    $r = Import-Ranking $rankingFile $cc
+    $cargo = @{ Cross = @{ Tool = 'xwin'; Target = 'x86_64-pc-windows-msvc' } }
+    $win = [pscustomobject]@{ Os = 'windows'; CargoBuildJobs = 3; TestThreads = 8 }; $mac = [pscustomobject]@{ Os = 'macos' }
+    $a = (Invoke-ProjectHook $r 'Get-ProjectJobClass' @(@('x'), $win, $cargo, @{ Grant = 6 })).Reason
+    $b = (Invoke-ProjectHook $r 'Get-ProjectJobClass' @(@('x'), $mac, $cargo, @{ Grant = 6 })).Reason
+    $a -eq 'cargo build|CARGO_BUILD_JOBS=3,RUST_TEST_THREADS=6' -and $b -eq 'cargo xwin build --target x86_64-pc-windows-msvc|CARGO_BUILD_JOBS=6,RUST_TEST_THREADS=6'
+}
+CheckTry 'hooks (Q4G2): a command a hook cannot find is an error with its message (it used to give nothing: no opinion), as is a non-terminating error the hook writes; a hook that catches its own error still answers' {
+    $ef = Join-Path $xRoot 'missing-in-hook.ps1'
+    Write-TestFile $ef "function Get-ProjectJobClass(`$Command) { if (`$Command[0] -eq 'missing') { Get-NoSuchThingInHook 1 }; if (`$Command[0] -eq 'soft') { Write-Error 'soft failure' }; if (`$Command[0] -eq 'caught') { try { Get-NoSuchThingInHook 1 } catch { } }; @{ Class = 'c'; Reason = 'ok' } }"
+    $cc = [pscustomobject]@{ Dispatcher = @{ Name = 'desktop' }; Classify = @(); Presets = @(); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'app'; Hooks = $ef }
+    $r = Import-Ranking $rankingFile $cc
+    $e1 = ''; try { Invoke-ProjectHook $r 'Get-ProjectJobClass' @(, @('missing')) | Out-Null } catch { $e1 = $_.Exception.Message }
+    $e2 = ''; try { Invoke-ProjectHook $r 'Get-ProjectJobClass' @(, @('soft')) | Out-Null } catch { $e2 = $_.Exception.Message }
+    $c = Invoke-ProjectHook $r 'Get-ProjectJobClass' @(, @('caught'))
+    $e1 -match 'Get-NoSuchThingInHook' -and $e2 -match 'soft failure' -and $c.Reason -eq 'ok'
+}
+CheckTry 'hooks (Q4G3): a hook that sets [Environment]::CurrentDirectory does not change the caller''s process folder, and starts with the caller''s current folder as its process folder' {
+    $df = Join-Path $xRoot 'cwd-in-hook.ps1'
+    Write-TestFile $df 'function Get-ProjectJobClass($Command) { $was = [Environment]::CurrentDirectory; [Environment]::CurrentDirectory = [IO.Path]::GetTempPath(); @{ Class = ''c''; Reason = $was } }'
+    $cc = [pscustomobject]@{ Dispatcher = @{ Name = 'desktop' }; Classify = @(); Presets = @(); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'app'; Hooks = $df }
+    $r = Import-Ranking $rankingFile $cc
+    $d1 = Join-Path $xRoot 'cwd1'; New-Item -ItemType Directory -Force $d1 | Out-Null
+    $here = Get-Location; $proc = [Environment]::CurrentDirectory
+    try {
+        Set-Location $d1
+        $before = [Environment]::CurrentDirectory
+        $seen = (Invoke-ProjectHook $r 'Get-ProjectJobClass' @(, @('x'))).Reason
+        $after = [Environment]::CurrentDirectory
+    } finally { Set-Location $here; [Environment]::CurrentDirectory = $proc }
+    $after -eq $before -and $seen -eq $d1
+}
 CheckTry 'hooks: a hook that throws names itself in the error' {
     $r = Import-Ranking $rankingFile $hkCfg; $r.Hooks['Get-ProjectJobClass'] = { param($c) throw 'boom' }
     $m = ''; try { Get-JobClass @('x') $r } catch { $m = $_.Exception.Message }
@@ -1451,7 +1487,9 @@ Write-TestFile $hangHooks @'
 function Test-DispatcherAdmission($Ticket, $Fresh) {
     # does the admission lock of the dispatcher stand while this hook runs? (the test names the lock file and the answer file in the environment)
     $f = $null
-    try { $f = New-Object IO.FileStream $env:MQ_TEST_ADMIT_LOCK, 'OpenOrCreate', 'ReadWrite', 'None'; [IO.File]::AppendAllText($env:MQ_TEST_LOCK_FREE, "free`n") } catch { [IO.File]::AppendAllText($env:MQ_TEST_LOCK_FREE, "held`n") } finally { if ($f) { $f.Dispose() } }
+    if ($env:MQ_TEST_ADMIT_LOCK -and $env:MQ_TEST_LOCK_FREE) {
+        try { $f = New-Object IO.FileStream $env:MQ_TEST_ADMIT_LOCK, 'OpenOrCreate', 'ReadWrite', 'None'; [IO.File]::AppendAllText($env:MQ_TEST_LOCK_FREE, "free`n") } catch { [IO.File]::AppendAllText($env:MQ_TEST_LOCK_FREE, "held`n") } finally { if ($f) { $f.Dispose() } }
+    }
     if ("$($Ticket.Command)" -match 'hang-me') { Start-Sleep -Seconds 120 }
     $true
 }

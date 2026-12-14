@@ -186,7 +186,11 @@ function Invoke-ProjectHook($Ranking, [string]$Name, [object[]]$HookArgs = @()) 
     $done = $false
     try {
         # (the wrapper runs in a local scope with names no hooks file uses: a hosted runspace's script scope is its global scope, and a plain `$n` here would be the hooks file's `$script:n`)
-        [void]$ps.AddScript({ param($__mqName, $__mqText, $__mqArgs, $__mqLoc) try { Set-Location -LiteralPath $__mqLoc -ErrorAction Stop } catch { }; if (Test-Path -LiteralPath "function:$__mqName") { & $__mqName @__mqArgs } else { & ([scriptblock]::Create($__mqText)) @__mqArgs } }, $true).AddArgument($(if ($file) { $Name } else { '-' })).AddArgument($hook.ToString()).AddArgument($HookArgs).AddArgument((Get-Location).ProviderPath)
+        # An error is an error: with 'Stop' a command a hook cannot find (or any error it does not catch) ends the call with its message; a hook that wrote a non-terminating error
+        # anyway (HadErrors, below) fails as well, instead of giving whatever it had output so far (nothing = $null = "no opinion").
+        # The process folder ([Environment]::CurrentDirectory, one for the whole process) is set to the caller's for the hook; the caller's own value is put back below, whatever the hook did to it.
+        [void]$ps.AddScript({ param($__mqName, $__mqText, $__mqArgs, $__mqLoc) $ErrorActionPreference = 'Stop'; try { Set-Location -LiteralPath $__mqLoc -ErrorAction Stop; [Environment]::CurrentDirectory = $__mqLoc } catch { }; if (Test-Path -LiteralPath "function:$__mqName") { & $__mqName @__mqArgs } else { & ([scriptblock]::Create($__mqText)) @__mqArgs } }, $true).AddArgument($(if ($file) { $Name } else { '-' })).AddArgument($hook.ToString()).AddArgument($HookArgs).AddArgument((Get-Location).ProviderPath)
+        $savedDir = [Environment]::CurrentDirectory
         $ar = $ps.BeginInvoke()
         if (-not $ar.AsyncWaitHandle.WaitOne([int]($script:HookTimeoutSec * 1000))) {
             # stuck: stop it without waiting for it, and never use that runspace again
@@ -200,22 +204,17 @@ function Invoke-ProjectHook($Ranking, [string]$Name, [object[]]$HookArgs = @()) 
             throw "timed out after $($script:HookTimeoutSec) s"
         }
         try { $out = $ps.EndInvoke($ar) } catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; throw $e.Message }
+        if ($ps.HadErrors -and $ps.Streams.Error.Count -gt 0) { throw "$($ps.Streams.Error[0].Exception.Message)" }
         $done = $true
         $vals = @($out | ForEach-Object { if ($_ -is [psobject] -and $null -ne $_.BaseObject) { $_.BaseObject } else { $_ } })
         if ($vals.Count -eq 0) { return $null }
         if ($vals.Count -eq 1) { return $vals[0] }
         $vals
     } finally {
+        if ($null -ne $savedDir) { try { [Environment]::CurrentDirectory = $savedDir } catch { } }
         if ($ps) { $ps.Dispose() }
         if (-not $file -and $rs -and $done) { $rs.Dispose() } elseif (-not $file -and $rs) { try { $rs.CloseAsync() } catch { } }
     }
-}
-# A field of a hashtable or an object, $null when it has none.
-function Get-Field($o, [string]$name) {
-    if ($null -eq $o) { return $null }
-    if ($o -is [System.Collections.IDictionary]) { if ($o.Contains($name)) { return $o[$name] } else { return $null } }
-    if ($o.PSObject.Properties[$name]) { return $o.$name }
-    $null
 }
 function Test-PresetOn($Ranking, [string]$name) { $Ranking -is [hashtable] -and @($Ranking.Presets) -contains $name }
 
@@ -407,8 +406,7 @@ function Get-BusyState([string]$text, [datetime]$now) {
 }
 
 # ---- resources: what a job needs, what a machine has room for (docs/scheduler.md "Needs, room, fits") ----
-# A machine object is New-MachineObject's (lib/machines.ps1), or a hand-made one (tests): any property may be missing.
-function Get-MachineProp($m, [string]$name) { if ($m -and $m.PSObject.Properties[$name]) { $m.$name } else { $null } }
+# (Get-MachineProp, Get-Field and Get-NeedGrant are in lib/config.ps1: the hook runspace loads that file, and the cargo preset calls them.)
 # A number from a probe, a lease or the machines file (a string, '' = unknown): $null when it is none.
 function ConvertTo-OptionalNumber($v) {
     if ($null -eq $v) { return $null }
@@ -575,14 +573,6 @@ function Get-JobNeed([string]$class, $m, $Ranking, $cap = $null, $Estimate = $nu
     $min = if ($memClamped) { [Math]::Min($wanted, $def.MemGb) } else { $wanted }
     @{ MemGb = $mem; MinMemGb = $(if ($whole) { $min } else { $mem }); Threads = $threads; Grant = $grant; Exclusive = $false; Whole = $whole
        From = $(if ($learned) { 'history' } else { $from }); Runs = $(if ($learned) { [int](Get-Field $Estimate 'Runs') } else { 0 }); Match = $(if ($learned) { "$(Get-Field $Estimate 'Match')" } else { '' }) }
-}
-# The thread GRANT of a need (what CARGO_BUILD_JOBS and RUST_TEST_THREADS are set to; `Threads` is the reservation, which learned history may put below it). A need
-# without a Grant (a hand-made one, an older caller) grants its Threads.
-function Get-NeedGrant($need) {
-    if (-not $need) { return 0 }
-    $g = Get-Field $need 'Grant'
-    if ($null -ne $g) { return [int]$g }
-    [int](Get-Field $need 'Threads')
 }
 # What one job of ticket $t reserves on machine $m: Get-JobNeed with the estimate of the ticket's learning key from Ranking.NeedStore (the queue loop reads the store once per
 # poll; Get-TicketEstimate is in lib/job-needs.ps1). Without a store, the class table: Get-JobNeed's.
