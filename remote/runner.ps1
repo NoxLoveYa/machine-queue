@@ -425,7 +425,7 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
 #    in $idleSec s in a row (job file `idleSeconds` and `idleCpuSeconds`; 0 = off). Output is not progress here: only CPU is. The reason names
 #    the busiest processes of the tree (`hung: no CPU for N s (tree: cl.exe 4120 12.0 s, ...)`).
 [void]$ps.AddScript({
-    param($hb, $busy, $dir, $limit, $runLimit, $idleSec, $idleMs, $ux, $uxLock)
+    param($hb, $busy, $dir, $limit, $runLimit, $idleSec, $idleMs, $ux, $uxLock, $hooks)
     # Durations here are a Stopwatch's seconds (monotonic: the daylight-saving step or a clock set back moves none of them); the age of a FILE is UTC against UTC.
     $t0 = $null; $samples = New-Object Collections.ArrayList; $clk = [Diagnostics.Stopwatch]::StartNew()
     function Get-AgeSeconds([datetime]$nowUtc, [datetime]$fileUtc) { [Math]::Max(0.0, ($nowUtc.ToUniversalTime() - $fileUtc.ToUniversalTime()).TotalSeconds) }
@@ -444,13 +444,16 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
         $b = $U.S[0]; for ($i = $U.S.Count - 1; $i -ge 0; $i--) { if (($now - $U.S[$i][0]) -ge 30) { $b = $U.S[$i]; break } }
         $c30 = 0.0; $dt = ($now - $b[0]); if ($dt -ge 1) { $c30 = ($cpu - $b[1]) / 1000 / $dt }
         $w = $U.S[0]; for ($i = $U.S.Count - 1; $i -ge 0; $i--) { if (($now - $U.S[$i][0]) -ge 10) { $w = $U.S[$i]; break } }
-        $dw = ($now - $w[0]); if ($dw -ge 2) { $p10 = ($cpu - $w[1]) / 1000 / $dw; if ($p10 -gt $U.Pk) { $U.Pk = $p10 } }
+        # (only a whole 10 s window counts: a younger run has no peak yet. The first ticks' two-sample "windows" gave a start-up burst as the peak of the whole run)
+        $dw = ($now - $w[0]); if ($dw -ge 10) { $p10 = ($cpu - $w[1]) / 1000 / $dw; if ($p10 -gt $U.Pk) { $U.Pk = $p10 } }
         $runSec = [int]($now - $U.T0)
         [Threading.Monitor]::Enter($uxLock)
         try {
             if ($ux.Final) { return }
             $ux.Mem = $mem; $ux.Max = $mx; $ux.C30 = $c30; $ux.PeakCores = $U.Pk
             $line = 'v=1 run_sec={0} mem_mb={1} mem_max60_mb={2} peak_mb={3} cores30={4} peak_cores={5} cpu_sec={6}' -f $runSec, $mem, $mx, $pkMb, $c30.ToString('0.00', $inv), $U.Pk.ToString('0.00', $inv), ($cpu / 1000.0).ToString('0.00', $inv)
+            # (test hook: a tick that is in flight with the lock held, between its line and its write, until `tick-go` exists, 60 s at most: the final line must wait for it)
+            if ($hooks.HoldTick) { [IO.File]::WriteAllText("$dir\tick-hold", 'hold'); for ($i = 0; $i -lt 600 -and -not [IO.File]::Exists("$dir\tick-go"); $i++) { Start-Sleep -Milliseconds 100 } }
             [IO.File]::WriteAllText("$dir\usage.tmp", $line)
             if (Test-Path "$dir\usage") { [IO.File]::Replace("$dir\usage.tmp", "$dir\usage", [NullString]::Value) } else { [IO.File]::Move("$dir\usage.tmp", "$dir\usage") }
         } finally { [Threading.Monitor]::Exit($uxLock) }
@@ -460,10 +463,22 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
         $f = New-Object IO.FileStream($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
         try { (New-Object IO.StreamReader($f)).ReadToEnd() } finally { $f.Dispose() }
     }
+    # An error in one pass (a file that cannot be read, a process that vanishes under the walk) must not end the thread: the pass is dropped and the next one tries again, with one
+    # WARNING line in the run's log (then one in 30 passes: a persistent error is not a flood). A thread that ends anyway is seen by the main thread (Get-WatchdogDeath).
+    $errCount = 0; $threwOnce = $false
+    function Write-Warn([string]$text) {
+        try { $f = New-Object IO.FileStream("$dir\log", 'Append', 'Write', 'ReadWrite'); try { $b = (New-Object Text.UTF8Encoding $false).GetBytes("remote: WARNING: $text`n"); $f.Write($b, 0, $b.Length) } finally { $f.Dispose() } } catch { }
+    }
     while ($true) {
+        $st = ''; try { $st = (Read-State "$dir\state").Trim() } catch { }
+        # (test hook: the thread ends, outside every try below, once the run has this state: 1 = `syncing` (before the command), 2 = `running` (during it))
+        if (($hooks.Exit -eq 1 -and $st -eq 'syncing') -or ($hooks.Exit -eq 2 -and $st -eq 'running')) { throw 'test hook: the watchdog thread ends' }
+        # (test hook: the thread ends quietly once the command runs: no more heartbeat, no watchdog; what a poller that sees the heartbeat go stale has to bound)
+        if ($hooks.StopHeartbeat -and $st -eq 'running') { return }
         try { [IO.File]::WriteAllText($hb, "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())") } catch { }
         try {
-            if ((Read-State "$dir\state") -eq 'running') {
+            if ($hooks.Throw -and -not $threwOnce -and $st -eq 'running') { $threwOnce = $true; throw 'test hook: one error inside the watchdog loop' }
+            if ($st -eq 'running') {
                 $why = ''
                 # one reading of the job's CPU per loop serves the usage and the hang rule (-1: the job object does not exist yet, the command has not started)
                 $cpuU = [MqJob]::CpuMs()
@@ -507,11 +522,23 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
                 }
                 if ($why) { [MqJob]::Terminate() }
             }
-        } catch { }
+        } catch {
+            if ($errCount % 30 -eq 0) { Write-Warn "the watchdog failed (it goes on): $($_.Exception.Message -replace '\s+', ' ')" }
+            $errCount++
+        }
         Start-Sleep -Seconds 2
     }
-}).AddArgument("$RunDir\heartbeat").AddArgument("$root\busy").AddArgument($RunDir).AddArgument($pollLimit).AddArgument([int]$job.limit).AddArgument([int]$job.idleSeconds).AddArgument([double]$job.idleCpuSeconds * 1000).AddArgument($ux).AddArgument($uxLock)
+}).AddArgument("$RunDir\heartbeat").AddArgument("$root\busy").AddArgument($RunDir).AddArgument($pollLimit).AddArgument([int]$job.limit).AddArgument([int]$job.idleSeconds).AddArgument([double]$job.idleCpuSeconds * 1000).AddArgument($ux).AddArgument($uxLock).AddArgument(@{
+    StopHeartbeat = [bool]$job.testStopHeartbeat; Throw = [bool]$job.testWatchdogThrow; Exit = [int]$job.testWatchdogExit; HoldTick = [bool]$job.testHoldTick
+})
 [void]$ps.BeginInvoke()
+# '' while the watchdog thread runs, else why it does not (the error that ended it, or its state): a run that nothing watches (no time limit, no hang rule, no busy flag, no
+# stop) must not run on or read as a good result.
+function Get-WatchdogDeath {
+    $st = $ps.InvocationStateInfo
+    if ($st.State -eq 'Running') { return '' }
+    if ($st.Reason) { "$($st.Reason.Message)" } else { "state $($st.State)" }
+}
 
 # A lock is a folder made atomically with its owner `<pid> <start>` inside. Its owner is "gone" when the pid is dead or now has
 # another start time (a reused pid is a stranger). A stale lock is taken over by renaming it away (atomic: only one contender wins),
@@ -635,6 +662,8 @@ try {
         }
     }
     Set-State 'syncing'
+    if ($job.testDelayInSyncMs) { Start-Sleep -Milliseconds ([int]$job.testDelayInSyncMs) }      # test hook: a sync that hangs (git fetch, checkout, the process list)
+    if ([int]$job.testWatchdogExit -eq 1) { for ($i = 0; $i -lt 300 -and -not (Get-WatchdogDeath); $i++) { Start-Sleep -Milliseconds 100 } }      # test hook: go on once the thread has ended
     Stop-Leftovers
     $repo = "$root\repo.git"; $ref = $job.ref
     if (-not (Test-Path "$wt\.git")) { New-Item -ItemType Directory -Force $wt | Out-Null; [void](Invoke-Logged git @('init', '-q', $wt)); [void](Invoke-Logged git @('-C', $wt, 'remote', 'add', 'origin', $repo)) }
@@ -647,6 +676,9 @@ try {
     # (written after the checkout: a tracked or synced copy of an owner marker, e.g. from a run inside a remote worktree, must not overwrite it)
     [IO.File]::WriteAllText("$wt\.$prefix-owner", "repo=$($job.repoId)`npath=$($job.ownerPath)`nclone=$($job.clonePath)`nname=$($job.worktree)`n")
     Test-Abort
+    # A watchdog that is gone bounds nothing (no limit, no hang rule, no busy flag, no stop): the command does not start. Infrastructure (exit 3): the job moves to another machine.
+    $gone = Get-WatchdogDeath
+    if ($gone) { throw "the watchdog thread stopped before the command started: $gone" }
     Set-State 'running'
     Set-Location $wt
     # The command knows it runs under a remote runner (the self test refuses to run anywhere else without -Local).
@@ -693,7 +725,17 @@ try {
                 $ux.Final = $true
                 $line = 'v=1 final=1 run_sec={0} mem_mb={1} mem_max60_mb={2} peak_mb={3} cores30={4} peak_cores={5} cpu_sec={6} avg_cores={7}' -f [int][Math]::Round($runSec), $ux.Mem, [Math]::Max([long]$ux.Max, [long]$ux.Mem), [MqJob]::PeakMb(), ([double]$ux.C30).ToString('0.00', $inv), [Math]::Max([double]$ux.PeakCores, $avg).ToString('0.00', $inv), $cpuSec.ToString('0.00', $inv), $avg.ToString('0.00', $inv)
                 [IO.File]::WriteAllText("$RunDir\usage.tmp", $line)
-                if (Test-Path "$RunDir\usage") { [IO.File]::Replace("$RunDir\usage.tmp", "$RunDir\usage", [NullString]::Value) } else { [IO.File]::Move("$RunDir\usage.tmp", "$RunDir\usage") }
+                # (test hook: the line is whole in usage.tmp and the swap waits for `usage-go`, 60 s at most: a probe that reads `usage` now must not stop the swap)
+                if ($job.testHoldFinalUsage) { [IO.File]::WriteAllText("$RunDir\usage-hold", 'hold'); for ($i = 0; $i -lt 600 -and -not [IO.File]::Exists("$RunDir\usage-go"); $i++) { Start-Sleep -Milliseconds 100 } }
+                # This is the line that must stay: a reader that has the file open (a probe, the agent's poll) can refuse the swap for an instant, so it is tried 5 times, 50 ms apart.
+                $simFails = [int]$job.testUsageReplaceFails      # (test hook: this many tries fail as if a reader held the file)
+                for ($try = 0; ; $try++) {
+                    try {
+                        if ($simFails -gt 0) { $simFails--; throw (New-Object IO.IOException 'test hook: usage is in use') }
+                        if (Test-Path "$RunDir\usage") { [IO.File]::Replace("$RunDir\usage.tmp", "$RunDir\usage", [NullString]::Value) } else { [IO.File]::Move("$RunDir\usage.tmp", "$RunDir\usage") }
+                        break
+                    } catch { if ($try -ge 4) { throw }; Start-Sleep -Milliseconds 50 }
+                }
             } finally { [Threading.Monitor]::Exit($uxLock) }
         }
     } catch { }
@@ -703,7 +745,12 @@ try {
     if ($job.testDelayAfterRunMs) { Start-Sleep -Milliseconds ([int]$job.testDelayAfterRunMs) }      # test hook
     # A stop that comes after the command ended on its own does not turn its result into 3: only one in force before the end counts
     # (MqJob.Run records it); when the start itself failed the files decide, as before.
-    if (-not ($threw -or [MqJob]::KilledWhileRunning)) { }
+    if (-not ($threw -or [MqJob]::KilledWhileRunning)) {
+        # the command ended on its own, but not necessarily watched: a watchdog thread that ended meanwhile means no limit, hang rule or stop was in force for some of the run.
+        # The result is not trusted: infrastructure (exit 3), loudly, the job runs again where something watches it.
+        $gone = Get-WatchdogDeath
+        if ($gone) { Log "the watchdog thread stopped while the command ran ($gone): its result is not trusted"; Set-Infra "the watchdog thread stopped: $gone"; $code = 3 }
+    }
     elseif (Test-Path "$RunDir\preempted") {
         $why = "the busy flag says '$((Get-Content -Raw "$RunDir\preempted").Trim())'"
         Log "stopped: $why; the job moves to another machine"; Set-Infra "preempted: $why"; $code = 3

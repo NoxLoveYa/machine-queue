@@ -167,7 +167,7 @@ goes to a disabled machine at all (it is absent for placement, [scheduler.md](sc
 | `MQ_JOURNAL_DIR`, `MQ_JOURNAL_SWEEP_SECONDS` | the job journal's folder and the age at which a dead dispatcher's entry is swept ([journal.md](journal.md)) |
 | `MQ_JOB_START_DELAY_MS`, `MQ_SELFTEST_THROW` | test hooks of `mq job`: hold a dispatcher run before its exit code is read; make the self test throw |
 | `MQ_LIMITS` | the limits file, when no project config names one |
-| `MQ_REMOTE_POLL_LIMIT`, `MQ_REMOTE_SLOT_LIMIT`, `MQ_REMOTE_TEST_<NAME>` | transport waits and test hooks ([transport.md](transport.md)) |
+| `MQ_REMOTE_POLL_LIMIT`, `MQ_REMOTE_SLOT_LIMIT`, `MQ_REMOTE_STALE_SECONDS`, `MQ_REMOTE_SYNC_LIMIT`, `MQ_REMOTE_TEST_<NAME>` | transport waits and test hooks ([transport.md](transport.md)) |
 | `MQ_TEST_ROOT` | base folder of the local-transport test's per-run folders |
 | `MQ_PROJECT`, `MQ_DISPATCHER`, `MQ_JOURNALING_SCRIPTS` | read by `lib/hidden-run.js`: project name, the dispatcher's name, extra wrapper script names |
 

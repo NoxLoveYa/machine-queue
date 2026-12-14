@@ -21,7 +21,21 @@ foreach ($pa in @("$PathAppend" -split ';')) {
     $env:PATH += ';' + [Environment]::ExpandEnvironmentVariables($pa)
 }
 function Out-Line([string]$s) { [Console]::Out.WriteLine($s) }
-function Read-Small([string]$p) { try { ([IO.File]::ReadAllText($p)).Trim() } catch { '' } }
+# A small file another process writes or replaces (the runner's `usage`, `state`, `heartbeat`): opened with every share mode its writer needs (ReadWrite and Delete), so a read
+# in flight never makes the writer's rename or rewrite fail (the runner's final `usage` Replace was refused by a poll that had the file open).
+function Read-Small([string]$p) {
+    try {
+        $f = New-Object IO.FileStream($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try {
+            # test hook (TestUsageHold = a path prefix): hold the usage file open, say so (`<prefix>.held`) and read only when `<prefix>.release` exists (60 s at most)
+            if ($TestUsageHold -and $p.EndsWith('\usage')) {
+                [IO.File]::WriteAllText("$TestUsageHold.held", 'held')
+                for ($i = 0; $i -lt 600 -and -not [IO.File]::Exists("$TestUsageHold.release"); $i++) { Start-Sleep -Milliseconds 100 }
+            }
+            (New-Object IO.StreamReader($f)).ReadToEnd().Trim()
+        } finally { $f.Dispose() }
+    } catch { '' }
+}
 
 # A run id becomes a folder name: only the generated shape is accepted.
 if ($Action -in 'start', 'poll', 'stop' -and $RunId -cnotmatch '^\d{8}-\d{6}-[0-9a-f]{4}\z') { Out-Line 'RC-FAIL bad run id'; exit 3 }

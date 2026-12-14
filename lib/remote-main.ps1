@@ -174,6 +174,11 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             $runSw = $null; $lastGrow = [Diagnostics.Stopwatch]::StartNew(); $limited = $false; $limitWhy = ''
             $followLimit = if ($Limit -gt 0) { $Limit + 60 } else { 0 }      # (the runner has the limit too and ends the command at $Limit: this one is for a runner that is gone)
             $dec = $utf8.GetDecoder()
+            # A run whose runner cannot bound itself (a hung git fetch or checkout, a hung process list while it syncs; a dead heartbeat thread, which is also its watchdog) is stopped from
+            # here: `stop` kills the runner by pid, and the Job Object (or process group) it holds takes the command's tree with it. The tests shorten both numbers.
+            $syncLimit = if ($env:MQ_REMOTE_SYNC_LIMIT -match '^\d+$') { [int]$env:MQ_REMOTE_SYNC_LIMIT } else { 600 }
+            $staleSec = if ($env:MQ_REMOTE_STALE_SECONDS -match '^\d+$') { [int]$env:MQ_REMOTE_STALE_SECONDS } else { 30 }
+            $syncSw = $null
             $res = { param($c, $i, $why, $peak = 0, $poll = $null) [pscustomobject]@{ Code = $c; Infra = [bool]$i; Reason = "$why"; PeakMb = [long]$peak; Usage = $(if ($poll) { [pscustomobject]@{ PeakCores = $poll.PeakCores; AvgCores = $poll.AvgCores; CpuSec = $poll.CpuSec; RunSec = $poll.RunSec } } else { $null }) } }
             while ($true) {
                 $r = Invoke-Agent $m 'poll' ([ordered]@{ RunId = $runId; Offset = "$offset" }) 30
@@ -183,6 +188,12 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                     $lastOk.Restart()
                     # the limits count from the moment the command runs, not from the wait for a slot or the sync
                     if ($s.State -eq 'running' -and -not $runSw) { $runSw = [Diagnostics.Stopwatch]::StartNew(); $lastGrow.Restart() }
+                    if ($s.State -eq 'syncing') { if (-not $syncSw) { $syncSw = [Diagnostics.Stopwatch]::StartNew() } } else { $syncSw = $null }
+                    if ($syncSw -and $null -eq $s.Exit -and $syncSw.Elapsed.TotalSeconds -ge $syncLimit) {
+                        Write-Host "remote: run $runId has been syncing on $($m.Name) for over $syncLimit s (a git fetch or checkout that hangs?): stopping it"
+                        [void](Invoke-Agent $m 'stop' @{ RunId = $runId } 60)
+                        return (& $res 3 $true "run $runId stayed in syncing on $($m.Name) for over $syncLimit s")
+                    }
                     $more = $false
                     if ($s.Bytes.Length -gt 0) {
                         $lastGrow.Restart()
@@ -209,9 +220,12 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                         Write-Host "remote: exit $($s.Exit)$(if ($s.Infra) { " (infrastructure: $($s.Infra))" })  (log: $local)"
                         return (& $res $s.Exit ([bool]$s.Infra) $s.Infra $s.PeakMb $s)
                     }
-                    $stale = if ($s.Age -ge 0) { $s.Age -gt 30 } else { $started.Elapsed.TotalSeconds -gt 60 }
+                    $stale = if ($s.Age -ge 0) { $s.Age -gt $staleSec } else { $started.Elapsed.TotalSeconds -gt 60 }
                     if ($stale) {
-                        Write-Host "remote: runner heartbeat lost on $($m.Name) (state $($s.State), age $($s.Age) s); run $runId may be dead. -Attach $runId looks again; -Stop $runId closes it (it kills only a runner it can prove is this run's)"
+                        # the runner's heartbeat thread is also its watchdog (limit, hang rule, busy flag, no poller): a runner that lost it bounds nothing, and this poller is about to give the
+                        # run up for a retry elsewhere. So the run is stopped first (a runner that is really gone: `stop` only closes the run), else two would run.
+                        Write-Host "remote: runner heartbeat lost on $($m.Name) (state $($s.State), age $($s.Age) s); stopping run $runId (it kills only a runner it can prove is this run's; -Attach $runId looks again)"
+                        [void](Invoke-Agent $m 'stop' @{ RunId = $runId } 60)
                         return (& $res 3 $true "runner heartbeat lost on $($m.Name) (age $($s.Age) s)")
                     }
                     if ($more) { continue }

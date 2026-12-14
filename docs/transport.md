@@ -134,7 +134,21 @@ process group and its descendants). A command whose tree used under `idleCpuSeco
 The clock starts with the command, not with the wait for a slot. `-IdleLimit 0` turns it off; then `-NoProgress <s>` (no output) is the poller's own stop.
 The limits come from one table, the project config's `Limits` file ([`examples/limits.example.psd1`](../examples/limits.example.psd1)): `Idle`,
 per-class `Limit` and `Idle`, and `Rules` (`@{ Class; Match; Limit }`, a regular expression on the command). `lib/job-limits.ps1` reads it
-(`Import-JobLimits <path>`, else `MQ_LIMITS`, else the defaults: 600 s under 2 CPU-seconds). The queue hands each attempt's numbers to `mq remote`.
+(`Import-JobLimits <path>`, else `MQ_LIMITS`, else the defaults: 600 s under 2 CPU-seconds). A file that cannot be read or parsed gives the defaults and one
+`job: WARNING: <file> could not be read (<error>); the built-in defaults apply ...` line (once per file and process), never a silent fallback. The queue hands
+each attempt's numbers to `mq remote`. On the dispatcher the class row is raised to the formula for the dispatcher's entry when that is larger (`Get-DispatcherLimit`):
+the row's numbers are the workers', and the dispatcher runs the same class at fewer threads. A matching rule is not raised.
+
+**What the poller bounds that the runner cannot.** A runner whose watchdog is gone bounds nothing, so the poller (`Wait-Run` in `lib/remote-main.ps1`) stops the run (`stop`
+kills the runner by pid, and its Job Object or process group takes the command with it) before it gives it up as infrastructure (exit 3):
+- the heartbeat is older than 30 s (`MQ_REMOTE_STALE_SECONDS` shortens it in the tests): `runner heartbeat lost`;
+- the run has stayed in `syncing` for over 600 s (`MQ_REMOTE_SYNC_LIMIT`; a git fetch or checkout that hangs, a process list that hangs): `stayed in syncing`.
+
+**The Windows runner's own watchdog health.** An error in one pass of the watchdog loop is one `WARNING: the watchdog failed (it goes on): <error>` line in the run's log
+(then one in 30 passes) and the pass is tried again. A watchdog thread that ENDED anyway fails the run loudly: before the command starts, the command does not start
+(`runner error: the watchdog thread stopped before the command started: <why>`); when it ended during the command, the result is not trusted (exit 3, `the watchdog thread
+stopped: <why>`) and the job runs again where something watches it. Test hooks: `testWatchdogThrow`, `testWatchdogExit` (1 = before the command, 2 = during it),
+`testStopHeartbeat` (the thread returns quietly once the command runs: the poller's bound above), `testDelayInSyncMs`.
 
 ## Usage
 
@@ -149,7 +163,8 @@ figures as samples, [needs.md](needs.md)). **One sampler** runs every 2 s while 
 | final `cpu_sec` | the Job Object's counter at the end (it holds only this command's tree) | bash `times` (children's user + sys) after the `wait` minus before the fork: exact for every descendant reaped inside the tree, a grandchild that lived under a tick included |
 
 The commit figure is Windows', the resident one macOS's: **they are not the same number for the same job**, so a figure is only ever compared with one of its own machine.
-From the last 30 samples (60 s) the runner derives `mem_max60_mb`, `cores30` (the CPU over the last 30 s, in cores) and `peak_cores` (the largest 10 s average so far).
+From the last 30 samples (60 s) the runner derives `mem_max60_mb`, `cores30` (the CPU over the last 30 s, in cores) and `peak_cores` (the largest 10 s average so far, counted from the first whole 10 s window: a run younger than 10 s says `0.00`, and the final line takes the larger of it and the average).
+The final line is swapped in last and tried 5 times, 50 ms apart (Windows), and the agent reads `usage` with every share mode (ReadWrite and Delete), so a probe that has the file open never makes the swap fail.
 
 `<run>/usage` is rewritten whole through a rename every tick, one line of `key=value` tokens (a reader ignores keys it does not know, and takes a missing or garbled one as
 not measured):
@@ -219,6 +234,7 @@ the names in `MQ_JOURNALING_SCRIPTS`). Environment: `MQ_JOURNAL_DIR`, `MQ_JOBS_D
 | Variable | Meaning |
 |---|---|
 | `MQ_REMOTE_POLL_LIMIT`, `MQ_REMOTE_SLOT_LIMIT` | shorten the runner's two waits (the tests) |
+| `MQ_REMOTE_STALE_SECONDS` (30), `MQ_REMOTE_SYNC_LIMIT` (600) | the poller's heartbeat age and `syncing` time after which it stops the run (the tests shorten them) |
 | `MQ_REMOTE_TEST_<NAME>` | a test hook of the agent or runner |
 | `MQ_LIMITS` | the limits file when no path is given |
 | `MQ_TEST_ROOT` | the base folder of `test/remote-local.test.ps1`'s per-run folders (default `C:\mq-test`) |

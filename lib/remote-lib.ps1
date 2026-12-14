@@ -138,12 +138,14 @@ function New-Prelude([string]$os, [System.Collections.IDictionary]$vars) {
 # field of the job file). Never set outside the tests.
 $script:AgentHooks = [ordered]@{
     TestCimUnreadable = 'CIM_UNREADABLE'; TestPruneWaitFile = 'PRUNE_WAIT_FILE'; TestStaleShortSec = 'STALE_SHORT_SEC'; TestStaleLongSec = 'STALE_LONG_SEC'; TestBootCmd = 'BOOT_CMD'
-    TestHeavyUnreadable = 'HEAVY_UNREADABLE'
+    TestHeavyUnreadable = 'HEAVY_UNREADABLE'; TestUsageHold = 'USAGE_HOLD'
 }
 $script:RunnerHooks = [ordered]@{
     testDelayBeforeRunMs = 'DELAY_BEFORE_RUN_MS'; testDelayAfterStartMs = 'DELAY_AFTER_START_MS'; testStartUnreadable = 'START_UNREADABLE'
     testDelayAfterRunMs = 'DELAY_AFTER_RUN_MS'; testTypeLoadFail = 'TYPE_LOAD_FAIL'; testJobCreateFail = 'JOB_CREATE_FAIL'; testForceSuspended = 'FORCE_SUSPENDED'
     testDelayBeforePidMs = 'DELAY_BEFORE_PID_MS'; testDiskFull = 'DISK_FULL'
+    testDelayInSyncMs = 'DELAY_IN_SYNC_MS'; testStopHeartbeat = 'STOP_HEARTBEAT'; testWatchdogThrow = 'WATCHDOG_THROW'; testWatchdogExit = 'WATCHDOG_EXIT'
+    testHoldTick = 'HOLD_TICK'; testHoldFinalUsage = 'HOLD_FINAL_USAGE'; testUsageReplaceFails = 'USAGE_REPLACE_FAILS'
 }
 function Get-TestHook([string]$suffix) { [Environment]::GetEnvironmentVariable("MQ_REMOTE_TEST_$suffix") }
 function Get-AgentScript($m, [string]$action, [System.Collections.IDictionary]$vars) {
