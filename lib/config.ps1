@@ -1,0 +1,203 @@
+# Search paths and config files of machine-queue (docs/config.md): the user folder, the jobs dir, the project config, the user-wide
+# config.psd1. Dot-source this file; it defines functions only.
+# Works in Windows PowerShell 5.1 and PowerShell 7. Config files are PowerShell data files (Import-PowerShellDataFile): literals only.
+
+$script:MqNamePattern = '^[a-z][a-z0-9-]{0,31}$'
+
+# ---- small checks shared by the config loaders ----
+function Test-MqNumber($v) { $v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal] }
+function Test-MqInt($v) { $v -is [int] -or $v -is [long] }
+function Test-MqStringList($v) {
+    foreach ($i in @($v)) { if ($i -isnot [string] -or -not $i.Trim()) { return $false } }
+    $true
+}
+function Test-MqRegex([string]$pattern) {
+    try { [void](New-Object System.Text.RegularExpressions.Regex($pattern)); $true } catch { $false }
+}
+function Get-MqUnknownKeys($table, [string[]]$known) { @($table.Keys | Where-Object { $known -notcontains $_ } | Sort-Object) }
+function Format-MqOneLine([string]$s) { ($s -replace '\s*[\r\n]+\s*', ' ').Trim() }
+
+# A config file: one hashtable of literals. The message names the file by its leaf only (it ends up in -Status and in the monitor's snapshot).
+function Import-MqDataFile([string]$Path) {
+    $leaf = Split-Path -Leaf $Path
+    try { $data = Import-PowerShellDataFile -LiteralPath $Path -ErrorAction Stop }
+    catch { throw "$leaf is not valid PowerShell data: $(Format-MqOneLine ($_.Exception.Message.Replace($Path, $leaf)))" }
+    if ($data -isnot [hashtable]) { throw "$leaf must hold one hashtable (@{ ... })" }
+    $data
+}
+
+# ---- search paths ----
+# The user's machines: a folder (machines\<name>.psd1, config.psd1) or a legacy single file. MQ_MACHINES wins over ~/.machine-queue.
+function Get-MachinesPath { if ($env:MQ_MACHINES) { $env:MQ_MACHINES } else { Join-Path $HOME '.machine-queue' } }
+# The jobs dir (queue state, journal, machines.json): MQ_JOBS_DIR, else <temp>\machine-queue.
+function Get-JobsDir { if ($env:MQ_JOBS_DIR) { $env:MQ_JOBS_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'machine-queue' } }
+
+# The top of the worktree that holds $Dir (git), else $Dir itself.
+function Get-ProjectTop([string]$Dir = '.') {
+    $full = [IO.Path]::GetFullPath($Dir)
+    $out = $null
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $out = & git -C $full rev-parse --show-toplevel 2>$null } catch { $out = $null } finally { $ErrorActionPreference = $old }
+    $line = "$(@($out)[0])".Trim()
+    if ($line -and $LASTEXITCODE -eq 0) { return [IO.Path]::GetFullPath($line) }
+    $full
+}
+
+# MQ_PROJECT_CONFIG, then <top>/machine-queue.psd1, then <top>/.machine-queue/project.psd1; '' when there is none.
+function Get-ProjectConfigPath([string]$Dir = '.') {
+    if ($env:MQ_PROJECT_CONFIG) { return $env:MQ_PROJECT_CONFIG }
+    $top = Get-ProjectTop $Dir
+    foreach ($c in @((Join-Path $top 'machine-queue.psd1'), (Join-Path (Join-Path $top '.machine-queue') 'project.psd1'))) {
+        if (Test-Path -LiteralPath $c -PathType Leaf) { return $c }
+    }
+    ''
+}
+
+# ---- the dispatcher (the controller as a machine) ----
+$script:DispatcherKeys = @('Name', 'Penalty', 'SplitWaitMinutes', 'Wrapper', 'Node', 'Env', 'Required')
+function Get-DispatcherDefaults { @{ Name = 'desktop'; Penalty = 60; SplitWaitMinutes = 60; Wrapper = @(); Node = ''; Env = @{}; Required = $false } }
+
+function Test-DispatcherConfig($d, [string]$Where = 'Dispatcher') {
+    $err = New-Object System.Collections.Generic.List[string]
+    $warn = New-Object System.Collections.Generic.List[string]
+    if ($d -isnot [hashtable]) { $err.Add("$Where must be a hashtable"); return @{ Errors = @($err); Warnings = @($warn) } }
+    foreach ($k in (Get-MqUnknownKeys $d $script:DispatcherKeys)) { $warn.Add("$Where.$k is not a known key") }
+    if ($d.ContainsKey('Name') -and ($d.Name -isnot [string] -or $d.Name -cnotmatch $script:MqNamePattern)) { $err.Add("$Where.Name must match $($script:MqNamePattern)") }
+    foreach ($k in 'Penalty', 'SplitWaitMinutes') {
+        if ($d.ContainsKey($k) -and (-not (Test-MqNumber $d[$k]) -or $d[$k] -lt 0)) { $err.Add("$Where.$k must be a number, 0 or more") }
+    }
+    if ($d.ContainsKey('Wrapper') -and -not (Test-MqStringList $d.Wrapper)) { $err.Add("$Where.Wrapper must be a list of non-empty strings") }
+    if ($d.ContainsKey('Node') -and $d.Node -isnot [string]) { $err.Add("$Where.Node must be a string") }
+    if ($d.ContainsKey('Env') -and $d.Env -isnot [hashtable]) { $err.Add("$Where.Env must be a hashtable") }
+    if ($d.ContainsKey('Required') -and $d.Required -isnot [bool]) { $err.Add("$Where.Required must be `$true or `$false") }
+    @{ Errors = @($err); Warnings = @($warn) }
+}
+
+# ---- the user-wide config.psd1 (in the machines folder) ----
+# Never throws: a broken file is ignored with a warning, so the queue keeps working. Keys: Default (machine name), Dispatcher (only Wrapper
+# and Node are honoured: they name install paths of this controller).
+function Get-UserConfig([string]$MachinesPath = '') {
+    if (-not $MachinesPath) { $MachinesPath = Get-MachinesPath }
+    $r = @{ Path = ''; Values = @{}; Warnings = @() }
+    if (-not (Test-Path -LiteralPath $MachinesPath -PathType Container)) { return $r }
+    $file = Join-Path $MachinesPath 'config.psd1'
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $r }
+    $r.Path = $file
+    $warn = New-Object System.Collections.Generic.List[string]
+    try { $data = Import-MqDataFile $file } catch { $r.Warnings = @("config.psd1 ignored: $($_.Exception.Message)"); return $r }
+    foreach ($k in (Get-MqUnknownKeys $data @('Default', 'Dispatcher'))) { $warn.Add("config.psd1: $k is not a known key") }
+    if ($data.ContainsKey('Default')) {
+        if ($data.Default -is [string] -and $data.Default -cmatch $script:MqNamePattern) { $r.Values.Default = $data.Default }
+        else { $warn.Add("config.psd1: Default ignored (a machine name is a lowercase word, like 'builder')") }
+    }
+    if ($data.ContainsKey('Dispatcher')) {
+        $t = Test-DispatcherConfig $data.Dispatcher 'config.psd1 Dispatcher'
+        if ($t.Errors.Count) { foreach ($e in $t.Errors) { $warn.Add("config.psd1: $e (Dispatcher ignored)") } }
+        else {
+            $o = @{}
+            foreach ($k in $data.Dispatcher.Keys) {
+                if ($k -in 'Wrapper', 'Node') { $o[$k] = $data.Dispatcher[$k] }
+                else { $warn.Add("config.psd1: Dispatcher.$k is not read here (only Wrapper and Node); put it in the project config") }
+            }
+            $r.Values.Dispatcher = $o
+        }
+    }
+    $r.Warnings = @($warn)
+    $r
+}
+
+# ---- the project config ----
+$script:ProjectKeys = @('Name', 'Ranking', 'Limits', 'Hooks', 'Presets', 'Classify', 'CargoClasses', 'Cargo', 'Toolchain', 'SyncDenyPath', 'SyncMaxMb', 'Prefix', 'Dispatcher', 'MachineDefaults')
+$script:ClassifyKeys = @('Match', 'Part', 'Position', 'Env', 'Class', 'Reason')
+
+# Validates a raw project config. A key of the wrong type is an error; an unknown key is a warning (typo guard).
+function Test-ProjectConfig($Raw) {
+    $err = New-Object System.Collections.Generic.List[string]
+    $warn = New-Object System.Collections.Generic.List[string]
+    foreach ($k in (Get-MqUnknownKeys $Raw $script:ProjectKeys)) { $warn.Add("$k is not a known key") }
+    if ($Raw.ContainsKey('Name') -and ($Raw.Name -isnot [string] -or $Raw.Name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')) { $err.Add('Name must be 1-64 letters, digits, ., _ or -') }
+    foreach ($k in 'Ranking', 'Limits', 'Hooks', 'Toolchain') {
+        if ($Raw.ContainsKey($k) -and ($Raw[$k] -isnot [string] -or -not $Raw[$k].Trim())) { $err.Add("$k must be a non-empty string") }
+    }
+    if ($Raw.ContainsKey('Prefix') -and ($Raw.Prefix -isnot [string] -or $Raw.Prefix -cnotmatch '^[a-z][a-z0-9-]{0,15}$')) { $err.Add('Prefix must be 1-16 lowercase letters, digits or -, starting with a letter') }
+    if ($Raw.ContainsKey('Presets')) {
+        if (-not (Test-MqStringList $Raw.Presets)) { $err.Add('Presets must be a list of preset names') }
+        else {
+            foreach ($p in @($Raw.Presets)) {
+                if ($p -cnotmatch '^[a-z][a-z0-9-]*$') { $err.Add("Presets: '$p' is not a preset name (lowercase letters, digits, -)") }
+                elseif (-not (Test-Path -LiteralPath (Join-Path (Join-Path $PSScriptRoot 'presets') "$p.ps1") -PathType Leaf)) { $warn.Add("Presets: no preset '$p' in lib/presets") }
+            }
+        }
+    }
+    if ($Raw.ContainsKey('Classify')) {
+        $rules = @($Raw.Classify)
+        for ($i = 0; $i -lt $rules.Count; $i++) {
+            $r = $rules[$i]; $w = "Classify[$i]"
+            if ($r -isnot [hashtable]) { $err.Add("$w must be a hashtable"); continue }
+            foreach ($k in (Get-MqUnknownKeys $r $script:ClassifyKeys)) { $warn.Add("$w.$k is not a known key") }
+            if ($r.ContainsKey('Class') -eq $false -or $r.Class -isnot [string] -or -not $r.Class.Trim()) { $err.Add("$w.Class is required (a class name)") }
+            if (-not ($r.ContainsKey('Match') -or $r.ContainsKey('Position') -or $r.ContainsKey('Env'))) { $err.Add("$w needs one of Match, Position or Env") }
+            if ($r.ContainsKey('Match') -and ($r.Match -isnot [string] -or -not (Test-MqRegex $r.Match))) { $err.Add("$w.Match must be a valid regular expression") }
+            if ($r.ContainsKey('Part') -and ($r.Part -isnot [string] -or @('all', 'head') -notcontains $r.Part)) { $err.Add("$w.Part must be 'all' or 'head'") }
+            if ($r.ContainsKey('Reason') -and $r.Reason -isnot [string]) { $err.Add("$w.Reason must be a string") }
+        }
+    }
+    foreach ($k in 'CargoClasses', 'Cargo', 'MachineDefaults') {
+        if ($Raw.ContainsKey($k) -and $Raw[$k] -isnot [hashtable]) { $err.Add("$k must be a hashtable") }
+    }
+    if ($Raw.ContainsKey('SyncDenyPath') -and -not (Test-MqStringList $Raw.SyncDenyPath)) { $err.Add('SyncDenyPath must be a list of non-empty strings') }
+    if ($Raw.ContainsKey('SyncMaxMb') -and (-not (Test-MqInt $Raw.SyncMaxMb) -or $Raw.SyncMaxMb -lt 1)) { $err.Add('SyncMaxMb must be a whole number, 1 or more') }
+    if ($Raw.ContainsKey('Dispatcher')) {
+        $t = Test-DispatcherConfig $Raw.Dispatcher
+        foreach ($e in $t.Errors) { $err.Add($e) }
+        foreach ($w in $t.Warnings) { $warn.Add($w) }
+    }
+    @{ Errors = @($err); Warnings = @($warn) }
+}
+
+# The project config of the worktree holding $Dir (or of $Path), with defaults filled in:
+#   @{ Source; Top; Dir; Name; Ranking; Limits; Hooks; Presets; Classify; CargoClasses; Cargo; Toolchain; SyncDenyPath; SyncMaxMb; Prefix;
+#      Dispatcher; MachineDefaults; Warnings }
+# No config file is not an error (Source = ''): the defaults apply. A file that is unreadable or has a key of the wrong type throws.
+# Ranking, Limits and Hooks are paths, absolute or relative to the folder of the config file; they come back absolute ('' when unset).
+# $User is the Values table of Get-UserConfig: its Dispatcher.Wrapper and .Node override the project's.
+function Get-ProjectConfig([string]$Path = '', [string]$Dir = '.', [hashtable]$User = @{}) {
+    $top = Get-ProjectTop $Dir
+    $warn = New-Object System.Collections.Generic.List[string]
+    if (-not $Path) { $Path = Get-ProjectConfigPath $Dir }
+    $raw = @{}
+    $cfgDir = $top
+    if ($Path) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "project config $Path not found (MQ_PROJECT_CONFIG or -Path names a missing file)" }
+        $Path = [IO.Path]::GetFullPath($Path)
+        $cfgDir = Split-Path -Parent $Path
+        $raw = Import-MqDataFile $Path
+        $t = Test-ProjectConfig $raw
+        if ($t.Errors.Count) { throw "project config $(Split-Path -Leaf $Path): $($t.Errors -join '; ')" }
+        foreach ($w in $t.Warnings) { $warn.Add($w) }
+    }
+    $get = { param($k, $d) if ($raw.ContainsKey($k)) { $raw[$k] } else { $d } }
+    $abs = {
+        param($k)
+        if (-not $raw.ContainsKey($k)) { return '' }
+        $p = $raw[$k]
+        $full = if ([IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $cfgDir $p }
+        $full = [IO.Path]::GetFullPath($full)
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { $warn.Add("$k`: file $p not found") }
+        $full
+    }
+    $disp = Get-DispatcherDefaults
+    if ($raw.ContainsKey('Dispatcher')) { foreach ($k in $raw.Dispatcher.Keys) { if ($script:DispatcherKeys -contains $k) { $disp[$k] = $raw.Dispatcher[$k] } } }
+    if ($User.ContainsKey('Dispatcher')) { foreach ($k in $User.Dispatcher.Keys) { $disp[$k] = $User.Dispatcher[$k] } }
+    $disp.Wrapper = @($disp.Wrapper)
+    $name = & $get 'Name' ''
+    if (-not $name) { $name = (Split-Path -Leaf $top) -replace '[^A-Za-z0-9._-]', '-'; if ($name -cnotmatch '^[A-Za-z0-9]') { $name = "p$name" } }
+    @{
+        Source = $Path; Top = $top; Dir = $cfgDir; Name = $name
+        Ranking = (& $abs 'Ranking'); Limits = (& $abs 'Limits'); Hooks = (& $abs 'Hooks')
+        Presets = @(& $get 'Presets' @()); Classify = @(& $get 'Classify' @())
+        CargoClasses = (& $get 'CargoClasses' @{}); Cargo = (& $get 'Cargo' @{}); Toolchain = (& $get 'Toolchain' '')
+        SyncDenyPath = @(& $get 'SyncDenyPath' @()); SyncMaxMb = (& $get 'SyncMaxMb' $null); Prefix = (& $get 'Prefix' 'mq')
+        Dispatcher = $disp; MachineDefaults = (& $get 'MachineDefaults' @{}); Warnings = @($warn)
+    }
+}

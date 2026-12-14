@@ -1,0 +1,151 @@
+# Configuration
+
+What `mq` reads, where it looks, and what each key means. The examples are in [`examples/`](../examples/). Every config
+file is a PowerShell data file (`.psd1`): literals only, no commands. Names in this page are invented: machines `builder`,
+`mini` and `ci-box`, project `app`.
+
+## Where the files live
+
+| File | Where | Holds |
+|---|---|---|
+| Machines | `~/.machine-queue/machines/<name>.psd1`, one file per machine | what a machine is and whether it is enabled |
+| User config | `~/.machine-queue/config.psd1` | `Default` machine, the dispatcher's `Wrapper` and `Node` |
+| Project config | `<worktree top>/machine-queue.psd1`, else `<top>/.machine-queue/project.psd1` | how this project uses the machines |
+| Jobs dir | `<temp>/machine-queue/` | queue state, journal, `machines.json` (the snapshot) |
+
+Machines and the user config are per user: every project on the controller shares them. The project config is per repository.
+
+**Search order.**
+
+- Machines: `$env:MQ_MACHINES` (a folder of the shape above, or a legacy single file), else `~/.machine-queue`. An explicit
+  path that does not exist is an error. The default folder not existing yet is only a warning.
+- Project config: `$env:MQ_PROJECT_CONFIG`, then `machine-queue.psd1` at the top of the worktree that holds the current
+  folder, then `.machine-queue/project.psd1` there. With none, the defaults apply.
+- Jobs dir: `$env:MQ_JOBS_DIR`, else `machine-queue` under the temp folder.
+
+## Machine files
+
+The file name, without `.psd1`, is the machine name: a lowercase word of 1 to 32 letters, digits or `-`, starting with a
+letter, and not the dispatcher's name. One file per machine means a command that changes one machine never rewrites another
+machine's file or loses your comments.
+
+| Key | Meaning |
+|---|---|
+| `Transport` | `ssh` (default), `local` (the controller runs it itself: tests and one-box use; warns) or `fake` (the self test) |
+| `Alias` | ssh only: a `Host` of `~/.ssh/config`, unique across machines. Address, user and key live there |
+| `Os` | `windows` or `macos` (required) |
+| `Root` | build root on the machine, absolute for its OS (`C:\mq`, `/opt/mq` or `~/mq`); required except for `fake`; no `..` |
+| `MaxJobs` | most jobs at once, 1 to 64. The memory and threads a job reserves decide below it |
+| `MemGb`, `Threads` | the machine's capacity; they win over what a probe reports. Without both the machine runs one job at a time |
+| `KeepFreeGb` | memory left for the OS and the user, 0 or more, below `MemGb` |
+| `BudgetGb`, `MinFreeGb` | disk budget of the build root, and the free disk below which the machine takes no job |
+| `CargoBuildJobs`, `TestThreads` | caps on the thread count handed to a job |
+| `Classes` | optional allow-list of class names, any project; empty means every class the project's ranking gives this machine |
+| `Env`, `PathAppend` | variables the runner sets for every command, and folders it adds to `PATH` |
+| `Heavy` | `Match`, `Ignore` (regular expressions on a process command line), `MemGb`, `Threads`, `StateGlob`: a long analysis the queue leaves room for |
+| `Maintenance` | weekly windows `@{ Day = 'Mon'; Time = '05:00'; Minutes = 90; Reason = '...' }`, in the controller's local time; `Day` is `Mon`..`Sun`, `Minutes` 1 to 720 |
+| `Enabled`, `DisabledUntil`, `DisabledReason` | the state, below |
+| `Project` | `@{ <project name> = @{ ... } }`: keys only one project reads. The core never reads inside it |
+
+Numbers are numbers (`MemGb = 27`, not `'27'`). An unknown key is a warning, not an error (a guard against typos).
+`Get-MachineProjectKey $m 'app' 'Key'` returns `Project.app.Key`.
+
+### State
+
+| State | When |
+|---|---|
+| `enabled` | the default |
+| `disabled` | `Enabled = $false` (needs a `DisabledReason`), until `DisabledUntil` (ISO 8601 with an offset, `'2030-01-31T14:00:00+01:00'` or `...Z`; `''` means until enabled) |
+| `maintenance` | enabled, and the controller's clock is inside a `Maintenance` window. Not a disable: it only says the machine is expected to be busy |
+| `invalid` | the file fails validation. The machine reads as disabled with `DisabledReason = 'invalid config: <why>'`; every other machine keeps working |
+
+A `DisabledUntil` in the past reads as enabled (`list` shows `enabled (disable expired)`); no daemon is needed. Disabled wins
+over maintenance. Clock values are read once per command, so a test or a monitor can pass its own clock.
+
+### Validation
+
+Every load checks every machine file. A file that cannot be read or fails a rule makes only that machine `invalid`:
+
+- the name rule above, and not the dispatcher's name; an ssh `Alias` is required, unique, made of letters, digits and `. _ @ -`,
+  and does not start with `-`;
+- `Os` is `windows` or `macos`; `Root` is absolute for that OS;
+- numbers are positive (`KeepFreeGb` and `MinFreeGb` may be 0); `MaxJobs` 1 to 64; `KeepFreeGb < MemGb`;
+- `Maintenance` entries have a valid `Day`, `Time` (`HH:mm`) and `Minutes`;
+- `Enabled = $false` needs a `DisabledReason`; `DisabledUntil` parses with an offset.
+
+Warnings (shown by `list`, never fatal): an unknown key; `Transport = 'local'`; with a project ranking, a `Classes` entry the
+ranking lacks.
+
+### A legacy single file
+
+`MQ_MACHINES` may name one file `@{ Default = 'builder'; Machines = @{ builder = @{ ... } } }`. It is read, never written.
+`Slots` is read as `MaxJobs`, and the old `Classes` list (it named steps the queue never read) is dropped, each with a
+warning. Keys the machine format does not know stay available to code through `Extra`, and `Get-MachineProjectKey` falls back
+to them for a legacy machine. `mq machine import` (a later release) splits the file into a folder.
+
+## User config (`config.psd1`)
+
+`Default` is the machine a command goes to when it names none. `Dispatcher` may set `Wrapper` and `Node` only: they name
+programs installed on this controller. A wrong value is ignored with a warning; a file that cannot be read is ignored whole.
+
+## Project config
+
+Every key is optional; paths are absolute or relative to the config file.
+
+| Key | Meaning |
+|---|---|
+| `Name` | project name for the journal; default the top folder's name |
+| `Prefix` | text put in front of the names `mq` creates on a machine; default `mq` |
+| `Ranking`, `Limits`, `Hooks` | paths of the class table, the limits and the hooks file |
+| `Presets` | built-in presets by name (`lib/presets/<name>.ps1`) |
+| `Classify` | ordered rules `@{ Match; Part = 'all'\|'head'; Position; Env; Class; Reason }`; each needs a `Class` and one of `Match`, `Position`, `Env` |
+| `CargoClasses`, `Cargo` | settings of the `cargo` preset |
+| `Toolchain` | the toolchain a worker must match; unset means not compared |
+| `SyncDenyPath`, `SyncMaxMb` | paths never synced to a worker, and the size limit of a sync |
+| `Dispatcher` | the controller as a machine: `Name` (default `desktop`), `Penalty` (60), `SplitWaitMinutes` (60), `Wrapper`, `Node`, `Env`, `Required` |
+| `MachineDefaults` | keys every machine file gets when it does not set them. Never `Transport`, `Alias`, `Os`, `Root` or the state keys |
+
+A key of the wrong type stops the command with a message that names it. An unknown key is a warning. Which of these keys a
+command acts on grows with each release: this release reads and validates all of them.
+
+## The snapshot
+
+Every `mq` command that loads the machines writes `<jobs dir>/machines.json` when its content changed (a temp file, then a
+rename; a failure is a warning). The monitor reads it.
+
+```json
+{ "schema": "mq-machines/1", "at": 1797242400000,
+  "machines": [ { "name": "mini", "os": "macos", "transport": "ssh", "enabled": false,
+                  "disabledUntil": "2030-01-31T14:00:00+01:00", "reason": "moved to another desk",
+                  "maintenance": [ { "day": "Mon", "time": "05:00", "minutes": 90, "reason": "weekly restart" } ],
+                  "invalid": null } ] }
+```
+
+- No address, alias or root is in it.
+- `enabled` is false for a disabled or an invalid machine and true for one in maintenance. A disable that had expired when the
+  file was written reads as enabled; a `disabledUntil` still in the future is written as is, and the reader compares it with
+  its own clock.
+- `invalid` holds the validation errors (the `reason` then starts with `invalid config:`).
+- `at` is the time of the write in epoch milliseconds. A reload with the same content does not rewrite the file.
+
+## Commands
+
+| Command | State |
+|---|---|
+| `mq machine list [--json]` | one line per machine: name (`*` marks the default), transport and alias, OS, capacity, classes, probe, state. `--json` prints one JSON document, warnings included |
+| `mq machine probe [<name>...] [--json]` | checks the config of each machine (works on disabled machines); exit 1 when one is invalid or a name is unknown. The agent probe arrives with the transport |
+| `add`, `remove`, `disable`, `enable`, `import` | not built yet: they print that and exit 1 |
+| `mq job`, `mq remote` | not built yet |
+
+Exit codes: 0 done, 1 bad use or failed validation, or a failure message of `mq`.
+
+## Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `MQ_MACHINES` | machines folder or legacy file |
+| `MQ_PROJECT_CONFIG` | project config file |
+| `MQ_JOBS_DIR` | jobs dir |
+
+Platforms in this version: a Windows controller (Windows PowerShell 5.1 or PowerShell 7, git). Workers: Windows and macOS.
+Linux workers and a macOS controller are not supported.
