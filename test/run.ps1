@@ -3,10 +3,11 @@
 # console) sees a long suite working.
 #   powershell -NoProfile -File test\run.ps1 [-Name config,machines] [-Dir <folder with *.test.ps1 files>]
 # Exit 0 when every file passes. The node tests (node --test) are a separate entry, see CONTRIBUTING.md.
-param([string[]]$Name = @(), [string]$Dir = '')
+#   -Fault adds the fault-injection suite (fault.test.ps1: real processes, about 10 minutes, docs/fault-injection.md); -Name fault runs it alone. Every audit round runs it.
+param([string[]]$Name = @(), [string]$Dir = '', [switch]$Fault)
 $here = if ($Dir) { $Dir } else { $PSScriptRoot }
 $exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-$files = @(Get-ChildItem -LiteralPath $here -Filter '*.test.ps1' -File | Sort-Object Name | Where-Object { -not $Name.Count -or $Name -contains $_.Name.Replace('.test.ps1', '') })
+$files = @(Get-ChildItem -LiteralPath $here -Filter '*.test.ps1' -File | Sort-Object Name | Where-Object { ($Fault -or $Name -contains 'fault' -or $_.Name -ne 'fault.test.ps1') -and (-not $Name.Count -or $Name -contains $_.Name.Replace('.test.ps1', '')) })
 if (-not $files.Count) { Write-Host 'no test files found'; exit 1 }
 $passed = 0; $failed = 0; $broken = @()
 foreach ($f in $files) {
