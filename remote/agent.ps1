@@ -37,6 +37,9 @@ function Get-StartTicks([int]$id) {
     try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction Stop; if ($c) { return [long]$c.CreationDate.ToUniversalTime().ToFileTimeUtc() } else { return [long]0 } } catch { return [long]-1 }
 }
 function Test-SameStart([long]$a, [long]$b) { [Math]::Abs($a - $b) -le 50 }
+# The age in seconds of something stamped $fileUtc (a file, a process's creation), at $nowUtc: UTC against UTC, so the daylight-saving step never moves it (local time minus local
+# time is an hour wrong across it). A stamp from the future is age 0. A duration inside this process is a Stopwatch. (The same text is in lib/job-queue.ps1 and runner.ps1.)
+function Get-AgeSeconds([datetime]$nowUtc, [datetime]$fileUtc) { [Math]::Max(0.0, ($nowUtc.ToUniversalTime() - $fileUtc.ToUniversalTime()).TotalSeconds) }
 function Get-PidInfo([string]$text) {
     $p = @("$text".Trim() -split '\s+')
     $id = 0; $st = [long]0
@@ -115,7 +118,7 @@ function Lock-Dir([string]$dir) {
         $text = Read-Small "$dir\pid"
         if (-not $text) {
             $made = (Get-Item $dir -ErrorAction SilentlyContinue)
-            if ($made -and ((Get-Date) - $made.CreationTime).TotalSeconds -lt 10) { return $false }
+            if ($made -and (Get-AgeSeconds ([DateTime]::UtcNow) $made.CreationTimeUtc) -lt 10) { return $false }
         } elseif (Test-Alive $text) { return $false }
         $tomb = "$dir.stale.$PID." + [Guid]::NewGuid().ToString('N').Substring(0, 6)
         try { [IO.Directory]::Move($dir, $tomb) } catch { return $false }
@@ -161,13 +164,13 @@ function Stop-StaleAgentCalls {
         $byId = @{}; foreach ($p in $all) { $byId[[int]$p.ProcessId] = $p }
         $safe = @{}
         for ($x = [int]$PID; $x -and $byId.ContainsKey($x) -and -not $safe.ContainsKey($x); $x = [int]$byId[$x].ParentProcessId) { $safe[$x] = $true }
-        $now = Get-Date; $calls = 0
+        $nowUtc = [DateTime]::UtcNow; $calls = 0
         foreach ($p in $all) {
             if ($calls -ge 100) { break }
             if ($p.Name -ne 'powershell.exe' -or $safe.ContainsKey([int]$p.ProcessId)) { continue }
             $mt = [regex]::Match("$($p.CommandLine)", '^"?(?:[^"]*\\)?powershell(?:\.exe)?"? -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand (\S+)\s*$')
             if (-not $mt.Success -or -not $limit.ContainsKey($mt.Groups[1].Value)) { continue }
-            $age = ($now - $p.CreationDate).TotalSeconds
+            $age = Get-AgeSeconds $nowUtc $p.CreationDate
             if ($age -le $limit[$mt.Groups[1].Value]) { continue }
             # the call, its descendants (newer than their parent: a reused pid never counts), then the shell that started it
             $set = New-Object Collections.ArrayList; [void]$set.Add($p); $i = 0
@@ -192,6 +195,22 @@ switch ($Action) {
         Stop-StaleAgentCalls
         foreach ($d in 'wt', 'run', 'bin', 'slot', 'lock') { New-Item -ItemType Directory -Force "$Root\$d" | Out-Null }
         if (-not (Test-Path "$Root\repo.git\HEAD")) { git init --bare -q "$Root\repo.git" }
+        # A run folder with no `exit` whose runner is gone (the machine restarted, the runner was killed) and whose heartbeat is older than twice its poll limit is closed here:
+        # exit 3, infrastructure. Otherwise it stays for ever, is counted by every probe and is never pruned. A runner that lives, or that cannot be told apart (`unknown`), is left alone.
+        foreach ($dd in @(Get-ChildItem "$Root\run" -Directory -ErrorAction SilentlyContinue)) {
+            try {
+                $r2 = $dd.FullName
+                if (Test-Path "$r2\exit") { continue }
+                $pl = 300; try { $jb = Get-Content -Raw -LiteralPath "$r2\job.json" -ErrorAction Stop | ConvertFrom-Json; if ($jb.pollLimit) { $pl = [int]$jb.pollLimit } } catch { }
+                $since = if (Test-Path "$r2\heartbeat") { (Get-Item "$r2\heartbeat").LastWriteTimeUtc } else { $dd.LastWriteTimeUtc }
+                if ((Get-AgeSeconds ([DateTime]::UtcNow) $since) -le 2 * $pl) { continue }
+                $pt2 = Read-Small "$r2\pid"
+                if ((Get-RunnerState $pt2 $r2) -ne 'gone') { continue }
+                $rid2 = (Get-PidInfo $pt2).Id; if ($rid2) { Remove-RunLocks $r2 $rid2 }
+                Add-Content "$r2\log" 'remote: the runner is gone (machine restarted or runner killed); the run is closed by the next prepare'
+                Write-Exit $r2 3 'runner gone (machine restarted or runner killed)'
+            } catch { }
+        }
         # Old finished runs go; a run without an exit file may still be running.
         Get-ChildItem "$Root\run" -Directory | Where-Object { Test-Path "$($_.FullName)\exit" } | Sort-Object LastWriteTime -Descending |
             Select-Object -Skip 30 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
@@ -202,7 +221,7 @@ switch ($Action) {
                 $rdir = "$Root\run\" + $tk.TaskName.Substring($MQ_PREFIX.Length + 5)
                 $drop = (-not (Test-Path $rdir)) -or (Test-Path "$rdir\exit")
                 if (-not $drop -and (Test-Path "$rdir\pid")) { $drop = (Get-RunnerState (Read-Small "$rdir\pid") $rdir) -eq 'gone' }
-                elseif (-not $drop -and (Test-Path "$rdir\claim")) { $drop = ((Get-Date) - (Get-Item "$rdir\claim").CreationTime).TotalMinutes -gt 10 }
+                elseif (-not $drop -and (Test-Path "$rdir\claim")) { $drop = (Get-AgeSeconds ([DateTime]::UtcNow) (Get-Item "$rdir\claim").CreationTimeUtc) -gt 600 }
                 if ($drop) { Unregister-ScheduledTask -TaskName $tk.TaskName -Confirm:$false -ErrorAction SilentlyContinue }
             }
         } catch { }
@@ -215,8 +234,8 @@ switch ($Action) {
         $rd = "$Root\run\$RunId"
         # The runner's pid (the first word of its `pid` file) once it has written the whole line; '' when it did not within $sec seconds, or a stop came.
         function Wait-RunnerPid([int]$sec) {
-            $t0 = Get-Date
-            while (((Get-Date) - $t0).TotalSeconds -lt $sec) {
+            $t0 = [Diagnostics.Stopwatch]::StartNew()
+            while ($t0.Elapsed.TotalSeconds -lt $sec) {
                 $w = Read-Small "$rd\pid"
                 if ($w -match '^(\d+)\s+\d+') { return $Matches[1] }
                 if ((Test-Path "$rd\stop") -or (Test-Path "$rd\exit")) { return '' }
@@ -286,7 +305,7 @@ switch ($Action) {
         try { [IO.File]::WriteAllText("$rd\polled", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())") } catch { }
         $hb = "$rd\heartbeat"
         $age = -1
-        if (Test-Path $hb) { $age = [int]((Get-Date) - [IO.File]::GetLastWriteTime($hb)).TotalSeconds }
+        if (Test-Path $hb) { $age = [int](Get-AgeSeconds ([DateTime]::UtcNow) ([IO.File]::GetLastWriteTimeUtc($hb))) }
         $state = Read-Small "$rd\state"
         $exit = Read-Small "$rd\exit"       # read before the log: the runner writes `exit` after the last log byte
         # an interactive run's scheduled task is deleted once the run is over (it has nothing left to do after `exit`)

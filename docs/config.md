@@ -162,7 +162,7 @@ goes to a disabled machine at all (it is absent for placement, [scheduler.md](sc
 | `MQ_MACHINES` | machines folder or legacy file |
 | `MQ_PROJECT_CONFIG` | project config file |
 | `MQ_JOBS_DIR` | jobs dir |
-| `MQ_UNREACHABLE_SECONDS`, `MQ_FALLBACK_SECONDS`, `MQ_HOLD_SECONDS`, `MQ_SHORT_SECONDS`, `MQ_SPLIT_WAIT_MINUTES` | queue timings (seconds; the split wait in minutes): [scheduler.md](scheduler.md) |
+| `MQ_BLOCKED_SECONDS` (`MQ_UNREACHABLE_SECONDS`), `MQ_MAX_WAIT_SECONDS`, `MQ_PUSH_LIMIT_SECONDS`, `MQ_FALLBACK_SECONDS`, `MQ_HOLD_SECONDS`, `MQ_SHORT_SECONDS`, `MQ_SPLIT_WAIT_MINUTES` | queue timings and bounds (seconds; the split wait in minutes): [scheduler.md](scheduler.md#nothing-waits-for-ever) |
 | `MQ_ADMIT_DELAY_MS`, `MQ_REMOTE_RUN` | a test hook of the admission lock; the run id the runners set (`mq job -SelfTest` is allowed on a worker because of it) |
 | `MQ_JOURNAL_DIR`, `MQ_JOURNAL_SWEEP_SECONDS` | the job journal's folder and the age at which a dead dispatcher's entry is swept ([journal.md](journal.md)) |
 | `MQ_JOB_START_DELAY_MS`, `MQ_SELFTEST_THROW` | test hooks of `mq job`: hold a dispatcher run before its exit code is read; make the self test throw |

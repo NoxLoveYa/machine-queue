@@ -143,7 +143,7 @@ $script:AgentHooks = [ordered]@{
 $script:RunnerHooks = [ordered]@{
     testDelayBeforeRunMs = 'DELAY_BEFORE_RUN_MS'; testDelayAfterStartMs = 'DELAY_AFTER_START_MS'; testStartUnreadable = 'START_UNREADABLE'
     testDelayAfterRunMs = 'DELAY_AFTER_RUN_MS'; testTypeLoadFail = 'TYPE_LOAD_FAIL'; testJobCreateFail = 'JOB_CREATE_FAIL'; testForceSuspended = 'FORCE_SUSPENDED'
-    testDelayBeforePidMs = 'DELAY_BEFORE_PID_MS'
+    testDelayBeforePidMs = 'DELAY_BEFORE_PID_MS'; testDiskFull = 'DISK_FULL'
 }
 function Get-TestHook([string]$suffix) { [Environment]::GetEnvironmentVariable("MQ_REMOTE_TEST_$suffix") }
 function Get-AgentScript($m, [string]$action, [System.Collections.IDictionary]$vars) {
@@ -327,13 +327,47 @@ function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60) {
     if ($m.Os -eq 'windows') { $bytes += [byte]0 }     # the bootstrap's end mark (see Get-BootText)
     try { [void]$p.Start() } catch { return [pscustomobject]@{ Code = 255; Out = ''; Err = $_.Exception.Message; Secs = 0; Bytes = $bytes.Length } }
     $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
-    try { $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length); $p.StandardInput.Close() } catch { }
-    if (-not $p.WaitForExit($timeoutSec * 1000)) { try { $p.Kill() } catch { }; return [pscustomobject]@{ Code = 255; Out = ''; Err = "timed out after $timeoutSec s"; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length } }
+    # The write of the script is inside the timeout too: a child that never reads its stdin (a stalled ssh, a full pipe) would block a synchronous write for ever. The write is
+    # asynchronous; the write and the child's exit share one deadline, and a child still there at it is ended.
+    $timedOut = { try { $p.Kill() } catch { }; [pscustomobject]@{ Code = 255; Out = ''; Err = "timed out after $timeoutSec s"; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length } }
+    $writeTask = $null
+    try { $writeTask = $p.StandardInput.BaseStream.WriteAsync($bytes, 0, $bytes.Length) } catch { }
+    if ($writeTask) {
+        $wrote = $false
+        try { $wrote = $writeTask.Wait([Math]::Max(0, [int]($timeoutSec * 1000 - $sw.ElapsedMilliseconds))) } catch { $wrote = $true }     # a write that failed (the child ended) is over, not stuck
+        if (-not $wrote) { $r = & $timedOut; try { [void]$writeTask.Exception } catch { }; return $r }
+        try { $p.StandardInput.Close() } catch { }
+    }
+    if (-not $p.WaitForExit([Math]::Max(0, [int]($timeoutSec * 1000 - $sw.ElapsedMilliseconds)))) { return (& $timedOut) }
     $p.WaitForExit()
     $err = $errTask.Result
     # the watchdog writes nothing (a stderr write could block its exit): its exit code says it
     if ($p.ExitCode -eq 124 -and -not $err.Trim()) { $err = 'rc: this call was ended by its watchdog (exit 124)' }
     [pscustomobject]@{ Code = $p.ExitCode; Out = $outTask.Result; Err = $err; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length }
+}
+
+# Runs a program with stdin closed and stdout and stderr captured, and waits at most $timeoutSec seconds: past it the program and everything it started is ended (taskkill /T:
+# a `git push` has an ssh below it) and the answer is @{ TimedOut = $true; Code = 124 }. @{ Code; Out; Err; TimedOut }. Nothing waits for ever on the program's own idea of when to end.
+function Invoke-BoundedProcess([string]$file, [string[]]$arguments, [int]$timeoutSec, [string]$workDir = '') {
+    $line = ($arguments | ForEach-Object { '"' + ("$_" -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }) -join ' '
+    $psi = New-Object Diagnostics.ProcessStartInfo $file, $line
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    if ($workDir) { $psi.WorkingDirectory = $workDir }
+    $p = New-Object Diagnostics.Process; $p.StartInfo = $psi
+    try { [void]$p.Start() } catch { return @{ Code = 127; Out = ''; Err = $_.Exception.Message; TimedOut = $false } }
+    $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
+    try { $p.StandardInput.Close() } catch { }
+    $timedOut = $false
+    if (-not $p.WaitForExit($timeoutSec * 1000)) {
+        $timedOut = $true
+        try { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null } catch { }
+        try { $p.Kill() } catch { }
+        [void]$p.WaitForExit(15000)
+    } else { $p.WaitForExit() }
+    $out = ''; $err = ''
+    try { if ($outTask.Wait(5000)) { $out = $outTask.Result }; if ($errTask.Wait(5000)) { $err = $errTask.Result } } catch { }
+    @{ Code = $(if ($timedOut) { 124 } else { $p.ExitCode }); Out = $out; Err = $err; TimedOut = $timedOut }
 }
 
 # ---- poll line: RC|state|exit|age|offset|base64|infra|peak|usage ----

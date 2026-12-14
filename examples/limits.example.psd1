@@ -7,6 +7,9 @@
     # CPU-seconds in Seconds in a row. Output does not count as progress (a progress heartbeat prints for hours from a hung step). A run that waits
     # for a slot or a lock is not running yet: the clock starts with the command. Pick Seconds above the longest wait of a healthy command with an idle tree.
     Idle    = @{ Seconds = 600; CpuSeconds = 2 }
+    # Dispatcher = seconds a run on the dispatcher (this controller) may last when nothing else gives it a limit: not -Limit, not a rule or a class row here, not the ranking's formula for the
+    # dispatcher's entry. Every run on the dispatcher has a limit and the hang rule above; a wrapper's wait for a shared slot counts in it. Default 3600.
+    Dispatcher = 3600
     # Limit = seconds the command may run (counted from its start). Set it from measured runs: about 1.5 x the longest healthy run, rounded up.
     # A class that runs a script with a watch of its own (a step runner that samples CPU every few seconds) adds a few CPU-seconds to the tree over 600 s:
     # give that class a higher CpuSeconds than the default so that its own watch is not mistaken for work.

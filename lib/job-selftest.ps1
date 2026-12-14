@@ -318,7 +318,7 @@ function Invoke-JobSelfTest {
         Remove-Item "$root\runs.log"
         $s = & $session 'R' 'R' 'build' (& $waitGate 'go2')
         [void](& $until { (& $log) -contains 'R|mini|start' })
-        Set-Content "$root\busy\mini" 'drain'
+        Set-Content "$root\busy\mini" 'drain until=2099-01-01T00:00'      # (a flag with no end is permanent: the machine is absent for placement, not waited for)
         $s2 = & $session 'R2' 'R2' 'build' $quick
         $ok = & $until { (& $log) -contains 'R2|builder|exit 0' }
         Check 'busy drain: a new job goes to builder while mini drains' $ok
@@ -335,7 +335,7 @@ function Invoke-JobSelfTest {
         $s = & $session 'N' 'N' 'build' (& $waitGate 'go3')
         [void](& $until { (& $log) -contains 'N|mini|start' })
         $t0 = Get-Date
-        Set-Content "$root\busy\mini" 'now'
+        Set-Content "$root\busy\mini" 'now until=2099-01-01T00:00'
         $stopped = & $until { (& $log) -contains 'N|mini|preempted' } 10
         $secs = ((Get-Date) - $t0).TotalSeconds
         Check ("busy now: mini's job stopped within 10 s ({0:N1} s)" -f $secs) $stopped
@@ -346,7 +346,7 @@ function Invoke-JobSelfTest {
         Check 'journal: the preempted attempt on mini is `infra`, the rerun on builder `ok`' ((@((& $jrn 'N').attempts) | ForEach-Object { "$($_.machine):$($_.outcome)" }) -join ',' -eq 'mini:infra,builder:ok')
 
         # a job that has to wait for its only machine (window runs on builder only; its busy flag is set): the journal says why, then clears it
-        Set-Content "$root\busy\builder" 'drain'
+        Set-Content "$root\busy\builder" 'drain until=2099-01-01T00:00'
         $s = & $session 'WB' 'WB' 'window' $quick
         Check 'journal: waiting for builder''s busy flag is written (state waiting, "busy flag", place 1 of 1, no attempt yet)' ((& $until { $script:jwb = & $jrn 'WB'; $script:jwb.state -eq 'waiting' -and $script:jwb.wait }) -and @($script:jwb.wait.machines | Where-Object { $_.machine -eq 'builder' -and $_.why -eq 'busy flag' }).Count -eq 1 -and $script:jwb.wait.position -eq 1 -and $script:jwb.wait.of -eq 1 -and @($script:jwb.attempts).Count -eq 0)
         Remove-Item "$root\busy\builder"

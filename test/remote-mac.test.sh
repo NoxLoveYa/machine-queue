@@ -17,6 +17,8 @@ dead() { ! kill -0 "$1" 2>/dev/null; }
 wait_gone() { local i=0; while kill -0 "$1" 2>/dev/null && [ $i -lt "${2:-250}" ]; do sleep 0.2; i=$((i + 1)); done; ! kill -0 "$1" 2>/dev/null; }
 wait_for() { local i=0; while ! grep -qE -- "$2" "$1" 2>/dev/null && [ $i -lt "${3:-250}" ]; do sleep 0.2; i=$((i + 1)); done; grep -qE -- "$2" "$1" 2>/dev/null; }
 has() { grep -qE -- "$2" "$1"; }
+# the pid of a run's command: `child` is `<pid> <start>`
+cpid() { cut -d' ' -f1 "$1" 2>/dev/null; }
 lacks() { ! grep -qE -- "$2" "$1" 2>/dev/null; }
 # watchdog text with its limit
 dog() { sed "s/@@SEC@@/$1/" "$REMOTE_DIR/watchdog.sh"; }
@@ -321,8 +323,8 @@ write_job "$RB" b "true"
 start_run() { env ACTION=start ROOT="$W/root" RUN_ID="$1" RUNNER_B64="$(b64 "$2")" JOB_B64="$(b64 "$W/job-$1.sh")" bash "$REMOTE_DIR/agent.sh"; }
 start_run "$RA" "$REMOTE_DIR/runner.sh" > "$W/startA.out" 2>&1
 track "$(sed -n 's/^RC-STARTED //p' "$W/startA.out")"
-wait_for "$W/root/run/$RA/child" '^[0-9]+$' 300
-track "$(cat "$W/root/run/$RA/child" 2>/dev/null)" "$(cut -d' ' -f1 "$W/root/run/$RA/pid" 2>/dev/null)"
+wait_for "$W/root/run/$RA/child" '^[0-9]+( |$)' 300
+track "$(cpid "$W/root/run/$RA/child")" "$(cut -d' ' -f1 "$W/root/run/$RA/pid" 2>/dev/null)"
 check "runner swap: run A started and its command runs" has "$W/root/run/$RA/state" '^running$'
 runner_names_run() { local c; c="$(ps -o command= -p "$(cut -d' ' -f1 "$W/root/run/$RA/pid")" 2>/dev/null)"; case "$c" in *"bin/runner.sh"*"$W/root/run/$RA"*) return 0 ;; esac; return 1; }
 # What a checkout without this code does: it rewrites the shared bin/runner.sh IN PLACE (the same inode) with its own runner text.
@@ -353,9 +355,9 @@ S1=$!
 start_run "$RC7" "$REMOTE_DIR/runner.sh" > "$W/startC2.out" 2>&1 &
 S2=$!
 wait "$S1" "$S2"
-wait_for "$RDC/child" '^[0-9]+$' 300
+wait_for "$RDC/child" '^[0-9]+( |$)' 300
 PC1="$(sed -n 's/^RC-STARTED //p' "$W/startC1.out")"; PC2="$(sed -n 's/^RC-STARTED //p' "$W/startC2.out")"
-track "$PC1" "$PC2" "$(cat "$RDC/child" 2>/dev/null)" "$(cut -d' ' -f1 "$RDC/pid" 2>/dev/null)"
+track "$PC1" "$PC2" "$(cpid "$RDC/child")" "$(cut -d' ' -f1 "$RDC/pid" 2>/dev/null)"
 # runner processes of the run: bash processes whose command line names <run>/bin/runner.sh, not counting their own forks (a subshell has the same command line)
 count_runners() {
   ps -axo pid=,ppid=,command= | awk -v rd="$RDC/bin/runner.sh" '
@@ -418,8 +420,8 @@ val() { cat "$1" 2>/dev/null; }
 marked() { pgrep -f "$1" 2>/dev/null | grep -v "^$$\$" | head -1; }
 RH=20261213-160000-aaa1; RDH="$W/root/run/$RH"
 start_with "$RH" h1 "bash -c 'while :; do echo beat; sleep 1; done # hungmark-aaa1'" "$(printf 'JOB_IDLE_SECONDS=6\nJOB_IDLE_CPU=1')"
-wait_for "$RDH/child" '^[0-9]+$' 150
-track "$(val "$RDH/child")"
+wait_for "$RDH/child" '^[0-9]+( |$)' 150
+track "$(cpid "$RDH/child")"
 wait_for "$RDH/exit" '^[0-9]+$' 300
 check "hung: the run ends with exit 124 (not 3, not the command's)" has "$RDH/exit" '^124$'
 check "hung: the reason is in infra: 'hung: no CPU for N s (tree: ...)' with a process of the group named" has "$RDH/infra" '^hung: no CPU for [0-9]+ s \(tree: .+ [0-9]+ [0-9.]+ s'
@@ -432,8 +434,8 @@ check "hung: the poll line carries exit 124 and the reason (what the follower re
 
 RL=20261213-160001-aaa2; RDL="$W/root/run/$RL"
 start_with "$RL" l1 "bash -c 'while :; do echo x; sleep 1; done # limitmark-aaa2'" "$(printf 'JOB_LIMIT=5\nJOB_IDLE_SECONDS=0')"
-wait_for "$RDL/child" '^[0-9]+$' 150
-track "$(val "$RDL/child")"
+wait_for "$RDL/child" '^[0-9]+( |$)' 150
+track "$(cpid "$RDL/child")"
 wait_for "$RDL/exit" '^[0-9]+$' 300
 check "limit: the runner ends the command itself at JOB_LIMIT: exit 124" [ "$(val "$RDL/exit")" = 124 ]
 check "limit: the reason is 'time limit 5 s', a limit file, no stop file" [ "$(val "$RDL/infra")" = 'time limit 5 s' -a -f "$RDL/limit" -a ! -f "$RDL/stop" ]
@@ -443,10 +445,10 @@ check "limit: its process group is gone" [ -z "$(marked limitmark-aaa2)" ]
 # test watches a whole window (4 s) and two ticks (2 s each) go by with no hung file and no exit; only then the test makes the go file and the command ends
 RB2=20261213-160002-aaa3; RDB="$W/root/run/$RB2"; GOB="$W/busy-go"
 start_with "$RB2" b1 "bash -c 'i=0; while [ ! -f \"\$1\" ] && [ \$i -lt 5000000 ]; do i=\$((i + 1)); done; echo spun' x '$GOB'" "$(printf 'JOB_IDLE_SECONDS=4\nJOB_IDLE_CPU=1')"
-wait_for "$RDB/child" '^[0-9]+$' 150
-track "$(val "$RDB/child")"
+wait_for "$RDB/child" '^[0-9]+( |$)' 150
+track "$(cpid "$RDB/child")"
 # the command is the leader of a process group of its own (set -m): the hang rule and every stop end that group, never the runner's
-own_group() { local c rp; c="$(val "$RDB/child")"; rp="$(cut -d' ' -f1 "$RDB/pid")"; [ "$(ps -o pgid= -p "$c" | tr -d ' ')" = "$c" ] && [ "$(ps -o pgid= -p "$rp" | tr -d ' ')" != "$c" ]; }
+own_group() { local c rp; c="$(cpid "$RDB/child")"; rp="$(cut -d' ' -f1 "$RDB/pid")"; [ "$(ps -o pgid= -p "$c" | tr -d ' ')" = "$c" ] && [ "$(ps -o pgid= -p "$rp" | tr -d ' ')" != "$c" ]; }
 check "group: the command leads a process group of its own, apart from the runner's" own_group
 w=0; while [ $w -lt 8 ] && [ ! -f "$RDB/exit" ] && [ ! -f "$RDB/hung" ]; do sleep 1; w=$((w + 1)); done
 check "busy: a window and two ticks with the spin in the group: no hung file, the run still going" [ ! -f "$RDB/hung" -a ! -f "$RDB/exit" ]
@@ -465,8 +467,8 @@ bash -c 'i=0; while [ ! -f "$1" ] && [ $i -lt 5000000 ]; do i=$((i + 1)); done; 
 wait
 EOS
 start_with "$RB3" b3 "bash $W/spinchild.sh $GOC" "$(printf 'JOB_IDLE_SECONDS=4\nJOB_IDLE_CPU=1')"
-wait_for "$RDC/child" '^[0-9]+$' 150
-track "$(val "$RDC/child")"
+wait_for "$RDC/child" '^[0-9]+( |$)' 150
+track "$(cpid "$RDC/child")"
 w=0; while [ $w -lt 8 ] && [ ! -f "$RDC/exit" ] && [ ! -f "$RDC/hung" ]; do sleep 1; w=$((w + 1)); done
 check "busy child outside the group: a window and two ticks, no hung file, the run still going" [ ! -f "$RDC/hung" -a ! -f "$RDC/exit" ]
 : > "$GOC"
@@ -477,8 +479,8 @@ check "busy child outside the group: exit 0 and its output" rb3_ok
 # a stop by hand (WHY=hand) is exit 130 with its own reason; a stop of any other kind stays exit 3, infrastructure
 RS=20261213-160003-aaa4; RDS="$W/root/run/$RS"
 start_with "$RS" s1 "bash -c 'sleep 120 # handmark-aaa4'" "JOB_IDLE_SECONDS=0"
-wait_for "$RDS/child" '^[0-9]+$' 150
-track "$(val "$RDS/child")"
+wait_for "$RDS/child" '^[0-9]+( |$)' 150
+track "$(cpid "$RDS/child")"
 env ACTION=stop ROOT="$W/root" RUN_ID="$RS" WHY=hand bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RS.out" 2>&1
 wait_for "$RDS/exit" '^[0-9]+$' 100
 check "stop by hand: exit 130" [ "$(val "$RDS/exit")" = 130 ]
@@ -486,11 +488,84 @@ check "stop by hand: the reason 'stopped by hand: -Stop' and the stop file says 
 check "stop by hand: its process group is gone" [ -z "$(marked handmark-aaa4)" ]
 RS2=20261213-160004-aaa5; RDS2="$W/root/run/$RS2"
 start_with "$RS2" s2 "bash -c 'sleep 120 # plainmark-aaa5'" "JOB_IDLE_SECONDS=0"
-wait_for "$RDS2/child" '^[0-9]+$' 150
-track "$(val "$RDS2/child")"
+wait_for "$RDS2/child" '^[0-9]+( |$)' 150
+track "$(cpid "$RDS2/child")"
 env ACTION=stop ROOT="$W/root" RUN_ID="$RS2" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RS2.out" 2>&1
 wait_for "$RDS2/exit" '^[0-9]+$' 100
 check "stop (any other kind): exit 3 and 'stopped by -Stop' as before (the follower's own limit stop, an internal stop)" [ "$(val "$RDS2/exit")" = 3 -a "$(val "$RDS2/infra")" = 'stopped by -Stop' ]
+
+# ---- 11. Q7 round 0: a runner that dies takes its command with it (H3), a run whose runner is gone is closed (M6), a full disk still ends the run (M5) ----
+pstart_of() { ps -o lstart= -p "$1" 2>/dev/null | sed -E 's/^ +//; s/ +$//; s/ +/ /g'; }
+# H3: kill -9 of the runner (no trap runs): its command, in a process group of its own, must not go on with no limit and no watchdog
+RK=20261214-170000-aaa1; RDK="$W/root/run/$RK"
+start_with "$RK" k1 "bash -c 'sleep 120 # killmark-aaa1'" "JOB_IDLE_SECONDS=0"
+wait_for "$RDK/child" '^[0-9]+( |$)' 150
+KC="$(cpid "$RDK/child")"; KR="$(cut -d' ' -f1 "$RDK/pid")"; track "$KC" "$KR"
+check "runner killed: the child file is '<pid> <start>' (the start is what lets anyone end the command later without hitting a stranger)" has "$RDK/child" '^[0-9]+ [A-Z][a-z][a-z] '
+kill -9 "$KR"
+wait_gone "$KC" 30
+check "runner killed (kill -9): the command is gone within 6 s (it was left running for ever)" gone_pid "$KC"
+wait_for "$RDK/exit" '^[0-9]+$' 50
+check "runner killed: the run ends: exit 3, the reason 'runner died', state done, no child file" [ "$(val "$RDK/exit")" = 3 -a -n "$(grep -E '^runner died' "$RDK/infra")" -a "$(val "$RDK/state")" = done -a ! -f "$RDK/child" ]
+check "runner killed: the log says the command was ended, and the worktree lock of the dead runner is freed" bash -c "grep -q 'the runner died; its command (pid $KC) was ended' '$RDK/log' && [ ! -d '$W/root/lock/k1' ]"
+# the same with a stop by hand written first (agent stop kills a runner that does not answer): the run ends as that stop does, exit 130
+RK2=20261214-170002-aaa3; RDK2="$W/root/run/$RK2"
+start_with "$RK2" k2 "bash -c 'sleep 120 # killmark-aaa3'" "JOB_IDLE_SECONDS=0"
+wait_for "$RDK2/child" '^[0-9]+( |$)' 150
+KC2="$(cpid "$RDK2/child")"; KR2="$(cut -d' ' -f1 "$RDK2/pid")"; track "$KC2" "$KR2"
+echo hand > "$RDK2/stop"; kill -9 "$KR2"
+wait_for "$RDK2/exit" '^[0-9]+$' 80
+check "runner killed after a stop by hand: exit 130 and the command is gone" bash -c "[ \"\$(cat '$RDK2/exit')\" = 130 ] && ! kill -0 $KC2 2>/dev/null"
+
+# M6: prepare closes the run of a runner that is gone (no exit, a dead pid, a heartbeat older than twice the poll limit), and ends its command if it still lives
+DEADPID=61000; while kill -0 "$DEADPID" 2>/dev/null; do DEADPID=$((DEADPID + 1)); done
+mkrun() {     # $1 run id, $2 pid file text, $3 heartbeat age in seconds, $4 child file text ('' = none); makes the folder $W/root/run/$1 with a job file
+  local d="$W/root/run/$1"; mkdir -p "$d"
+  write_job "$1" "m6-$1" true; cp "$W/job-$1.sh" "$d/job.sh"
+  printf %s "$2" > "$d/pid"; : > "$d/log"; echo 1 > "$d/heartbeat"
+  touch -t "$(date -v-"$3"S +%Y%m%d%H%M.%S)" "$d/heartbeat"
+  [ -n "$4" ] && printf %s "$4" > "$d/child"
+  return 0
+}
+sleep 300 & ORPH=$!; track "$ORPH"
+RM1=20261214-170010-aaa4; RM2=20261214-170011-aaa5; RM3=20261214-170012-aaa6
+mkrun "$RM1" "$DEADPID 123" 2000 "$ORPH $(pstart_of "$ORPH")"
+sleep 300 & ORPH2=$!; track "$ORPH2"
+mkrun "$RM2" "$DEADPID 123" 100 "$ORPH2 $(pstart_of "$ORPH2")"
+sleep 300 & ORPH3=$!; track "$ORPH3"
+# a runner that lives: a process whose command line names its run folder, with its start recorded
+bash -c 'sleep 300; : "$0"' "$W/root/run/$RM3/bin/runner.sh" & LIVER=$!; track "$LIVER"
+mkrun "$RM3" "$LIVER $(pstart_of "$LIVER")" 2000 "$ORPH3 $(pstart_of "$ORPH3")"
+env ACTION=prepare ROOT="$W/root" bash "$REMOTE_DIR/agent.sh" > "$W/prepare6.out" 2>&1
+check "prepare (M6): a run with a dead runner and an old heartbeat is closed: exit 3, 'runner gone ...', the log says so" bash -c "[ \"\$(cat '$W/root/run/$RM1/exit')\" = 3 ] && grep -q '^runner gone (machine restarted or runner killed)' '$W/root/run/$RM1/infra' && grep -q 'runner is gone' '$W/root/run/$RM1/log'"
+wait_gone "$ORPH" 30
+check "prepare (M6): its command, still running, was ended (the child file named its pid and start)" gone_pid "$ORPH"
+check "prepare (M6): a run with a young heartbeat is left alone, command and all" bash -c "[ ! -f '$W/root/run/$RM2/exit' ] && kill -0 $ORPH2"
+check "prepare (M6): a run whose runner lives is left alone whatever its heartbeat says" bash -c "[ ! -f '$W/root/run/$RM3/exit' ] && kill -0 $ORPH3 && kill -0 $LIVER"
+# -Stop of a run whose runner is gone ends its command too (it used to leave it)
+sleep 300 & ORPH4=$!; track "$ORPH4"
+RM4=20261214-170013-aaa7; mkrun "$RM4" "$DEADPID 123" 10 "$ORPH4 $(pstart_of "$ORPH4")"
+env ACTION=stop ROOT="$W/root" RUN_ID="$RM4" bash "$REMOTE_DIR/agent.sh" > "$W/stop6.out" 2>&1
+wait_gone "$ORPH4" 30
+check "stop (H3): a run whose runner is gone: the stop ends its command and closes the run (exit 3)" bash -c "kill -0 $ORPH4 2>/dev/null; [ \$? -ne 0 ] && [ \"\$(cat '$W/root/run/$RM4/exit')\" = 3 ]"
+# a child file whose start does not match (a pid that now belongs to a stranger) ends nothing
+sleep 300 & STRANGER=$!; track "$STRANGER"
+RM5=20261214-170014-aaa8; mkrun "$RM5" "$DEADPID 123" 2000 "$STRANGER Mon Jan  1 00:00:00 2001"
+env ACTION=prepare ROOT="$W/root" bash "$REMOTE_DIR/agent.sh" > "$W/prepare6b.out" 2>&1
+check "prepare (M6): a child file whose start is not the process's start (a stranger with a reused pid) ends nothing: the run is closed, the process lives" bash -c "[ \"\$(cat '$W/root/run/$RM5/exit')\" = 3 ] && kill -0 $STRANGER"
+
+# M5: the run folder cannot be written (test hook: every write of the runner fails until it clears the log): the exit file still appears and the reason says so
+RF=20261214-170020-aaa9; RDF="$W/root/run/$RF"
+printf 'now' > "$W/root/busy"
+start_with "$RF" f1 "bash -c 'sleep 5'" "$(printf 'JOB_TEST_DISK_FULL=1')"
+wait_for "$RDF/exit" '^[0-9]+$' 150
+rm -f "$W/root/busy"
+check "disk full (M5): the run still ends with its exit file (3)" [ "$(val "$RDF/exit")" = 3 ]
+check "disk full (M5): the reason is 'disk full on <root>: ...' (the log was cleared to make room), the hook is lifted" bash -c "grep -q '^disk full on $W/root: preempted' '$RDF/infra' && [ ! -f '$RDF/testfull' ]"
+RF2=20261214-170021-aaa0; RDF2="$W/root/run/$RF2"
+start_with "$RF2" f2 "bash -c 'echo hello'" "$(printf 'JOB_TEST_DISK_FULL=1')"
+wait_for "$RDF2/exit" '^[0-9]+$' 150
+check "disk full (M5): a command that ran and ended keeps its own exit code (0) and the exit file is written although state and usage writes failed" [ "$(val "$RDF2/exit")" = 0 ]
 
 # ---- 7. submodules: the runner builds each one from repo.git (refs wipsub/<worktree>/<key of its path>), nested ones too, never from the URL ----
 # The repositories are made by hand the way the controller's sync leaves them: the parent's commit has the gitlinks, the submodule's commit has the nested

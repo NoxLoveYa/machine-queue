@@ -20,6 +20,7 @@ for i in 1 2 3; do ME_START="$(pstart $$)"; [ -n "$ME_START" ] && break; sleep 0
 ME="$$ $ME_START"
 echo "$ME" > "$RUNDIR/pid"
 date +%s > "$RUNDIR/polled"      # the poller's clock starts now
+[ -n "$JOB_TEST_DISK_FULL" ] && : > "$RUNDIR/testfull"      # test hook: the run folder cannot be written (see testfull below)
 eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null)"
 # The machine's PathAppend goes last, so what the system provides still wins.
 PFX="${JOB_PREFIX:-mq}"
@@ -39,8 +40,30 @@ HELD=()
 CHILD=
 
 log() { echo "remote: $*"; }
-state() { printf %s "$1" > "$RUNDIR/state"; }
-infra() { printf %s "$1" | tr '|\r\n' '   ' > "$RUNDIR/infra"; }
+# Writes of the run's own files never end the runner when they fail (the disk is full): the exit file must still appear. `testfull` is the test hook (job file
+# JOB_TEST_DISK_FULL): while that file exists in the run folder every write below fails, until free_room has run.
+testfull() { [ -f "$RUNDIR/testfull" ]; }
+# The log is the one big file of this run: when nothing else can be written its text goes, so that the reason and the exit file fit (fd 1 is in append mode: it goes on at the new end).
+free_room() { : > "$RUNDIR/log" 2>/dev/null; rm -f "$RUNDIR/testfull"; }
+# $1 = file, $2 = text: whole through a rename; in place when there is no room for the temp file; as the last resort after free_room. 0 = written.
+put_file() {
+  if ! testfull; then
+    printf %s "$2" > "$1.tmp" 2>/dev/null && mv -f "$1.tmp" "$1" 2>/dev/null && return 0
+    printf %s "$2" > "$1" 2>/dev/null && return 0
+  fi
+  free_room
+  printf %s "$2" > "$1.tmp" 2>/dev/null && mv -f "$1.tmp" "$1" 2>/dev/null && return 0
+  printf %s "$2" > "$1" 2>/dev/null
+}
+state() { testfull && return 1; printf %s "$1" > "$RUNDIR/state" 2>/dev/null; }
+# The reason of an end the runner chose. When it cannot be written the log is cleared for room and the reason says `disk full on <root>`.
+infra() {
+  local t
+  t="$(printf %s "$1" | tr '|\r\n' '   ')"
+  if ! testfull && printf %s "$t" > "$RUNDIR/infra" 2>/dev/null; then return 0; fi
+  free_room
+  printf 'disk full on %s: %s' "$JOB_ROOT" "$t" > "$RUNDIR/infra" 2>/dev/null
+}
 # Every pid of the tree below $1 (children first), as a list.
 tree_pids() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do tree_pids "$c"; done; echo "$1"; }
 # TERM to the command's whole process group (it runs in its own, `set -m` below: also a child forked while we kill) and to every pid of
@@ -64,7 +87,7 @@ finish() {
   local code=$1 d
   for d in "${HELD[@]}"; do [ "$(cat "$d/pid" 2>/dev/null)" = "$ME" ] && rm -rf "$d"; done
   state done
-  echo "$code" > "$RUNDIR/exit.tmp" && mv "$RUNDIR/exit.tmp" "$RUNDIR/exit"
+  put_file "$RUNDIR/exit" "$code"
   exit "$code"
 }
 on_stop() {
@@ -108,7 +131,7 @@ IDLE_CS="$(awk -v c="${JOB_IDLE_CPU:-2}" 'BEGIN { printf "%d", c * 100 }')"
     date +%s > "$RUNDIR/heartbeat"
     if [ -f "$RUNDIR/child" ]; then
       why=
-      pg="$(cat "$RUNDIR/child" 2>/dev/null)"
+      pg="$(cut -d' ' -f1 "$RUNDIR/child" 2>/dev/null)"      # `child` is `<pid> <start>`: the group is the pid
       now=$(date +%s); [ -z "$t0" ] && t0=$now
       # ONE sample of the command's tree per loop (2 s) serves the usage file and the hang rule, whether the rule is on or not: the union of the process group
       # (what `ps -g` lists) and every descendant of its leader (what tree_pids walks: a child that left the group), from one `ps` call; one row per process:
@@ -176,14 +199,37 @@ IDLE_CS="$(awk -v c="${JOB_IDLE_CPU:-2}" 'BEGIN { printf "%d", c * 100 }')"
       # leaves no peak file (the journal then keeps no field). `ps -g <pgid>` selects by process group on macOS (it lists
       # the group's members, same as filtering `ps -axo pgid,rss`). The file is written whole through a rename (a poll never reads half a
       # number), and not once `child` is gone: the main flow writes `exit` after that, and a late sample must not change what a poll reads.
-      kb="$(ps -o rss= -g "$(cat "$RUNDIR/child" 2>/dev/null)" 2>/dev/null | awk '{s += $1} END {print s + 0}')"
+      kb="$(ps -o rss= -g "$(cut -d' ' -f1 "$RUNDIR/child" 2>/dev/null)" 2>/dev/null | awk '{s += $1} END {print s + 0}')"
       mb=$(( (${kb:-0} + 1023) / 1024 ))
       if [ "$mb" -gt "$peak" ] && [ -f "$RUNDIR/child" ]; then
         peak=$mb; echo "$peak" > "$RUNDIR/peak.tmp" && mv -f "$RUNDIR/peak.tmp" "$RUNDIR/peak"
       fi
     fi
     sleep 2
-  done ) </dev/null >/dev/null 2>&1 &
+  done
+  # The loop ends because the runner is gone. With an `exit` file it ended the run itself. Without one it was killed or crashed (kill -9, the OOM killer): its command must not
+  # outlive it (nothing else would end it: no limit, no watchdog, no exit file), and the run must end as infrastructure so that the poller and the queue move on. The command is
+  # ended only when it is still the process `child` names (`<pid> <start>`: a reused pid is a stranger); the locks the runner held are freed.
+  if [ ! -f "$RUNDIR/exit" ]; then
+    cf="$(cat "$RUNDIR/child" 2>/dev/null)"; cp="${cf%% *}"; cs="${cf#* }"
+    if [ -n "$cf" ] && [ "$cf" != "$cp" ] && [ -n "$cp" ] && [ "$(pstart "$cp")" = "$cs" ]; then
+      killtree "$cp"
+      echo "remote: the runner died; its command (pid $cp) was ended" >> "$RUNDIR/log"
+    else
+      echo "remote: the runner died" >> "$RUNDIR/log"
+    fi
+    while read -r d; do [ -n "$d" ] && [ "$(cat "$d/pid" 2>/dev/null)" = "$ME" ] && rm -rf "$d"; done < "$RUNDIR/held" 2>/dev/null
+    rm -f "$RUNDIR/child"
+    # a `stop` file says who killed it: -Stop (agent `stop` kills a runner that does not answer) ends as that stop does; otherwise the runner died on its own
+    ec=3; why='runner died (killed or crashed); its command was ended'
+    if [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then ec=130; why='stopped by hand: -Stop (the runner was killed by pid)'
+    elif [ -f "$RUNDIR/stop" ]; then why='stopped by -Stop (the runner was killed by pid)'; fi
+    if [ ! -f "$RUNDIR/exit" ]; then
+      printf %s "$why" > "$RUNDIR/infra" 2>/dev/null
+      printf %s done > "$RUNDIR/state" 2>/dev/null
+      printf %s "$ec" > "$RUNDIR/exit.dead" 2>/dev/null && mv -f "$RUNDIR/exit.dead" "$RUNDIR/exit" 2>/dev/null || printf %s "$ec" > "$RUNDIR/exit" 2>/dev/null
+    fi
+  fi ) </dev/null >/dev/null 2>&1 &
 
 # A lock is a folder made atomically (mkdir) with its owner `<pid> <start>` inside. Its owner is "gone" when the pid is dead or now has
 # another start time (a reused pid is a stranger). A stale lock is taken over by renaming it away (atomic: only one contender wins),
@@ -323,7 +369,7 @@ set -m
 ( trap - TERM INT HUP; exec "${JOB_CMD[@]}" ) </dev/null &
 CHILD=$!
 set +m
-echo "$CHILD" > "$RUNDIR/child"
+echo "$CHILD $(pstart "$CHILD")" > "$RUNDIR/child"      # `<pid> <start>`: whoever ends a command whose runner died knows it is still this process
 trap on_stop TERM INT HUP
 [ -f "$RUNDIR/stop" ] && on_stop
 wait "$CHILD"

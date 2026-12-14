@@ -125,6 +125,7 @@ $ra = Get-RemoteAttemptArgs $S $mb @('make') ([pscustomobject]@{ Id = 'id3'; Cla
 Assert-True ((@($ra.All) -join ' ') -match '-IdleCpu 0\.5 ' -and (@($ra.All) -join ' ') -match '-Env APP_DATA=C:\\mq\\data -Env APP_DATA_REQUIRED=1') 'remote args: a class entry''s Env goes as -Env NAME=VALUE with {root} replaced by the machine''s root; the idle CPU keeps its decimals'
 
 # ---- a remote attempt against a stub of `mq remote` ----
+$realRemoteScript = ${function:Invoke-RemoteScript}
 $script:calls = @(); $script:answers = @()
 function Invoke-RemoteScript([string[]]$a, [string]$rf, [string]$exe = '') {
     $script:calls += , @($a)
@@ -152,7 +153,101 @@ $script:answers = @([pscustomobject]@{ Code = 124; Res = ([pscustomobject]@{ cod
 $out = @(& { Invoke-JobAttempt $S2 $mb @('make') $tk '' $null $null } 6>&1)
 $res = @($out | Where-Object { $_ -is [hashtable] })[0]
 Assert-True ($res.Code -eq 124 -and -not $res.Abandoned -and (@($out | ForEach-Object { "$_" }) -join "`n") -match 'ENDED: hung: no CPU for 600 s .*exit 124 \(it is not retried\)') 'remote attempt: a hang stop is exit 124, a result and not infrastructure, and the line says it is not retried'
-Remove-Item Function:\Invoke-RemoteScript
+Remove-Item Function:\Invoke-RemoteScript; Set-Item Function:\Invoke-RemoteScript $realRemoteScript
+
+# ---- Q7 round 0: nothing `mq job` starts or waits for can run for ever ----
+$hostExe0 = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+$scratch = New-TestRoot
+function Wait-Until([scriptblock]$cond, [int]$sec = 30) { $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt $sec) { if (& $cond) { return $true }; Start-Sleep -Milliseconds 100 }; $false }
+function Alive0([int]$id) { [bool](Get-Process -Id $id -ErrorAction SilentlyContinue) }
+function Read-Pid([string]$f) { try { [int]((Get-Content -LiteralPath $f -ErrorAction Stop | Select-Object -First 1).Trim()) } catch { 0 } }
+# the dispatcher's "wrapper": a program that says its pid and then waits for ever (300 s at most, so a leak ends); another that ends at once
+$stubSleep = Join-Path $scratch 'stub-sleep.ps1'; Write-TestFile $stubSleep 'Set-Content -LiteralPath $env:MQ_STUB_PID -Value $PID; Start-Sleep -Seconds 300'
+$stubExit = Join-Path $scratch 'stub-exit.ps1'; Write-TestFile $stubExit 'exit 7'
+$rkW = @{ Dispatcher = @{ Name = 'desktop'; Wrapper = @($hostExe0, '-NoProfile', '-File', $stubSleep) } }
+$rkX = @{ Dispatcher = @{ Name = 'desktop'; Wrapper = @($hostExe0, '-NoProfile', '-File', $stubExit) } }
+$SD = { param($rk) @{ Top = $repo; Ranking = $rk; Project = @{ Name = 't' }; DispatcherName = 'desktop'; Local = $true } }
+$stubPids = New-Object Collections.ArrayList
+try {
+    # H2: a run on the dispatcher ends at its limit, and at the hang rule's window
+    $env:MQ_STUB_PID = Join-Path $scratch 'limit.pid'
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-DispatcherRun (& $SD $rkW) @('x') 'lbl' 'why' '' 'FALLBACK' 5 @{ Seconds = 0; CpuSeconds = 2 }
+    $p1 = Read-Pid $env:MQ_STUB_PID; if ($p1) { [void]$stubPids.Add($p1) }
+    Assert-True ($r -is [hashtable] -and $r.Code -eq 124 -and $r.Reason -eq 'time limit 5 s' -and $sw.Elapsed.TotalSeconds -lt 40 -and $p1 -gt 0 -and -not (Alive0 $p1)) "dispatcher run: past its limit (5 s) the run's process is ended: exit 124, reason `time limit 5 s` ($([int]$sw.Elapsed.TotalSeconds) s)"
+    $env:MQ_STUB_PID = Join-Path $scratch 'hang.pid'
+    $sw.Restart()
+    $r = Invoke-DispatcherRun (& $SD $rkW) @('x') 'lbl' 'why' '' 'FALLBACK' 120 @{ Seconds = 3; CpuSeconds = 2 }
+    $p2 = Read-Pid $env:MQ_STUB_PID; if ($p2) { [void]$stubPids.Add($p2) }
+    Assert-True ($r -is [hashtable] -and $r.Code -eq 124 -and $r.Reason -match '^hung: no CPU for \d+ s' -and $sw.Elapsed.TotalSeconds -lt 60 -and $p2 -gt 0 -and -not (Alive0 $p2)) "dispatcher run: the hang rule (no CPU in the job for 3 s) ends a run that only waits, long before its 120 s limit: exit 124, `hung: no CPU for N s` ($([int]$sw.Elapsed.TotalSeconds) s, $($r.Reason))"
+    $r = Invoke-DispatcherRun (& $SD $rkX) @('x') 'lbl' 'why' '' 'FALLBACK' 30 @{ Seconds = 600; CpuSeconds = 2 }
+    Assert-True ($r -eq 7) 'dispatcher run: a run that ends by itself gives its own exit code back'
+
+    # H2: every run on the dispatcher gets a limit, also a -Local one and a class of the dispatcher only (it used to get none)
+    $realDR = ${function:Invoke-DispatcherRun}
+    function Invoke-DispatcherRun($S, [string[]]$cmd, [string]$label, [string]$reason, [string]$journalId = '', [string]$word = 'FALLBACK', [int]$limit = 0, $idle = $null) { $script:dLimit = $limit; $script:dIdle = $idle; 0 }
+    $disp5 = [pscustomobject]@{ Name = 'desktop'; Transport = 'self'; IsDispatcher = $true }
+    $S5 = @{ Ranking = $rank; Dir = $jobs; Limits = (Import-JobLimits ''); LimitArg = 0; Local = $true; Fake = ''; Exe = 'host.exe'; Setup = $null; DispatcherName = 'desktop'; Prefix = 'mq'; WorktreeName = 'wt'; Admission = $null }
+    $null = Invoke-JobAttempt $S5 $disp5 @('make') ([pscustomobject]@{ Id = 'i5'; Class = 'desktop-only' }) '' $null $null
+    $want5 = Get-DispatcherLimit 'desktop-only' 'desktop' $rank $S5.Limits @('make')
+    Assert-True ($script:dLimit -gt 0 -and $script:dLimit -eq $want5 -and $script:dIdle.Seconds -eq 600 -and [double]$script:dIdle.CpuSeconds -eq 2) "dispatcher attempt: a -Local run of a class of the dispatcher only has a limit ($($script:dLimit) s: the formula for its entry) and the hang rule, it had none"
+    $null = Invoke-JobAttempt $S5 $disp5 @('make') ([pscustomobject]@{ Id = 'i6'; Class = 'nosuch' }) '' $null $null
+    Assert-True ($script:dLimit -eq 3600) 'dispatcher attempt: a class with no entry and no row has the limits file''s Dispatcher, 3600 s by default'
+    $S5.Limits = Import-JobLimits ''; $S5.Limits.Dispatcher = 77; $S5.Limits.Classes = @{ rowed = @{ Limit = 55 } }; $S5.Limits.Rules = @(@{ Match = 'special'; Limit = 44 })
+    $null = Invoke-JobAttempt $S5 $disp5 @('make') ([pscustomobject]@{ Id = 'i7'; Class = 'nosuch' }) '' $null $null; $a7 = $script:dLimit
+    $null = Invoke-JobAttempt $S5 $disp5 @('make') ([pscustomobject]@{ Id = 'i8'; Class = 'rowed' }) '' $null $null; $a8 = $script:dLimit
+    $null = Invoke-JobAttempt $S5 $disp5 @('make', 'special') ([pscustomobject]@{ Id = 'i9'; Class = 'rowed' }) '' $null $null; $a9 = $script:dLimit
+    $S5.LimitArg = 90
+    $null = Invoke-JobAttempt $S5 $disp5 @('make') ([pscustomobject]@{ Id = 'i10'; Class = 'rowed' }) '' $null $null; $a10 = $script:dLimit
+    Assert-True ($a7 -eq 77 -and $a8 -eq 55 -and $a9 -eq 44 -and $a10 -eq 90) "dispatcher limit: the first matching rule, then the class's row, then the dispatcher entry's formula, then Dispatcher (here 77): got $a7, $a8, $a9, and -Limit 90 wins: $a10"
+    Remove-Item Function:\Invoke-DispatcherRun; Set-Item Function:\Invoke-DispatcherRun $realDR
+
+    # H2, whole: `mq job -Local` on a command that waits for ever ends with exit 124 at the class's limit (5 s) or at the hang rule (3 s), and nothing of it is left
+    $h2 = New-TestRoot
+    Write-TestFile (Join-Path $h2 'config.psd1') "@{ Dispatcher = @{ Wrapper = @('$($hostExe0.Replace("'", "''"))', '-NoProfile', '-File', '$($stubSleep.Replace("'", "''"))') } }"
+    foreach ($case in @(@{ N = 'limit'; Idle = 0; Limit = 5; Want = 'passed its time limit \(5 s\)' }, @{ N = 'hang'; Idle = 3; Limit = 120; Want = 'hung: no CPU for \d+ s' })) {
+        $lim = Join-Path $h2 "limits-$($case.N).psd1"; Write-TestFile $lim "@{ Idle = @{ Seconds = $($case.Idle); CpuSeconds = 2 }; Classes = @{ 'desktop-only' = @{ Limit = $($case.Limit) } } }"
+        $pj = Join-Path $h2 "project-$($case.N).psd1"; Write-TestFile $pj "@{ Name = 'app'; Ranking = '$($rankingFile.Replace("'", "''"))'; Limits = '$($lim.Replace("'", "''"))' }"
+        $pidFile = Join-Path $h2 "stub-$($case.N).pid"
+        $sw.Restart()
+        $r = Invoke-Main @('-Local', '-Class', 'desktop-only', '--', 'x') @{ MQ_MACHINES = $h2; MQ_PROJECT_CONFIG = $pj; MQ_JOBS_DIR = (Join-Path $h2 "state-$($case.N)"); MQ_JOURNAL_DIR = (Join-Path $h2 "journal-$($case.N)"); MQ_REMOTE_RUN = ''; MQ_STUB_PID = $pidFile }
+        $px = Read-Pid $pidFile; if ($px) { [void]$stubPids.Add($px) }
+        Assert-True ($r.Code -eq 124 -and $r.Text -match $case.Want -and $sw.Elapsed.TotalSeconds -lt 90 -and $px -gt 0 -and -not (Alive0 $px)) "mq job -Local ($($case.N)): a command that waits for ever ends with exit 124 ($($r.Code) after $([int]$sw.Elapsed.TotalSeconds) s), and its process is gone"
+    }
+
+    # M2: a `mq remote` that never ends is ended at the attempt's bound, its run is stopped, and the attempt comes back abandoned with the reason
+    $never = Join-Path $scratch 'never.cmd'; [IO.File]::WriteAllText($never, "@echo off`r`nping -n 300 -l 31337 127.0.0.1 > nul`r`n")
+    $S3 = $S.Clone(); $S3.Dir = $jobs; $S3.Exe = $never; $S3.RemoteBound = 3; $S3.StopBound = 3
+    $sw.Restart()
+    $res3 = Invoke-JobAttempt $S3 $mb @('make') ([pscustomobject]@{ Id = 'id-m2'; Class = 'test' }) '' $null $null
+    $left = @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object { $_.CommandLine -like '*-l 31337*' })
+    Assert-True ($res3.Abandoned -and $res3.Code -eq 3 -and $res3.Reason -match '^mq remote did not end within 3 s \(ended; run \d{8}-\d{6}-[0-9a-f]{4}: (stopped|the stop did not end within 3 s either)\)$' -and $sw.Elapsed.TotalSeconds -lt 60) "remote attempt: a `mq remote` that never ends is ended at the bound and the attempt is abandoned with the reason ($($res3.Reason); $([int]$sw.Elapsed.TotalSeconds) s)"
+    Assert-True ($left.Count -eq 0) 'remote attempt: the processes of the ended `mq remote` (and of the stop that followed) are gone, not left running'
+    $b0 = Get-RemoteAttemptBound @{} 100 60
+    Assert-True ($b0 -eq 100 + 1800 + 60 + 120 -and (Get-RemoteAttemptBound @{} 0 0) -eq 21600 + 1800 + 60 + 120 -and (Get-RemoteAttemptBound @{ RemoteBound = 9 } 100 60) -eq 9) 'remote attempt: the bound is the limit (6 h when there is none) + 1800 s of waits and sync + the poll it may lose + 120 s'
+
+    # M8: when `mq job` is killed, what it started goes with it (the job object has KILL_ON_JOB_CLOSE)
+    $holder = Join-Path $scratch 'holder.ps1'
+    Write-TestFile $holder (@'
+$ErrorActionPreference = 'Stop'
+. '@@REPO@@\lib\job-main.ps1'
+$S = @{ Top = '@@REPO@@'; Ranking = @{ Dispatcher = @{ Name = 'desktop'; Wrapper = @('@@HOST@@', '-NoProfile', '-File', '@@STUB@@') } }; Project = @{ Name = 't' }; DispatcherName = 'desktop'; Local = $true }
+[void](Invoke-DispatcherRun $S @('x') 'lbl' 'why' '' 'FALLBACK' 0)
+'@).Replace('@@REPO@@', $repo).Replace('@@HOST@@', $hostExe0).Replace('@@STUB@@', $stubSleep)
+    $holdPid = Join-Path $scratch 'holder.pid'
+    $psi = New-Object Diagnostics.ProcessStartInfo $hostExe0, "-NoProfile -ExecutionPolicy Bypass -File `"$holder`""
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.EnvironmentVariables['MQ_STUB_PID'] = $holdPid
+    $hp = [Diagnostics.Process]::Start($psi)
+    $started = Wait-Until { (Read-Pid $holdPid) -gt 0 } 90
+    $kid = Read-Pid $holdPid; if ($kid) { [void]$stubPids.Add($kid) }
+    $aliveBefore = $kid -gt 0 -and (Alive0 $kid)
+    try { $hp.Kill() } catch { }; [void]$hp.WaitForExit(15000)
+    $gone = Wait-Until { -not (Alive0 $kid) } 5
+    Assert-True ($started -and $aliveBefore -and $gone) 'mq job killed: the dispatcher''s wrapper it started is gone within 5 s of its death (a job object with KILL_ON_JOB_CLOSE), not left running'
+} finally {
+    foreach ($sp in $stubPids) { if ($sp -gt 0 -and (Alive0 $sp)) { Stop-Process -Id $sp -Force -ErrorAction SilentlyContinue } }
+    Remove-Item Env:MQ_STUB_PID -ErrorAction SilentlyContinue
+}
 
 # ---- the self test: an error inside it ends it as a failure, never as a pass (the hook throws after the pure checks, before any session starts) ----
 $hostExe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
