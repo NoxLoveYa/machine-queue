@@ -149,6 +149,7 @@ function Get-ClosedLeases([string]$dir, [string]$machine) {
 # longer than the old (it only adds fields) and is written over it before the length is set, so a reader never sees an empty or cut file.
 function Set-LeaseRun($lease, [string]$run, [string]$cwd) {
     try {
+        if ("$($lease.Info['run'])" -ceq $run -and "$($lease.Info['cwd'])" -ceq $cwd) { return }      # (the admission already wrote both)
         $lease.Info['run'] = $run; $lease.Info['cwd'] = $cwd
         $bytes = (New-Object Text.UTF8Encoding $false).GetBytes(($lease.Info | ConvertTo-Json -Compress))
         $lease.Stream.Position = 0; $lease.Stream.Write($bytes, 0, $bytes.Length); $lease.Stream.SetLength($bytes.Length); $lease.Stream.Flush()
@@ -193,8 +194,17 @@ function New-Ticket([string]$dir, [hashtable]$f) {
         Worktree = $f.Worktree; Class = $f.Class; Group = "$($f.Group)"; Only = "$($f.Only)"; Pinned = @($f.Pinned | Where-Object { $_ } | ForEach-Object { "$_" }); Exclude = @(); Running = $false; Command = ($f.Command -join ' ')
         Turn = (Get-NewTicketTurn @(Get-Tickets $dir) "$($f.Worktree)" "$($f.Group)")
     }
+    # the learning key (Get-TicketNeedKeys), worked out once here so every dispatcher that reads the ticket looks the same history up; none (no key, an older caller): a reader works it out
+    if ($f.NeedKey) { $t['NeedKey'] = $f.NeedKey }
     Write-AtomicText (Join-Path $dir "queue\$($t.Id).json") ($t | ConvertTo-Json -Compress)
     [pscustomobject]$t
+}
+# The needs store for this poll, where Get-TicketNeed reads it (Ranking.NeedStore; Read-NeedStore caches it by its write time, so a poll costs a stat): $null with
+# Jobs.Learn.Enabled = $false, with no store, or when the file cannot be used (Read-NeedStore warns once and the class table applies).
+function Set-RankingNeedStore($Ranking, [string]$dir) {
+    $s = $null
+    if ((Get-LearnConfig $Ranking).Enabled -and (Test-Path -LiteralPath 'function:Read-NeedStore')) { try { $s = Read-NeedStore $dir } catch { $s = $null } }
+    $Ranking['NeedStore'] = $s
 }
 function Save-Ticket([string]$dir, $t) { Write-AtomicText (Join-Path $dir "queue\$($t.Id).json") ($t | ConvertTo-Json -Compress) }
 function Remove-Ticket([string]$dir, $t) { Remove-Item -Force (Join-Path $dir "queue\$($t.Id).json") -ErrorAction SilentlyContinue }
@@ -285,6 +295,8 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
             $fresh = @(@(& $c.MachinesNow $now $true) | Where-Object { "$($_.Name)" -eq "$($m.Name)" }) | Select-Object -First 1
             if ($fresh -and (Get-MachineAbsence $fresh $now)) { $out.Stale = $true; return $out }
         }
+        # a sample written since this round began (another dispatcher's job ended) is caught here: the store is read again under the lock (cached by its write time)
+        Set-RankingNeedStore $c.Ranking $dir
         $held2 = @(Get-HeldLeases $dir $m.Name)
         $room2 = Get-MachineRoom $probe $held2 $m $c.Ranking @(Get-ClosedLeases $dir $m.Name)
         $out.Room = $room2
@@ -300,9 +312,16 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
         $res2 = Get-Assignments $tickets2 $states2 $c.Ranking $names $now $c.RunDurationsNow $c.EstCache "$($ticket.Id)"
         $out.Res = $res2
         if ($res2.Assign["$($ticket.Id)"] -eq $m.Name) {
-            $need = Get-JobNeed $ticket.Class $m $c.Ranking $room2.Capacity
+            $need = Get-TicketNeed $ticket $m $c.Ranking $room2.Capacity
+            # `threads` is the reservation (what the room counts), `grant` the threads the job is told to use (a lease without it, an older queue version's, grants its `threads`);
+            # `run` is the run id the attempt is given (`mq remote -RunId`): the probe's `run=` line of the run is matched to the lease by it, and `mq machine disable --now` stops the run by it
+            # (every transport but self and fake gets one, journal or not); `cwd` the folder the job was started from; `from` and `runs` say where the reservation came from (history, class or default; how many runs)
             $info = [ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = $ticket.Id; worktree = $c.Worktree; class = $ticket.Class; command = ($c.Command -join ' '); since = (Get-Date).ToString('s'); slot = 0
-                memGb = $need.MemGb; threads = $need.Threads; exclusive = [bool]$need.Exclusive; admitted = [DateTime]::UtcNow.Ticks }
+                memGb = $need.MemGb; threads = $need.Threads; grant = (Get-NeedGrant $need); exclusive = [bool]$need.Exclusive; admitted = [DateTime]::UtcNow.Ticks
+                from = "$($need.From)"; runs = [int]$need.Runs }
+            # (the self test's fake machines have none, but MQ_FAKE_LEASE_RUN gives them one so that a scripted probe can name the run of a lease)
+            $rid0 = ''; try { if ($m.Transport -notin 'self', 'fake' -or ($m.Transport -eq 'fake' -and $env:MQ_FAKE_LEASE_RUN)) { $rid0 = New-RunId } } catch { $rid0 = '' }
+            if ($rid0) { $info['run'] = $rid0; $info['cwd'] = "$($c.Top)" }
             $lease = Open-Lease $dir $m.Name (Get-MachineCap $m) $info
             # (still under the lock: the next dispatcher must not count this job as waiting as well as holding). A ticket that cannot be saved gives the lease
             # back (an open lease with no running job would hold the room for ever): the next poll tries again.
@@ -342,7 +361,10 @@ function Invoke-JobQueue([hashtable]$c) {
     $say = $c.Say
     $unreach = if ($c.UnreachableSeconds) { [int]$c.UnreachableSeconds } elseif ($env:MQ_UNREACHABLE_SECONDS) { [int]$env:MQ_UNREACHABLE_SECONDS } else { 600 }
     $dn = Get-DispatcherName $c.Ranking
-    $ticket = New-Ticket $dir @{ Worktree = $c.Worktree; Class = $c.Class; Group = $c.Group; Only = $c.Only; Pinned = @($c.Pinned); Command = $c.Command }
+    # the learning key of the command, in the ticket (job-needs.ps1; a ticket without one is keyed by whoever reads it)
+    $nk = $null
+    if (Test-Path -LiteralPath 'function:Get-TicketNeedKeys') { try { $kc = Get-NeedKeyConfig $c.Ranking; $kc.Worktree = "$($c.WorktreePath)"; $nk = Get-TicketNeedKeys $c.Command "$($c.Class)" $kc } catch { $nk = $null } }
+    $ticket = New-Ticket $dir @{ Worktree = $c.Worktree; Class = $c.Class; Group = $c.Group; Only = $c.Only; Pinned = @($c.Pinned); Command = $c.Command; NeedKey = $nk }
     $queuedAt = Get-Date; $lastSay = [datetime]::MinValue; $downSince = $null; $downAt = @{}
     # The job journal (job-journal.ps1; only with Journal = $true, so the unit tests of the queue write none): one entry with the ticket's id, saved
     # when the job queues, waits (the reasons, at most every 5 s), takes a slot (placement + attempt), ends an attempt and ends. It never fails the job.
@@ -389,6 +411,7 @@ function Invoke-JobQueue([hashtable]$c) {
                 if (-not "$($t.Only)") { foreach ($n in (Get-CapableMachines $t.Class $usableNames $c.Ranking @() '' $pin)) { if (-not (Test-FallbackEntry $t.Class $n $c.Ranking)) { $want[$n] = $true } } }
             }
             $states = @(); $why = @{}; $probes = @{}; $freeMap = @{}
+            Set-RankingNeedStore $c.Ranking $dir      # (what each waiting command used before: Get-TicketNeed reads it from the ranking)
             $fb = if ($env:MQ_FALLBACK_SECONDS) { [int]$env:MQ_FALLBACK_SECONDS } elseif ($c.Ranking.ContainsKey('FallbackSeconds')) { [int]$c.Ranking.FallbackSeconds } else { 180 }     # (the env shortens it for the self test)
             $nowT = $now.ToUniversalTime().Ticks
             foreach ($m in $usable) {
@@ -483,14 +506,15 @@ function Invoke-JobQueue([hashtable]$c) {
                     # the placement and the attempt, written before it starts; a remote attempt gets its run id now (mq remote -RunId), so the monitor can
                     # link the runner's processes to it, and the dispatcher's attempt is linked by the journal id in hidden-run.js's command line
                     # (each part in a try of its own: a placement that cannot be worked out still leaves the attempt; a failed run id leaves '' and remote names its own)
-                    $rid = ''
+                    # (the run id was made at the admission and is in the lease: the probe's line of the run is matched to the lease by it, journal or not)
+                    $rid = "$($lease.Info.run)"
                     # why it runs here (kind owner, split, fallback, ...): the journal keeps it, and the attempt gets it (the dispatcher's `--local "<reason>"` for the monitor)
                     $plc = $null
                     try { $plc = Get-PlacementReason $ticket.Class $m.Name $states $why2 $c.Ranking "$($ticket.Only)" @($c.Pinned | Where-Object { $_ }) $downTicks $need $room2 @($ticket.Exclude) } catch { if ($j) { Write-JournalWarning (Format-JournalError $_) } }
                     # (a group runner reads this line to put the same placement on its group entry)
                     if ($plc -and "$($plc.kind)" -in 'split', 'fallback') { & $say "job: placement $($plc.kind): $($plc.reason)" }
                     # (made with or without a journal: the lease needs it below, so `mq machine disable --now` can stop the run)
-                    try { if ($m.Transport -notin 'self', 'fake') { $rid = New-RunId } } catch { $rid = ''; if ($j) { Write-JournalWarning (Format-JournalError $_) } }
+                    try { if (-not $rid -and $m.Transport -notin 'self', 'fake') { $rid = New-RunId } } catch { $rid = ''; if ($j) { Write-JournalWarning (Format-JournalError $_) } }
                     if ($j) {
                         try { if ($plc) { Set-JournalPlacement $j $plc } } catch { Write-JournalWarning (Format-JournalError $_) }
                         $jLog = ''; $jLink = @()
@@ -498,7 +522,7 @@ function Invoke-JobQueue([hashtable]$c) {
                             if ($rid) { $jLog = Get-RemoteLocalLogPath $m.Name $rid; $jLink = @($rid) }
                             elseif ($m.Transport -eq 'self') { $jLink = @($ticket.Id) }
                         } catch { $rid = ''; $jLog = ''; $jLink = @(); Write-JournalWarning (Format-JournalError $_) }
-                        try { Add-JournalAttempt $j $m.Name $rid $jLog $jLink ([int]$need.Threads) } catch { & $jWarn $_ }
+                        try { Add-JournalAttempt $j $m.Name $rid $jLog $jLink (Get-NeedGrant $need) } catch { & $jWarn $_ }
                     }
                     # the lease names the run, so `mq machine disable --now` can stop it
                     if ($rid) { Set-LeaseRun $lease $rid "$($c.Top)" }

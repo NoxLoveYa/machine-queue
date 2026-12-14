@@ -13,9 +13,13 @@ function Get-FakeProbe([string]$fake, $m) {
     if (Test-Path "$fake\probe\$($m.Name).down") { return [pscustomobject]@{ Ok = $false; Error = 'fake: down' } }
     $p = Read-JsonFile "$fake\probe\$($m.Name).json"
     $busy = 'none'; if (Test-Path "$fake\busy\$($m.Name)") { $busy = ([IO.File]::ReadAllText("$fake\busy\$($m.Name)")).Trim(); if (-not $busy) { $busy = 'drain' } }
-    # MemTotalGb and Cpus: the capacity a real probe reports; ProbeStart = now, so every lease counts as seen by the probe
+    # MemTotalGb and Cpus: the capacity a real probe reports; ProbeStart = now, so every lease counts as seen by the probe. A file with `ProbeEvery` (seconds) probes on that clock
+    # instead: ProbeStart is the start of the current period, so one "probe" holds for the period, as a real cached probe does (the per-probe admission gate counts leases after it).
+    $ps = [DateTime]::UtcNow.Ticks
+    if ($p -and "$($p.ProbeEvery)" -match '^\d+(\.\d+)?$' -and [double]$p.ProbeEvery -gt 0) { $per = [long]([double]$p.ProbeEvery * 1e7); $ps = $ps - ($ps % $per) }
+    # CommitFreeGb, MemPressure and Runs (the live runs' use: Id, MemMb, PeakMb, Cores30, RunSec) are the fields the learning briefs read: scripted by the file
     [pscustomobject]@{ Ok = $true; Rustc = "$($p.Rustc)"; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = $busy; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = $m.Name
-        MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; ProbeStart = [DateTime]::UtcNow.Ticks }
+        MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; ProbeStart = $ps; CommitFreeGb = "$($p.CommitFreeGb)"; MemPressure = "$($p.MemPressure)"; Runs = @($p.Runs | Where-Object { $_ }) }
 }
 function Write-FakeLog([string]$fake, [string]$line) {
     for ($i = 0; $i -lt 50; $i++) { try { [IO.File]::AppendAllText("$fake\runs.log", "$line`r`n"); return } catch { Start-Sleep -Milliseconds 20 } }
@@ -57,7 +61,13 @@ function Invoke-FakeAttempt([string]$fake, $m, [string[]]$cmd, [string]$name, [i
         }
     }
     Write-FakeLog $fake "$name|$($m.Name)|exit $($p.ExitCode)"
-    @{ Code = $p.ExitCode; Abandoned = $false }
+    $r = @{ Code = $p.ExitCode; Abandoned = $false }
+    # what a real runner would have measured, scripted by the session's environment: MQ_FAKE_USAGE = 'peakMb=500;avgCores=1;peakCores=1.2;cpuSec=3;runSec=3'
+    foreach ($kv in @("$env:MQ_FAKE_USAGE" -split ';' | Where-Object { $_ -match '^\w+=[\d.]+$' })) {
+        $k, $v = $kv -split '=', 2
+        switch ($k) { 'peakMb' { $r.PeakMb = [long]$v } 'avgCores' { $r.AvgCores = [double]$v } 'peakCores' { $r.PeakCores = [double]$v } 'cpuSec' { $r.CpuSec = [double]$v } 'runSec' { $r.RunSec = [double]$v } }
+    }
+    $r
 }
 
 # ---- the fake roots ----
@@ -196,6 +206,8 @@ function Invoke-JobSelfTest {
     try {
         # (the test hook of test\job.test.ps1: an error in the sections below must end the run as a failure, never as a pass)
         if ($env:MQ_SELFTEST_THROW) { throw "forced by MQ_SELFTEST_THROW: $env:MQ_SELFTEST_THROW" }
+        # `mq job -SelfTest -Name learned` runs only the learned-reservation scenarios (job-selftest-learned.ps1), the part a change to them needs to repeat
+        if ("$env:MQ_SELFTEST_ONLY" -eq 'learned') { . (Join-Path $PSScriptRoot 'job-selftest-learned.ps1'); Write-Host ("job self test: {0} checks, {1} failed" -f $script:ckTotal, $script:ckFail); return $script:ckFail }
         # round robin through the real queue: a blocker holds the dispatcher slot, 6 tickets queue (A1 A2 B1 B2 C1 C2), then it ends
         $z = & $session 'Z' 'Z' 'desktop-only' (& $waitGate 'go1')
         Check 'queue: the blocker holds the dispatcher slot' (& $until { (& $log) -contains 'Z|desktop|start' })
@@ -633,6 +645,9 @@ function Invoke-JobSelfTest {
         $st3 = & $session 'ST3' 'ST3' '' @() @('-Status') @{} "$root-off"
         $stc3 = & $finish $st3; $so3 = $st3.Out.Result
         Check 'status: a disabled machine is listed as ABSENT with its reason, an invalid one with its errors (and neither is probed)' ($stc3 -eq 0 -and $so3 -match 'builder\s+windows\s+ABSENT disabled: moved to another desk' -and $so3 -match 'broken\s+.*ABSENT invalid config:')
+
+        # 10. learned reservations, live correction and the admission gates (its own file; it runs in this scope)
+        . (Join-Path $PSScriptRoot 'job-selftest-learned.ps1')
     } catch {
         # a terminating error in a section (a null index in a check's expression, a missing function) ends the sections after it: that is a failure, never a pass
         Write-Host "FAIL the self test stopped on an error: $($_.Exception.Message) ($($_.InvocationInfo.ScriptName):$($_.InvocationInfo.ScriptLineNumber)); the checks after it did not run"

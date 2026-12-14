@@ -20,6 +20,7 @@ Assert-True ((@($a.Machines) -join ',') -eq 'a,b,c' -and $a.Force -and $a.FailFi
 Assert-True ((ConvertFrom-JobArgs @('-Force', '--', 'x')).Force) 'args: -Force is --force'
 $a = ConvertFrom-JobArgs @('-History', '-Needs', '-Machine', 'mini', '-Class', 'build')
 Assert-True ($a.History -and $a.Needs -and $a.Machines[0] -eq 'mini' -and $a.Class -eq 'build' -and $a.Command.Count -eq 0) 'args: -History -Needs with its filters'
+Assert-True ((ConvertFrom-JobArgs @('-History', '-Needs', '-Seed')).Seed -and -not (ConvertFrom-JobArgs @('-History', '-Needs')).Seed) 'args: -Seed (with -History -Needs) is a switch'
 Assert-Match (ConvertFrom-JobArgs @('-Nope', '--', 'x')).Error '^unknown switch -Nope$' 'args: an unknown switch is an error that names it'
 Assert-Match (ConvertFrom-JobArgs @('-Limit', 'abc', '--', 'x')).Error "-Limit wants a number of seconds, got 'abc'" 'args: -Limit takes a whole number'
 Assert-Match (ConvertFrom-JobArgs @('-Poll')).Error '-Poll wants a value' 'args: a switch with no value at the end is an error'

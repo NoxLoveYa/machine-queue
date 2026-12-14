@@ -25,6 +25,12 @@
     # ShortJobSeconds, JumpBudgetSeconds: a machine held for a waiting exclusive job still takes a non-exclusive job whose median there is under ShortJobSeconds, until such
     # jobs have added JumpBudgetSeconds of expected run time to the holder's wait. Heavy: what a heavy run (a machine's `Heavy` key) reserves when neither the probe nor
     # the machine's own Heavy.MemGb / Threads say.
+    # Learn (optional; every key is shown with its default): what a command used before sets what it reserves next (docs/scheduler.md, "Learned reservations"). Needs below is then the
+    # first-run guess. Enabled = $false: the Needs table only. Live = $false: a running job's reservation is not corrected from the probe. Window, MaxAgeDays: the runs an estimate
+    # looks at. Memory = peak x (1 + MemMarginPct %) + MemPlusGb (the margin doubled below 3 runs), at least MemMinGb; threads = the p75 of the cores used x (1 + CoresMarginPct %).
+    # FirstRunFloor: a first run's reservation never drops below this share of the class value once its ramp is over. AdmitPerProbe: the most jobs one probe admits.
+    # CpuFullPct: a probe at or over this CPU % admits no job that shares the machine.
+    #   Learn = @{ Enabled = $true; Live = $true; Window = 10; MaxAgeDays = 30; MemMarginPct = 20; MemPlusGb = 0.25; MemMinGb = 0.5; CoresMarginPct = 25; FirstRunFloor = 0.5; AdmitPerProbe = 2; CpuFullPct = 95 }
     Jobs = @{ HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Share = 0.5 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300; Heavy = @{ MemGb = 8; Threads = 4 } }
 
     # What one job of a class reserves on a machine: MemGb, Share (the fraction of the machine's logical CPUs: its thread grant), Exclusive (the whole machine: nothing else

@@ -303,7 +303,7 @@ function Get-CargoNeedKey([string[]]$Tokens) {
 # The CARGO_BUILD_JOBS and RUST_TEST_THREADS of an attempt: the job's thread grant (0 = none: unknown capacity), at most the worker's own CargoBuildJobs /
 # TestThreads when set. Strings; a variable with no value is left out.
 function Get-CargoThreadEnv($need, $m) {
-    $grant = if ($need -and [int]$need.Threads -gt 0) { [int]$need.Threads } else { 0 }
+    $grant = if ($need -and (Get-NeedGrant $need) -gt 0) { Get-NeedGrant $need } else { 0 }
     $cap = { param($own) $o = "$own"; $n = 0; $set = [int]::TryParse($o, [ref]$n) -and $n -gt 0
         if ($grant -gt 0 -and $set) { "$([Math]::Min($grant, $n))" } elseif ($grant -gt 0) { "$grant" } elseif ($set) { "$n" } else { '' } }
     $out = [ordered]@{}

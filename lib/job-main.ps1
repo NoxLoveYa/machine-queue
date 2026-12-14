@@ -9,7 +9,8 @@
 #   mq job -SelfTest                              # a queue with fake machines, no network (refused on the dispatcher machine without -Local; a worker runs it:
 #                                                 #   mq job -Machine <worker> -- powershell -NoProfile -File bin\mq.ps1 job -SelfTest)
 #   mq job -History [-Machine m] [-Class c]       # where the last 100 finished jobs ran (the job journal: jobs, busy time, fallbacks, failures per machine and class)
-#   mq job -History -Needs [-Machine m] [-Class c]  # the peak memory per class and machine (p90) against the Needs table, "raise to N GB" where needed; writes nothing
+#   mq job -History -Needs [-Machine m] [-Class c] [-Seed]  # the peak memory per class and machine (p90) against the Needs table, "raise to N GB" where needed; writes nothing
+#                                                           # except with -Seed: the journal's peaks become samples of the needs store (memory only)
 #   -Machine a,b: only these machines (a job pinned to a machine that is disabled is refused, exit 1; --force runs it there anyway, with a warning line; a machine whose
 #   file is invalid is refused whatever --force says).  -Group <id>: tickets of one check share a turn.  -Poll <ms>: queue poll (default 1000).
 #   -Parent <id>: the journal id of the group this job belongs to.  -Worktree <name>, -Name <n>: the folder name on the workers, and the fake machines' run name.
@@ -46,7 +47,7 @@ function Write-JobError([string]$text) { Write-Host "job: $text" }
 # command after it.
 function ConvertFrom-JobArgs([string[]]$a) {
     $o = [ordered]@{
-        Class = ''; Local = $false; Status = $false; Prune = $false; Apply = $false; SelfTest = $false; Plan = $false; History = $false; Needs = $false; FailFirst = $false
+        Class = ''; Local = $false; Status = $false; Prune = $false; Apply = $false; SelfTest = $false; Plan = $false; History = $false; Needs = $false; FailFirst = $false; Seed = $false
         Force = $false; Parent = ''; Fake = ''; Worktree = ''; Limit = 0; Name = ''; PollMs = 1000; Group = ''; Machines = @(); Command = @(); Error = ''
     }
     $a = @($a)
@@ -63,6 +64,7 @@ function ConvertFrom-JobArgs([string[]]$a) {
             '^-Plan$' { $o.Plan = $true }
             '^-History$' { $o.History = $true }
             '^-Needs$' { $o.Needs = $true }
+            '^-Seed$' { $o.Seed = $true }
             '^-FailFirst$' { $o.FailFirst = $true }
             '^(--force|-Force)$' { $o.Force = $true }
             '^-Parent$' { $v = & $value '-Parent'; if ($null -ne $v) { $o.Parent = $v; $i++ } }
@@ -241,7 +243,8 @@ function Get-RemoteAttemptArgs($S, $m, [string[]]$cmd, $ticket, [string]$runId, 
     $lost = Get-AttemptLost $ticket.Class $m.Name $S.Ranking
     if ($lost -gt 0) { $flags += '-Lost', "$lost" }
     $a += $flags
-    if ($need -and [int]$need.Threads -gt 0) { $a += '-Threads', "$([int]$need.Threads)" }
+    # the GRANT (what CARGO_BUILD_JOBS and RUST_TEST_THREADS become), not the reservation: learned history may reserve fewer threads than the class grants
+    if ($need -and (Get-NeedGrant $need) -gt 0) { $a += '-Threads', "$(Get-NeedGrant $need)" }
     if (Get-AttemptInteractive $ticket.Class $m.Name $S.Ranking) { $a += '-Interactive' }
     $jobEnv = Get-AttemptEnv $ticket.Class $m.Name $m $S.Ranking
     foreach ($k in $jobEnv.Keys) { $a += '-Env', "$k=$($jobEnv[$k])" }
@@ -309,6 +312,7 @@ function Invoke-JobAttempt($S, $m, [string[]]$cmd, $ticket, [string]$runId = '',
 function Show-JobStatus($S) {
     $now = Get-Date
     $tickets = @(Get-Tickets $S.Dir)
+    Set-RankingNeedStore $S.Ranking $S.Dir      # (the holds below are worked out with what each waiting command used before)
     Write-JobLine "project $($S.Project.Name)$(if ($S.Project.Source) { " ($($S.Project.Source))" }); dispatcher $($S.DispatcherName)$(if (@((Get-DispatcherInfo $S.Ranking).Wrapper).Count) { ', wrapper set' } else { ', no wrapper' })"
     foreach ($w in @(Get-RankingWarnings $S.Ranking $S.Machines)) { Write-JobLine "job: warning: $w" }
     # every machine: probe, leases, room (the reservations of the live leases against the capacity and the probe)
@@ -412,7 +416,7 @@ function Invoke-JobMainCore($o) {
         $fp = Join-Path $o.Fake 'project.psd1'; if (Test-Path -LiteralPath $fp) { $env:MQ_PROJECT_CONFIG = $fp }
     }
     $script:JournalWho = 'job'
-    if ($o.SelfTest) { return [int]@(Invoke-JobSelfTest)[-1] }
+    if ($o.SelfTest) { if ($o.Name) { $env:MQ_SELFTEST_ONLY = $o.Name }; return [int]@(Invoke-JobSelfTest)[-1] }
 
     # -History: where the last 100 finished jobs ran (the job journal, docs/journal.md); -Machine m / -Class c filter it. It needs no worktree.
     $mFilter = "$($o.Machines | Select-Object -First 1)"
@@ -424,6 +428,13 @@ function Invoke-JobMainCore($o) {
             $needRanking = Import-Ranking $ns.Project.Ranking $ns.Project
             foreach ($n in $ns.Machines.Machines.Keys) { $needMachines[$n] = $ns.Machines.Machines[$n] }
         } catch { Write-JobError "cannot read the config ($($_.Exception.Message)): the machines it names show no table value below" }
+        # -Seed: the journal's peaks become samples of the needs store (memory only), so the learned reservations have history on day one; it writes the store, never the ranking file
+        if ($o.Seed) {
+            try {
+                $seeded = Import-NeedSeed (Get-JobsDir) @(Read-JournalEntries) $needMachines (Get-NeedKeyConfig $needRanking)
+                Write-JobLine "needs: $seeded sample(s) imported from the job journal into $(Get-NeedStorePath (Get-JobsDir))"
+            } catch { Write-JobError "cannot seed the needs store ($($_.Exception.Message))" }
+        }
         Show-JournalNeeds { param($c, $mn)
             if (-not $needRanking -or -not $needMachines.ContainsKey($mn)) { return $null }
             Get-NeedTableEntry $c $needMachines[$mn] $needRanking

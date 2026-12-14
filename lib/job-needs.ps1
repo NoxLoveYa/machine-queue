@@ -478,3 +478,122 @@ function Add-NeedSample([string]$Dir, [hashtable]$Sample) {
         } finally { $lock.Dispose(); if ($tmp) { try { [IO.File]::Delete($tmp) } catch { } } }
     } catch { $script:NeedLastError = "$($_.Exception.Message) at $($_.InvocationInfo.PositionMessage)"; return $false }
 }
+
+# ---- the estimate: what a command will reserve, from what it used before (docs/scheduler.md, "Learned reservations") ----
+# The key pair a new ticket stores (`NeedKey`), so every dispatcher that reads the ticket looks the same history up: the keys as a worker of another OS than windows writes them
+# (Exact, Family) and as a Windows worker does (Windows: script paths in lower case). $Config: Get-NeedKeyConfig's, plus Worktree (the path) and WorktreeName.
+function Get-TicketNeedKeys($Command, [string]$Class, $Config) {
+    $cfg = if ($Config -is [hashtable]) { @{} + $Config } else { @{} }
+    $cfg.Os = ''; $plain = Get-NeedKey $Command $Class $null $cfg
+    $cfg.Os = 'windows'; $win = Get-NeedKey $Command $Class $null $cfg
+    @{ Exact = "$($plain.Exact)"; Family = "$($plain.Family)"; Windows = @{ Exact = "$($win.Exact)"; Family = "$($win.Family)" } }
+}
+# The key of ticket $t on machine $m: its stored NeedKey (the Windows variant for a Windows worker), else (a ticket from older code) worked out from its Command.
+function Get-TicketNeedKey($t, $m, $Ranking) {
+    $win = ("$(Get-MachineProp $m 'Os')" -eq 'windows')
+    $nk = Get-Field $t 'NeedKey'
+    if ($nk -and "$(Get-Field $nk 'Exact')") {
+        $w = Get-Field $nk 'Windows'
+        if ($win -and $w -and "$(Get-Field $w 'Exact')") { return @{ Exact = "$(Get-Field $w 'Exact')"; Family = "$(Get-Field $w 'Family')" } }
+        return @{ Exact = "$(Get-Field $nk 'Exact')"; Family = "$(Get-Field $nk 'Family')" }
+    }
+    $cfg = Get-NeedKeyConfig $Ranking; $cfg.Os = $(if ($win) { 'windows' } else { '' })
+    $k = Get-NeedKey @("$(Get-Field $t 'Command')" -split '\s+' | Where-Object { $_ }) "$(Get-Field $t 'Class')" $null $cfg
+    @{ Exact = "$($k.Exact)"; Family = "$($k.Family)" }
+}
+# the usable samples of a store entry, oldest first: a measured peak and 2 s or more (Add-NeedSample keeps only the samples that count, so the outcome is not asked again),
+# none older than MaxAgeDays before $Now (epoch ms), the newest Window of them
+function Get-NeedSamples($entry, $Learn, [long]$Now) {
+    if (-not $entry) { return @() }
+    $oldest = $Now - [long]([double]$Learn.MaxAgeDays * 86400000)
+    @(@($entry.samples) | Where-Object { $_ -and [long]$_.peakMemMb -gt 0 -and [double]$_.sec -ge 2 -and "$($_.outcome)" -in 'ok', 'failed', 'limit' -and [long]$_.t -ge $oldest } |
+        Sort-Object { [long]$_.t } | Select-Object -Last ([int]$Learn.Window))
+}
+# nearest rank: the ceil(p x n)-th of the sorted values (the 9th of 10 for p90)
+function Get-NeedPercentile([double[]]$values, [double]$p) {
+    $v = @($values | Sort-Object)
+    if (-not $v.Count) { return 0.0 }
+    $rank = [Math]::Max(1, [int][Math]::Ceiling($p * $v.Count - 1e-9))
+    [double]$v[[Math]::Min($rank, $v.Count) - 1]
+}
+# The estimate of one command on one machine, from the store (the file as Read-NeedStore returns it). $Key: @{ Exact; Family }. It is per machine (a Windows commit and a macOS
+# resident size are different measures). The exact key counts with 1 usable sample, the family key with 2; none of them: $null, the class table applies.
+#   memory: n >= 3 samples: est = max(p90 of the peaks, the latest peak) (one heavier run raises it at once; a lighter one lowers it only as the old runs leave the window);
+#           1 or 2: est = max of the peaks.  MemGb = round_up_0.1(est x (1 + MemMarginPct, doubled below 3 samples) + MemPlusGb), at least MemMinGb.
+#   cores: ceil(p75 of avgCores x (1 + CoresMarginPct)), at least 1, over the samples that measured cores; 0 = none did (the grant stands).
+# The cap (a need above an empty machine becomes Whole) and the grant are Get-JobNeed's. Returns @{ From = 'history'; Match; Runs; MemGb; Cores; PeakP90Mb; PeakLatestMb } or $null.
+function Get-NeedEstimate($Store, [string]$Machine, $Key, $Learn = $null, [long]$Now = 0) {
+    if (-not $Store -or -not $Key) { return $null }
+    if (-not $Learn) { $Learn = Get-LearnConfig $null }
+    if ($Now -le 0) { $Now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+    $pick = {
+        param($kind, $k, $min)
+        if (-not "$k") { return $null }
+        $e = @($Store.entries | Where-Object { $_ -and "$($_.machine)" -ceq $Machine -and "$($_.kind)" -ceq $kind -and "$($_.key)" -ceq "$k" }) | Select-Object -First 1
+        $s = @(Get-NeedSamples $e $Learn $Now)
+        if ($s.Count -ge $min) { return @{ Match = $kind; Samples = $s } }
+        $null
+    }
+    $hit = & $pick 'exact' (Get-Field $Key 'Exact') 1
+    if (-not $hit) { $hit = & $pick 'family' (Get-Field $Key 'Family') 2 }
+    if (-not $hit) { return $null }
+    $s = @($hit.Samples); $n = $s.Count
+    $peaks = @($s | ForEach-Object { [double]$_.peakMemMb })
+    $latest = [double]($s | Select-Object -Last 1).peakMemMb
+    $p90 = Get-NeedPercentile $peaks 0.9
+    $est = if ($n -ge 3) { [Math]::Max($p90, $latest) } else { [double]($peaks | Measure-Object -Maximum).Maximum }
+    $margin = [double]$Learn.MemMarginPct / 100.0; if ($n -lt 3) { $margin *= 2 }
+    $gb = $est / 1024.0 * (1.0 + $margin) + [double]$Learn.MemPlusGb
+    $gb = [Math]::Max([Math]::Ceiling($gb * 10 - 1e-9) / 10.0, [double]$Learn.MemMinGb)
+    $measured = @($s | Where-Object { [double]$_.avgCores -gt 0 -or [double]$_.peakCores -gt 0 -or [double]$_.cpuSec -gt 0 })
+    $cores = 0
+    if ($measured.Count) { $cores = [Math]::Max(1, [int][Math]::Ceiling((Get-NeedPercentile @($measured | ForEach-Object { [double]$_.avgCores }) 0.75) * (1.0 + [double]$Learn.CoresMarginPct / 100.0) - 1e-9)) }
+    @{ From = 'history'; Match = $hit.Match; Runs = $n; MemGb = $gb; Cores = $cores; PeakP90Mb = $p90; PeakLatestMb = $latest }
+}
+# `mq job -History -Needs -Seed`: imports the peaks of the job journal's finished attempts as samples (memory only: no cores, so a seeded command keeps the class's thread reservation
+# until it has run once), so history counts on day one. $Entries: the journal's entries (Read-JournalEntries); $Machines: name -> machine object (a machine that is not there, or the
+# dispatcher, is not measured); $Config: Get-NeedKeyConfig's. The key is the command's (the journal keeps the command as one text and the worktree's name, not its path). Running it twice
+# adds nothing the second time (a sample of the same key and time is already there). Returns the number of samples added.
+function Import-NeedSeed([string]$Dir, [object[]]$Entries, $Machines, $Config) {
+    $added = 0
+    $have = @{}
+    $store = Read-NeedStore $Dir
+    if ($store) { foreach ($e in @($store.entries)) { foreach ($s in @($e.samples)) { $have["$($e.machine)|$($e.kind)|$($e.key)|$($s.t)"] = $true } } }
+    foreach ($e in @($Entries | Where-Object { $_ -and "$($_.kind)" -ne 'group' })) {
+        $words = @("$($e.command)" -split '\s+' | Where-Object { $_ })
+        if (-not $words.Count) { continue }
+        foreach ($a in @($e.attempts)) {
+            if (-not $a.ended -or -not $a.started -or -not $a.peakMemMb -or [long]$a.peakMemMb -le 0 -or "$($a.outcome)" -notin 'ok', 'failed', 'limit') { continue }
+            $m = $null; if ($Machines -and $Machines.ContainsKey("$($a.machine)")) { $m = $Machines["$($a.machine)"] }
+            if (-not $m -or "$(Get-MachineProp $m 'Transport')" -eq 'self') { continue }
+            $kc = @{}; if ($Config -is [hashtable]) { $kc = @{} + $Config }; $kc.Os = "$(Get-MachineProp $m 'Os')"
+            $key = Get-NeedKey $words "$($e.class)" $null $kc
+            if (-not "$($key.Exact)" -or $have["$($a.machine)|exact|$($key.Exact)|$([long]$a.ended)"]) { continue }
+            $ok = Add-NeedSample $Dir @{ Machine = "$($a.machine)"; Os = $kc.Os; Class = "$($e.class)"; Command = $words; Config = $Config; Key = $key; Outcome = "$($a.outcome)"
+                Sec = ([long]$a.ended - [long]$a.started) / 1000.0; PeakMb = [long]$a.peakMemMb; AvgCores = 0.0; PeakCores = 0.0; CpuSec = 0.0; Now = [long]$a.ended }
+            if ($ok) { $added++ }
+        }
+    }
+    $added
+}
+# The estimate of ticket $t on machine $m (Get-TicketNeed's): its learning key against Ranking.NeedStore, nothing for a machine that is not measured (the dispatcher), for an exclusive
+# class (the whole machine, the gate's timing stays as measured) or with Jobs.Learn.Enabled = $false. Cached per store, machine, key and class: the store object changes only
+# when the file does (Read-NeedStore), so a round of Get-Assignments asks once.
+$script:NeedEstCache = @{}; $script:NeedEstStore = $null
+function Get-TicketEstimate($t, $m, $Ranking, $cap = $null) {
+    $store = $Ranking.NeedStore
+    if (-not $store -or (Test-NoResourceModel $m)) { return $null }
+    $learn = Get-LearnConfig $Ranking
+    if (-not $learn.Enabled) { return $null }
+    $class = "$(Get-Field $t 'Class')"
+    $en = $null; if ($Ranking.Needs -and $Ranking.Needs.ContainsKey($class)) { $en = $Ranking.Needs[$class] }
+    if ($en -and $en.ContainsKey('Exclusive') -and $en.Exclusive) { return $null }
+    $key = Get-TicketNeedKey $t $m $Ranking
+    if (-not "$($key.Exact)") { return $null }
+    if (-not [object]::ReferenceEquals($store, $script:NeedEstStore)) { $script:NeedEstCache = @{}; $script:NeedEstStore = $store }
+    $ck = "$(Get-MachineProp $m 'Name')|$($key.Exact)|$($key.Family)|$class"
+    if ($script:NeedEstCache.ContainsKey($ck)) { return $script:NeedEstCache[$ck] }
+    $est = Get-NeedEstimate $store "$(Get-MachineProp $m 'Name')" $key $learn
+    $script:NeedEstCache[$ck] = $est
+    $est
+}
