@@ -26,7 +26,7 @@ Machines and the user config are per user: every project on the controller share
 ## Machine files
 
 The file name, without `.psd1`, is the machine name: a lowercase word of 1 to 32 letters, digits or `-`, starting with a
-letter, and not the dispatcher's name. One file per machine means a command that changes one machine never rewrites another
+letter, not the dispatcher's name and not a Windows device name (`con`, `prn`, `aux`, `nul`, `com1`-`com9`, `lpt1`-`lpt9`). One file per machine means a command that changes one machine never rewrites another
 machine's file or loses your comments.
 
 | Key | Meaning |

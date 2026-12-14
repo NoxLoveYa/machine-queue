@@ -3,21 +3,21 @@
 # The commands that stop runs or wait for a drain need lib/job-queue.ps1 (leases) and lib/job-lib.ps1; `mq machine` loads them (bin/mq.ps1). The agent probe needs lib/remote-lib.ps1.
 
 # ---- list ----
-function Format-MachineTime($t) {
+function Format-MachineTime($t, [datetime]$Now = (Get-Date)) {
     if ($null -eq $t) { return '' }
     $l = ([DateTimeOffset]$t).ToLocalTime()
-    $fmt = if (($l - [DateTimeOffset]::Now).TotalDays -gt 6) { 'yyyy-MM-dd HH:mm' } else { 'ddd HH:mm' }
+    $fmt = if (($l - [DateTimeOffset]$Now).TotalDays -gt 6) { 'yyyy-MM-dd HH:mm' } else { 'ddd HH:mm' }
     $l.ToString($fmt, $script:Invariant)
 }
 
-function Format-MachineState($m) {
+function Format-MachineState($m, [datetime]$Now = (Get-Date)) {
     switch ($m.State) {
         'invalid' { return "invalid: $(@($m.Errors) -join '; ')" }
         'disabled' {
-            $u = if ($m.Until) { " until $(Format-MachineTime $m.Until)" } else { '' }
+            $u = if ($m.Until) { " until $(Format-MachineTime $m.Until $Now)" } else { '' }
             return "disabled${u}: $($m.Why)"
         }
-        'maintenance' { return "maintenance now (until $(Format-MachineTime $m.Until)): $($m.Why)" }
+        'maintenance' { return "maintenance now (until $(Format-MachineTime $m.Until $Now)): $($m.Why)" }
     }
     if ($m.Expired) { 'enabled (disable expired)' } else { 'enabled' }
 }
@@ -55,7 +55,7 @@ function Format-MachineList($cfg, [string]$JobsDir = '', [datetime]$Now = (Get-D
         $classes = if (@($m.Classes).Count) { @($m.Classes) -join ',' } else { 'all' }
         $lp = Get-MachineLastProbe $JobsDir $name $Now
         $probe = if ($lp) { "probe: $(if ($lp.Ok) { 'ok' } else { 'down' }) $(Format-MachineAge $lp.Age)" } else { 'probe: -' }
-        $rows += , @($(if ($name -eq $cfg.Default) { "$name *" } else { $name }), $via, $(if ($m.Os) { $m.Os } else { '?' }), (Format-MachineCapacity $m), "classes: $classes", $probe, (Format-MachineState $m))
+        $rows += , @($(if ($name -eq $cfg.Default) { "$name *" } else { $name }), $via, $(if ($m.Os) { $m.Os } else { '?' }), (Format-MachineCapacity $m), "classes: $classes", $probe, (Format-MachineState $m $Now))
     }
     if (-not $rows.Count) { return @('no machines (add one with mq machine add)') }
     $w = @(0) * 6
@@ -241,18 +241,32 @@ function Show-MachineWarnings($cfg) {
 function Update-MachinesSnapshot([string]$Dir, [datetime]$Now) { try { [void](Get-MqSetup -Dir $Dir -Now $Now) } catch { } }
 
 # The default way to stop a run: `mq remote -Stop <run> -Machine <m> -Internal` from the folder the job was started in (the project's prefix is read there).
-function Invoke-MqRemoteStop([string]$Machine, [string]$Run, [string]$Cwd) {
+function Invoke-MqRemoteStop([string]$Machine, [string]$Run, [string]$Cwd) { Wait-MqRemoteStop (Start-MqRemoteStop $Machine $Run $Cwd) }
+# The same in two steps, so several runs are stopped at once: Start-MqRemoteStop starts the process (its output read in the background), Wait-MqRemoteStop waits for it.
+# $script:MqRemoteStopCapSec: all the stops of a disable together end by then (the process of a stop that is still running is ended by its pid).
+$script:MqRemoteStopCapSec = 180
+function Start-MqRemoteStop([string]$Machine, [string]$Run, [string]$Cwd) {
+    if ($Run -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or $Machine -cnotmatch $script:MqNamePattern) { return @{ Process = $null; Fail = "not a run id or machine name: '$Run' on '$Machine'" } }
     $repo = Split-Path -Parent $PSScriptRoot
     $wd = if ($Cwd -and (Test-Path -LiteralPath $Cwd -PathType Container)) { $Cwd } else { $repo }
     $exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
     $mq = Join-Path (Join-Path $repo 'bin') 'mq.ps1'
-    Push-Location -LiteralPath $wd
+    $psi = New-Object Diagnostics.ProcessStartInfo $exe, "-NoProfile -ExecutionPolicy Bypass -File `"$mq`" remote -Stop $Run -Machine $Machine -Internal"
+    $psi.WorkingDirectory = $wd; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
     try {
-        $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        $out = @(& $exe -NoProfile -ExecutionPolicy Bypass -File $mq remote -Stop $Run -Machine $Machine -Internal 2>&1 | ForEach-Object { "$_" })
-        $code = $LASTEXITCODE
-    } finally { $ErrorActionPreference = $old; Pop-Location }
-    @{ Ok = ($code -eq 0); Text = (($out -join ' ').Trim()) }
+        $p = New-Object Diagnostics.Process; $p.StartInfo = $psi; [void]$p.Start(); $p.StandardInput.Close()
+        @{ Process = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync(); Started = [DateTime]::UtcNow; Fail = '' }
+    } catch { @{ Process = $null; Fail = $_.Exception.Message } }
+}
+function Wait-MqRemoteStop($h) {
+    if (-not $h.Process) { return @{ Ok = $false; Text = "$($h.Fail)" } }
+    $left = [int][Math]::Max(1000, ($script:MqRemoteStopCapSec * 1000) - ([DateTime]::UtcNow - $h.Started).TotalMilliseconds)
+    try {
+        if (-not $h.Process.WaitForExit($left)) { try { $h.Process.Kill() } catch { }; return @{ Ok = $false; Text = "the stop did not end in $($script:MqRemoteStopCapSec) s" } }
+        $h.Process.WaitForExit()
+        @{ Ok = ($h.Process.ExitCode -eq 0); Text = ((("$($h.Out.Result) $($h.Err.Result)") -replace '\s+', ' ').Trim()) }
+    } finally { $h.Process.Dispose() }
 }
 # Test hook: replaces the stop of a run (machine run cwd -> @{ Ok; Text }).
 $script:MachineStopHook = $null
@@ -268,7 +282,23 @@ function Get-MachineDrainProbe($cfg, [string]$Toolchain = '') {
 # Prints what a drain is waiting for and, with $StopNow, stops the live runs of $Name. Returns nothing.
 function Invoke-MachineStopNow([string]$JobsDir, [string]$Name, [string]$Reason) {
     if (-not (Get-Command Request-MachineStopNow -ErrorAction SilentlyContinue)) { Write-Host "mq machine: --now needs lib/job-queue.ps1 (not loaded)"; return }
-    $stop = if ($script:MachineStopHook) { $script:MachineStopHook } else { { param($m, $run, $cwd) Invoke-MqRemoteStop $m $run $cwd } }
+    $stop = $script:MachineStopHook
+    if (-not $stop) {
+        # Request-MachineStopNow calls this once per lease, after it wrote the marker. The first call starts the stops of every lease that names a run (they run at the same time),
+        # each call waits for its own.
+        $started = @{}
+        $stop = {
+            param($m, $run, $cwd)
+            if (-not $started.Count) {
+                foreach ($l in @(Get-HeldLeases $JobsDir $m)) {
+                    $lr = if ($l.PSObject.Properties['run']) { "$($l.run)" } else { '' }
+                    if ($lr -and -not $started.ContainsKey($lr)) { $started[$lr] = Start-MqRemoteStop $m $lr $(if ($l.PSObject.Properties['cwd']) { "$($l.cwd)" } else { '' }) }
+                }
+            }
+            if (-not $started.ContainsKey($run)) { $started[$run] = Start-MqRemoteStop $m $run $cwd }
+            Wait-MqRemoteStop $started[$run]
+        }.GetNewClosure()
+    }
     $res = @(Request-MachineStopNow $JobsDir $Name "$Reason" $stop)
     if (-not $res.Count) { Write-Host "no job runs on $Name now" }
     foreach ($r in $res) {
@@ -277,6 +307,8 @@ function Invoke-MachineStopNow([string]$JobsDir, [string]$Name, [string]$Reason)
     }
 }
 
+# How long a machine must look drained before it is called drained: a queue process may still hold a machine list up to 5 s old (Wait-MachineDrained). A test hook.
+$script:DrainSettleSec = 5
 function Write-MachineDrainResult($d, [string]$Name) {
     if ($d.Drained) { Write-Host "$Name is drained (waited $([int]$d.Waited) s)"; return }
     Write-Host "$Name is NOT drained after $([int]$d.Waited) s: $(@($d.Leases).Count) lease(s)$(if ($d.Runners) { ", $($d.Runners) run(s) on the machine" })"
@@ -290,9 +322,15 @@ function Invoke-MachineDisable($cfg, $o, [string]$Dir, [datetime]$Now, [bool]$Fo
     $root = Get-MachinesWriteRoot $cfg
     $end = ''
     if (-not $ForRemove) { try { $end = ConvertTo-DisableEnd "$($o.Opt['for'])" "$($o.Opt['until'])" $Now } catch { Write-Host "mq machine disable: $($_.Exception.Message)"; return 1 } }
+    # (every option is read before the first change: a bad --timeout must not leave a disabled machine behind)
+    $timeout = 7200
+    if ($o.Opt.ContainsKey('timeout')) {
+        if ("$($o.Opt['timeout'])" -cnotmatch '^\d{1,9}$') { Write-Host "mq machine $(if ($ForRemove) { 'remove' } else { 'disable' }): --timeout must be a whole number of seconds, 0 or more"; return 1 }
+        $timeout = [int]$o.Opt['timeout']
+    }
     $changed = Set-MachineState $root $n $false $end $reason
     Update-MachinesSnapshot $Dir $Now
-    $until = if ($end) { "until $(Format-MachineTime ([DateTimeOffset]::Parse($end, $script:Invariant)))" } else { 'until it is enabled' }
+    $until = if ($end) { "until $(Format-MachineTime ([DateTimeOffset]::Parse($end, $script:Invariant)) $Now)" } else { 'until it is enabled' }
     if (-not $ForRemove) { Write-Host "disabled ${n}: $reason ($until)$(if (-not $changed) { ' (it already was)' })" }
     $jobs = Get-JobsDir
     $held = @(if (Get-Command Get-HeldLeases -ErrorAction SilentlyContinue) { Get-HeldLeases $jobs $n })
@@ -300,8 +338,7 @@ function Invoke-MachineDisable($cfg, $o, [string]$Dir, [datetime]$Now, [bool]$Fo
     if ($o.Opt['now']) { Invoke-MachineStopNow $jobs $n $reason }
     $drained = $true
     if ($o.Opt['wait'] -or $ForRemove) {
-        $timeout = if ($o.Opt['timeout']) { [int]$o.Opt['timeout'] } else { 7200 }
-        $d = Wait-MachineDrained $jobs $n $timeout (Get-MachineDrainProbe $cfg) 5000 { param($ms) Start-Sleep -Milliseconds $ms } { Get-Date } { param($t) Write-Host $t }
+        $d = Wait-MachineDrained $jobs $n $timeout (Get-MachineDrainProbe $cfg) 5000 { param($ms) Start-Sleep -Milliseconds $ms } { [DateTime]::UtcNow } { param($t) Write-Host $t } $script:DrainSettleSec
         Write-MachineDrainResult $d $n
         $drained = $d.Drained
     }
@@ -365,8 +402,14 @@ function Invoke-MachineAdd($cfg, $o, [string]$Dir, [datetime]$Now) {
     $text = New-MachineFileText $n $set
     [void](New-Item -ItemType Directory -Force (Split-Path -Parent $file))
     $tmp = "$file.$PID.tmp"
-    [IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
-    [IO.File]::Move($tmp, $file)
+    try {
+        Write-MachineFile $tmp $text
+        [IO.File]::Move($tmp, $file)     # (throws when a file of that name appeared since the check above)
+    } catch {
+        Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $file) { Write-Host "mq machine add: machine '$n' exists already ($file)"; return 1 }
+        throw
+    }
     Update-MachinesSnapshot $Dir $Now
     Write-Host "added ${n}: $file"
     foreach ($w in $chk.Warnings) { Write-Warning "${n}: $w" }
@@ -380,6 +423,8 @@ function Invoke-MachineAdd($cfg, $o, [string]$Dir, [datetime]$Now) {
     3
 }
 
+# Test hook: a scriptblock (stage name) called before each tmp file of an import is written ('write') and before each is renamed to its final name ('rename'); a throw is a failed write.
+$script:MachineImportHook = $null
 # mq machine import <legacy file>: splits it into machines\*.psd1 and config.psd1 under the machines path. Never touches the legacy file; refuses when a target exists.
 function Invoke-MachineImport($o, [string]$Dir, [datetime]$Now) {
     $src = $o.Names[0]
@@ -391,8 +436,17 @@ function Invoke-MachineImport($o, [string]$Dir, [datetime]$Now) {
     $pc = Get-ProjectConfig -Dir $Dir -User (Get-UserConfig $dest).Values
     $project = "$($pc.Name)"; $dn = "$($pc.Dispatcher.Name)"
     $mdir = Join-Path $dest 'machines'
-    # nothing is written unless every machine is fine and no file is in the way
-    $texts = [ordered]@{}; $notes = @()
+    # nothing is written unless every machine is fine and no file is in the way; the files are made as <name>.psd1.import.tmp in the target folder (the text is read back from there)
+    # and renamed all at the end, so a failure leaves no machine file (the tmp files, and the folder when this import made it, are removed)
+    $texts = [ordered]@{}; $notes = @(); $tmps = [ordered]@{}; $moved = @(); $cfgTmp = ''
+    $mdirNew = -not (Test-Path -LiteralPath $mdir)
+    $undo = {
+        foreach ($f in @($moved) + @($tmps.Values) + @($cfgTmp)) { if ($f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }
+        if ($mdirNew -and (Test-Path -LiteralPath $mdir) -and -not @(Get-ChildItem -LiteralPath $mdir -Force).Count) { Remove-Item -LiteralPath $mdir -ErrorAction SilentlyContinue }
+    }
+    # one ssh alias, one machine: the aliases the target folder uses already, and those of this import
+    $used = @{}
+    try { foreach ($em in (Get-MachinesConfig -Path $dest -Now $Now -DispatcherName $dn).Machines.Values) { if ($em.Transport -eq 'ssh' -and $em.Alias) { $used[$em.Alias.ToLowerInvariant()] = $em.Name } } } catch { }
     foreach ($name in ($raw.Machines.Keys | Sort-Object)) {
         $legacy = $raw.Machines[$name]
         if ($legacy -isnot [hashtable]) { Write-Host "mq machine import: machine '$name' is not a hashtable"; return 1 }
@@ -411,15 +465,25 @@ function Invoke-MachineImport($o, [string]$Dir, [datetime]$Now) {
         foreach ($w in $chk.Warnings) { $notes += "${name}: warning: $w" }
         $file = Join-Path $mdir "$name.psd1"
         if (Test-Path -LiteralPath $file) { Write-Host "mq machine import: $file exists already; nothing was written"; return 1 }
+        $isSsh = (-not $m.ContainsKey('Transport')) -or "$($m['Transport'])".ToLowerInvariant() -eq 'ssh'
+        if ($isSsh -and $m['Alias']) {
+            $al = "$($m['Alias'])".ToLowerInvariant()
+            if ($used.ContainsKey($al)) { Write-Host "mq machine import: ${name}: alias '$($m['Alias'])' is already used by machine '$($used[$al])'; nothing was written"; return 1 }
+            $used[$al] = $name
+        }
         $texts[$name] = New-ImportedMachineText $name $m
-        # the text must read back as the machine it came from, or nothing is written
-        $tmp = Join-Path ([IO.Path]::GetTempPath()) "mq-import-$PID-$name.psd1"
+    }
+    # every text must read back as the machine it came from, or nothing is written
+    foreach ($name in $texts.Keys) {
         try {
-            [IO.File]::WriteAllText($tmp, $texts[$name], (New-Object System.Text.UTF8Encoding($false)))
+            [void](New-Item -ItemType Directory -Force $mdir)
+            $tmp = Join-Path $mdir "$name.psd1.import.tmp"
+            if ($script:MachineImportHook) { & $script:MachineImportHook 'write' $name }
+            $tmps[$name] = $tmp
+            Write-MachineFile $tmp $texts[$name]
             $back = Import-MqDataFile $tmp
             if (-not (Test-MachineConfig $name $back $dn).Ok) { throw 'it fails validation' }
-        } catch { Write-Host "mq machine import: ${name}: the file it would write does not read back ($($_.Exception.Message)); nothing was written"; return 1 }
-        finally { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
+        } catch { & $undo; Write-Host "mq machine import: ${name}: the file it would write does not read back ($($_.Exception.Message)); nothing was written"; return 1 }
     }
     $cfgFile = Join-Path $dest 'config.psd1'
     $defaultText = $null
@@ -427,9 +491,16 @@ function Invoke-MachineImport($o, [string]$Dir, [datetime]$Now) {
         if (Test-Path -LiteralPath $cfgFile) { $notes += "config.psd1 exists: Default '$($raw.Default)' not written (set it by hand)" }
         else { $defaultText = "# User-wide settings of machine-queue (docs/config.md).`n@{`n    Default = $(ConvertTo-PsdString $raw.Default)`n}`n" }
     }
-    [void](New-Item -ItemType Directory -Force $mdir)
-    foreach ($name in $texts.Keys) { [IO.File]::WriteAllText((Join-Path $mdir "$name.psd1"), $texts[$name], (New-Object System.Text.UTF8Encoding($false))); Write-Host "wrote $(Join-Path $mdir "$name.psd1")" }
-    if ($defaultText) { [IO.File]::WriteAllText($cfgFile, $defaultText, (New-Object System.Text.UTF8Encoding($false))); Write-Host "wrote $cfgFile" }
+    try {
+        if ($defaultText) { $cfgTmp = "$cfgFile.import.tmp"; Write-MachineFile $cfgTmp $defaultText }
+        foreach ($name in $texts.Keys) {
+            if ($script:MachineImportHook) { & $script:MachineImportHook 'rename' $name }
+            $final = Join-Path $mdir "$name.psd1"
+            [IO.File]::Move($tmps[$name], $final); $moved += $final; $tmps.Remove($name)
+        }
+        if ($defaultText) { [IO.File]::Move($cfgTmp, $cfgFile); $moved += $cfgFile; $cfgTmp = '' }
+    } catch { & $undo; Write-Host "mq machine import: could not write the machine files ($($_.Exception.Message)); nothing was written"; return 1 }
+    foreach ($f in $moved) { Write-Host "wrote $f" }
     foreach ($t in $notes) { Write-Host "  $t" }
     Write-Host "imported $($texts.Count) machine(s) from $src (kept as it was)"
     0
@@ -439,7 +510,7 @@ function New-ImportedMachineText([string]$Name, [hashtable]$M) {
     [void]$o.Append("# Machine '$Name', imported from a legacy machines file (docs/machines.md). The file name is the machine name.`n@{`n")
     $order = @('Transport', 'Alias', 'Os', 'Root', 'MaxJobs', 'MemGb', 'Threads', 'KeepFreeGb', 'BudgetGb', 'MinFreeGb', 'CargoBuildJobs', 'TestThreads', 'Classes', 'Env', 'PathAppend', 'Heavy', 'Maintenance', 'Project')
     foreach ($k in $order) { if ($M.ContainsKey($k)) { [void]$o.Append("    $($k.PadRight(14)) = $(ConvertTo-PsdValue $M[$k] 4)`n") } }
-    [void]$o.Append("`n    # State: written by mq machine disable|enable, or by hand.`n    Enabled        = $(if ($M.ContainsKey('Enabled') -and -not $M.Enabled) { '$false' } else { '$true' })`n    DisabledUntil  = ''`n    DisabledReason = $(ConvertTo-PsdString "$($M.DisabledReason)")`n}`n")
+    [void]$o.Append("`n    # State: written by mq machine disable|enable, or by hand.`n    Enabled        = $(if ($M.ContainsKey('Enabled') -and -not $M.Enabled) { '$false' } else { '$true' })`n    DisabledUntil  = $(if ($M.DisabledUntil -is [string]) { ConvertTo-PsdString $M.DisabledUntil } else { "''" })`n    DisabledReason = $(ConvertTo-PsdString "$($M.DisabledReason)")`n}`n")
     $o.ToString()
 }
 
