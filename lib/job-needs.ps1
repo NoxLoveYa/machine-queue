@@ -12,9 +12,11 @@ $script:NeedDefaults = @{ Window = 10; MaxAgeDays = 30; MaxEntries = 1000; MaxBy
 $script:NeedSweepMs = 3600000     # the age of samples is checked over the whole store at most this often (the `swept` stamp in the file)
 $script:NeedSep = [string][char]31
 $script:NeedSampleNumbers = 't', 'sec', 'peakMemMb', 'avgCores', 'peakCores', 'cpuSec'
-$script:NeedHook = $null          # test seam: a scriptblock called as ($name, $arg) at 'read', 'lock-wait' and 'locked'
+$script:NeedHook = $null          # test seam: a scriptblock called as ($name, $arg) at 'read', 'lock-wait', 'locked' and 'replace' (before each try to put the new file in place)
 $script:NeedFastJson = $null      # $null = not tried yet, $true = System.Web.Extensions' serializer is used, $false = ConvertFrom-Json / ConvertTo-Json (also a test switch)
 $script:NeedJs = $null
+$script:NeedWarm = $false         # Initialize-NeedWriter has run in this process
+$script:NeedLastWriter = ''       # which writer made the text of the last write: 'fast' (System.Web.Extensions) or 'fallback' (ConvertTo-Json); a test asserts it
 
 function Get-NeedLeaf([string]$p) { (("$p" -replace '\\', '/').TrimEnd('/')) -replace '^.*/', '' }
 function Invoke-NeedHook([string]$name, $arg = $null) { if ($script:NeedHook) { & $script:NeedHook $name $arg } }
@@ -158,11 +160,13 @@ function Get-NeedKeyConfig($Source) {
 function Get-NeedStorePath([string]$Dir) { Join-Path $Dir 'needs.json' }
 function Write-NeedWarning([string]$text) { if (-not $script:NeedWarned) { $script:NeedWarned = $true; Write-Warning "needs: $text" } }
 
-# JSON text <-> objects. The fast path is System.Web.Extensions' serializer (Windows PowerShell 5.1): about ten times quicker than ConvertFrom-Json on a store of this
-# size, and it gives dictionaries, where ConvertFrom-Json gives objects; Get-NeedValue reads both. pwsh 7 has no such assembly and uses ConvertFrom-Json.
+# JSON text <-> objects. The fast path is System.Web.Extensions' serializer (Windows PowerShell 5.1 only, `PSEdition` Desktop): about ten times quicker than
+# ConvertFrom-Json on a store of this size, and it gives dictionaries, where ConvertFrom-Json gives objects; Get-NeedValue reads both. pwsh 7 has no such assembly
+# and uses ConvertFrom-Json / ConvertTo-Json. Loading the assembly costs about 100 ms in a fresh process, so Add-NeedSample calls this before it takes the lock.
 function Get-NeedSerializer {
     if ($script:NeedFastJson -eq $false) { return $null }
     if (-not $script:NeedJs) {
+        if ($PSVersionTable.PSEdition -ne 'Desktop') { $script:NeedFastJson = $false; return $null }
         try {
             Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
             $js = New-Object System.Web.Script.Serialization.JavaScriptSerializer
@@ -177,15 +181,18 @@ function ConvertFrom-NeedText([string]$text) {
     if ($js) { return $js.DeserializeObject($text) }
     $text | ConvertFrom-Json
 }
-# a plain Dictionary[string,object] of an ordered table: what the serializer takes without wrapping (the model is built of these)
+# a plain Dictionary[string,object] of an ordered table: what the serializer takes without wrapping (the model is built of these). A value that PowerShell wrapped
+# in a PSObject (what comes out of a function or a variable) is stored as the object itself: the serializer throws "circular reference ... PSParameterizedProperty"
+# on a wrapper, and every write then went through the slower ConvertTo-Json.
 function ConvertTo-NeedDict($o) {
     $d = New-Object 'Collections.Generic.Dictionary[string,object]'
-    foreach ($k in @($o.Keys)) { $d[[string]$k] = $o[$k] }
+    foreach ($k in @($o.Keys)) { $v = $o[$k]; if ($null -ne $v) { $v = $v.PSObject.BaseObject }; $d[[string]$k] = $v }
     $d
 }
 function ConvertTo-NeedText($o) {
     $js = Get-NeedSerializer
-    if ($js) { try { return $js.Serialize($o) } catch { } }      # (a value it cannot take: the slower writer below)
+    if ($js) { try { $t = $js.Serialize($o); $script:NeedLastWriter = 'fast'; return $t } catch { } }      # (a value it cannot take: the slower writer below)
+    $script:NeedLastWriter = 'fallback'
     ConvertTo-Json -InputObject $o -Depth 8 -Compress
 }
 function Get-NeedValue($o, [string]$name, [switch]$Whole) {
@@ -209,17 +216,35 @@ function Get-NeedDocState($doc) {
     @{ State = 'ok'; Reason = '' }
 }
 
+# The text of a file for a reader, or $null when it stays busy or missing through 4 tries 20 ms apart. It is opened with every share (Read, Write and Delete), so a reader
+# never makes the writer's rename fail with a sharing violation; what it can still meet is the instant of the rename itself.
+function Read-NeedFile([string]$path) {
+    for ($try = 0; $try -lt 4; $try++) {
+        if ($try) { Start-Sleep -Milliseconds 20 }
+        try {
+            $fs = New-Object IO.FileStream $path, 'Open', 'Read', 'ReadWrite, Delete'
+            try { return (New-Object IO.StreamReader $fs, (New-Object Text.UTF8Encoding $false), $true).ReadToEnd() } finally { $fs.Dispose() }
+        } catch [IO.IOException], [UnauthorizedAccessException] { }
+    }
+    $null
+}
+
 # The store as read from disk: @{ schema; entries = [...] } (objects of ConvertFrom-Json), or $null when there is none or it cannot be used (busy right now, not JSON,
 # a schema this code does not know). Reading never changes a file, whatever it finds, and never takes the lock: a file that is not a store is moved to needs.json.bad
-# only by the next write, which holds the lock (Add-NeedSample). One warning per process. Cached by the file's write time and size, so a poll costs a stat.
+# only by the next write, which holds the lock (Add-NeedSample). One warning per process. Cached by the file's write time and size, so a poll costs a stat. A file that
+# is busy or missing while a writer renames the new one in (a store this process read before) answers with the last store it read, never $null; a store it never read
+# is $null then (the class table applies this time).
 function Read-NeedStore([string]$Dir) {
     $path = Get-NeedStorePath $Dir
+    $hit = $script:NeedStoreCache[$path]
     $fi = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+    # a store this process read that is not there: a rename may be passing through, so look again before it counts as gone (a folder that never had one costs a stat)
+    for ($try = 0; -not $fi -and $hit -and $try -lt 3; $try++) { Start-Sleep -Milliseconds 20; $fi = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue }
     if (-not $fi) { $script:NeedStoreCache.Remove($path); return $null }
     $stamp = "$($fi.LastWriteTimeUtc.Ticks)/$($fi.Length)"
-    $hit = $script:NeedStoreCache[$path]
     if ($hit -and $hit.Stamp -eq $stamp) { return $hit.Store }
-    try { $text = [IO.File]::ReadAllText($path) } catch { return $null }      # busy right now: no figures this time, and nothing is cached
+    $text = Read-NeedFile $path
+    if ($null -eq $text) { if ($hit) { return $hit.Store }; return $null }      # busy right now: the last store read, or no figures this time; nothing new is cached
     Invoke-NeedHook 'read' $path
     $store = $null; $st = $null
     try { $store = $text | ConvertFrom-Json; $st = Get-NeedDocState $store } catch { $st = @{ State = 'bad'; Reason = $_.Exception.Message } }
@@ -291,8 +316,8 @@ function ConvertTo-NeedEntries($doc) {
             if ($key -is [string] -and $key -and $machine -is [string] -and ($kind -ceq 'exact' -or $kind -ceq 'family') -and ($used -is [long] -or $used -is [int]) -and $e['class'] -is [string] -and ($ss -is [Collections.ArrayList] -or $ss -is [object[]])) {
                 $id = $machine + $script:NeedSep + $kind + $script:NeedSep + $key
                 if ($index.ContainsKey($id)) { continue }
-                if ($ss -is [object[]]) { $e['samples'] = New-Object Collections.ArrayList (, $ss) }      # (the serializer gives arrays; the model appends to a list)
-                [void]$list.Add($e); $index[$id] = $e
+                # (the serializer gives arrays: an entry the write does not touch keeps its array, the serializer takes it as it is; the ones it touches get a list from Select-NeedSamples)
+                [void]$list.Add($e.PSObject.BaseObject); $index[$id] = $e
                 continue
             }
         }
@@ -304,7 +329,7 @@ function ConvertTo-NeedEntries($doc) {
         $ss = New-Object Collections.ArrayList
         foreach ($x in @(Get-NeedValue $e 'samples')) { if ($null -ne $x) { [void]$ss.Add($x) } }
         $entry = ConvertTo-NeedDict ([ordered]@{ machine = $machine; kind = $kind; key = $key; class = "$(Get-NeedValue $e 'class')"; used = $(if ($null -eq $used -or [double]::IsNaN($used)) { 0L } else { [long]$used }); samples = $ss })
-        [void]$list.Add($entry); $index[$id] = $entry
+        [void]$list.Add($entry.PSObject.BaseObject); $index[$id] = $entry
     }
     @{ List = $list; Index = $index }
 }
@@ -333,6 +358,24 @@ function Limit-NeedEntries($entries, $touched, [int]$maxEntries, [long]$budget) 
     }
     foreach ($e in $byUse) { if (-not $keep.Contains($e)) { $entries.Remove($e); [void]$touched.Remove($e) } }
 }
+# The first run of each step of a write costs tens of milliseconds in a fresh process (loading System.Web.Extensions, compiling the functions, the serializer's first look
+# at a type). A job's end is a fresh process, and several end together, so every step runs once here on a tiny store, before the lock: the writer that holds the lock
+# then only pays for the work itself. Once per process; it never throws and leaves nothing behind.
+function Initialize-NeedWriter($sample) {
+    if ($script:NeedWarm) { return }
+    $script:NeedWarm = $true
+    try {
+        [void](Get-NeedSerializer)
+        $doc = ConvertFrom-NeedText '{"schema":"job-needs/1","swept":1,"entries":[{"machine":"m","kind":"exact","key":"k","class":"c","used":1,"samples":[{"t":1,"outcome":"ok","sec":2,"peakMemMb":1,"avgCores":0.5,"peakCores":1,"cpuSec":1.5}]}]}'
+        [void](Get-NeedDocState $doc)
+        $m = ConvertTo-NeedEntries $doc
+        $t = New-Object Collections.ArrayList
+        foreach ($e in @($m.List)) { [void]$t.Add($e); $e['samples'] = (Select-NeedSamples $e['samples'] 0 10).PSObject.BaseObject; [void]$e['samples'].Add($sample.PSObject.BaseObject) }
+        Limit-NeedEntries $m.List $t 1000 ([long]::MaxValue)
+        [void](ConvertTo-NeedText (ConvertTo-NeedDict ([ordered]@{ schema = 'job-needs/1'; swept = 1L; entries = $m.List })))
+    } catch { }
+}
+
 # Adds the sample of one attempt to the entry of its exact key and to the entry of its family key (docs/needs.md). $Sample: Machine (name), Os,
 # Class, Command, Worktree (the path), Config (Get-NeedKeyConfig; also Window, MaxAgeDays, MaxEntries, MaxBytes), Outcome (ok, failed, limit, infra, stopped), Sec (the
 # command's seconds), PeakMb, AvgCores, PeakCores, CpuSec; optional Key (@{ Exact; Family }, else computed), Now (epoch ms), LockSeconds. Returns $true when it was stored.
@@ -356,6 +399,7 @@ function Add-NeedSample([string]$Dir, [hashtable]$Sample) {
         $sample = ConvertTo-NeedDict ([ordered]@{ t = $now; outcome = $outcome; sec = [int][Math]::Round($sec); peakMemMb = $peak
             avgCores = [Math]::Round([Math]::Max(0.0, [double]$s.AvgCores), 2); peakCores = [Math]::Round([Math]::Max(0.0, [double]$s.PeakCores), 2); cpuSec = [Math]::Round([Math]::Max(0.0, [double]$s.CpuSec), 2) })
         $lockSec = if ($s.LockSeconds) { [double]$s.LockSeconds } else { $lim.LockSeconds }
+        Initialize-NeedWriter $sample      # (what a fresh process pays once, before the lock: the assembly and the first run of each step)
         $lock = Enter-NeedLock $Dir $lockSec
         if (-not $lock) { return $false }
         try {
@@ -387,18 +431,18 @@ function Add-NeedSample([string]$Dir, [hashtable]$Sample) {
             foreach ($tg in $targets) {
                 $id = "$($s.Machine)" + $script:NeedSep + $tg[0] + $script:NeedSep + $tg[1]
                 $entry = $index[$id]
-                if (-not $entry) { $entry = ConvertTo-NeedDict ([ordered]@{ machine = "$($s.Machine)"; kind = $tg[0]; key = $tg[1]; class = ''; used = $now; samples = (New-Object Collections.ArrayList) }); [void]$entries.Add($entry); $index[$id] = $entry }
+                if (-not $entry) { $entry = ConvertTo-NeedDict ([ordered]@{ machine = "$($s.Machine)"; kind = $tg[0]; key = $tg[1]; class = ''; used = $now; samples = (New-Object Collections.ArrayList) }); [void]$entries.Add($entry.PSObject.BaseObject); $index[$id] = $entry }
                 [void]$touched.Add($entry)
                 $entry['class'] = "$($s.Class)"; $entry['used'] = $now
-                $entry['samples'] = Select-NeedSamples $entry['samples'] 0 ([int]::MaxValue)      # (the samples we are about to compare with must be usable ones)
+                $entry['samples'] = (Select-NeedSamples $entry['samples'] 0 ([int]::MaxValue)).PSObject.BaseObject      # (the samples we are about to compare with must be usable ones)
                 $top = 0; foreach ($x in $entry['samples']) { if ($x['peakMemMb'] -gt $top) { $top = $x['peakMemMb'] } }
                 if ($outcome -ne 'ok' -and $entry['samples'].Count -gt 0 -and $peak -le $top) { continue }
-                [void]$entry['samples'].Add($sample); $added = $true
+                [void]$entry['samples'].Add($sample.PSObject.BaseObject); $added = $true
             }
             if (-not $added) { return $false }       # (nothing changed, nothing is written)
             # trim the entries of this sample: samples older than MaxAgeDays go, then all but the newest Window
             $oldest = $now - [long]$lim.MaxAgeDays * 86400000
-            foreach ($e in $touched) { $e['samples'] = Select-NeedSamples $e['samples'] $oldest $lim.Window }
+            foreach ($e in $touched) { $e['samples'] = (Select-NeedSamples $e['samples'] $oldest $lim.Window).PSObject.BaseObject }
             foreach ($e in @($touched)) { if (-not $e['samples'].Count) { $entries.Remove($e); [void]$touched.Remove($e) } }
             # at most MaxEntries, and a store that was over the size already is cut before anything else is looked at: the least recently used go first
             if ($entries.Count -gt $lim.MaxEntries) { Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]::MaxValue) }
@@ -408,7 +452,7 @@ function Add-NeedSample([string]$Dir, [hashtable]$Sample) {
             if ($swept -le 0 -or $swept -gt $now -or ($now - $swept) -ge $script:NeedSweepMs) {
                 foreach ($e in @($entries)) {
                     if ($touched.Contains($e)) { continue }
-                    $e['samples'] = Select-NeedSamples $e['samples'] $oldest $lim.Window
+                    $e['samples'] = (Select-NeedSamples $e['samples'] $oldest $lim.Window).PSObject.BaseObject
                     if (-not $e['samples'].Count) { $entries.Remove($e) }
                 }
                 $swept = $now
@@ -419,9 +463,17 @@ function Add-NeedSample([string]$Dir, [hashtable]$Sample) {
                 Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]($lim.MaxBytes * $frac))
                 $text = ConvertTo-NeedText (ConvertTo-NeedDict ([ordered]@{ schema = 'job-needs/1'; swept = $swept; entries = $entries }))
             }
-            if (-not $entries.Count) { return $false }            [IO.File]::WriteAllText($tmp, $text, $utf8)
-            if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, [NullString]::Value) } else { [IO.File]::Move($tmp, $path) }
-            $script:NeedStoreCache.Remove($path)
+            if (-not $entries.Count) { return $false }
+            [IO.File]::WriteAllText($tmp, $text, $utf8)
+            if ([IO.File]::Exists($path)) {
+                # a reader that holds the file without sharing Delete (an older controller, a scan) makes the rename fail for a moment: try 3 times, 20 ms apart, under the lock
+                for ($try = 1; ; $try++) {
+                    Invoke-NeedHook 'replace' $try
+                    try { [IO.File]::Replace($tmp, $path, [NullString]::Value); break }
+                    catch [IO.IOException], [UnauthorizedAccessException] { if ($try -ge 3) { throw }; Start-Sleep -Milliseconds 20 }
+                }
+            } else { [IO.File]::Move($tmp, $path) }
+            $hit = $script:NeedStoreCache[$path]; if ($hit) { $hit.Stamp = '' }      # (read again next time; the last store stays for a reader that finds the file busy)
             return ($touched.Count -gt 0)
         } finally { $lock.Dispose(); if ($tmp) { try { [IO.File]::Delete($tmp) } catch { } } }
     } catch { $script:NeedLastError = "$($_.Exception.Message) at $($_.InvocationInfo.PositionMessage)"; return $false }
