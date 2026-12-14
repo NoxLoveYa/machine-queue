@@ -368,6 +368,23 @@ try {
             -not $fr2.Free -and -not $fr2.Permanent -and $fb.Free -and
             -not $p3.Ok -and $p3.Stale -and $fOpen.Free
     }
+    CheckTry 'probe cache (H1): the probe lock held over the wait: an entry older than the TTL (or from the future) in a fresh file is dropped: "not probed yet" (not free, not permanent), whether its old id differs from the controller''s or equals it; an entry within the TTL still counts' {
+        $d = & $tcNew 'lockedold'
+        $dayAgo = $fake.T - 864000000000L
+        $res = @()
+        $lk = New-Object IO.FileStream (Join-Path $d 'probe-builder.lock'), 'OpenOrCreate', 'ReadWrite', 'None'
+        try {
+            foreach ($case in @(@('OLD', 'NEW', $dayAgo), @('OLD', 'OLD', $dayAgo), @('OLD', 'NEW', ($fake.T + 864000000000L)), @('OLD', 'OLD', ($fake.T - 10 * 10000000L)))) {
+                [IO.File]::WriteAllText((Join-Path $d 'probe-builder.json'), (@{ Time = $fake.T; ProbeStart = $fake.T; DownSince = 0; Ok = $true; Rustc = 'RB'; Toolchains = @{ A = $case[0]; B = 'RB' }; ToolchainTimes = @{ A = "$($case[2])"; B = "$($fake.T)" }; FreeGb = '100'; MemFreeGb = '32'; CpuPct = '5'; Busy = 'none'; Ac = 'yes'; Runners = '0' } | ConvertTo-Json -Compress))
+                $p = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk -lockWaitSeconds 1 -channel 'A'
+                $fr = Get-MachineFree $p $case[1] 0 $ranking (Get-Date) $null 'A'
+                $res += , @($fr.Free, $fr.Permanent, $fr.Reason, "$($p.Toolchains.B)")
+            }
+        } finally { $lk.Dispose() }
+        $nope = 'toolchain of A not probed yet'
+        foreach ($i in 0..2) { if ($res[$i][0] -or $res[$i][1] -or $res[$i][2] -ne $nope -or $res[$i][3] -ne 'RB') { return $false } }
+        $res[3][0] -and -not $res[3][1]      # (fresh entry, same id: free)
+    }
     CheckTry 'probe cache (H1): a ToolchainTimes entry from the future (the clock stepped back, beyond the slack) is stale, one within the slack is fresh' {
         $d = & $tcNew 'future'
         $ok = $true
