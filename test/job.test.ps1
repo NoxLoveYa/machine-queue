@@ -327,20 +327,66 @@ try {
         [void](Get-ProbeCached $d $tcm $rk { param($m) [pscustomobject]@{ Ok = $false; Error = 'down' } } $clk -channel 'A'); $afterDown = Read-JsonFile (Join-Path $d 'probe-builder.json')
         $afterNone.Toolchains.A -eq 'RA' -and $afterDown.Toolchains.A -eq 'RA' -and -not $afterDown.Ok
     }
-    CheckTry 'probe cache (H1): a file with no Toolchains map (an older version''s) is read as it was: its Rustc stands for every caller, no probe' {
+    CheckTry 'probe cache (H1): a file with no Toolchains map (an older version''s, its Rustc ''R'' or '''' for a prober with no rule) says nothing about a channel: a rule caller probes again and is free; a caller with no channel reads it as it was' {
         $d = & $tcNew 'old'
+        $ok = $true
+        foreach ($rid in 'R', '') {
+            [IO.File]::WriteAllText((Join-Path $d 'probe-builder.json'), (@{ Time = $fake.T; ProbeStart = $fake.T; DownSince = 0; Ok = $true; Rustc = $rid; FreeGb = '100'; Busy = 'none'; Ac = 'yes' } | ConvertTo-Json -Compress))
+            $tcCnt.n = 0
+            $p = Get-ProbeCached $d $tcm $rk (& $tcProbe 'RA') $clk -channel 'A'
+            $f = Get-MachineFree $p 'RA' 0 $ranking (Get-Date) $null 'A'
+            $pn = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk      # (no channel: the file as it is, now with a map)
+            $ok = $ok -and $tcCnt.n -eq 1 -and $p.Rustc -eq 'RA' -and $f.Free -and $pn.Ok
+        }
         [IO.File]::WriteAllText((Join-Path $d 'probe-builder.json'), (@{ Time = $fake.T; ProbeStart = $fake.T; DownSince = 0; Ok = $true; Rustc = 'R'; FreeGb = '100'; Busy = 'none'; Ac = 'yes' } | ConvertTo-Json -Compress))
-        $p = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk -channel 'A'
-        $tcCnt.n -eq 0 -and $p.Rustc -eq 'R' -and (Get-MachineFree $p 'R' 0 $ranking (Get-Date) $null 'A').Free
+        $pOld = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk
+        $ok -and $pOld.Rustc -eq 'R'
     }
-    CheckTry 'ticket toolchain (H1): a ticket is compared with the id of its own Channel in the state''s map; no entry for the channel = not compared; a ticket with no Channel (an older version''s) is compared with Rustc' {
+    CheckTry 'probe cache (H1): the probe lock held over the wait: a file with a map but no entry for the channel is not free (not permanent), the ticket skips it, no job is placed; a file with no map is Stale; once the entry is there the machine is free' {
+        $d = & $tcNew 'locked'
+        $now = $fake.T
+        $mapFile = { param($map, $times) [IO.File]::WriteAllText((Join-Path $d 'probe-builder.json'), (@{ Time = $fake.T; ProbeStart = $fake.T; DownSince = 0; Ok = $true; Rustc = ''; Toolchains = $map; ToolchainTimes = $times; FreeGb = '100'; MemFreeGb = '32'; CpuPct = '5'; Busy = 'none'; Ac = 'yes'; Runners = '0' } | ConvertTo-Json -Compress)) }
+        & $mapFile @{} @{}
+        $lk = New-Object IO.FileStream (Join-Path $d 'probe-builder.lock'), 'OpenOrCreate', 'ReadWrite', 'None'
+        try {
+            $p = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk -lockWaitSeconds 1 -channel 'A'
+            $fr = Get-MachineFree $p 'RA' 0 $ranking (Get-Date) $null 'A'
+            $st = @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @(); Rustc = "$($p.Rustc)"; Toolchains = $p.Toolchains })
+            $tkt = & $tk 'W' 1 'A'; $tkt | Add-Member Toolchain 'RA'; $tkt | Add-Member Channel 'A'
+            $asg = Get-Assignments @($tkt) $st $ranking
+            & $mapFile @{ B = 'RB' } @{ B = "$($fake.T)" }      # (another project's entry only)
+            $p2 = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk -lockWaitSeconds 1 -channel 'A'
+            $fr2 = Get-MachineFree $p2 'RA' 0 $ranking (Get-Date) $null 'A'
+            $fb = Get-MachineFree $p2 'RB' 0 $ranking (Get-Date) $null 'B'
+            [IO.File]::WriteAllText((Join-Path $d 'probe-builder.json'), (@{ Time = $fake.T; ProbeStart = $fake.T; DownSince = 0; Ok = $true; Rustc = 'RA'; FreeGb = '100'; Busy = 'none'; Ac = 'yes' } | ConvertTo-Json -Compress))
+            $p3 = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk -lockWaitSeconds 1 -channel 'A'
+        } finally { $lk.Dispose() }
+        $pOpen = Get-ProbeCached $d $tcm $rk (& $tcProbe 'RA') $clk -channel 'A'
+        $fOpen = Get-MachineFree $pOpen 'RA' 0 $ranking (Get-Date) $null 'A'
+        $p.Ok -and -not $fr.Free -and -not $fr.Permanent -and $fr.Reason -eq 'toolchain of A not probed yet' -and
+            -not $asg.Assign.ContainsKey('W') -and $asg.Why['W']['builder'] -eq 'toolchain of A not probed yet' -and
+            -not $fr2.Free -and -not $fr2.Permanent -and $fb.Free -and
+            -not $p3.Ok -and $p3.Stale -and $fOpen.Free
+    }
+    CheckTry 'probe cache (H1): a ToolchainTimes entry from the future (the clock stepped back, beyond the slack) is stale, one within the slack is fresh' {
+        $d = & $tcNew 'future'
+        $ok = $true
+        foreach ($case in @(@(((Get-ProbeClockSlackSeconds) + 60), 1), @(1, 0))) {
+            [IO.File]::WriteAllText((Join-Path $d 'probe-builder.json'), (@{ Time = $fake.T; ProbeStart = $fake.T; DownSince = 0; Ok = $true; Rustc = ''; Toolchains = @{ A = 'RA' }; ToolchainTimes = @{ A = "$($fake.T + [long]$case[0] * 10000000L)" }; FreeGb = '100'; Busy = 'none'; Ac = 'yes' } | ConvertTo-Json -Compress))
+            $tcCnt.n = 0
+            [void](Get-ProbeCached $d $tcm $rk (& $tcProbe 'RA') $clk -channel 'A')
+            $ok = $ok -and $tcCnt.n -eq $case[1]
+        }
+        $ok
+    }
+    CheckTry 'ticket toolchain (H1): a ticket is compared with the id of its own Channel in the state''s map; no entry for the channel = not probed yet (skipped, not for good); a ticket with no Channel (an older version''s) is compared with Rustc' {
         $mapObj = [pscustomobject]@{ A = 'RA'; B = 'RB' }; $mapDict = [ordered]@{ A = 'RA'; B = 'RB' }
         $ok = $true
         foreach ($map in $mapObj, $mapDict) {
             $s = [pscustomobject]@{ Name = 'builder'; Rustc = 'RB'; Toolchains = $map }
             $t = { param($tc, $ch) $o = [ordered]@{ Toolchain = $tc }; if ($ch) { $o.Channel = $ch }; [pscustomobject]$o }
             $ok = $ok -and (Get-TicketToolchainRefusal (& $t 'RA' 'A') $s) -eq '' -and (Get-TicketToolchainRefusal (& $t 'RX' 'A') $s) -eq 'toolchain differs from the controller' -and
-                (Get-TicketToolchainRefusal (& $t 'RB' 'B') $s) -eq '' -and (Get-TicketToolchainRefusal (& $t 'RC' 'C') $s) -eq '' -and
+                (Get-TicketToolchainRefusal (& $t 'RB' 'B') $s) -eq '' -and (Get-TicketToolchainRefusal (& $t 'RC' 'C') $s) -eq 'toolchain of C not probed yet' -and
                 (Get-TicketToolchainRefusal (& $t 'RA' '') $s) -eq 'toolchain differs from the controller' -and (Get-TicketToolchainRefusal (& $t 'RB' '') $s) -eq ''
         }
         $sMissing = [pscustomobject]@{ Name = 'builder'; Rustc = 'RB'; Toolchains = [pscustomobject]@{ A = ''; B = 'RB' } }

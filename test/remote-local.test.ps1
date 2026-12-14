@@ -1071,6 +1071,9 @@ Start-Sleep -Seconds 600
     $burn = Join-Path $work 'burn.ps1'
     Set-Content $burn '$b = New-Object byte[] (200MB); for ($i = 0; $i -lt $b.Length; $i += 4096) { $b[$i] = 1 }; [IO.File]::WriteAllText($args[0], "up"); $me = [Diagnostics.Process]::GetCurrentProcess(); $n = 0; while ($true) { $x = 1 + 1; if (++$n % 20000 -eq 0) { $me.Refresh(); if ($me.TotalProcessorTime.TotalSeconds -ge 4 -and -not ($args[1] -and -not [IO.File]::Exists($args[1]))) { break } } }; Write-Output burned'
     function Get-UsageFig([string]$line, [string]$key) { if ($line -match "(^|\s)$key=([0-9.]+)") { [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture) } else { -1 } }
+    # The most CPU seconds a run of $runSec s may show: the stub's own 4, plus start-up and the sampler, which cost more CPU the more the machine is loaded (12.4 seen under load)
+    # but never more than a couple of cores' worth of the run's own length; a runaway (a loop that never ends) still fails it.
+    function Get-UsageCpuCeiling([double]$runSec) { 12 + 2 * $runSec }
     # A: the hang rule on (the default), held by a go file so the probe can look at the live run
     $up = Join-Path $work 'burn-up'; $go = Join-Path $work 'burn-go'
     Remove-Item $up, $go -ErrorAction SilentlyContinue
@@ -1091,7 +1094,7 @@ Start-Sleep -Seconds 600
     $r = Wait-Remote $ua 90
     $j = Get-Content $rf -Raw | ConvertFrom-Json
     $fin = Read-File "$udir\usage"
-    Check "usage: the final line says final=1, the exact CPU seconds (4 or more, the stub burns 4 of its own), 200 MB or more of peak, and an average above 0 cores ($fin)" ($r.Code -eq 0 -and $fin -match '^v=1 final=1 ' -and (Get-UsageFig $fin 'cpu_sec') -ge 4 -and (Get-UsageFig $fin 'cpu_sec') -le 12 -and (Get-UsageFig $fin 'peak_mb') -ge 200 -and (Get-UsageFig $fin 'avg_cores') -gt 0 -and (Get-UsageFig $fin 'peak_cores') -ge (Get-UsageFig $fin 'avg_cores') -and (Get-UsageFig $fin 'run_sec') -ge 3)
+    Check "usage: the final line says final=1, the exact CPU seconds (4 or more, the stub burns 4 of its own), 200 MB or more of peak, and an average above 0 cores ($fin)" ($r.Code -eq 0 -and $fin -match '^v=1 final=1 ' -and (Get-UsageFig $fin 'cpu_sec') -ge 4 -and (Get-UsageFig $fin 'cpu_sec') -le (Get-UsageCpuCeiling (Get-UsageFig $fin 'run_sec')) -and (Get-UsageFig $fin 'peak_mb') -ge 200 -and (Get-UsageFig $fin 'avg_cores') -gt 0 -and (Get-UsageFig $fin 'peak_cores') -ge (Get-UsageFig $fin 'avg_cores') -and (Get-UsageFig $fin 'run_sec') -ge 3)
     Check "usage: the result file carries peakMemMb, peakCores, avgCores, cpuSec and runSec ($($j.peakMemMb) MB, $($j.cpuSec) CPU s over $($j.runSec) s)" ([long]$j.peakMemMb -ge 200 -and [double]$j.cpuSec -ge 4 -and [double]$j.avgCores -gt 0 -and [double]$j.peakCores -ge [double]$j.avgCores -and [double]$j.runSec -ge 3)
     $pp = Invoke-Agent $m 'poll' @{ RunId = $urun; Offset = '0' } 30
     $pline = ($pp.Out -split "`r?`n" | Where-Object { $_ -like 'RC|*' } | Select-Object -Last 1)
@@ -1100,7 +1103,7 @@ Start-Sleep -Seconds 600
     $jent = Get-ChildItem $env:MQ_JOURNAL_DIR -Filter '*.json' | Sort-Object LastWriteTime | Select-Object -Last 1 | ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json }
     $ja = @($jent.attempts)[0]
     Check "journal: the attempt has peakMemMb, peakCores, avgCores and cpuSec ($($ja.peakMemMb) MB, $($ja.cpuSec) CPU s); the schema is still job-journal/1" ($jent.schema -eq 'job-journal/1' -and $ja.runId -eq $urun -and [long]$ja.peakMemMb -ge 200 -and [double]$ja.cpuSec -ge 4 -and [double]$ja.avgCores -gt 0 -and [double]$ja.peakCores -ge [double]$ja.avgCores)
-    # B: the hang rule off (-IdleLimit 0): the sampler runs all the same; the stub burns 4 CPU-seconds of its own (4 to 12 with the start-up on top)
+    # B: the hang rule off (-IdleLimit 0): the sampler runs all the same; the stub burns 4 CPU-seconds of its own (4 or more, Get-UsageCpuCeiling at most)
     $rf = Join-Path $work 'res-usage-b.json'
     $watch = New-RunDirWatcher
     $ub = Start-Remote @('-IdleLimit', '0', '-NoProgress', '0', '-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-File', "`"$burn`"", "`"$(Join-Path $work 'burn-up-b')`"")
@@ -1109,7 +1112,7 @@ Start-Sleep -Seconds 600
     $r = Wait-Remote $ub 30
     $j = Get-Content $rf -Raw | ConvertFrom-Json
     $finB = Read-File "$($bst.Dir)\usage"
-    Check "usage, hang rule off: the sampler still wrote a tick before the end ($($seenB.Count) seen) and the final line has 4 to 12 CPU seconds and 200 MB or more (cpu_sec $(Get-UsageFig $finB 'cpu_sec'), peak_mb $(Get-UsageFig $finB 'peak_mb'))" ($r.Code -eq 0 -and $seenB.Count -ge 1 -and $finB -match '^v=1 final=1 ' -and (Get-UsageFig $finB 'cpu_sec') -ge 4 -and (Get-UsageFig $finB 'cpu_sec') -le 12 -and (Get-UsageFig $finB 'peak_mb') -ge 200 -and [double]$j.cpuSec -ge 4 -and [double]$j.cpuSec -le 12)
+    Check "usage, hang rule off: the sampler still wrote a tick before the end ($($seenB.Count) seen) and the final line has 4 or more CPU seconds (and not a runaway's) and 200 MB or more (cpu_sec $(Get-UsageFig $finB 'cpu_sec'), peak_mb $(Get-UsageFig $finB 'peak_mb'))" ($r.Code -eq 0 -and $seenB.Count -ge 1 -and $finB -match '^v=1 final=1 ' -and (Get-UsageFig $finB 'cpu_sec') -ge 4 -and (Get-UsageFig $finB 'cpu_sec') -le (Get-UsageCpuCeiling (Get-UsageFig $finB 'run_sec')) -and (Get-UsageFig $finB 'peak_mb') -ge 200 -and [double]$j.cpuSec -ge 4 -and [double]$j.cpuSec -le (Get-UsageCpuCeiling $j.runSec))
     # The final line against what else touches `usage`, each held at the point by a hook that waits for a file the test makes (events, no timing). (The commands are a 4 s sleep:
     # the sampler ticks at least once, so `usage` exists before the command ends.)
     $sleep4 = '"Start-Sleep -Seconds 4"'

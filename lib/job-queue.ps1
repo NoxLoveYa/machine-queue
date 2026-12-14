@@ -351,7 +351,9 @@ function Test-OwnTicketIntact([string]$dir, $ticket) {
 # $channel: the caller's project `Toolchain` ('' = none named). The file is shared by every project of the jobs folder, so it keeps one toolchain id per channel
 # (`Toolchains` = @{ channel = id }, with `ToolchainTimes` = the UTC ticks of the probe that read each id), merged with the previous file's map on each write: a probe with a
 # channel sets its entry, a probe with none (or a failed one) leaves the map as it was. A fresh file whose map has no entry for the caller's channel, or an entry older than
-# the TTL, is stale for that caller: it probes again. A file with no `Toolchains` at all (an older version's) is read as it was: its `Rustc` stands for every caller. The
+# the TTL (or from the future, beyond the clock slack), is stale for that caller: it probes again. So is a file with no `Toolchains` at all (an older version's: its `Rustc` may be '' because
+# that prober had no rule) when the caller names a channel; a caller with none reads it as it was. When the lock stays held, a file with a map but no entry for the channel is still
+# returned: Get-MachineFree and Get-TicketToolchainRefusal then say "not probed yet" (not free, not permanent) until the next probe writes the entry. The
 # returned probe's `Rustc` is the id of the caller's channel when the map has one.
 function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scriptblock]$clock = { [DateTime]::UtcNow }, [int]$lockWaitSeconds = 10, [string]$channel = '') {
     $path = Join-Path $dir "probe-$($m.Name).json"
@@ -362,10 +364,12 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
     # does the file say something about the caller's channel (a failed probe and a file with no map say what they say to every caller)?
     $knows = {
         param($f)
-        if (-not $channel -or -not $f.Ok -or -not $f.PSObject.Properties['Toolchains'] -or $null -eq $f.Toolchains) { return $true }
+        if (-not $channel -or -not $f.Ok) { return $true }
+        # an answer with no map is an older version's: its `Rustc` may be '' because that prober had no rule, so it says nothing about this channel (one probe after an upgrade)
+        if (-not $f.PSObject.Properties['Toolchains'] -or $null -eq $f.Toolchains) { return $false }
         if ($null -eq (Get-ProbeToolchainIdFor $f $channel)) { return $false }
         $tt = $f.PSObject.Properties['ToolchainTimes']
-        if ($tt -and $null -ne $tt.Value) { $e = $tt.Value.PSObject.Properties[$channel]; if ($e -and "$($e.Value)" -match '^\d+$') { return ((((& $clock).Ticks) - [long]$e.Value) / 1e7) -lt $ttl } }
+        if ($tt -and $null -ne $tt.Value) { $e = $tt.Value.PSObject.Properties[$channel]; if ($e -and "$($e.Value)" -match '^\d+$') { $ea = (((& $clock).Ticks) - [long]$e.Value) / 1e7; return ($ea -ge -$slack -and $ea -lt $ttl) } }
         $true
     }
     # the file as this caller reads it: `Rustc` = the id of its channel
@@ -423,7 +427,8 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
             # is older than the TTL (the lock holder's recovery probe may be about to overwrite it), one from the future, an old file, or none, is
             # returned as `Stale` (not free, and Test-MachineReachable counts it as reachable: the job waits for the next probe, it never goes to the dispatcher)
             $c = Read-JsonFile $path
-            if ($c -and $c.Ok) { $a = & $ageOf $c; if ($a -ge -$slack -and $a -le (Get-ProbeTrustSeconds)) { return (& $shape $c) } }
+            # (a file with no map says nothing about this channel: Stale. One with a map but no entry for it is returned: Get-MachineFree and Get-TicketToolchainRefusal wait for the entry)
+            if ($c -and $c.Ok -and (-not $channel -or ($c.PSObject.Properties['Toolchains'] -and $null -ne $c.Toolchains))) { $a = & $ageOf $c; if ($a -ge -$slack -and $a -le (Get-ProbeTrustSeconds)) { return (& $shape $c) } }
             return [pscustomobject]@{ Ok = $false; Stale = $true; DownSince = 0; Error = 'probe lock held, no recent cache' }
         }
     }

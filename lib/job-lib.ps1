@@ -395,10 +395,10 @@ function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [date
     if ($b.Active) { return (& $no "busy flag ($($b.Mode)$(if ($null -eq $b.Until) { ', no end' }))" ($null -eq $b.Until)) }
     if ($toolchain) {
         $wid = Get-ProbeToolchainIdFor $probe $channel
-        if ($null -ne $wid) {
-            if (-not $wid) { return (& $no 'toolchain missing' $true) }
-            if ($wid -ne $toolchain) { return (& $no 'toolchain differs from the controller' $true) }
-        }
+        # a map with no entry for the channel (the probe lock was held, the entry is not written yet): not free for now, not for good: the next probe adds it
+        if ($null -eq $wid) { return (& $no "toolchain of $channel not probed yet") }
+        if (-not $wid) { return (& $no 'toolchain missing' $true) }
+        if ($wid -ne $toolchain) { return (& $no 'toolchain differs from the controller' $true) }
     }
     if ($probe.FreeGb -ne $null -and "$($probe.FreeGb)" -ne '' -and [int]$probe.FreeGb -lt [int]$t.MinFreeGb) { return (& $no "disk: $($probe.FreeGb) GB free") }
     # A heavy run there (the machine's `Heavy` key) does not make the machine not free: its memory and threads are RESERVED in the room (Get-MachineRoom), and
@@ -414,11 +414,11 @@ function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [date
 }
 # The toolchain rule per ticket (docs/scheduler.md, "Toolchain per ticket"). A machine's state is shared by every ticket of a round, whichever dispatcher made it, so its Free carries no
 # toolchain check: the probe's toolchain id is on the state (`Rustc`) and a ticket carries its own dispatcher's (`Toolchain`: the controller's id, or the marker below when the project
-# names none). A ticket skips a machine whose toolchain differs from its own or is missing; a no-rule ticket takes any; a ticket without the field (an older queue version's) and a
-# state without `Rustc` (the dispatcher, a hand-made one) are not compared.
+# names none). A ticket skips a machine whose toolchain differs from its own, is missing, or is not probed yet for its channel (a skip that ends with the next probe); a no-rule
+# ticket takes any; a ticket without the field (an older queue version's) and a state without `Rustc` (the dispatcher, a hand-made one) are not compared.
 function Get-NoToolchainMarker { '(no toolchain rule)' }
 # The worker's toolchain id the probe (or a state) holds for $channel, or $null when there is none to compare. The probe cache keeps one id per channel (`Toolchains` = @{ channel = id },
-# Get-ProbeCached: the channels of several projects share one file): a probe with a `Toolchains` map and no entry for the channel says nothing about it ($null), and an entry of
+# Get-ProbeCached: the channels of several projects share one file): a probe with a `Toolchains` map and no entry for the channel has not read it yet ($null: callers with a rule wait for the next probe, they never take it as free), and an entry of
 # '' says the channel's toolchain is missing on the machine. A probe with no map (an older version's file, a direct probe, a hand-made one) or a call with no channel reads `Rustc`
 # as before ('' when it has none: the toolchain is missing).
 function Get-ProbeToolchainIdFor($probe, [string]$channel) {
@@ -437,7 +437,7 @@ function Get-TicketToolchainRefusal($t, $s) {
     $tc = "$(Get-Field $t 'Toolchain')"
     if (-not $tc -or $tc -ceq (Get-NoToolchainMarker) -or -not $s.PSObject.Properties['Rustc']) { return '' }
     $id = Get-ProbeToolchainIdFor $s "$(Get-Field $t 'Channel')"
-    if ($null -eq $id) { return '' }
+    if ($null -eq $id) { return "toolchain of $(Get-Field $t 'Channel') not probed yet" }
     if (-not $id) { return 'toolchain missing' }
     if ($id -ne $tc) { return 'toolchain differs from the controller' }
     ''
