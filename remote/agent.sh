@@ -1,0 +1,378 @@
+# agent.sh -- the part of the controller (`mq remote`) that runs ON a macOS worker (bash 3.2, LF). The controller sends a prelude
+# (ACTION='...'; ROOT="$HOME"'/mq'; ...) plus this text over `ssh host bash -s`. Actions: prepare, start, poll, stop, probe, prune.
+# Every answer is one `RC...` line (probe: key=value lines).
+#
+# The prelude's variables (an upper-case name per key of the controller's call; each is optional unless said):
+#   ACTION, ROOT                    always. ROOT is the worker's folder (`~/` is already expanded to "$HOME").
+#   MQ_PREFIX                       the project's `Prefix` (default `mq`): names the owner marker `.<prefix>-owner` and the `<prefix>-cleanup:` line.
+#   PATH_APPEND                     colon-separated folders appended to PATH (the machine's `PathAppend`; a leading `~/` means $HOME).
+#   CHANNEL                         the toolchain to report: `rustc +CHANNEL -Vv` gives the probe's `rustc=` line; empty = no line, nothing compared.
+#   PROBE_XWIN                      non-empty = the probe also reports `xwin=` (the cargo preset's cross-build tool).
+#   HEAVY_MATCH, HEAVY_IGNORE       the machine's `Heavy` section: extended regular expressions (case-insensitive) on a process's command line.
+#   HEAVY_STATE_GLOB, HEAVY_NAME    a process that matches HEAVY_MATCH and not HEAVY_IGNORE is a heavy job; the probe says `heavy=<HEAVY_NAME, default yes>`.
+#   RUN_ID, OFFSET, WHY, RUNNER_B64, JOB_B64, KEEP_B64, REPO, CLONE, LEASED, BUDGET_GB, APPLY, BOOT_CMD, STALE_LONG_SEC: the action's own arguments.
+#   TEST_*                          test hooks, never set in production.
+eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null)"
+PFX="${MQ_PREFIX:-mq}"
+case "$PFX" in *[!A-Za-z0-9_-]*) echo 'RC-FAIL bad prefix'; exit 3 ;; esac
+# $1 = colon-separated folders (a leading `~/` is $HOME), appended to PATH.
+path_append() {
+  local d IFS=:
+  for d in $1; do
+    case "$d" in "~/"*) d="$HOME/${d:2}" ;; esac
+    [ -n "$d" ] && PATH="$PATH:$d"
+  done
+  export PATH
+}
+path_append "${PATH_APPEND:-}"
+# A run id becomes a folder name: only the generated shape (yyyymmdd-hhmmss-xxxx, x = hex) is accepted.
+case "$ACTION" in
+start|poll|stop)
+  case "$RUN_ID" in
+  [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+  *) echo 'RC-FAIL bad run id'; exit 3 ;;
+  esac ;;
+esac
+RD="$ROOT/run/$RUN_ID"
+small() { [ -f "$1" ] && tr -d '\r\n' < "$1" || true; }
+busy_text() { if [ -f "$ROOT/busy" ]; then b="$(small "$ROOT/busy")"; echo "${b:-drain}"; else echo none; fi; }
+# A process is named by `<pid> <start>` (ps lstart): a pid alone is reused.
+pstart() { ps -o lstart= -p "$1" 2>/dev/null | sed -E 's/^ +//; s/ +$//; s/ +/ /g'; }
+# $1 = a pid file's text. A lock owner: the pid lives and (when a start is recorded) has that start.
+owner_alive() {
+  local p="${1%% *}" rec="${1#* }" now
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null || return 1
+  [ "$1" = "$p" ] && return 0
+  now="$(pstart "$p")"
+  [ -z "$now" ] || [ "$now" = "$rec" ]
+}
+# The runner of a run: same pid AND start, and its command line names the run folder. $1 = pid file text, $2 = run folder.
+# Returns 0 = it is the runner, 1 = it is not (the pid is dead, or belongs to a stranger with another start, or no start was
+# recorded), 2 = cannot tell (ps does not answer for a pid that lives): nothing may be concluded, killed or closed then.
+runner_state() {
+  local p="${1%% *}" rec="${1#* }" now
+  [ -n "$p" ] || return 1
+  kill -0 "$p" 2>/dev/null || return 1
+  [ "$1" != "$p" ] || return 1
+  now="$(pstart "$p")"
+  [ -n "$TEST_CIM_UNREADABLE" ] && now=      # test hook: the process list cannot be read
+  [ -n "$now" ] || return 2
+  [ "$now" = "$rec" ] || return 1
+  ps -o command= -p "$p" 2>/dev/null | grep -qF -- "$2"
+}
+is_runner() { runner_state "$@"; [ $? -eq 0 ]; }
+tree_pids() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do tree_pids "$c"; done; echo "$1"; }
+# `exit` appears whole (rename) and only once; `infra` (why the infrastructure, not the command, ended the run) comes first.
+write_exit() {
+  [ -f "$RD/exit" ] && return 0
+  [ -n "$1" ] && printf %s "$1" > "$RD/infra"
+  echo "${2:-3}" > "$RD/exit.tmp" && mv "$RD/exit.tmp" "$RD/exit"
+}
+# Locks a dead or killed runner left (its `held` file): removed only while they still carry that runner's pid ($1).
+remove_run_locks() {
+  local d
+  [ -f "$RD/held" ] || return 0
+  while read -r d; do
+    [ -n "$d" ] && [ -d "$d" ] && [ "$(small "$d/pid" | cut -d' ' -f1)" = "$1" ] && rm -rf "$d"
+  done < "$RD/held"
+}
+
+# A lock is a folder made atomically (mkdir) with its owner `<pid> <start>` inside (the same as the runner's). $1 = the folder, $PME = this
+# process's name. A stale lock (its owner is gone) is taken over by renaming it away. 0 = taken, 1 = held by a live owner.
+take_lock() {
+  local dir=$1 text try tomb seen
+  for try in 1 2 3; do
+    if mkdir "$dir" 2>/dev/null; then echo "$PME" > "$dir/pid"; return 0; fi
+    text="$(cat "$dir/pid" 2>/dev/null)"
+    if [ -z "$text" ]; then
+      [ $(( $(date +%s) - $(stat -f %m "$dir" 2>/dev/null || echo 0) )) -lt 10 ] && return 1
+    elif owner_alive "$text"; then
+      return 1
+    fi
+    tomb="$dir.stale.$$.$RANDOM"
+    mv "$dir" "$tomb" 2>/dev/null || return 1
+    seen="$(cat "$tomb/pid" 2>/dev/null)"
+    if [ "$seen" != "$text" ]; then mv "$tomb" "$dir" 2>/dev/null; return 1; fi
+    rm -rf "$tomb"
+  done
+  return 1
+}
+# Deletes the worktree folder $1 under the worktree's lock: 0 = deleted, 3 = a run holds the lock, 1 = could not (renamed nothing), 2 = this
+# process cannot be named (its own start is unreadable: no lock can be taken).
+delete_worktree() {
+  local n=$1 lock="$ROOT/lock/$1" trash="$ROOT/wt/.trash-$$-$RANDOM" rc=1
+  [ -n "$PME_START" ] || return 2
+  take_lock "$lock" || return 3
+  mv "$ROOT/wt/$n" "$trash" 2>/dev/null && rc=0
+  [ "$(cat "$lock/pid" 2>/dev/null)" = "$PME" ] && rm -rf "$lock"
+  [ "$rc" -eq 0 ] && rm -rf "$trash"     # the worktree is gone once renamed; trash that survives is cleared by the next -Apply
+  return $rc
+}
+
+# Seconds in a `ps -o etime` value: [[dd-]hh:]mm:ss.
+etime_sec() {
+  local e=$1 d=0 h=0 m=0 s=0 a b c
+  case "$e" in *-*) d=${e%%-*}; e=${e#*-} ;; esac
+  IFS=: read -r a b c <<EOF
+$e
+EOF
+  if [ -n "$c" ]; then h=$a; m=$b; s=$c; else m=$a; s=$b; fi
+  echo $(( 10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#${s:-0} ))
+}
+# The descendants of $1 that are not a runner (a runner's command line names bin/runner.sh: it is left alone with all it started), deepest first.
+call_tree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do ps -o command= -p "$c" 2>/dev/null | grep -q 'bin/runner\.sh' || { call_tree "$c"; echo "$c"; }; done; }
+# Leftovers of older agent calls (a call whose client died while the script blocks).
+# Ours only: a process whose command line is EXACTLY `$BOOT_CMD` (bash -s) and that is older than $STALE_LONG_SEC (every call here is judged by the
+# long limit: a call is `bash -s` whatever its timeout), with its descendants. Never this call or an ancestor of it, never a runner, never sshd. The
+# age is wall-clock (etime): a step of the clock forward by more than the limit could make a live call look stale (the call cannot outlive its limit
+# otherwise; remote-lib.ps1 refuses a timeout that does). At most 100 per run. One `<prefix>-cleanup:` line per call, also in $ROOT/agent-cleanup.log.
+stop_stale_agent_calls() {
+  local limit="${TEST_STALE_LONG_SEC:-$STALE_LONG_SEC}" cmd="${TEST_BOOT_CMD:-$BOOT_CMD}" safe=" " x pid et cl age ids n calls=0 line
+  [ -n "$limit" ] && [ -n "$cmd" ] || return 0
+  x=$$
+  while [ -n "$x" ] && [ "$x" -gt 1 ]; do safe="$safe$x "; x="$(ps -o ppid= -p "$x" 2>/dev/null | tr -d ' ')"; done
+  while read -r pid et cl; do
+    [ "$calls" -lt 100 ] || break
+    [ "$cl" = "$cmd" ] || continue
+    case "$safe" in *" $pid "*) continue ;; esac
+    age="$(etime_sec "$et")"
+    [ "$age" -gt "$limit" ] || continue
+    ids="$(call_tree "$pid" | tr '\n' ' ')"
+    kill -TERM $ids "$pid" 2>/dev/null
+    sleep 1
+    kill -KILL $ids "$pid" 2>/dev/null
+    n=$(echo "$ids" | wc -w | tr -d ' '); n=$((n + 1)); calls=$((calls + 1))
+    line="$PFX-cleanup: stopped leftover agent call pid $pid (age $((age / 60)) min, $n processes)"
+    echo "$line"
+    echo "$(date '+%Y-%m-%dT%H:%M:%S') $line" >> "$ROOT/agent-cleanup.log" 2>/dev/null
+  done < <(ps -axo pid=,etime=,command= 2>/dev/null)
+  return 0
+}
+
+case "$ACTION" in
+prepare)
+  mkdir -p "$ROOT/wt" "$ROOT/run" "$ROOT/bin" "$ROOT/slot" "$ROOT/lock"
+  stop_stale_agent_calls
+  [ -f "$ROOT/repo.git/HEAD" ] || git init --bare -q "$ROOT/repo.git"
+  # Old finished runs go; a run without an exit file may still be running.
+  for d in $(ls -t "$ROOT/run" | tail -n +31); do [ -f "$ROOT/run/$d/exit" ] && rm -rf "$ROOT/run/$d"; done
+  # Temp copies of the runner that a start left behind (it died between the write and the rename): the shared one older agents write, and the per-run ones.
+  find "$ROOT/bin" "$ROOT/run" -name 'runner.sh.*' -type f -mmin +10 -delete 2>/dev/null
+  echo "RC-OK busy=$(busy_text)"
+  ;;
+start)
+  mkdir -p "$RD"
+  # The runner's pid (the first word of its `pid` file) once it has written the line `<pid> <start>`; '' when it did not within $1 x 0.3 s, or a
+  # stop or an exit came first.
+  wait_runner_pid() {
+    local n=0 w re='^([0-9]+) '
+    while [ "$n" -lt "$1" ]; do
+      w="$(small "$RD/pid")"
+      if [[ $w =~ $re ]]; then echo "${BASH_REMATCH[1]}"; return 0; fi
+      [ -f "$RD/stop" ] || [ -f "$RD/exit" ] && return 1
+      sleep 0.3; n=$((n + 1))
+    done
+    return 1
+  }
+  # The claim: only the call whose mkdir succeeds starts a runner. `mq remote` repeats `start` with the same run id when ssh ends with 255 (the
+  # answer of the first call was lost while it still ran): that call finds the claim, waits for the runner's pid and answers with it.
+  if ! mkdir "$RD/claim" 2>/dev/null; then
+    if w="$(wait_runner_pid 150)"; then echo "RC-STARTED $w"; exit 0; fi
+    echo 'RC-FAIL this run id was claimed by an earlier start that got no runner going (stopped, or no pid within 45 s)'; exit 3
+  fi
+  # One runner copy per run, written to a temp file and renamed in: bash reads a script by byte offset from the open file, so a runner that
+  # waits in a file somebody rewrites in place would run fragments of the new text. A shared bin/runner.sh is exactly that for every checkout
+  # whose agent still rewrites it, so this run keeps its own copy in its own folder (the path still names bin/runner.sh and the run folder).
+  # A runner text that does not decode, is empty or does not parse starts nothing.
+  # (the claim goes too: a repeated start may try again; nothing of this run's remains but what another start made)
+  fail_start() { rm -f "$RT" "$RD/bin/runner.sh" "$RD/job.sh"; rmdir "$RD/claim" "$RD/bin" "$RD" 2>/dev/null; echo "RC-FAIL $1"; exit 3; }
+  RT="$RD/bin/runner.sh.$$"
+  mkdir -p "$RD/bin"
+  { printf %s "$RUNNER_B64" | base64 -D > "$RT"; } 2>/dev/null && [ -s "$RT" ] && bash -n "$RT" 2>/dev/null || fail_start 'cannot write the runner'
+  mv -f "$RT" "$RD/bin/runner.sh" || fail_start 'cannot write the runner'
+  { printf %s "$JOB_B64" | base64 -D > "$RD/job.sh"; } 2>/dev/null && [ -s "$RD/job.sh" ] || fail_start 'cannot write the job'
+  # nohup + caffeinate -i: survives the SSH session, and the machine does not idle-sleep while the run goes.
+  nohup caffeinate -i bash "$RD/bin/runner.sh" "$RD" </dev/null >"$RD/runner.out" 2>&1 &
+  started=$!
+  # Answer with the pid the runner records (the same one a repeated start answers with); the process just started when it writes none in time.
+  if w="$(wait_runner_pid 150)"; then echo "RC-STARTED $w"; else echo "RC-STARTED $started"; fi
+  ;;
+poll)
+  if [ ! -d "$RD" ]; then echo 'RC|missing||0|0||'; exit 0; fi
+  date +%s > "$RD/polled"          # somebody still follows this run: the runner stops a run nobody has polled for 5 minutes
+  age=-1
+  [ -f "$RD/heartbeat" ] && age=$(( $(date +%s) - $(stat -f %m "$RD/heartbeat") ))
+  state="$(small "$RD/state")"
+  ex="$(small "$RD/exit")"          # read before the log: the runner writes `exit` after the last log byte
+  infra=
+  [ -n "$ex" ] && infra="$(small "$RD/infra" | tr '|' ' ')"
+  peak=
+  [ -n "$ex" ] && peak="$(small "$RD/peak" | tr -dc '0-9')"      # the command's peak memory in MB (the runner writes it before `exit`)
+  chunk=''; new=$OFFSET
+  if [ -f "$RD/log" ]; then
+    tmp="$RD/poll.tmp"
+    tail -c +$((OFFSET + 1)) "$RD/log" | head -c 1048576 > "$tmp"
+    n=$(wc -c < "$tmp" | tr -d ' ')
+    if [ "$n" -gt 0 ]; then chunk="$(base64 < "$tmp" | tr -d '\n')"; new=$((OFFSET + n)); fi
+    rm -f "$tmp"
+  fi
+  echo "RC|$state|$ex|$age|$new|$chunk|$infra|$peak"
+  ;;
+stop)
+  if [ ! -d "$RD" ]; then echo 'RC-STOPPED no such run'; exit 0; fi
+  if [ -f "$RD/exit" ]; then echo 'RC-STOPPED already finished'; exit 0; fi
+  pt="$(small "$RD/pid")"; p="${pt%% *}"
+  # first, whatever the runner turns out to be: a live runner reads it, and nothing below can undo it. WHY=hand: a person ran `mq remote -Stop`; the
+  # run then ends with exit 130, not 3 (not infrastructure: the queue does not retry it). The follower's own limit stop and every internal stop send no WHY.
+  HAND=; [ "${WHY:-}" = hand ] && HAND=1
+  if [ -n "$HAND" ]; then echo hand > "$RD/stop"; else echo stop > "$RD/stop"; fi
+  runner_state "$pt" "$RD"; rs=$?
+  if [ "$rs" -eq 2 ]; then
+    # the runner may live and ps cannot prove it: close nothing, kill nothing, take no lock away
+    echo "RC-FAIL cannot read the start time of pid $p (ps): -Stop proves nothing; the run is left alone, \`stop\` is written"; exit 3
+  fi
+  if [ "$rs" -eq 0 ]; then
+    # A live runner (same pid and start, its command line names this run): TERM, its trap ends the command's tree (TERM, KILL after
+    # 5 s) and writes exit 3 itself. Only when it does not answer is it killed by pid.
+    kill -TERM "$p" 2>/dev/null
+    i=0; while [ "$i" -lt 24 ] && [ ! -f "$RD/exit" ]; do sleep 0.5; i=$((i + 1)); done
+    if [ ! -f "$RD/exit" ]; then
+      if is_runner "$pt" "$RD"; then
+        c="$(small "$RD/child")"
+        [ -n "$c" ] && { kill -KILL -- "-$c" 2>/dev/null; for q in $(tree_pids "$c"); do kill -KILL "$q" 2>/dev/null; done; }
+        kill -KILL "$p" 2>/dev/null
+        sleep 1
+      fi
+      remove_run_locks "$p"
+      echo 'remote: the runner did not answer -Stop; killed by pid' >> "$RD/log"
+      if [ -n "$HAND" ]; then write_exit 'stopped by hand: -Stop (the runner was killed by pid)' 130; else write_exit 'stopped by -Stop (the runner was killed by pid)'; fi
+    fi
+    echo "RC-STOPPED $p"
+  else
+    # No such runner any more (it died, or its pid now belongs to a stranger): kill nothing, close the run as infrastructure.
+    remove_run_locks "$p"
+    echo 'remote: -Stop found no live runner for this run (it died); nothing was killed' >> "$RD/log"
+    write_exit 'the runner is gone (died without writing an exit)'
+    echo "RC-STOPPED $p not a live runner"
+  fi
+  ;;
+prune)
+  # Vars: KEEP_B64 (base64 of the controller's worktree paths, one per line, normalised), REPO (the repository's first commit),
+  # LEASED (folder names a controller lease holds), BUDGET_GB, APPLY (0/1). One line per worktree folder:
+  # WT|name|MB|last-use unix time|status|deleted. A folder is ours only with a `.<prefix>-owner` marker of this repository AND this clone
+  # (CLONE = the controller's common git dir) AND its own folder name (the runner writes all at checkout; a hand copy keeps another name,
+  # a second clone another common dir); anything else is `foreign` and never touched nor counted. stale = ours, its controller worktree
+  # is gone; lru = over the disk budget, least recently used first; locked (a live runner holds its lock, or leased) is never touched.
+  # A delete takes the worktree's lock first (a run that starts after the scan keeps its folder), renames the folder to wt/.trash-*
+  # (it fails when anything inside is open: the folder is skipped whole) and deletes the trash; every -Apply clears leftover trash.
+  KEEPFILE="$(mktemp)"
+  printf %s "$KEEP_B64" | base64 -D | tr 'A-Z' 'a-z' | tr -d '\r' > "$KEEPFILE"
+  if [ ! -s "$KEEPFILE" ] || [ -z "$REPO" ]; then rm -f "$KEEPFILE"; echo 'RC-FAIL no worktree list or repository id: nothing is ours to judge'; exit 3; fi
+  LOCKED=",$LEASED,"
+  for l in "$ROOT"/lock/*; do
+    [ -d "$l" ] || continue
+    case "$l" in *.stale.*) continue ;; esac
+    owner_alive "$(small "$l/pid")" && LOCKED="$LOCKED$(basename "$l"),"
+  done
+  TMP="$(mktemp)"
+  for d in "$ROOT"/wt/*; do
+    [ -d "$d" ] || continue
+    n="$(basename "$d")"
+    mb=$(( $(du -sk "$d" 2>/dev/null | awk '{print $1}') / 1024 ))
+    t="$(stat -f %m "$d/.git/index" 2>/dev/null || stat -f %m "$d")"
+    mrepo=; mpath=; mclone=; mname=
+    mk="$d/.$PFX-owner"
+    if [ -f "$mk" ]; then
+      mrepo="$(sed -n 's/^repo=//p' "$mk" | tr -d '\r' | head -1)"
+      mpath="$(sed -n 's/^path=//p' "$mk" | tr -d '\r' | head -1 | tr 'A-Z' 'a-z')"
+      mclone="$(sed -n 's/^clone=//p' "$mk" | tr -d '\r' | head -1 | tr 'A-Z' 'a-z')"
+      mname="$(sed -n 's/^name=//p' "$mk" | tr -d '\r' | head -1)"
+    fi
+    if [ -z "$mrepo" ] || [ -z "$mpath" ] || [ "$mrepo" != "$REPO" ] || [ -z "$CLONE" ] || [ "$mclone" != "$(printf %s "$CLONE" | tr 'A-Z' 'a-z')" ] || [ "$mname" != "$n" ]; then st=foreign
+    else
+      case "$LOCKED" in
+      *",$n,"*) st=locked ;;
+      *) if grep -qxF -- "$mpath" "$KEEPFILE"; then st=keep; else st=stale; fi ;;
+      esac
+    fi
+    echo "$t|$n|$mb|$st" >> "$TMP"
+  done
+  total=$(awk -F'|' '$4 != "foreign" {s += $3} END {print s + 0}' "$TMP")
+  [ "${APPLY:-0}" = 1 ] && rm -rf "$ROOT"/wt/.trash-*
+  # test hook: the scan is done, wait for a file before the first delete (a run may start meanwhile)
+  if [ -n "$TEST_PRUNE_WAIT_FILE" ]; then : > "$TEST_PRUNE_WAIT_FILE.waiting"; w=0; while [ ! -f "$TEST_PRUNE_WAIT_FILE" ] && [ "$w" -lt 600 ]; do sleep 0.1; w=$((w + 1)); done; fi
+  PME_START="$(pstart $$)"; PME="$$ $PME_START"
+  sort -n "$TMP" | while IFS='|' read -r t n mb st; do
+    if [ "$st" = keep ] && [ "${BUDGET_GB:-0}" -gt 0 ] && [ "$total" -gt $((BUDGET_GB * 1024)) ]; then st=lru; total=$((total - mb)); fi
+    del=0
+    if [ "${APPLY:-0}" = 1 ] && { [ "$st" = stale ] || [ "$st" = lru ]; }; then
+      delete_worktree "$n"; rc=$?
+      if [ "$rc" -eq 0 ]; then del=1; elif [ "$rc" -eq 3 ]; then st=locked; fi
+    fi
+    echo "WT|$n|$mb|$t|$st|$del"
+  done
+  rm -f "$TMP" "$KEEPFILE"
+  echo "RC-OK pruned"
+  ;;
+probe)
+  stop_stale_agent_calls
+  echo "host=$(hostname -s)"
+  # The toolchain and cross-tool lines only when the controller asks (a project with no `Toolchain` compares nothing).
+  [ -n "$CHANNEL" ] && echo "rustc=$(rustc "+$CHANNEL" -Vv 2>/dev/null | sed -n 's/^commit-hash: *//p')"
+  [ -n "$PROBE_XWIN" ] && echo "xwin=$(cargo xwin --version 2>/dev/null | head -1 | awk '{print $NF}')"
+  echo "free_gb=$(df -k "$ROOT" 2>/dev/null | awk 'NR==2 {print int($4 / 1048576)}')"
+  # Free + inactive + speculative pages (macOS gives inactive memory back on demand): a machine can be idle in CPU and still out of memory.
+  # vm_stat lists `Pages speculative` apart: its `Pages free` does not hold them (readahead pages, free to reuse), so they are added.
+  # `memory_pressure` counts all of the file cache (active file pages too) and everything but wired and compressed pages as free: it is too
+  # generous to admit jobs by, so free + inactive + speculative is the conservative figure.
+  echo "mem_free_gb=$(vm_stat 2>/dev/null | awk '/page size of/ {ps = $8} /^Pages free/ {f = $3} /^Pages inactive/ {i = $3} /^Pages speculative/ {s = $3} END {if (ps > 0) printf "%.1f", (f + i + s) * ps / 1073741824}')"
+  # Capacity: the physical memory and the logical CPUs (the scheduler's room when the machine's file has no MemGb / Threads).
+  echo "mem_total_gb=$(sysctl -n hw.memsize 2>/dev/null | awk '{printf "%.1f", $1 / 1073741824}')"
+  echo "cpus=$(sysctl -n hw.logicalcpu 2>/dev/null)"
+  if pmset -g batt 2>/dev/null | head -1 | grep -q 'AC Power'; then echo ac=yes; else echo ac=no; fi
+  echo "busy=$(busy_text)"
+  # Our own runs that are alive (a run folder without `exit` whose runner lives): the scheduler counts them as held slots.
+  runners=0
+  for r in "$ROOT"/run/*; do
+    if [ -d "$r" ] && [ ! -f "$r/exit" ]; then runner_state "$(small "$r/pid")" "$r"; [ $? -ne 1 ] && runners=$((runners + 1)); fi   # unreadable counts as alive
+  done
+  echo "runners=$runners"
+  # heavy=<name>: a heavy job runs here (a process whose command line matches the machine's `Heavy.Match` and not `Heavy.Ignore`): a busy machine.
+  # A process that matches `Ignore` (a long-lived server, say) is not a job: its memory shows in mem_free_gb, so it never makes the machine "not free".
+  # The patterns are read from the environment, not the command line, so no process of this probe matches itself. The value is HEAVY_NAME (default `yes`):
+  # any non-empty value means heavy. No `Match` configured: always `heavy=`.
+  heavy=
+  if [ -n "$HEAVY_MATCH" ] && ps -axo command= 2>/dev/null | HM="$HEAVY_MATCH" HI="$HEAVY_IGNORE" awk '
+      BEGIN { m = tolower(ENVIRON["HM"]); i = tolower(ENVIRON["HI"]) }
+      { l = tolower($0); if (l ~ m && (i == "" || l !~ i)) { found = 1; exit } }
+      END { exit (found ? 0 : 1) }'; then
+    heavy="${HEAVY_NAME:-yes}"
+  fi
+  echo "heavy=$heavy"
+  if [ -n "$heavy" ]; then
+    # What that job really uses: the heap (GB) and the thread count of the state files that match `Heavy.StateGlob` (`heap=`, `cpu=` and `status=running` lines;
+    # a file without `status=running` is a finished or failed run and is ignored). Several running: the largest of each. A glob that is not absolute is read
+    # from $ROOT; several globs may be separated by spaces (a path with a space does not work). Nothing readable: no line, the scheduler reserves the
+    # machine's configured `Heavy.MemGb` and `Heavy.Threads` instead.
+    hh=0; hc=0
+    sg="$HEAVY_STATE_GLOB"
+    case "$sg" in ''|/*) ;; *) sg="$ROOT/$sg" ;; esac
+    for sf in $sg; do
+      [ -f "$sf" ] || continue
+      grep -q '^status=running$' "$sf" 2>/dev/null || continue
+      h="$(sed -n 's/^heap=//p' "$sf" 2>/dev/null | tail -1)"; c="$(sed -n 's/^cpu=//p' "$sf" 2>/dev/null | tail -1)"
+      case "$h" in ''|*[!0-9]*) h=0 ;; esac
+      case "$c" in ''|*[!0-9]*) c=0 ;; esac
+      [ "$h" -gt "$hh" ] && hh="$h"
+      [ "$c" -gt "$hc" ] && hc="$c"
+    done
+    [ "$hh" -gt 0 ] && echo "heavy_heap=$hh"
+    [ "$hc" -gt 0 ] && echo "heavy_cpu=$hc"
+  fi
+  idle=$(top -l 2 -s 2 -n 0 | grep '^CPU usage' | tail -1 | sed -E 's/.* ([0-9.]+)% idle.*/\1/')
+  echo "cpu_pct=$(awk -v i="$idle" 'BEGIN { printf "%d", 100 - i + 0.5 }')"
+  ;;
+*)
+  echo "RC-FAIL unknown action $ACTION"; exit 3
+  ;;
+esac
