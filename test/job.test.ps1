@@ -1483,4 +1483,44 @@ CheckTry 'signatures: the new parameters work by name: Get-MachineFree -toolchai
     $f.Free -and -not $f2.Free -and $f2.Permanent -and ($cv -join ' ') -match 'xwin check -p x --target' -and ($cv0 -join ' ') -eq 'cargo check -p x' -and $th['RUST_TEST_THREADS'] -eq '4' -and $th0.Count -eq 0 -and $ir.ProjectName -eq 'app' -and $ri.Class -eq 'release'
 }
 
+# ---- the run id in a lease, and the stop marker of `mq machine disable --now` ----
+$sd = Join-Path $td 'stopnow'
+New-Item -ItemType Directory -Force (Join-Path $sd 'lease') | Out-Null
+$sl = Open-Lease $sd 'builder' 2 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = 't1'; worktree = 'wt1'; class = 'test'; command = 'x'; since = (Get-Date).ToString('s'); slot = 0; admitted = [DateTime]::UtcNow.Ticks })
+CheckTry 'lease run: a lease names no run until the queue puts one in; Set-LeaseRun adds run and cwd to the open lease, a reader sees them whole, and the lease stays held' {
+    $before = @(Get-HeldLeases $sd 'builder')[0]
+    Set-LeaseRun $sl 'run-20261214-120000-ab' 'C:\work\wt1'
+    $after = @(Get-HeldLeases $sd 'builder')
+    $after.Count -eq 1 -and -not $before.PSObject.Properties['run'] -and $after[0].run -eq 'run-20261214-120000-ab' -and $after[0].cwd -eq 'C:\work\wt1' -and $after[0].worktree -eq 'wt1' -and $after[0].slot -eq 1
+}
+CheckTry 'lease run: the closed record keeps the run id too' {
+    $c = Open-Lease $sd 'mini' 1 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); worktree = 'wt2'; slot = 0; admitted = [DateTime]::UtcNow.Ticks })
+    Set-LeaseRun $c 'run-x' ''
+    Close-Lease $c
+    $cl = @(Get-ClosedLeases $sd 'mini')
+    $cl.Count -eq 1 -and $cl[0].run -eq 'run-x'
+}
+$stops = New-Object Collections.ArrayList
+$res = @(Request-MachineStopNow $sd 'builder' 'moved desk' { param($m, $run, $cwd) [void]$stops.Add("$m|$run|$cwd"); @{ Ok = $true; Text = 'stopped' } })
+CheckTry 'stop now: the marker is written, the stop is called once per live lease that names a run (machine, run, the folder the job was started in), and the answer says so' {
+    $mk = Read-StopNow $sd 'builder'
+    $res.Count -eq 1 -and $res[0].Run -eq 'run-20261214-120000-ab' -and $res[0].Ok -and $res[0].Worktree -eq 'wt1' -and ($stops -join ';') -eq 'builder|run-20261214-120000-ab|C:\work\wt1' -and $mk.reason -eq 'moved desk' -and $mk.machine -eq 'builder'
+}
+CheckTry 'stop now: the marker counts for a lease admitted before it, not for one admitted after it' {
+    $mk = Read-StopNow $sd 'builder'
+    [bool](Get-StopNowAfter $sd 'builder' ([long]$mk.at - 1)) -and -not (Get-StopNowAfter $sd 'builder' ([long]$mk.at + 1)) -and -not (Get-StopNowAfter $sd 'nosuch' 0)
+}
+CheckTry 'stop now: a lease with no run id (a fake or local machine, a job not started yet) is listed with an empty run and no stop is called; a stop that fails or throws is reported, the others go on' {
+    $sl2 = Open-Lease $sd 'tray' 3 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); worktree = 'a'; slot = 0; admitted = [DateTime]::UtcNow.Ticks })
+    $sl3 = Open-Lease $sd 'tray' 3 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); worktree = 'b'; slot = 0; admitted = [DateTime]::UtcNow.Ticks })
+    $sl4 = Open-Lease $sd 'tray' 3 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); worktree = 'c'; slot = 0; admitted = [DateTime]::UtcNow.Ticks })
+    Set-LeaseRun $sl3 'run-b' ''; Set-LeaseRun $sl4 'run-c' ''
+    $calls = New-Object Collections.ArrayList
+    $r = @(Request-MachineStopNow $sd 'tray' 'x' { param($m, $run, $cwd) [void]$calls.Add($run); if ($run -eq 'run-b') { throw 'ssh down' }; @{ Ok = $false; Text = 'no such run' } })
+    $byWt = @{}; foreach ($x in $r) { $byWt[$x.Worktree] = $x }
+    foreach ($l in $sl2, $sl3, $sl4) { $l.Stream.Dispose() }
+    $r.Count -eq 3 -and $byWt['a'].Run -eq '' -and $byWt['a'].Ok -and -not $byWt['b'].Ok -and $byWt['b'].Text -eq 'ssh down' -and -not $byWt['c'].Ok -and $byWt['c'].Text -eq 'no such run' -and ($calls | Sort-Object) -join ',' -eq 'run-b,run-c'
+}
+$sl.Stream.Dispose()
+
 Complete-Tests

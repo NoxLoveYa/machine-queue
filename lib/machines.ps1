@@ -1,5 +1,6 @@
 # Machines as configuration (docs/config.md): load the machines folder or a legacy single file, validate each machine, work out its
-# state (enabled, disabled, maintenance, invalid), write the snapshot the monitor reads, and the `mq machine list|probe` commands.
+# state (enabled, disabled, maintenance, invalid) and write the snapshot the monitor reads. The `mq machine` commands are lib/machine-commands.ps1 and the rewrite
+# of a state lib/machine-state.ps1 (loaded at the end of this file).
 # Dot-source this file; it defines functions only. Works in Windows PowerShell 5.1 and PowerShell 7.
 
 . (Join-Path $PSScriptRoot 'config.ps1')
@@ -342,118 +343,6 @@ function Get-MqSetup([string]$Dir = '.', [datetime]$Now = (Get-Date), [string]$M
     @{ Project = $project; Machines = $machines }
 }
 
-# ---- commands: mq machine list | probe ----
-function Format-MachineTime($t) {
-    if ($null -eq $t) { return '' }
-    $l = ([DateTimeOffset]$t).ToLocalTime()
-    $fmt = if (($l - [DateTimeOffset]::Now).TotalDays -gt 6) { 'yyyy-MM-dd HH:mm' } else { 'ddd HH:mm' }
-    $l.ToString($fmt, $script:Invariant)
-}
-
-function Format-MachineState($m) {
-    switch ($m.State) {
-        'invalid' { return "invalid: $(@($m.Errors) -join '; ')" }
-        'disabled' {
-            $u = if ($m.Until) { " until $(Format-MachineTime $m.Until)" } else { '' }
-            return "disabled${u}: $($m.Why)"
-        }
-        'maintenance' { return "maintenance now (until $(Format-MachineTime $m.Until)): $($m.Why)" }
-    }
-    if ($m.Expired) { 'enabled (disable expired)' } else { 'enabled' }
-}
-
-function Format-MachineCapacity($m) {
-    $jobs = if ($null -ne $m.MaxJobs) { "$($m.MaxJobs) jobs" } else { 'jobs ?' }
-    $mem = if ($null -ne $m.MemGb) { "$($m.MemGb) GB" } else { '? GB' }
-    $thr = if ($null -ne $m.Threads) { "$($m.Threads) thr" } else { '? thr' }
-    "$jobs, $mem, $thr"
-}
-
-# One line per machine, columns padded. The probe column stays '-' until the transport (agent probe) is part of this repo.
-function Format-MachineList($cfg) {
-    $rows = @()
-    foreach ($name in $cfg.Machines.Keys) {
-        $m = $cfg.Machines[$name]
-        $via = if ($m.Transport -eq 'ssh') { "ssh $($m.Alias)" } else { $m.Transport }
-        $classes = if (@($m.Classes).Count) { @($m.Classes) -join ',' } else { 'all' }
-        $rows += , @($(if ($name -eq $cfg.Default) { "$name *" } else { $name }), $via, $(if ($m.Os) { $m.Os } else { '?' }), (Format-MachineCapacity $m), "classes: $classes", 'probe: -', (Format-MachineState $m))
-    }
-    if (-not $rows.Count) { return @('no machines (add one with mq machine add)') }
-    $w = @(0) * 6
-    foreach ($r in $rows) { for ($i = 0; $i -lt 6; $i++) { if ($r[$i].Length -gt $w[$i]) { $w[$i] = $r[$i].Length } } }
-    foreach ($r in $rows) { ((0..5 | ForEach-Object { $r[$_].PadRight($w[$_]) }) -join '  ') + '  ' + $r[6] }
-}
-
-function ConvertTo-MachineListJson($cfg) {
-    $list = @()
-    foreach ($name in $cfg.Machines.Keys) {
-        $m = $cfg.Machines[$name]
-        $list += [ordered]@{
-            name = $m.Name; default = ($name -eq $cfg.Default); transport = $m.Transport; alias = $m.Alias; os = $m.Os; root = $m.Root
-            state = $m.State; reason = $m.Why; until = $(if ($m.Until) { $m.Until.ToString('o', $script:Invariant) } else { $null }); expired = $m.Expired
-            maxJobs = $m.MaxJobs; memGb = $m.MemGb; threads = $m.Threads; classes = @($m.Classes)
-            errors = @($m.Errors); warnings = @($m.Warnings); probe = $null
-        }
-    }
-    ConvertTo-Json -InputObject ([ordered]@{ default = $cfg.Default; machines = $list; warnings = @($cfg.Warnings) }) -Depth 6
-}
-
-$script:MachineUsage = @'
-usage: mq machine <command>
-  list [--json]               the machines, their state and capacity
-  probe [<name>...] [--json]  check the config of each machine (works on disabled machines)
-not built yet: add, remove, disable, enable, import
-'@
-
-# mq machine <args>. Returns the exit code: 0 done, 1 bad use or a config that failed validation.
-function Invoke-MachineMain([string[]]$ArgList = @(), [string]$Dir = '.', [datetime]$Now = (Get-Date)) {
-    $cmd = if ($ArgList.Count) { $ArgList[0] } else { '' }
-    $rest = if ($ArgList.Count -gt 1) { @($ArgList[1..($ArgList.Count - 1)]) } else { @() }
-    if ($cmd -in 'add', 'remove', 'disable', 'enable', 'import') { Write-Host "mq machine ${cmd}: not built yet in this version"; return 1 }
-    $json = $false; $names = @()
-    foreach ($a in $rest) {
-        if ($a -eq '--json') { $json = $true }
-        elseif ($a.StartsWith('-')) { Write-Host "mq machine ${cmd}: unknown option $a"; return 1 }
-        else { $names += $a }
-    }
-    switch ($cmd) {
-        'list' {
-            if ($names.Count) { Write-Host 'mq machine list takes no names'; return 1 }
-            $cfg = (Get-MqSetup -Dir $Dir -Now $Now).Machines
-            # Warnings go into the JSON (a warning line would break it); in text they follow the table.
-            if ($json) { Write-Host (ConvertTo-MachineListJson $cfg); return 0 }
-            foreach ($l in (Format-MachineList $cfg)) { Write-Host $l }
-            foreach ($w in $cfg.Warnings) { Write-Warning $w }
-            foreach ($n in $cfg.Machines.Keys) { foreach ($w in @($cfg.Machines[$n].Warnings)) { Write-Warning "${n}: $w" } }
-            return 0
-        }
-        'probe' {
-            $cfg = (Get-MqSetup -Dir $Dir -Now $Now).Machines
-            foreach ($n in $names) { if (-not $cfg.Machines.Contains($n)) { Write-Host "mq machine probe: no machine '$n' (have: $(@($cfg.Machines.Keys) -join ', '))"; return 1 } }
-            $pick = if ($names.Count) { $names } else { @($cfg.Machines.Keys) }
-            $bad = 0; $out = @()
-            foreach ($n in $pick) {
-                $m = $cfg.Machines[$n]
-                $ok = (@($m.Errors).Count -eq 0)
-                if (-not $ok) { $bad++ }
-                $out += [ordered]@{ name = $n; configOk = $ok; errors = @($m.Errors); warnings = @($m.Warnings); agent = $null }
-                if (-not $json) {
-                    Write-Host "${n}: config $(if ($ok) { 'ok' } else { 'INVALID' })"
-                    foreach ($e in @($m.Errors)) { Write-Host "  error: $e" }
-                    foreach ($w in @($m.Warnings)) { Write-Host "  warning: $w" }
-                    Write-Host '  agent probe: not available in this version (the transport is not part of this repo yet)'
-                }
-            }
-            if ($json) { Write-Host (ConvertTo-Json -InputObject $out -Depth 5) }
-            return $(if ($bad) { 1 } else { 0 })
-        }
-        default {
-            Write-Host $script:MachineUsage
-            return $(if ($cmd -in '', 'help', '--help', '-h') { 0 } else { 1 })
-        }
-    }
-}
-
 # ---- a machine a command is pinned to (mq job -Machine x, mq remote -Machine x) ----
 # $null when the machine may be used. Otherwise @{ Refuse; Text }: a machine of an invalid file is always refused (`--force` does not override that);
 # a disabled one is refused with its reason and the end of the disable, unless $Force: then Refuse is $false and Text is the warning line to print.
@@ -466,3 +355,7 @@ function Get-MachineRefusal($m, [bool]$Force = $false) {
     if ($Force) { return @{ Refuse = $false; Text = "warning: $what; running there because of --force" } }
     @{ Refuse = $true; Text = "$what; --force runs it there anyway" }
 }
+
+# The commands of `mq machine` and the rewrite of a state load last: they use the functions above.
+. (Join-Path $PSScriptRoot 'machine-state.ps1')
+. (Join-Path $PSScriptRoot 'machine-commands.ps1')

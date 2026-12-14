@@ -156,4 +156,44 @@ CheckTry "give-up: MQ_UNREACHABLE_SECONDS gives the time every machine of the jo
     $code -eq 3 -and $script:calls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -eq 'job: builder unreachable for 0 s: giving up (infrastructure, exit 3)' }).Count -eq 1 -and $script:jlog[$script:jlog.Count - 1] -eq 'complete exit=3 outcome=infra reason=builder unreachable for 0 s'
 }
 
+# ---- `mq machine disable --now`: the stopped attempt goes back to placement as a new round ----
+# The attempt writes the marker (what the command does before it stops the runs), is "stopped" (abandoned, as `mq remote -Stop -Internal` leaves it), and the machine
+# list the loop reads next has builder disabled (the command rewrites the file before the marker).
+$mBuilderOff = & $mach 'builder' 'windows' @{ Enabled = $false; DisabledReason = 'moved desk' }
+$script:offNow = $false; $script:reloads = @()
+$machinesNowT = { param($now, $force = $false) $script:reloads += [bool]$force; if ($script:offNow) { @($mBuilderOff, $mDesk) } else { @($mBuilder, $mDesk) } }
+$stopNowAttempt = { param($m, $command, $ticket, $runId, $need, $placement)
+    $script:calls += $m.Name; $script:seen += [pscustomobject]@{ Exclude = @($ticket.Exclude).Count; Retries = [bool]$ticket.PSObject.Properties['SameRetries'] }
+    if ($m.Name -eq 'builder' -and $script:calls.Count -eq 1) {
+        $script:offNow = $true
+        [void](Request-MachineStopNow $script:qDir 'builder' 'moved desk')
+        return @{ Code = 3; Abandoned = $true; Reason = 'stopped by the queue' }
+    }
+    @{ Code = 0; Abandoned = $false; PeakMb = 7 }
+}
+$script:calls = @(); $script:seen = @()
+$code = & $runLoop 'stopnow' 'test' @($mBuilder, $mDesk) $pUp $stopNowAttempt (@{ MachinesNow = $machinesNowT } + $jx)
+$jl = @($script:jlog)
+CheckTry "stop now: a stopped attempt is not a retry: the job is placed again on the dispatcher (builder is disabled, `test` splits there), exit 0 (exit $code, calls $($script:calls -join ','))" {
+    $code -eq 0 -and ($script:calls -join ',') -eq 'builder,desktop' -and @($script:seen | Where-Object { $_.Exclude -ne 0 -or $_.Retries }).Count -eq 0
+}
+CheckTry 'stop now: the line says the attempt was stopped with the reason and that the job goes back to placement; nothing says abandoned, retry or gave up' {
+    @($script:qLines | Where-Object { $_ -match '^job: attempt on builder stopped after \d+ s \(machine disabled: moved desk\); the job goes back to placement$' }).Count -eq 1 -and @($script:qLines | Where-Object { $_ -match 'abandoned|retry|giving up|given back' }).Count -eq 0
+}
+CheckTry 'stop now: the journal has the first attempt `abandoned`, no exit code, reason `machine disabled: moved desk` (not prefixed `requeued:`), then the dispatcher''s ok attempt' {
+    ($jl -join "`n") -match 'close outcome=abandoned exit=null reason=machine disabled: moved desk peak=0' -and ($jl -join "`n") -match 'close outcome=ok exit=0 reason= peak=7' -and ($jl -join "`n") -notmatch 'requeued:'
+}
+CheckTry 'stop now: the machine list is read again at once after the stop (the 5 s cache is skipped)' { $script:reloads -contains $true }
+CheckTry 'stop now: the lease is dropped, no lease and no ticket left' { @(Get-HeldLeases $script:qDir 'builder').Count -eq 0 -and @(Get-Tickets $script:qDir).Count -eq 0 }
+# a marker older than the lease does not touch a later attempt: the job finishes normally and an abandoned attempt of a newer lease is a plain abandon
+$script:offNow = $false; $script:calls = @(); $script:seen = @()
+$qdOld = Join-Path $qroot 'q-stalemark'
+New-Item -ItemType Directory -Force (Join-Path $qdOld 'stopnow') | Out-Null
+[IO.File]::WriteAllText((Get-StopNowPath $qdOld 'builder'), (@{ machine = 'builder'; reason = 'long ago'; at = ([DateTime]::UtcNow.AddHours(-1).Ticks) } | ConvertTo-Json -Compress))
+$dropOnce = { param($m, $command, $ticket, $runId, $need, $placement) $script:calls += $m.Name; if ($script:calls.Count -eq 1) { @{ Code = 3; Abandoned = $true; Reason = 'push failed' } } else { @{ Code = 0; Abandoned = $false } } }
+$code = & $runLoop 'stalemark' 'prepared' @($mBuilder, $mDesk) $pUp $dropOnce @{ MachinesNow = $machinesNowT }
+CheckTry "stop now: a marker from before the lease is ignored: an attempt abandoned for another reason is retried the usual way (exit $code, calls $($script:calls -join ','))" {
+    $code -eq 0 -and @($script:qLines | Where-Object { $_ -match 'abandoned after' }).Count -eq 1 -and @($script:qLines | Where-Object { $_ -match 'machine disabled' }).Count -eq 0
+}
+
 Complete-Tests
