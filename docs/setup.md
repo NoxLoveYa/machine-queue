@@ -1,0 +1,113 @@
+# Setting up a controller and workers
+
+What to install on the controller and on each worker, and how to check it. Names are invented: workers `builder`
+(Windows) and `mini` (macOS), user `alice`, build roots `C:\mq` and `~/mq`. The commands of the quick start are in the
+[README](../README.md#quick-start); what a call to a worker does is in [transport.md](transport.md).
+
+## The controller
+
+- Windows with Windows PowerShell 5.1 or PowerShell 7, git, the OpenSSH client (`ssh`, on by default in current Windows)
+  and Node 22 (the job wrapper `lib/hidden-run.js` and the leak check).
+- Add the library to your project as a submodule (`tools/machine-queue`) or clone it anywhere. `bin/mq.cmd` starts
+  `bin/mq.ps1`; put `bin` on `PATH` to type `mq`.
+- Nothing is installed or run in the background. Per-user config goes in `~/.machine-queue/`, the queue's state in the temp
+  folder ([config.md](config.md#where-the-files-live)).
+
+## Key login, on the controller
+
+Every call is `ssh` with `BatchMode=yes`: it never asks for a password or a passphrase.
+
+1. Make a key: `ssh-keygen -t ed25519 -f ~/.ssh/builder_key`. Use a key with no passphrase, or load it into a running
+   ssh-agent, so no prompt is needed.
+2. Append the public key to the worker's authorized keys (below).
+3. Add one `Host` block per worker to `~/.ssh/config` (`%USERPROFILE%\.ssh\config`). Start from
+   [`examples/ssh-config.example`](../examples/ssh-config.example):
+
+   ```
+   Host builder
+       HostName <builder address>
+       User alice
+       IdentityFile ~/.ssh/builder_key
+       IdentitiesOnly yes
+       ServerAliveInterval 10
+       ServerAliveCountMax 3
+       ConnectTimeout 5
+   ```
+
+   The `Host` name is the machine file's `Alias`. Address, user and key stay here and never go into a `.psd1` file.
+4. Check: `ssh -G builder` prints the settings ssh resolves; `ssh -n -o ConnectTimeout=8 builder hostname` prints the
+   worker's name with no prompt.
+
+## A Windows worker
+
+1. **OpenSSH server.** In an administrator PowerShell:
+
+   ```powershell
+   Add-WindowsCapability -Online -Name (Get-WindowsCapability -Online -Name 'OpenSSH.Server*').Name
+   Set-Service sshd -StartupType Automatic
+   Start-Service sshd
+   ```
+
+2. **The public key.** For a standard user, append it to `%USERPROFILE%\.ssh\authorized_keys`. For a member of the
+   Administrators group, OpenSSH reads `C:\ProgramData\ssh\administrators_authorized_keys` instead, and that file must
+   be writable by Administrators and SYSTEM only.
+3. **git.** Install Git for Windows; `git --version` must work in an ssh session.
+4. **PowerShell 5.1.** The one Windows ships. The agent runs through
+   `powershell -NoProfile -NonInteractive -EncodedCommand`.
+5. **sshd limits.** Dead sessions pile up without them: add three lines to `C:\ProgramData\ssh\sshd_config`
+   ([examples/sshd-windows.md](../examples/sshd-windows.md)).
+6. **Tools on PATH.** A tool installed under the user profile is not on the PATH an ssh session gets. Name its folder
+   in the machine file: `PathAppend = @('%USERPROFILE%\.cargo\bin')`.
+7. **Window tests** (a class with `Interactive = $true`) need that user logged on to the desktop.
+
+## A macOS worker
+
+1. **Remote Login.** System Settings, General, Sharing, Remote Login on, for the build user.
+2. **The public key.** Append it to `~/.ssh/authorized_keys` on the Mac (`chmod 700 ~/.ssh`, `chmod 600
+   ~/.ssh/authorized_keys`).
+3. **git.** `xcode-select --install` or a git from a package manager; `git --version` must work in an ssh session.
+4. **sshd limits.** Copy [`examples/sshd-worker.conf`](../examples/sshd-worker.conf) to
+   `/etc/ssh/sshd_config.d/200-machine-queue.conf`, then `sudo sshd -t`. No restart is needed.
+5. **Tools on PATH.** An ssh session reads no interactive shell profile. Name the folders in the machine file:
+   `PathAppend = @('/opt/tools/bin')`.
+6. **Sleep.** The runner starts under `caffeinate -i`. A Mac that sleeps between jobs still has to wake for an ssh
+   connection (Settings, Energy: wake for network access).
+
+## Register the workers
+
+Per machine, one file in `~/.machine-queue/machines/`. The name is the file name; `--ssh` is the `Host` alias:
+
+```powershell
+mq machine add builder --ssh builder --os windows --root C:\mq
+mq machine add mini --ssh mini --os macos --root ~/mq
+mq machine list
+```
+
+By hand: copy [`examples/machines/builder.psd1`](../examples/machines/builder.psd1) or
+[`mini.psd1`](../examples/machines/mini.psd1) to the machines folder and edit it. Every key is in
+[config.md](config.md#machine-files). `--root` is the build root: the user must be able to create it, and it holds the
+bare `repo.git`, one folder per worktree, run folders and state. Give it enough disk (`BudgetGb`, `MinFreeGb`).
+
+## Check a worker
+
+1. `mq machine list` shows each machine `enabled` and not `invalid`.
+2. `mq remote -Probe -Machine builder,mini` makes one call per worker and prints what the queue sees: reachable,
+   toolchain, free disk, memory, CPUs, runs, busy flag, AC power ([transport.md](transport.md#the-agent)). A failed call
+   is an ssh failure: check key, alias and sshd first.
+3. `mq machine probe` checks the config of every machine, then the agent probe (until the agent probe is wired in,
+   it prints `agent probe: not available` and only the config check counts).
+4. `mq remote -DryRun -Machine builder -- <command>` builds the sync commit and prints the plan for the worker;
+   nothing is sent.
+5. `mq job -Plan -- <command>` shows the class the command gets and the machines that can or cannot take it.
+6. A first real job: `mq job -- <command>`, then `mq job -Status`.
+
+## Common failures
+
+| Symptom | Cause and fix |
+|---|---|
+| `mq remote -Probe` says the machine is unreachable | `ssh -n -o ConnectTimeout=8 <alias> hostname` fails: address, key, sshd not running |
+| a prompt for a password or passphrase | the key is not authorised on the worker, or has a passphrase and no agent |
+| the first run fails creating `repo.git` or checking out | git is not on the PATH an ssh session gets: install it system-wide or add `PathAppend` |
+| a job says the toolchain differs | the project's `Toolchain` is set and the worker's differs ([transport.md](transport.md#the-toolchain-rule)) |
+| `no machine can ever take class X` | the ranking has no entry for the machine or its `os:` entry, or the machine is disabled or invalid ([scheduler.md](scheduler.md#jobs-that-can-never-be-placed)) |
+| new connections refused after hours | dead sshd sessions: apply the sshd limits above |
