@@ -182,12 +182,12 @@ function Start-JobHoldProcess([string]$exe, [string]$argLine, [hashtable]$vars =
     $block = ((@($envMap.Keys | ForEach-Object { "$_=$($envMap[$_])" }) -join "`0") + "`0")
     $name = if ($exe.StartsWith('"')) { $exe } else { '"' + $exe + '"' }
     $hp = [IntPtr]::Zero; $ht = [IntPtr]::Zero; $inJob = $false; $assignErr = 0
-    $procId = [MqJobHold]::StartSuspended("$name $argLine", $block, [ref]$hp, [ref]$ht, [ref]$inJob, [ref]$assignErr)
-    # From here the process exists, suspended: whatever ends this function before the handles are given to Resume (a refused assignment, a failed GetProcessById, Ctrl+C, an
-    # exception) ends the process too. A process outside the job would run unheld: the hang rule would read the job's CPU (0) and call a busy build hung, and the tree would
-    # outlive a dead `mq job`.
+    # The process exists, suspended, from StartSuspended on, so the call is INSIDE the try: whatever ends this function before the handles are given to Resume (a refused
+    # assignment, a failed GetProcessById, Ctrl+C, an exception) ends the process too. A process outside the job would run unheld: the hang rule would read the job's CPU (0) and
+    # call a busy build hung, and the tree would outlive a dead `mq job`. ($hp stays zero when StartSuspended did not return: nothing to end then.)
     $handedOn = $false
     try {
+        $procId = [MqJobHold]::StartSuspended("$name $argLine", $block, [ref]$hp, [ref]$ht, [ref]$inJob, [ref]$assignErr)
         if (-not $inJob) {
             $why = if ($assignErr) { "AssignProcessToJobObject failed: $assignErr" } else { 'AssignProcessToJobObject failed: no job object' }
             throw (New-Object ComponentModel.Win32Exception ([int]$assignErr), $why)
@@ -197,7 +197,7 @@ function Start-JobHoldProcess([string]$exe, [string]$argLine, [hashtable]$vars =
         $p = [Diagnostics.Process]::GetProcessById($procId); [void]$p.Handle
         $handedOn = $true     # (Resume closes the handles itself, also when it fails)
         [MqJobHold]::Resume($hp, $ht)
-    } finally { if (-not $handedOn) { [MqJobHold]::Abort($hp, $ht) } }
+    } finally { if (-not $handedOn -and $hp -ne [IntPtr]::Zero) { [MqJobHold]::Abort($hp, $ht) } }
     $p
 }
 # The CPU milliseconds of everything that was in the held job (-1 = not held or not readable).

@@ -37,8 +37,13 @@ $f.SetValue($null, $q)
 $m = $env:MQ_TEST_MARKER
 $p = $null
 try { $p = Start-HeldProcess 'cmd.exe' "/c echo ${m}X & ping -n 40 127.0.0.1 > nul"; Write-Output "STARTED pid $($p.Id)" } catch { Write-Output "REFUSED: $($_.Exception.Message)" }
-Start-Sleep -Milliseconds 500
-$left = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*${m}X*" }).Count
+$left = -1
+# (TerminateProcess does not wait for the process to be gone: poll until none is left, 10 s at most)
+for ($i = 0; $i -lt 100; $i++) {
+    $left = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*${m}X*" }).Count
+    if ($left -eq 0) { break }
+    Start-Sleep -Milliseconds 100
+}
 Write-Output "LEFT $left"
 if ($p) { Stop-JobHoldProcesses $p }
 '@
@@ -50,12 +55,13 @@ try {
 
 # ---- only the three standard handles are inherited ----
 # an inheritable pipe is made in the scenario (as another thread's start of a process would while a build starts); the child writes to it by its handle VALUE, which works only
-# when the child inherited it. The pipe's server end reads: any byte means a leak. The child's exit code and its stdout (the scenario's redirected stdout) are checked as well.
+# when the child inherited it (that value may also name the child's own standard handle, so what the child prints about the write proves nothing). The pipe's server end reads:
+# 0 bytes (GOT 0) is the only proof of no leak. The child's exit code and its first stdout line (CHILD start) are checked as well.
 $inherit = @'
 . '@@REPO@@\lib\job-main.ps1'
 $srv = New-Object IO.Pipes.AnonymousPipeServerStream ([IO.Pipes.PipeDirection]::In), ([IO.HandleInheritability]::Inheritable)
 $h = $srv.ClientSafePipeHandle.DangerousGetHandle().ToInt64()
-$child = '$w = [Text.Encoding]::ASCII.GetBytes("PING"); try { $c = New-Object IO.Pipes.AnonymousPipeClientStream ([IO.Pipes.PipeDirection]::Out), "' + $h + '"; $c.Write($w, 0, 4); $c.Flush(); "CHILD wrote" } catch { "CHILD no handle" }; exit 7'
+$child = '"CHILD start"; $w = [Text.Encoding]::ASCII.GetBytes("PING"); try { $c = New-Object IO.Pipes.AnonymousPipeClientStream ([IO.Pipes.PipeDirection]::Out), "' + $h + '"; $c.Write($w, 0, 4); $c.Flush(); "CHILD wrote" } catch { "CHILD no handle" }; exit 7'
 $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child))
 $p = Start-HeldProcess ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) "-NoProfile -NonInteractive -EncodedCommand $enc"
 $srv.DisposeLocalCopyOfClientHandle()
@@ -74,8 +80,8 @@ Write-Output "EXIT2 $($p2.ExitCode)"
 '@
 $r = Invoke-Scenario 'inherit' $inherit
 Assert-True ($r.Out -match '(?m)^EXIT 7 ended=True\s*$') "inheritance: the child ends with its own exit code (7) ($($r.Out.Trim() -replace '\s+', ' ') $($r.Err.Trim()))"
-Assert-True ($r.Out -match '(?m)^CHILD no handle\s*$' -and $r.Out -match '(?m)^GOT 0\s*$') 'inheritance: an inheritable handle another thread created is NOT inherited by the child (it cannot write to it; the pipe sees no byte), only the standard handles are'
-Assert-True ($r.Out -match '(?m)^CHILD ') 'inheritance: the child''s stdout reaches this process''s stdout (the standard handle is inherited)'
+Assert-True ($r.Out -match '(?m)^GOT 0\s*$') 'inheritance: an inheritable handle another thread created is NOT inherited by the child (the pipe reads 0 bytes), only the standard handles are'
+Assert-True ($r.Out -match '(?m)^CHILD start\s*$') 'inheritance: the child''s stdout reaches this process''s stdout (the standard handle is inherited)'
 Assert-True ($r.Out -match '(?m)^NONINHERITABLE-STDOUT-ARRIVED\s*$' -and $r.Out -match '(?m)^EXIT2 0\s*$') 'inheritance: a standard handle that is not inheritable is passed on as a duplicate: the child''s output arrives'
 
 Complete-Tests
