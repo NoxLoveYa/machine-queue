@@ -91,7 +91,7 @@ Another toolchain does not mend while a job waits, so the queue reports it as a 
 | `env` / `export NAME=value` lines | the command's variables, later winning: the machine's `Env`, the thread grant (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, capped by the machine's `CargoBuildJobs`, `TestThreads`; a preset renames them with `ThreadEnv`), then `mq remote -Env` pairs |
 | `pathAppend` / `JOB_PATH_APPEND` | the machine's `PathAppend` (a list; a colon-separated string) |
 | `prefix` / `JOB_PREFIX` | the project's `Prefix`; absent in an old job file means `mq` |
-| `interactive`, `test*` / `JOB_TEST_*` | Windows interactive run; test hooks |
+| `interactive`, `test*` / `JOB_TEST_*` | Windows interactive run; test hooks (`testDelayInSyncMs` / `JOB_TEST_DELAY_IN_SYNC_MS`: the runner's sync is a call that hangs for that long, a stop or a dead runner ends it; macOS also `JOB_TEST_DELAY_IN_TICK_MS`: the first usage tick stalls while it holds the usage lock) |
 
 The runner takes the worktree lock, a slot, syncs (`git fetch` of the ref from `<root>/repo.git`, `checkout -f --detach`), writes `.<prefix>-owner`
 (`repo`, `path`, `clone`, `name`), then runs the command with `MQ_REMOTE_RUN=<run id>` set. Windows starts the command **inside a Job Object**, macOS in
@@ -113,7 +113,7 @@ never retried.
   `kill -9` of the runner; the runner counts as gone when its pid is dead or has another start time) sees the runner go within 2 s: when there is no `exit`, it ends the command's process group
   and tree if `child` still names that process, ends the sync's git call if `sync` still names it, frees the locks the runner held, and writes `infra`
   `runner died (killed or crashed)` plus `; its command was ended` and `; its git sync was ended` for what it really ended, and `exit` 3 (a `stop` file turns it into that stop's end: 130 for `hand`). `prepare` and `stop` do the same for a run folder whose
-  runner is gone (`runner_state` says so) and whose heartbeat is older than twice its poll limit (`prepare`, `runner gone (machine restarted or runner killed)`) or at once (`stop`); a
+  runner is gone (its command from `child`, and its sync's git call from `sync`, each only while it is still the process `<pid> <start>` names) (`runner_state` says so) and whose heartbeat is older than twice its poll limit (`prepare`, `runner gone (machine restarted or runner killed)`) or at once (`stop`); a
   runner that lives, or that `ps` cannot tell apart, is left alone. A `child` whose start differs (a reused pid) ends nothing.
 - **Windows.** The runner holds the Job Object with `KILL_ON_JOB_CLOSE`: its death ends the command. `prepare` closes a run folder with no `exit`, a gone runner and a heartbeat older than twice
   its poll limit, the same way.
@@ -131,6 +131,10 @@ never retried.
 The runner samples the CPU of the run's own processes (Windows: the Job Object's accounting, ever-started processes included; macOS: the command's
 process group and its descendants). A command whose tree used under `idleCpuSeconds` CPU-seconds in `idleSeconds` in a row is ended: exit 124, reason
 `hung: no CPU for N s (tree: <the busiest processes>)`. Output is not progress: a heartbeat that prints from a hung step does not hold the rule off.
+A sample that cannot be read (macOS: `ps` fails or shows no process of the command's group) gives no figure and no verdict: the tick is skipped, the window waits for the next good one.
+**macOS, a pid that was given away:** the group's members are always the command's; the leader's pid alone only while the process has the start `child` names. A tree kill (`killtree`,
+`kill_tree` of `agent.sh`) walks one `ps` snapshot of `<pid>|<start>` lines and signals only a process that still has its recorded start; a process that holds the leader's pid under another
+start is a stranger and is not touched.
 The clock starts with the command, not with the wait for a slot. `-IdleLimit 0` turns it off; then `-NoProgress <s>` (no output) is the poller's own stop.
 The limits come from one table, the project config's `Limits` file ([`examples/limits.example.psd1`](../examples/limits.example.psd1)): `Idle`,
 per-class `Limit` and `Idle`, and `Rules` (`@{ Class; Match; Limit }`, a regular expression on the command). `lib/job-limits.ps1` reads it
@@ -144,12 +148,12 @@ figures as samples, [needs.md](needs.md)). **One sampler** runs every 2 s while 
 | Figure | Windows worker (`runner.ps1`, the watchdog thread) | macOS worker (`runner.sh`, the heartbeat loop) |
 |---|---|---|
 | `mem_mb` now | the sum of `PrivateUsage` (committed private bytes, `GetProcessMemoryInfo`) over the Job Object's processes (`CommitMb()`) | the sum of the resident size of the command's process group and every descendant of its leader (`ps -o rss`) |
-| `peak_mb` | `PeakJobMemoryUsed` of the Job Object (exact) | the largest `mem_mb` of the ticks |
+| `peak_mb` | `PeakJobMemoryUsed` of the Job Object (exact) | the largest `mem_mb` of the ticks (the older `peak` file holds the same figure) |
 | live CPU | the Job Object's CPU counter, ended processes included (exact) | `ps time` deltas per pid and start (a process that lived less than one tick is missed) |
 | final `cpu_sec` | the Job Object's counter at the end (it holds only this command's tree) | bash `times` (children's user + sys) after the `wait` minus before the fork: exact for every descendant reaped inside the tree, a grandchild that lived under a tick included |
 
 The commit figure is Windows', the resident one macOS's: **they are not the same number for the same job**, so a figure is only ever compared with one of its own machine.
-From the last 30 samples (60 s) the runner derives `mem_max60_mb`, `cores30` (the CPU over the last 30 s, in cores) and `peak_cores` (the largest 10 s average so far).
+From the last 30 samples (60 s) the runner derives `mem_max60_mb`, `cores30` (the CPU over the last 30 s, in cores) and `peak_cores` (the largest 10 s average so far; macOS counts it only from a full 10 s window, so a run younger than 10 s shows 0.00 until its final line).
 
 `<run>/usage` is rewritten whole through a rename every tick, one line of `key=value` tokens (a reader ignores keys it does not know, and takes a missing or garbled one as
 not measured):
@@ -159,7 +163,7 @@ v=1 run_sec=184 mem_mb=402 mem_max60_mb=455 peak_mb=1251 cores30=1.00 peak_cores
 ```
 
 When the command ends the runner writes a **final line** before the exit file: `v=1 final=1 run_sec=… mem_mb=… mem_max60_mb=… peak_mb=… cores30=… peak_cores=… cpu_sec=… avg_cores=…`
-with the exact `cpu_sec`, `run_sec` the command's own seconds, `avg_cores = cpu_sec / run_sec` and `peak_cores` at least `avg_cores`. A run whose command never started has none.
+with the exact `cpu_sec`, `run_sec` the command's own seconds (macOS: two clock readings around the command itself, to the millisecond where `perl` is, so the sync, the slot wait and a test hook's delay are not in it), `avg_cores = cpu_sec / run_sec` and `peak_cores` at least `avg_cores`. A run whose command never started has none; a run that was stopped while its command ran has one (macOS: written after the command was ended and reaped). On macOS the final line waits (at most 10 s) for a usage tick that began before the command ended, and a tick that wakes later writes nothing over it.
 The older `peak` file stays for older controllers.
 
 - **Poll field 9:** the final line's tokens joined by `,` (`v=1,final=1,run_sec=184,…`), sent once the run has ended. The controller keeps `peak_cores`, `avg_cores`, `cpu_sec` and `run_sec`.

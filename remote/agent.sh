@@ -61,7 +61,57 @@ runner_state() {
   ps -o command= -p "$p" 2>/dev/null | grep -qF -- "$2"
 }
 is_runner() { runner_state "$@"; [ $? -eq 0 ]; }
-tree_pids() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do tree_pids "$c"; done; echo "$1"; }
+# The tree below the process $1 as `<pid>|<start>` lines, children first, from ONE `ps` snapshot (the same function is in runner.sh: a pid that died and was given to another
+# process cannot make a stranger's children look like ours). $2 = the start $1 must have (another start: a stranger holds the pid: no output); empty = any.
+tree_procs() {
+  ps -axo pid=,ppid=,lstart= 2>/dev/null | awk -v root="$1" -v rs="$2" '
+    { pid[NR] = $1; ppid[NR] = $2; st[NR] = $3 " " $4 " " $5 " " $6 " " $7; n = NR }
+    END {
+      for (i = 1; i <= n; i++) if (pid[i] == root && (rs == "" || st[i] == rs)) r = i
+      if (!r) exit
+      q[1] = r; m = 1; seen[r] = 1
+      for (h = 1; h <= m; h++) for (i = 1; i <= n; i++) if (!(i in seen) && ppid[i] == pid[q[h]]) { seen[i] = 1; q[++m] = i }
+      for (h = m; h >= 1; h--) print pid[q[h]] "|" st[q[h]]
+    }'
+}
+# A signal goes only to a process that still has the start its line (`<pid>|<start>`) names: $1 = the signal, $2 = the lines.
+signal_procs() {
+  local l
+  while IFS= read -r l; do
+    [ -n "$l" ] && [ "$(pstart "${l%%|*}")" = "${l#*|}" ] && kill "-$1" "${l%%|*}" 2>/dev/null
+  done <<EOF
+$2
+EOF
+}
+# 0 when one of the lines is still its process (a start that cannot be read counts as alive: no proof of death).
+procs_alive() {
+  local l s
+  while IFS= read -r l; do
+    [ -n "$l" ] && kill -0 "${l%%|*}" 2>/dev/null || continue
+    s="$(pstart "${l%%|*}")"; [ -z "$s" ] || [ "$s" = "${l#*|}" ] && return 0
+  done <<EOF
+$1
+EOF
+  return 1
+}
+# TERM to the process group of $1 (the leader of a group of its own) and to every process of its tree; whatever still lives after 5 s gets KILL ($3 = hard: KILL at once). $2 = the
+# start of $1: when another process holds the pid now, nothing is ours (the group id of a group that still has a member is never given away) and nothing is signalled.
+kill_tree() {
+  local procs i ls
+  ls="$(pstart "$1")"
+  [ -n "$2" ] && [ -n "$ls" ] && [ "$ls" != "$2" ] && return 0
+  procs="$(tree_procs "$1" "$2")"
+  if [ "$3" != hard ]; then
+    kill -TERM -- "-$1" 2>/dev/null
+    signal_procs TERM "$procs"
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      procs_alive "$procs" || kill -0 -- "-$1" 2>/dev/null || return 0
+      sleep 0.5
+    done
+  fi
+  kill -KILL -- "-$1" 2>/dev/null
+  signal_procs KILL "$procs"
+}
 # `exit` appears whole (rename) and only once; `infra` (why the infrastructure, not the command, ended the run) comes first.
 write_exit() {
   [ -f "$RD/exit" ] && return 0
@@ -71,24 +121,25 @@ write_exit() {
 # The command of a run whose runner is gone. `child` holds `<pid> <start>` (the runner writes both): only a process that still has that start is ours (a reused pid is
 # a stranger; a start that was not recorded proves nothing). Its process group and its tree get TERM, and KILL after 5 s. $1 = the run folder.
 kill_child() {
-  local cf cp cs p pids i alive
+  local cf cp cs
   cf="$(small "$1/child")"; [ -n "$cf" ] || return 0
   cp="${cf%% *}"; cs="${cf#* }"
   [ "$cf" != "$cp" ] && [ -n "$cp" ] && [ "$(pstart "$cp")" = "$cs" ] || return 0
-  pids="$(tree_pids "$cp")"
-  kill -TERM -- "-$cp" 2>/dev/null
-  for p in $pids; do kill -TERM "$p" 2>/dev/null; done
-  for i in 1 2 3 4 5 6 7 8 9 10; do
-    alive=
-    for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done
-    kill -0 -- "-$cp" 2>/dev/null && alive=1
-    [ -z "$alive" ] && break
-    sleep 0.5
-  done
-  kill -KILL -- "-$cp" 2>/dev/null
-  for p in $pids; do kill -KILL "$p" 2>/dev/null; done
+  kill_tree "$cp" "$cs"
   echo "remote: the runner is gone: its command (pid $cp) was ended" >> "$1/log"
   rm -f "$1/child"
+}
+# The git call of the sync (fetch, checkout) of a run whose runner is gone: `sync` holds `<pid> <start>` while the call runs (the runner writes it, as `child`), and the call is the
+# leader of a process group of its own. Ended only while it is still that process (a reused pid is a stranger), before the run's locks are freed (it writes into the worktree).
+# $1 = the run folder.
+kill_sync_of() {
+  local sf sp ss
+  sf="$(small "$1/sync")"; [ -n "$sf" ] || return 0
+  sp="${sf%% *}"; ss="${sf#* }"
+  rm -f "$1/sync"
+  [ "$sf" != "$sp" ] && [ -n "$sp" ] && [ "$(pstart "$sp")" = "$ss" ] || return 0
+  kill_tree "$sp" "$ss"
+  echo "remote: the runner is gone: its git sync (pid $sp) was ended" >> "$1/log"
 }
 # Locks a dead or killed runner left (its `held` file): removed only while they still carry that runner's pid ($1).
 remove_run_locks() {
@@ -194,6 +245,7 @@ prepare)
     runner_state "$pt0" "$rd0"; [ $? -eq 1 ] || continue
     RD="$rd0"
     kill_child "$rd0"
+    kill_sync_of "$rd0"
     [ -n "${pt0%% *}" ] && remove_run_locks "${pt0%% *}"
     echo 'remote: the runner is gone (machine restarted or runner killed); prepare closed the run' >> "$rd0/log"
     write_exit 'runner gone (machine restarted or runner killed)' 3
@@ -291,11 +343,12 @@ stop)
     i=0; while [ "$i" -lt 24 ] && [ ! -f "$RD/exit" ]; do sleep 0.5; i=$((i + 1)); done
     if [ ! -f "$RD/exit" ]; then
       if is_runner "$pt" "$RD"; then
-        c="$(small "$RD/child")"; c="${c%% *}"      # `child` is `<pid> <start>`
-        [ -n "$c" ] && { kill -KILL -- "-$c" 2>/dev/null; for q in $(tree_pids "$c"); do kill -KILL "$q" 2>/dev/null; done; }
+        cf="$(small "$RD/child")"; c="${cf%% *}"; cs=; [ "$cf" != "$c" ] && cs="${cf#* }"      # `child` is `<pid> <start>`
+        [ -n "$c" ] && kill_tree "$c" "$cs" hard
         kill -KILL "$p" 2>/dev/null
         sleep 1
       fi
+      kill_sync_of "$RD"
       remove_run_locks "$p"
       echo 'remote: the runner did not answer -Stop; killed by pid' >> "$RD/log"
       if [ -n "$HAND" ]; then write_exit 'stopped by hand: -Stop (the runner was killed by pid)' 130; else write_exit 'stopped by -Stop (the runner was killed by pid)'; fi
@@ -305,6 +358,7 @@ stop)
     # No such runner any more (it died, or its pid now belongs to a stranger): the runner itself is not touched (it is not ours), but its command is, when it still lives
     # (kill_child: the same pid and start `child` names), and the run is closed as infrastructure.
     kill_child "$RD"
+    kill_sync_of "$RD"
     remove_run_locks "$p"
     echo 'remote: -Stop found no live runner for this run (it died); only its command, if it still lived, was ended' >> "$RD/log"
     write_exit 'the runner is gone (died without writing an exit)'
