@@ -140,7 +140,7 @@ function Get-JobProbe($S, $m) {
     switch ($m.Transport) {
         'self' { return [pscustomobject]@{ Ok = $true; Rustc = $S.ToolchainId; FreeGb = ''; MemFreeGb = ''; CpuPct = ''; Busy = 'none'; Ac = 'yes'; Runners = ''; Heavy = ''; Host = $env:COMPUTERNAME } }
         'fake' { return (Get-FakeProbe $S.Fake $m) }
-        default { return (Get-ProbeCached $S.Dir $m $S.Ranking ({ param($mm) Invoke-RealProbe $S $mm }.GetNewClosure())) }
+        default { return (Get-ProbeCached $S.Dir $m $S.Ranking ({ param($mm) Invoke-RealProbe $S $mm }.GetNewClosure()) -channel "$($S.Toolchain)") }
     }
 }
 
@@ -416,7 +416,7 @@ function Show-JobStatus($S) {
         if ($abs) { $rows += [pscustomobject]@{ M = $m; Absent = $abs; Held = @(); P = $null; F = $null; Room = $null }; continue }
         $held = @(Get-HeldLeases $S.Dir $m.Name)
         $p = Get-JobProbe $S $m
-        $f = Get-MachineFree $p $S.ToolchainId $held.Count $S.Ranking $now $m
+        $f = Get-MachineFree $p $S.ToolchainId $held.Count $S.Ranking $now $m "$($S.Toolchain)"
         $room = Get-MachineRoom $p $held $m $S.Ranking @(Get-ClosedLeases $S.Dir $m.Name)
         $rows += [pscustomobject]@{ M = $m; Absent = $null; Held = $held; P = $p; F = $f; Room = $room }
     }
@@ -646,7 +646,7 @@ function Invoke-JobMainCore($o) {
     }.GetNewClosure()
     $ctx = @{
         Dir = $dir; Top = $top; Worktree = $worktreeName; WorktreePath = "$top"; Class = $info.Class; Command = $o.Command; Machines = $machines; Ranking = $ranking
-        Toolchain = $toolchainId; Now = { Get-Date }; Probe = { param($m) Get-JobProbe $S $m }.GetNewClosure()
+        Toolchain = $toolchainId; Channel = $toolchain; Now = { Get-Date }; Probe = { param($m) Get-JobProbe $S $m }.GetNewClosure()
         Attempt = { param($m, $cmd, $ticket, $runId, $need, $placement) Invoke-JobAttempt $S $m $cmd $ticket $runId $need $placement }.GetNewClosure()
         Say = { param($t) Write-JobLine $t }; PollMs = $o.PollMs; Group = $o.Group; Only = $(if ($Local) { $dn } else { '' }); IdleMs = 30000
         Durations = { Get-JobRunDurations $S }.GetNewClosure()

@@ -285,6 +285,33 @@ try {
     Check 'adopt: an entry whose owner lives is left to its owner (nothing journaled)' ($null -eq $r2)
     $r3 = Resume-JournalEntry '20261213-150001-cd34' 'builder'
     CheckTry 'adopt: a run no entry names gets a direct entry marked adopted, with a running attempt' { $j = Read-Entry $r3['id']; $j.adopted -eq $true -and $j.placement.kind -eq 'direct' -and @($j.attempts)[0].runId -eq '20261213-150001-cd34' -and $j.state -eq 'running' }
+    CheckTry 'adopt (Low 4): the entry keeps the worktree key the leases name (worktreeKey) when it is given, none when it is not (read as empty)' {
+        $k1 = New-JournalEntry @{ Class = 'test'; Command = @('x'); Worktree = 'leaf'; WorktreeKey = 'leaf-1a2b3c' }; $k2 = New-JournalEntry @{ Class = 'test'; Command = @('x'); Worktree = 'leaf' }
+        $e1 = Read-Entry $k1['id']; $e2 = Read-Entry $k2['id']
+        $e1.worktreeKey -eq 'leaf-1a2b3c' -and $e1.worktree -eq 'leaf' -and -not $e2.PSObject.Properties['worktreeKey']
+    }
+    # Low 1: the check of the owner and the write that takes the entry are one step. The second attacher arrives between the first's read and write (the hook below stands for it):
+    # it finds the lock held and gets nothing; without the lock it would find the owner gone as well and take the entry too.
+    Reset-Journal
+    Write-TestEntry 'race-me' 'running' 0 ($nowMs - 60000) $deadOwner
+    $txtR = [IO.File]::ReadAllText((Join-Path (Get-JournalDir) 'race-me.json')).Replace('"outcome":"running"', '"outcome":"running","runId":"20261213-150000-ce11"')
+    [IO.File]::WriteAllText((Join-Path (Get-JournalDir) 'race-me.json'), $txtR, $utf8)
+    $realAlive2 = ${function:Test-JournalOwnerAlive}
+    $script:inner = 'not called'
+    function Test-JournalOwnerAlive($owner, [int]$slackMs = 5000) {
+        if ($owner -and [int]$owner.pid -eq [int]$deadOwner.pid -and $script:inner -eq 'not called') { $script:inner = Resume-JournalEntry '20261213-150000-ce11' 'builder' 200; return $false }
+        & $realAlive2 $owner $slackMs
+    }
+    $outer = Resume-JournalEntry '20261213-150000-ce11' 'builder'
+    Set-Item Function:\Test-JournalOwnerAlive $realAlive2
+    CheckTry 'adopt (Low 1): two attachers of one run: the one that is in the middle of its read-then-write keeps the entry, the other (in the gap) gets nothing; one owner, no second entry' {
+        $outer -and $outer['id'] -eq 'race-me' -and $null -eq $script:inner -and (Read-Entry 'race-me').owner.pid -eq $PID -and @(Get-ChildItem (Get-JournalDir) -Filter '*.json').Count -eq 1
+    }
+    CheckTry 'adopt (Low 1): the lock is bounded: held by another for the whole wait, the resume gives $null (no entry) after the wait, never for ever, and frees nothing it does not own' {
+        $lockF = New-Object IO.FileStream (Join-Path (Get-JournalDir) 'resume.lock'), 'OpenOrCreate', 'ReadWrite', 'None'
+        try { $sw = [Diagnostics.Stopwatch]::StartNew(); $x = Resume-JournalEntry '20261213-150002-ee22' 'builder' 300; $took = $sw.ElapsedMilliseconds } finally { $lockF.Dispose() }
+        $null -eq $x -and $took -ge 250 -and $took -lt 5000 -and @(Get-ChildItem (Get-JournalDir) -Filter '*.json').Count -eq 1
+    }
 
     # ---- the outcome of a group (gate.ps1) comes from its children ----
     Reset-Journal

@@ -171,6 +171,7 @@ goes to a disabled machine at all (it is absent for placement, [scheduler.md](sc
 | `MQ_LIMITS` | the limits file, when no project config names one |
 | `MQ_REMOTE_POLL_LIMIT`, `MQ_REMOTE_SLOT_LIMIT`, `MQ_REMOTE_STALE_SECONDS`, `MQ_REMOTE_SYNC_LIMIT`, `MQ_REMOTE_TEST_<NAME>` | transport waits and test hooks ([transport.md](transport.md)) |
 | `MQ_TEST_ROOT` | base folder of the local-transport test's per-run folders |
+| `MQ_TEST_NET_DOWN_ACTIONS`, `MQ_TEST_THROW_AFTER_LEASE` | test hooks of `mq remote`, never set in production: the named agent actions (`start`, `stop`, or `start@<machine>`, comma apart) answer 255 without reaching the worker; a direct run throws right after it took its lease (what a Ctrl+C does) |
 | `MQ_PROJECT`, `MQ_DISPATCHER`, `MQ_JOURNALING_SCRIPTS` | read by `lib/hidden-run.js`: project name, the dispatcher's name, extra wrapper script names |
 
 Platforms in this version: a Windows controller (Windows PowerShell 5.1 or PowerShell 7, git). Workers: Windows and macOS.

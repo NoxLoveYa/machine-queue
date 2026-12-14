@@ -286,6 +286,219 @@ try {
         }
     } finally { $holder.Dispose() }
 
+    # ---- QO/NTF audit H1: the probe file is shared by every project of the jobs folder, so it keeps one toolchain id per channel ----
+    $tcDir = Join-Path $td 'tc'; New-Item -ItemType Directory -Force $tcDir | Out-Null
+    $tcm = [pscustomobject]@{ Name = 'builder' }
+    $tcCnt = @{ n = 0 }      # (a closure's $script: is its own module's, so the count is a hashtable)
+    $tcProbe = { param([string]$id) { param($m) $tcCnt.n++; [pscustomobject]@{ Ok = $true; Rustc = $id; FreeGb = 100; MemFreeGb = 32; CpuPct = 5; Busy = 'none'; Ac = 'yes'; Runners = 0 } }.GetNewClosure() }
+    $tcNew = { param($name) $d = Join-Path $tcDir $name; New-Item -ItemType Directory -Force $d | Out-Null; $tcCnt.n = 0; $d }
+    CheckTry 'probe cache (H1): a probe with no channel (a dispatcher with no rule) is cached; a rule caller within the TTL probes again for its own channel and its machine is free (the file''s Rustc was the last prober''s: "toolchain missing")' {
+        $d = & $tcNew 'a'
+        $p1 = Get-ProbeCached $d $tcm $rk (& $tcProbe '') $clk
+        $p2 = Get-ProbeCached $d $tcm $rk (& $tcProbe 'RA') $clk -channel 'chanA'
+        $f = Get-MachineFree $p2 'RA' 0 $ranking (Get-Date) $null 'chanA'
+        $names = @(Get-PlacementNames @($tcm) @{ builder = $f } (Get-Date))
+        $p3 = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk -channel 'chanA'
+        $tcCnt.n -eq 2 -and $f.Free -and $names -contains 'builder' -and $p2.Rustc -eq 'RA' -and $p3.Rustc -eq 'RA'
+    }
+    CheckTry 'probe cache (H1): two rule channels A and B share one file: each is probed once, then each reads its own id (no probe), and the machine is free for each' {
+        $d = & $tcNew 'b'
+        [void](Get-ProbeCached $d $tcm $rk (& $tcProbe 'RA') $clk -channel 'A')
+        [void](Get-ProbeCached $d $tcm $rk (& $tcProbe 'RB') $clk -channel 'B')
+        $pa = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk -channel 'A'
+        $pb = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk -channel 'B'
+        $fa = Get-MachineFree $pa 'RA' 0 $ranking (Get-Date) $null 'A'; $fb = Get-MachineFree $pb 'RB' 0 $ranking (Get-Date) $null 'B'
+        $fx = Get-MachineFree $pb 'RA' 0 $ranking (Get-Date) $null 'B'      # (B's channel read against A's id: another toolchain)
+        $tcCnt.n -eq 2 -and $pa.Rustc -eq 'RA' -and $pb.Rustc -eq 'RB' -and $fa.Free -and $fb.Free -and -not $fx.Free -and $fx.Permanent
+    }
+    CheckTry 'probe cache (H1): an entry older than the TTL is stale for its caller (it probes again), though the file is younger (another channel wrote it)' {
+        $d = & $tcNew 'c'
+        [void](Get-ProbeCached $d $tcm $rk (& $tcProbe 'RA') $clk -channel 'A'); $fake.T += 20 * 10000000L
+        [void](Get-ProbeCached $d $tcm $rk (& $tcProbe 'RB') $clk -channel 'B'); $fake.T += 20 * 10000000L
+        [void](Get-ProbeCached $d $tcm $rk (& $tcProbe 'RA2') $clk -channel 'A')      # (the file is 20 s old, A's entry 40 s)
+        $pb = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk -channel 'B'
+        $pa = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk -channel 'A'
+        $tcCnt.n -eq 3 -and $pa.Rustc -eq 'RA2' -and $pb.Rustc -eq 'RB'
+    }
+    CheckTry 'probe cache (H1): a probe with no channel and a failed probe leave the other channels'' ids in the file' {
+        $d = & $tcNew 'e'
+        [void](Get-ProbeCached $d $tcm $rk (& $tcProbe 'RA') $clk -channel 'A'); $fake.T += 31 * 10000000L
+        [void](Get-ProbeCached $d $tcm $rk (& $tcProbe '') $clk); $afterNone = Read-JsonFile (Join-Path $d 'probe-builder.json'); $fake.T += 31 * 10000000L
+        [void](Get-ProbeCached $d $tcm $rk { param($m) [pscustomobject]@{ Ok = $false; Error = 'down' } } $clk -channel 'A'); $afterDown = Read-JsonFile (Join-Path $d 'probe-builder.json')
+        $afterNone.Toolchains.A -eq 'RA' -and $afterDown.Toolchains.A -eq 'RA' -and -not $afterDown.Ok
+    }
+    CheckTry 'probe cache (H1): a file with no Toolchains map (an older version''s, its Rustc ''R'' or '''' for a prober with no rule) says nothing about a channel: a rule caller probes again and is free; a caller with no channel reads it as it was' {
+        $d = & $tcNew 'old'
+        $ok = $true
+        foreach ($rid in 'R', '') {
+            [IO.File]::WriteAllText((Join-Path $d 'probe-builder.json'), (@{ Time = $fake.T; ProbeStart = $fake.T; DownSince = 0; Ok = $true; Rustc = $rid; FreeGb = '100'; Busy = 'none'; Ac = 'yes' } | ConvertTo-Json -Compress))
+            $tcCnt.n = 0
+            $p = Get-ProbeCached $d $tcm $rk (& $tcProbe 'RA') $clk -channel 'A'
+            $f = Get-MachineFree $p 'RA' 0 $ranking (Get-Date) $null 'A'
+            $pn = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk      # (no channel: the file as it is, now with a map)
+            $ok = $ok -and $tcCnt.n -eq 1 -and $p.Rustc -eq 'RA' -and $f.Free -and $pn.Ok
+        }
+        [IO.File]::WriteAllText((Join-Path $d 'probe-builder.json'), (@{ Time = $fake.T; ProbeStart = $fake.T; DownSince = 0; Ok = $true; Rustc = 'R'; FreeGb = '100'; Busy = 'none'; Ac = 'yes' } | ConvertTo-Json -Compress))
+        $pOld = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk
+        $ok -and $pOld.Rustc -eq 'R'
+    }
+    CheckTry 'probe cache (H1): the probe lock held over the wait: a file with a map but no entry for the channel is not free (not permanent), the ticket skips it, no job is placed; a file with no map is Stale; once the entry is there the machine is free' {
+        $d = & $tcNew 'locked'
+        $now = $fake.T
+        $mapFile = { param($map, $times) [IO.File]::WriteAllText((Join-Path $d 'probe-builder.json'), (@{ Time = $fake.T; ProbeStart = $fake.T; DownSince = 0; Ok = $true; Rustc = ''; Toolchains = $map; ToolchainTimes = $times; FreeGb = '100'; MemFreeGb = '32'; CpuPct = '5'; Busy = 'none'; Ac = 'yes'; Runners = '0' } | ConvertTo-Json -Compress)) }
+        & $mapFile @{} @{}
+        $lk = New-Object IO.FileStream (Join-Path $d 'probe-builder.lock'), 'OpenOrCreate', 'ReadWrite', 'None'
+        try {
+            $p = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk -lockWaitSeconds 1 -channel 'A'
+            $fr = Get-MachineFree $p 'RA' 0 $ranking (Get-Date) $null 'A'
+            $st = @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @(); Rustc = "$($p.Rustc)"; Toolchains = $p.Toolchains })
+            $tkt = & $tk 'W' 1 'A'; $tkt | Add-Member Toolchain 'RA'; $tkt | Add-Member Channel 'A'
+            $asg = Get-Assignments @($tkt) $st $ranking
+            & $mapFile @{ B = 'RB' } @{ B = "$($fake.T)" }      # (another project's entry only)
+            $p2 = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk -lockWaitSeconds 1 -channel 'A'
+            $fr2 = Get-MachineFree $p2 'RA' 0 $ranking (Get-Date) $null 'A'
+            $fb = Get-MachineFree $p2 'RB' 0 $ranking (Get-Date) $null 'B'
+            [IO.File]::WriteAllText((Join-Path $d 'probe-builder.json'), (@{ Time = $fake.T; ProbeStart = $fake.T; DownSince = 0; Ok = $true; Rustc = 'RA'; FreeGb = '100'; Busy = 'none'; Ac = 'yes' } | ConvertTo-Json -Compress))
+            $p3 = Get-ProbeCached $d $tcm $rk { throw 'must not probe' } $clk -lockWaitSeconds 1 -channel 'A'
+        } finally { $lk.Dispose() }
+        $pOpen = Get-ProbeCached $d $tcm $rk (& $tcProbe 'RA') $clk -channel 'A'
+        $fOpen = Get-MachineFree $pOpen 'RA' 0 $ranking (Get-Date) $null 'A'
+        $p.Ok -and -not $fr.Free -and -not $fr.Permanent -and $fr.Reason -eq 'toolchain of A not probed yet' -and
+            -not $asg.Assign.ContainsKey('W') -and $asg.Why['W']['builder'] -eq 'toolchain of A not probed yet' -and
+            -not $fr2.Free -and -not $fr2.Permanent -and $fb.Free -and
+            -not $p3.Ok -and $p3.Stale -and $fOpen.Free
+    }
+    CheckTry 'probe cache (H1): a ToolchainTimes entry from the future (the clock stepped back, beyond the slack) is stale, one within the slack is fresh' {
+        $d = & $tcNew 'future'
+        $ok = $true
+        foreach ($case in @(@(((Get-ProbeClockSlackSeconds) + 60), 1), @(1, 0))) {
+            [IO.File]::WriteAllText((Join-Path $d 'probe-builder.json'), (@{ Time = $fake.T; ProbeStart = $fake.T; DownSince = 0; Ok = $true; Rustc = ''; Toolchains = @{ A = 'RA' }; ToolchainTimes = @{ A = "$($fake.T + [long]$case[0] * 10000000L)" }; FreeGb = '100'; Busy = 'none'; Ac = 'yes' } | ConvertTo-Json -Compress))
+            $tcCnt.n = 0
+            [void](Get-ProbeCached $d $tcm $rk (& $tcProbe 'RA') $clk -channel 'A')
+            $ok = $ok -and $tcCnt.n -eq $case[1]
+        }
+        $ok
+    }
+    CheckTry 'ticket toolchain (H1): a ticket is compared with the id of its own Channel in the state''s map; no entry for the channel = not probed yet (skipped, not for good); a ticket with no Channel (an older version''s) is compared with Rustc' {
+        $mapObj = [pscustomobject]@{ A = 'RA'; B = 'RB' }; $mapDict = [ordered]@{ A = 'RA'; B = 'RB' }
+        $ok = $true
+        foreach ($map in $mapObj, $mapDict) {
+            $s = [pscustomobject]@{ Name = 'builder'; Rustc = 'RB'; Toolchains = $map }
+            $t = { param($tc, $ch) $o = [ordered]@{ Toolchain = $tc }; if ($ch) { $o.Channel = $ch }; [pscustomobject]$o }
+            $ok = $ok -and (Get-TicketToolchainRefusal (& $t 'RA' 'A') $s) -eq '' -and (Get-TicketToolchainRefusal (& $t 'RX' 'A') $s) -eq 'toolchain differs from the controller' -and
+                (Get-TicketToolchainRefusal (& $t 'RB' 'B') $s) -eq '' -and (Get-TicketToolchainRefusal (& $t 'RC' 'C') $s) -eq 'toolchain of C not probed yet' -and
+                (Get-TicketToolchainRefusal (& $t 'RA' '') $s) -eq 'toolchain differs from the controller' -and (Get-TicketToolchainRefusal (& $t 'RB' '') $s) -eq ''
+        }
+        $sMissing = [pscustomobject]@{ Name = 'builder'; Rustc = 'RB'; Toolchains = [pscustomobject]@{ A = ''; B = 'RB' } }
+        $ok -and (Get-TicketToolchainRefusal ([pscustomobject]@{ Toolchain = 'RA'; Channel = 'A' }) $sMissing) -eq 'toolchain missing'
+    }
+    CheckTry 'Test-TicketLeansOn (NTF): a ticket that skips a machine for its toolchain does not wait on it' {
+        $tk = [pscustomobject]@{ Id = 't1'; Class = 'test'; Only = ''; Exclude = @(); Pinned = @(); Toolchain = 'R'; Channel = 'A'; Worktree = 'w' }
+        $sOther = @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @(); Rustc = 'OTHER'; Toolchains = [pscustomobject]@{ A = 'OTHER' } })
+        $sSame = @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @(); Rustc = 'R'; Toolchains = [pscustomobject]@{ A = 'R' } })
+        (Test-TicketLeansOn $tk 'builder' $sSame $ranking 'builder') -and -not (Test-TicketLeansOn $tk 'builder' $sOther $ranking 'builder') -and -not (Test-TicketLeansOn $tk 'builder' $sOther $ranking)
+    }
+
+    # ---- QO: a direct run's lease ----
+    $qdD = Join-Path $td 'q-direct'
+    $mD = & $mach 'builder' 'windows' @{ MaxJobs = 2; MemGb = 16; Threads = 8 }
+    $needD = Get-JobNeed 'test' $mD $ranking (Get-MachineCapacity $null $mD $ranking)
+    $dl = Open-DirectLease $qdD $mD '20261214-100000-abcd' 'test' $ranking @('cargo', 'test') 'wt-direct' 'C:\work\wt' 'entry-1'
+    $heldD = @(Get-HeldLeases $qdD 'builder')
+    $roomD = Get-MachineRoom ([pscustomobject]@{ Ok = $true; Runners = 1; MemFreeGb = 12; CpuPct = 5 }) $heldD $mD $ranking @()
+    CheckTry "direct lease: one lease of the class: its run id, its memory and threads (the class's need: $($needD.MemGb) GB, $($needD.Threads) threads), direct = true, this process as holder" {
+        $dl -and $heldD.Count -eq 1 -and $heldD[0].run -eq '20261214-100000-abcd' -and $heldD[0].class -eq 'test' -and $heldD[0].direct -eq $true -and [int]$heldD[0].pid -eq $PID -and
+        [double]$heldD[0].memGb -eq [double]$needD.MemGb -and [int]$heldD[0].threads -eq [int]$needD.Threads -and [int]$heldD[0].threads -gt 0 -and $heldD[0].worktree -eq 'wt-direct' -and $heldD[0].cwd -eq 'C:\work\wt'
+    }
+    CheckTry 'direct lease: the room counts it (the one runner the probe sees is explained: 0 orphans, 1 job, the class''s threads off the thread room)' {
+        $roomD.Orphans -eq 0 -and $roomD.Jobs -eq 1 -and [int]$roomD.Threads -eq ([int]$roomD.ThreadLimit - [int]$needD.Threads)
+    }
+    $dl2 = Open-DirectLease $qdD $mD '20261214-100001-abcd' 'test' $ranking @('x') 'wt-2' 'C:\work\wt2'
+    $dl3 = Open-DirectLease $qdD $mD '20261214-100002-abcd' 'test' $ranking @('x') 'wt-3' 'C:\work\wt3'
+    CheckTry 'direct lease: a second direct run takes the second slot; with every MaxJobs slot held a third takes an over-cap slot (3 of MaxJobs 2: `over` in its file), the first two are not over' {
+        $dl2 -and $dl2.Slot -ne $dl.Slot -and $dl3 -and $dl3.Slot -eq 3 -and $dl3.Over -and $dl3.Info.over -and -not $dl.Over -and -not $dl2.Over -and
+        (@(Get-HeldLeases $qdD 'builder' | Where-Object { $_.PSObject.Properties['over'] }).Count -eq 1)
+    }
+    Close-Lease $dl; Close-Lease $dl2; if ($dl3) { Close-Lease $dl3 }
+    CheckTry 'direct lease: closed, it is no longer held and is listed as just closed (a cached probe may still show its runner)' { @(Get-HeldLeases $qdD 'builder').Count -eq 0 -and @(Get-ClosedLeases $qdD 'builder').Count -eq 3 }
+    $dl4 = Open-DirectLease $qdD $mD '20261214-100003-abcd' 'test' $ranking @('x') 'wt-4' 'C:\work\wt4'
+    CheckTry 'direct lease: Test-RunLeased says whether a live lease names the run (-Attach opens none for such a run)' { (Test-RunLeased $qdD 'builder' '20261214-100003-abcd') -and -not (Test-RunLeased $qdD 'builder' '20261214-100000-abcd') }
+    Close-Lease $dl4
+
+    # ---- QO audit M1: every MaxJobs slot held, a direct run takes an over-cap slot (decision A: a direct run is never an orphan) ----
+    $qdO = Join-Path $td 'q-over'; Initialize-JobsDir $qdO
+    $mO = & $mach 'builder' 'windows' @{ MaxJobs = 1 }
+    $needO = Get-JobNeed 'test' $mO $ranking (Get-MachineCapacity $null $mO $ranking)
+    $heldO = Open-Lease $qdO 'builder' 1 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); worktree = 'queue-job'; class = 'test'; slot = 0; memGb = $needO.MemGb; threads = $needO.Threads; exclusive = $false; admitted = [DateTime]::UtcNow.Ticks; run = '20261214-100010-abcd' })
+    $roomO0 = Get-MachineRoom ([pscustomobject]@{ Ok = $true; Runners = 1; MemFreeGb = 12; CpuPct = 5 }) @(Get-HeldLeases $qdO 'builder') $mO $ranking @()
+    $whyO = $null
+    $ol = Open-DirectLease $qdO $mO '20261214-100011-abcd' 'test' $ranking @('x') 'wt-over' 'C:\work\wt' -Why ([ref]$whyO)
+    $olHeld = @(Get-HeldLeases $qdO 'builder')
+    $olRoom = Get-MachineRoom ([pscustomobject]@{ Ok = $true; Runners = 2; MemFreeGb = 12; CpuPct = 5 }) $olHeld $mO $ranking @()
+    CheckTry "direct lease (M1): MaxJobs 1 and its slot held: the direct run's lease is in slot 2 (over cap, 'over' in the file); the room shows its threads taken ($($needO.Threads) more), 2 jobs of a cap of 1 (no free slot) and 0 orphans" {
+        $ol -and $ol.Slot -eq 2 -and $ol.Over -and (Test-Path -LiteralPath (Get-LeasePath $qdO 'builder' 2)) -and $olHeld.Count -eq 2 -and (@($olHeld | Where-Object { $_.PSObject.Properties['over'] -and $_.over -eq $true }).Count -eq 1) -and
+        $olRoom.Orphans -eq 0 -and $olRoom.Jobs -eq 2 -and $olRoom.Cap -eq 1 -and [Math]::Max(0, [int]$olRoom.Cap - [int]$olRoom.Jobs) -eq 0 -and ([int]$roomO0.Threads - [int]$olRoom.Threads) -eq [int]$needO.Threads
+    }
+    $whyO2 = $null
+    $ol2 = Open-DirectLease $qdO $mO '20261214-100012-abcd' 'test' $ranking @('x') 'wt-over2' 'C:\work\wt' -Why ([ref]$whyO2)
+    CheckTry 'direct lease (M1): with the over-cap slots held too a run gets none ($null, the reason says every slot is held: it goes on without a lease)' { $null -eq $ol2 -and "$whyO2" -match 'every lease slot' }
+    if ($ol) { Close-Lease $ol }; Close-Lease $heldO
+    CheckTry 'direct lease (M1): the over-cap lease ends like any other: closed, not held, listed as just closed' { @(Get-HeldLeases $qdO 'builder').Count -eq 0 -and @(Get-ClosedLeases $qdO 'builder').Count -eq 2 }
+
+    # ---- QO audit Low 1: two attachers of one run cannot both lease it (the check is made under the machine's lock) ----
+    $qd3 = Join-Path $td 'q-r3'
+    $mR3 = & $mach 'builder' 'windows' @{ MaxJobs = 3; MemGb = 16; Threads = 8 }
+    $why3 = $null
+    $a3 = Open-DirectLease $qd3 $mR3 '20261214-100020-abcd' 'test' $ranking @('x') 'wt' 'C:\wt'
+    $b3 = Open-DirectLease $qd3 $mR3 '20261214-100020-abcd' 'test' $ranking @('x') 'wt' 'C:\wt' -Why ([ref]$why3)
+    CheckTry 'direct lease (Low 1): a run that a live lease already names gets no second lease: $null and the reason; one held lease names it' {
+        $a3 -and -not $b3 -and "$why3" -match 'already names run 20261214-100020-abcd' -and @(Get-HeldLeases $qd3 'builder' | Where-Object { $_.run -eq '20261214-100020-abcd' }).Count -eq 1
+    }
+    Close-Lease $a3
+    CheckTry 'direct lease (Low 1): once the first lease is closed the run may be leased again' { $c3 = Open-DirectLease $qd3 $mR3 '20261214-100020-abcd' 'test' $ranking @('x') 'wt' 'C:\wt'; $r3 = [bool]$c3; if ($c3) { Close-Lease $c3 }; $r3 }
+
+    # ---- QO audit Low 2: the admission lock is waited for (up to 10 s), the lease is written under it ----
+    $qdL = Join-Path $td 'q-lockwait'; Initialize-JobsDir $qdL
+    $mL = & $mach 'builder' 'windows' @{ MaxJobs = 3; MemGb = 16; Threads = 8 }
+    CheckTry 'direct lease (Low 2): the lock is held by another and released after 3 s: the lease is written after the release, not after 2 s outside the lock' {
+        $lk = Enter-AdmitLock $qdL 'builder' 2000
+        $ps = [powershell]::Create()
+        try {
+            [void]$ps.AddScript({ param($root, $dir, $m, $rk)
+                foreach ($l in 'config', 'machines', 'job-lib', 'job-queue', 'job-needs') { . (Join-Path $root "lib\$l.ps1") }
+                $w = $null; $l = Open-DirectLease $dir $m '20261214-100040-abcd' 'test' $rk @('x') 'wt' 'C:\wt' -Why ([ref]$w)
+                @{ Lease = $l; Why = "$w" }
+            }).AddArgument($root).AddArgument($qdL).AddArgument($mL).AddArgument($ranking)
+            $h = $ps.BeginInvoke()
+            $hold = [Diagnostics.Stopwatch]::StartNew()
+            while ($hold.ElapsedMilliseconds -lt 3000) { [void]$h.AsyncWaitHandle.WaitOne(50) }      # (the lock is held for 3 s: the poll ends early only if the call has already returned)
+            $returnedEarly = $h.IsCompleted
+            $releasedAt = [DateTime]::UtcNow.Ticks; $lk.Dispose(); $lk = $null
+            $done = $h.AsyncWaitHandle.WaitOne(30000)
+            $res = @(if ($done) { $ps.EndInvoke($h) })
+            $lease = if ($res.Count) { $res[0].Lease } else { $null }
+            $ok = $done -and -not $returnedEarly -and $lease -and -not $lease.Unlocked -and [long]$lease.Info.admitted -ge $releasedAt
+            if (-not $ok) { Write-Host "info - lock wait: done=$done early=$returnedEarly lease=$([bool]$lease) why=$(if ($res.Count) { $res[0].Why }) unlocked=$($lease.Unlocked) admittedMinusReleased=$(if ($lease) { [long]$lease.Info.admitted - $releasedAt }) errors=$(@($ps.Streams.Error | ForEach-Object { "$_" }) -join ' | ')" }
+            if ($lease) { Close-Lease $lease }
+            $ok
+        } finally { if ($lk) { $lk.Dispose() }; $ps.Dispose() }
+    }
+    CheckTry 'direct lease (Low 2): a lock that stays held for the whole wait: the lease is written without it and says so (Unlocked)' {
+        $lk = Enter-AdmitLock $qdL 'builder' 2000
+        try { $u = Open-DirectLease $qdL $mL '20261214-100041-abcd' 'test' $ranking @('x') 'wt' 'C:\wt' -lockWaitMs 300 } finally { $lk.Dispose() }
+        $ok = $u -and $u.Unlocked -and @(Get-HeldLeases $qdL 'builder' | Where-Object { $_.run -eq '20261214-100041-abcd' }).Count -eq 1
+        if ($u) { Close-Lease $u }
+        $ok
+    }
+
+    # ---- QO audit Low 3: the direct lease finds the learned need of a command that names the worktree's path (the key the queue gives a ticket) ----
+    $qd5 = Join-Path $td 'q-r5'; Initialize-JobsDir $qd5
+    $wt5 = 'E:\w\wt'
+    [void](Add-NeedSample $qd5 @{ Machine = 'builder'; Os = 'windows'; Class = 'test'; Command = @('powershell', '-File', "$wt5\scripts\t.ps1"); Worktree = $wt5; Config = @{}; Outcome = 'ok'; Sec = 30; PeakMb = 500; AvgCores = 1.0; PeakCores = 1.0; CpuSec = 30 })
+    $l5 = Open-DirectLease $qd5 $mD '20261214-100050-abcd' 'test' $ranking @('powershell', '-File', "$wt5\scripts\t.ps1") 'wt' $wt5 -worktreePath $wt5
+    CheckTry 'direct lease (Low 3): a command that names the worktree path is keyed as the queue keys it: the lease carries the learned need (from = history)' { $l5 -and $l5.Info.from -eq 'history' -and $l5.Info.runs -ge 1 }
+    if ($l5) { Close-Lease $l5 }
+
     # ---- the queue itself: Invoke-JobQueue with fake probes and attempts ----
     $qm = { param($name, $tr = 'ssh', $os = 'windows') [pscustomobject]@{ Name = $name; Slots = 1; Transport = $tr; Os = $os } }
     $mMac = & $qm 'mini' 'ssh' 'macos'; $mLap = & $qm 'builder'; $mDesk = & $qm 'desktop' 'self'
@@ -316,6 +529,39 @@ try {
     $script:q3down = $false; $script:calls = @()
     $code = & $runQ 'excl' 'build' @($mMac, $mLap, $mDesk) { param($m) if ($m.Name -ne 'desktop' -and $script:q3down) { & $downProbe } else { & $upProbe } } { param($m, $cmd, $t) $script:calls += $m.Name; if ($m.Name -eq 'mini') { $script:q3down = $true; return @{ Code = 3; Abandoned = $true; Reason = 'dropped' } }; @{ Code = 0; Abandoned = $false } }
     CheckTry "queue: the mini dropped the job (excluded), then mini and builder are down for 1000 s: the desktop takes it (calls: $($script:calls -join ','), exit $code)" { $code -eq 0 -and ($script:calls -join ',') -eq 'mini,desktop' }
+
+    # NTF: a machine's Free is shared by every ticket of a round, so a dispatcher with no toolchain rule must not hand the machine to an older ticket whose toolchain differs
+    # (the ticket R of a dispatcher that compares NIGHTLY, waiting on a machine whose toolchain is OTHER); the no-rule job (M) takes it, R keeps waiting
+    $qdNtf = Join-Path $td 'q-ntf'; Initialize-JobsDir $qdNtf
+    $tR = New-Ticket $qdNtf @{ Worktree = 'w-R'; Class = 'test'; Group = ''; Only = ''; Pinned = @(); Command = @('x'); Toolchain = 'NIGHTLY' }
+    $tR.Time = [DateTime]::UtcNow.AddSeconds(-10).Ticks; Save-Ticket $qdNtf $tR      # (R is the older ticket: its Time is set, not a clock reading that a sleep separates)
+    $script:calls = @()
+    $code = & $runQ 'ntf' 'test' @($mLap, $mDesk) { param($m) & $upProbe @{ Rustc = 'OTHER' } } { param($m) $script:calls += $m.Name; @{ Code = 0; Abandoned = $false } } @{ Toolchain = '' }
+    CheckTry "queue: no toolchain rule, an older ticket of another toolchain (NIGHTLY) is waiting, the builder's is OTHER: the no-rule job takes the builder, the older ticket is not served first (calls: $($script:calls -join ','), exit $code)" {
+        $code -eq 0 -and ($script:calls -join ',') -eq 'builder' -and (Test-Path -LiteralPath (Join-Path $qdNtf "queue\$($tR.Id).json"))
+    }
+    Remove-Ticket $qdNtf $tR
+    # the ticket carries what its dispatcher compares: the controller's toolchain id, or the no-rule marker
+    $tNew = New-Ticket $qdNtf @{ Worktree = 'w-N'; Class = 'test'; Group = ''; Only = ''; Pinned = @(); Command = @('x'); Toolchain = 'R' }
+    $tNone = New-Ticket $qdNtf @{ Worktree = 'w-N2'; Class = 'test'; Group = ''; Only = ''; Pinned = @(); Command = @('x'); Toolchain = (Get-NoToolchainMarker) }
+    $tOld = New-Ticket $qdNtf @{ Worktree = 'w-N3'; Class = 'test'; Group = ''; Only = ''; Pinned = @(); Command = @('x') }
+    $back = @(Get-Tickets $qdNtf)
+    CheckTry 'tickets: a new ticket stores its toolchain (the id or the no-rule marker); a ticket made without one has no such field' {
+        ($back | Where-Object { $_.Id -eq $tNew.Id }).Toolchain -ceq 'R' -and ($back | Where-Object { $_.Id -eq $tNone.Id }).Toolchain -ceq (Get-NoToolchainMarker) -and -not ($back | Where-Object { $_.Id -eq $tOld.Id }).PSObject.Properties['Toolchain']
+    }
+    foreach ($x in $tNew, $tNone, $tOld) { Remove-Ticket $qdNtf $x }
+    # H1: the ticket also carries the channel (the project's Toolchain: the key of the probe cache's map) its id is compared under
+    $tCh = New-Ticket $qdNtf @{ Worktree = 'w-C'; Class = 'test'; Group = ''; Only = ''; Pinned = @(); Command = @('x'); Toolchain = 'R'; Channel = 'chA' }
+    $tNoCh = New-Ticket $qdNtf @{ Worktree = 'w-C2'; Class = 'test'; Group = ''; Only = ''; Pinned = @(); Command = @('x'); Toolchain = (Get-NoToolchainMarker); Channel = '' }
+    $backC = @(Get-Tickets $qdNtf)
+    CheckTry 'tickets (H1): a ticket stores its channel next to its toolchain; a no-rule ticket has none' { ($backC | Where-Object { $_.Id -eq $tCh.Id }).Channel -ceq 'chA' -and -not ($backC | Where-Object { $_.Id -eq $tNoCh.Id }).PSObject.Properties['Channel'] }
+    foreach ($x in $tCh, $tNoCh) { Remove-Ticket $qdNtf $x }
+    # H1 end to end: a rule dispatcher whose probe comes from the shared cache that a no-rule dispatcher filled a moment before (its probe read no toolchain: Rustc '')
+    $shareDir = Join-Path $td 'q-share'; New-Item -ItemType Directory -Force $shareDir | Out-Null
+    [void](Get-ProbeCached $shareDir $mLap $ranking (& $tcProbe ''))
+    $script:calls = @()
+    $code = & $runQ 'h1e2e' 'test' @($mLap, $mDesk) { param($m) if ($m.Name -eq 'builder') { Get-ProbeCached $shareDir $m $ranking (& $tcProbe 'R') -channel 'chA' } else { & $upProbe } } { param($m) $script:calls += $m.Name; @{ Code = 0; Abandoned = $false } } @{ Channel = 'chA' }
+    CheckTry "queue (H1): a rule job whose cached probe was written by a dispatcher with no rule: the builder is free for it (not 'toolchain missing'), it runs there (calls: $($script:calls -join ','), exit $code)" { $code -eq 0 -and ($script:calls -join ',') -eq 'builder' }
 
     # Lows: 6 retries then the give-up, the same number in the messages, the last reason in the give-up line
     $script:calls = @()
@@ -1316,6 +1562,34 @@ CheckTry 'Get-MachineFree: a toolchain that is missing or differs is a permanent
     $f0.Permanent -and $f0.Reason -eq 'busy flag (drain, no end)' -and
     -not $a.Free -and $a.Permanent -and $a.Reason -eq 'toolchain differs from the controller' -and $b.Permanent -and $b.Reason -eq 'toolchain missing' -and -not $c.Permanent -and -not $d.Permanent -and $d.Reason -eq 'unreachable' -and -not $e.Permanent -and -not $f.Permanent -and
         (Get-MachineFree $pOld '' 0 $ranking $now).Free -and (Get-MachineFree $pNone '' 0 $ranking $now).Free -and (Get-MachineFree $pOk 'R' 0 $ranking $now).Free
+}
+
+# NTF: the toolchain rule per ticket (a machine's state carries the probe's toolchain, a ticket its dispatcher's; Get-Assignments skips per ticket)
+CheckTry 'toolchain per ticket: refusal by the ticket against the machine state: same, differs, missing, no-rule marker, no field, a state with no Rustc' {
+    $s = { param($r) $o = [pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Worktrees = @() }; if ($null -ne $r) { $o | Add-Member Rustc $r }; $o }
+    $t = { param($tc) $o = & $tk 'x' 1 'A'; if ($null -ne $tc) { $o | Add-Member Toolchain $tc }; $o }
+    (Get-TicketToolchainRefusal (& $t 'R') (& $s 'R')) -eq '' -and (Get-TicketToolchainRefusal (& $t 'R') (& $s 'X')) -eq 'toolchain differs from the controller' -and
+    (Get-TicketToolchainRefusal (& $t 'R') (& $s '')) -eq 'toolchain missing' -and (Get-TicketToolchainRefusal (& $t (Get-NoToolchainMarker)) (& $s 'X')) -eq '' -and
+    (Get-TicketToolchainRefusal (& $t $null) (& $s 'X')) -eq '' -and (Get-TicketToolchainRefusal (& $t 'R') (& $s $null)) -eq ''
+}
+CheckTry 'toolchain per ticket: R (NIGHTLY, older) and M (no rule), one machine with OTHER and one slot: M gets it, R nothing; an old ticket (no field) is not skipped; a match is served in order' {
+    $one = @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @(); Rustc = 'OTHER' })
+    $r = & $tk 'R' 1 'A'; $r | Add-Member Toolchain 'NIGHTLY'; $m = & $tk 'M' 2 'B'; $m | Add-Member Toolchain (Get-NoToolchainMarker)
+    $a = Get-Assignments @($r, $m) $one $ranking
+    $old = & $tk 'O' 1 'A'
+    $a2 = Get-Assignments @($old, $m) $one $ranking
+    $same = & $tk 'S' 1 'A'; $same | Add-Member Toolchain 'OTHER'
+    $a3 = Get-Assignments @($same, $m) $one $ranking
+    $a.Assign['M'] -eq 'builder' -and -not $a.Assign.ContainsKey('R') -and $a.Why['R']['builder'] -eq 'toolchain differs from the controller' -and
+    $a2.Assign['O'] -eq 'builder' -and -not $a2.Assign.ContainsKey('M') -and $a3.Assign['S'] -eq 'builder' -and -not $a3.Assign.ContainsKey('M')
+}
+CheckTry 'toolchain per ticket: a state with no Rustc (the dispatcher, a hand-made one) is never compared, and the skip leaves the round''s states as they were' {
+    $one = @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() })
+    $r = & $tk 'R' 1 'A'; $r | Add-Member Toolchain 'NIGHTLY'
+    $other = @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @(); Rustc = 'OTHER' })
+    $x = Get-Assignments @($r) $one $ranking
+    $y = Get-Assignments @($r) $other $ranking
+    $x.Assign['R'] -eq 'builder' -and -not $y.Assign.ContainsKey('R') -and $other[0].Free -eq $true -and $other[0].FreeSlots -eq 1
 }
 
 # ---- can the job ever be placed? ----

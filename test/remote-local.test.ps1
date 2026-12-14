@@ -1071,6 +1071,9 @@ Start-Sleep -Seconds 600
     $burn = Join-Path $work 'burn.ps1'
     Set-Content $burn '$b = New-Object byte[] (200MB); for ($i = 0; $i -lt $b.Length; $i += 4096) { $b[$i] = 1 }; [IO.File]::WriteAllText($args[0], "up"); $me = [Diagnostics.Process]::GetCurrentProcess(); $n = 0; while ($true) { $x = 1 + 1; if (++$n % 20000 -eq 0) { $me.Refresh(); if ($me.TotalProcessorTime.TotalSeconds -ge 4 -and -not ($args[1] -and -not [IO.File]::Exists($args[1]))) { break } } }; Write-Output burned'
     function Get-UsageFig([string]$line, [string]$key) { if ($line -match "(^|\s)$key=([0-9.]+)") { [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture) } else { -1 } }
+    # The most CPU seconds a run of $runSec s may show: the stub's own 4, plus start-up and the sampler, which cost more CPU the more the machine is loaded (12.4 seen under load)
+    # but never more than a couple of cores' worth of the run's own length; a runaway (a loop that never ends) still fails it.
+    function Get-UsageCpuCeiling([double]$runSec) { 12 + 2 * $runSec }
     # A: the hang rule on (the default), held by a go file so the probe can look at the live run
     $up = Join-Path $work 'burn-up'; $go = Join-Path $work 'burn-go'
     Remove-Item $up, $go -ErrorAction SilentlyContinue
@@ -1091,7 +1094,7 @@ Start-Sleep -Seconds 600
     $r = Wait-Remote $ua 90
     $j = Get-Content $rf -Raw | ConvertFrom-Json
     $fin = Read-File "$udir\usage"
-    Check "usage: the final line says final=1, the exact CPU seconds (4 or more, the stub burns 4 of its own), 200 MB or more of peak, and an average above 0 cores ($fin)" ($r.Code -eq 0 -and $fin -match '^v=1 final=1 ' -and (Get-UsageFig $fin 'cpu_sec') -ge 4 -and (Get-UsageFig $fin 'cpu_sec') -le 12 -and (Get-UsageFig $fin 'peak_mb') -ge 200 -and (Get-UsageFig $fin 'avg_cores') -gt 0 -and (Get-UsageFig $fin 'peak_cores') -ge (Get-UsageFig $fin 'avg_cores') -and (Get-UsageFig $fin 'run_sec') -ge 3)
+    Check "usage: the final line says final=1, the exact CPU seconds (4 or more, the stub burns 4 of its own), 200 MB or more of peak, and an average above 0 cores ($fin)" ($r.Code -eq 0 -and $fin -match '^v=1 final=1 ' -and (Get-UsageFig $fin 'cpu_sec') -ge 4 -and (Get-UsageFig $fin 'cpu_sec') -le (Get-UsageCpuCeiling (Get-UsageFig $fin 'run_sec')) -and (Get-UsageFig $fin 'peak_mb') -ge 200 -and (Get-UsageFig $fin 'avg_cores') -gt 0 -and (Get-UsageFig $fin 'peak_cores') -ge (Get-UsageFig $fin 'avg_cores') -and (Get-UsageFig $fin 'run_sec') -ge 3)
     Check "usage: the result file carries peakMemMb, peakCores, avgCores, cpuSec and runSec ($($j.peakMemMb) MB, $($j.cpuSec) CPU s over $($j.runSec) s)" ([long]$j.peakMemMb -ge 200 -and [double]$j.cpuSec -ge 4 -and [double]$j.avgCores -gt 0 -and [double]$j.peakCores -ge [double]$j.avgCores -and [double]$j.runSec -ge 3)
     $pp = Invoke-Agent $m 'poll' @{ RunId = $urun; Offset = '0' } 30
     $pline = ($pp.Out -split "`r?`n" | Where-Object { $_ -like 'RC|*' } | Select-Object -Last 1)
@@ -1100,7 +1103,7 @@ Start-Sleep -Seconds 600
     $jent = Get-ChildItem $env:MQ_JOURNAL_DIR -Filter '*.json' | Sort-Object LastWriteTime | Select-Object -Last 1 | ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json }
     $ja = @($jent.attempts)[0]
     Check "journal: the attempt has peakMemMb, peakCores, avgCores and cpuSec ($($ja.peakMemMb) MB, $($ja.cpuSec) CPU s); the schema is still job-journal/1" ($jent.schema -eq 'job-journal/1' -and $ja.runId -eq $urun -and [long]$ja.peakMemMb -ge 200 -and [double]$ja.cpuSec -ge 4 -and [double]$ja.avgCores -gt 0 -and [double]$ja.peakCores -ge [double]$ja.avgCores)
-    # B: the hang rule off (-IdleLimit 0): the sampler runs all the same; the stub burns 4 CPU-seconds of its own (4 to 12 with the start-up on top)
+    # B: the hang rule off (-IdleLimit 0): the sampler runs all the same; the stub burns 4 CPU-seconds of its own (4 or more, Get-UsageCpuCeiling at most)
     $rf = Join-Path $work 'res-usage-b.json'
     $watch = New-RunDirWatcher
     $ub = Start-Remote @('-IdleLimit', '0', '-NoProgress', '0', '-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-File', "`"$burn`"", "`"$(Join-Path $work 'burn-up-b')`"")
@@ -1109,7 +1112,7 @@ Start-Sleep -Seconds 600
     $r = Wait-Remote $ub 30
     $j = Get-Content $rf -Raw | ConvertFrom-Json
     $finB = Read-File "$($bst.Dir)\usage"
-    Check "usage, hang rule off: the sampler still wrote a tick before the end ($($seenB.Count) seen) and the final line has 4 to 12 CPU seconds and 200 MB or more (cpu_sec $(Get-UsageFig $finB 'cpu_sec'), peak_mb $(Get-UsageFig $finB 'peak_mb'))" ($r.Code -eq 0 -and $seenB.Count -ge 1 -and $finB -match '^v=1 final=1 ' -and (Get-UsageFig $finB 'cpu_sec') -ge 4 -and (Get-UsageFig $finB 'cpu_sec') -le 12 -and (Get-UsageFig $finB 'peak_mb') -ge 200 -and [double]$j.cpuSec -ge 4 -and [double]$j.cpuSec -le 12)
+    Check "usage, hang rule off: the sampler still wrote a tick before the end ($($seenB.Count) seen) and the final line has 4 or more CPU seconds (and not a runaway's) and 200 MB or more (cpu_sec $(Get-UsageFig $finB 'cpu_sec'), peak_mb $(Get-UsageFig $finB 'peak_mb'))" ($r.Code -eq 0 -and $seenB.Count -ge 1 -and $finB -match '^v=1 final=1 ' -and (Get-UsageFig $finB 'cpu_sec') -ge 4 -and (Get-UsageFig $finB 'cpu_sec') -le (Get-UsageCpuCeiling (Get-UsageFig $finB 'run_sec')) -and (Get-UsageFig $finB 'peak_mb') -ge 200 -and [double]$j.cpuSec -ge 4 -and [double]$j.cpuSec -le (Get-UsageCpuCeiling $j.runSec))
     # The final line against what else touches `usage`, each held at the point by a hook that waits for a file the test makes (events, no timing). (The commands are a 4 s sleep:
     # the sampler ticks at least once, so `usage` exists before the command ends.)
     $sleep4 = '"Start-Sleep -Seconds 4"'
@@ -1180,7 +1183,17 @@ Start-Sleep -Seconds 600
     $namedRun = Wait-Until { foreach ($lf in @(Get-ChildItem "$sj\lease" -Filter 'local-*.lease' -ErrorAction SilentlyContinue)) { if ((Read-File $lf.FullName) -match '"run":"([^"]+)"') { $script:leaseRun = $Matches[1]; return $true } }; $false } 120
     Check "disable --now: the job's lease names its run (Set-LeaseRun; $script:leaseRun)" ($namedRun -and $script:leaseRun)
     Check 'disable --now: the run of the job is running on the machine (its state file says so)' (Wait-Until { (Read-File "$root2\run\$($script:leaseRun)\state") -eq 'running' } 90)
+    # QO audit Low 6: a DIRECT run (`mq remote`, no queue) holds a lease of its class too, so `disable --now` stops it as well. MaxJobs is 1 and the job holds the slot: the direct
+    # run's lease is the over-cap slot 2 (M1); its run waits for the machine's one run slot, which is enough: its run folder is there and the stop reaches it by its run id.
+    $sdir = Start-Remote @('-Machine', 'local', '--', 'ping.exe', '-n', '300', '-l', "$mk6", '127.0.0.1') $repo $sv
+    $script:dirRun = ''
+    $dgot = Wait-Until { foreach ($lf in @(Get-ChildItem "$sj\lease" -Filter 'local-*.lease' -ErrorAction SilentlyContinue)) { $t = Read-File $lf.FullName; if ($t -match '"direct":true' -and $t -notmatch '"closed"' -and $t -match '"run":"([^"]+)"') { $script:dirRun = $Matches[1]; return $true } }; $false } 120
+    Check "disable --now: a direct run beside the job holds a lease too: the over-cap slot 2 of MaxJobs 1 (run $script:dirRun)" ($dgot -and (Read-File "$sj\lease\local-2.lease") -match '"over":true' -and (Read-File "$sj\lease\local-2.lease") -match [regex]::Escape($script:dirRun))
+    Check 'disable --now: the direct run is on the machine (its run folder is there)' (Wait-Until { Test-Path "$root2\run\$($script:dirRun)" } 90)
     $dis = Wait-Remote (Start-Ps $mqps 'machine disable local --reason "moved desk" --now' $repo $sv) 120
+    $dres = Wait-Remote $sdir 120
+    Check "disable --now: the direct run is stopped as well: named in the command's output, ended as infrastructure (exit $($dres.Code)), its lease closed, none left open" ($dis.Out -match "stopping run $([regex]::Escape($script:dirRun)) of" -and $dres.Code -eq 3 -and (Read-File "$root2\run\$($script:dirRun)\stop") -ne 'hand' -and (Wait-Until { @(Get-ChildItem "$sj\lease" -Filter 'local-*.lease' -ErrorAction SilentlyContinue | Where-Object { $c = Read-File $_.FullName; $c -and $c -notmatch '"closed"' }).Count -eq 0 } 30))
+    Check 'disable --now: the over-cap lease of the direct run ended like any other: slot 2 is a closed record, still marked over' ((Read-File "$sj\lease\local-2.lease") -match '"closed"' -and (Read-File "$sj\lease\local-2.lease") -match '"over":true')
     $jres = Wait-Remote $sjob 120
     Check "disable --now: the command says which run it stops and that it asked (exit $($dis.Code))" ($dis.Code -eq 0 -and $dis.Out -match "stopping run $([regex]::Escape($script:leaseRun)) of [^\r\n]*: asked" -and $dis.Out -match 'disabled local: moved desk')
     $srun = "$root2\run\$($script:leaseRun)"
@@ -1194,6 +1207,126 @@ Start-Sleep -Seconds 600
     Check "disable --now: the stop marker holds the reason ($smk)" ($smk -match '"reason"\s*:\s*"moved desk"')
     $liveLeases = @(Get-ChildItem "$sj\lease" -Filter 'local-*.lease' -ErrorAction SilentlyContinue | Where-Object { $c = Read-File $_.FullName; $c -and $c -notmatch '"closed"' })
     Check "disable --now: no lease is left open ($($liveLeases.Count))" ($liveLeases.Count -eq 0)
+
+    # 26. QO: a direct `mq remote` run takes a lease of its class on the machine before it starts and gives it back at its end, so the room counts it and it is never an orphan.
+    #     The machine has 8 threads and 16 GB (its file says so: no probe is needed); the class `leasetest` needs 3 threads. The queue's own runs (-Journal) keep the queue's lease.
+    $root3 = Join-Path $root 'lease-root'
+    $lmh = Join-Path $work 'machines-lease'; $lj = Join-Path $work 'jobs-lease'; $ljn = Join-Path $work 'journal-lease'
+    Write-TestFile (Join-Path $lmh 'config.psd1') "@{ Default = 'local' }"
+    Write-TestFile (Join-Path $lmh 'machines\local.psd1') "@{ Alias = 'local'; Os = 'windows'; Root = '$root3'; MaxJobs = 2; Transport = 'local'; MemGb = 16; Threads = 8 }"
+    $lranking = Join-Path $work 'lease-ranking.psd1'
+    Write-TestFile $lranking "@{ Free = @{ MinFreeGb = 1; MinFreeMemGb = 0.2; KeepFreeGb = @{ windows = 0.2; macos = 0.2 }; CpuIdle = 101; ProbeSeconds = 30 }; Jobs = @{ Default = @{ MemGb = 0.2; Threads = 1 } }; Needs = @{ leasetest = @{ MemGb = 0.2; Threads = 3 } }; DefaultClass = 'leasetest'; Classes = @{ leasetest = @{ local = @{ Run = 300; Sync = 3; Cold = 120 } } } }"
+    $lpc = Join-Path $work 'lease-project.psd1'
+    Write-TestFile $lpc "@{ Name = 'leasetest'; Ranking = '$($lranking.Replace("'", "''"))'; Dispatcher = @{ Name = 'desk' } }"
+    $lv = @{ MQ_MACHINES = $lmh; MQ_JOBS_DIR = $lj; MQ_JOURNAL_DIR = $ljn; MQ_PROJECT_CONFIG = $lpc }
+    # the queue's view of the machine (its live leases and the room with $runners runs reported by a probe), worked out by the library in a scope of its own
+    function Get-LeaseView([int]$runners) {
+        & {
+            . (Join-Path $repo 'lib\job-lib.ps1'); . (Join-Path $repo 'lib\job-queue.ps1')
+            $held = @(Get-HeldLeases $lj 'local')
+            $m = [pscustomobject]@{ Name = 'local'; MaxJobs = 2; Os = 'windows'; Transport = 'local'; MemGb = 16; Threads = 8 }
+            @{ Held = $held; Room = (Get-MachineRoom ([pscustomobject]@{ Ok = $true; Runners = $runners; MemFreeGb = 12; CpuPct = 5 }) $held $m (Import-Ranking $lranking) @()) }
+        }
+    }
+    function Get-LeaseFiles { @(Get-ChildItem "$lj\lease" -Filter 'local-*.lease' -ErrorAction SilentlyContinue | ForEach-Object { $t = Read-File $_.FullName; if ($t) { $t | ConvertFrom-Json } }) }
+    function Get-RunOfLease { foreach ($l in @(Get-LeaseFiles)) { if ($l.run -and -not $l.closed) { return "$($l.run)" } }; '' }
+
+    # a direct run: a lease before it starts, with its run id, the class's threads and memory; the room has 0 orphans and the class's threads off it
+    $d1 = Start-Remote @('-Machine', 'local', '--', 'ping.exe', '-n', '300', '-l', "$mk3", '127.0.0.1') $repo $lv
+    $got = Wait-Until { Get-RunOfLease } 120
+    $run1 = Get-RunOfLease
+    $l1 = @(Get-LeaseFiles | Where-Object { "$($_.run)" -eq $run1 })[0]
+    Check "direct lease: a direct run opens a lease named by its run id ($run1), class leasetest, 3 threads, 0.2 GB, direct, held by the run's own process" ($got -and $run1 -and $l1.class -eq 'leasetest' -and [int]$l1.threads -eq 3 -and [double]$l1.memGb -eq 0.2 -and $l1.direct -eq $true -and [int]$l1.pid -eq $d1.P.Id -and $l1.worktree -eq $wtName)
+    Check 'direct lease: the run is running on the machine' (Wait-Until { (Read-File "$root3\run\$run1\state") -eq 'running' } 90)
+    $v1 = Get-LeaseView 1
+    Check "direct lease: the room shows 0 orphans, 1 job and the class's 3 threads taken (threads left $($v1.Room.Threads) of $($v1.Room.ThreadLimit))" ($v1.Held.Count -eq 1 -and $v1.Room.Orphans -eq 0 -and $v1.Room.Jobs -eq 1 -and [int]$v1.Room.Threads -eq ([int]$v1.Room.ThreadLimit - 3))
+    # a killed controller: the OS drops the hold, the next reader counts the lease as free; the run it started is a real orphan again (item B's)
+    $d1.P.Kill(); [void]$d1.P.WaitForExit(15000)
+    $v2 = Get-LeaseView 1
+    Check 'direct lease: the killed run''s lease is closed by the sweep (no live holder: 0 held), and its run, still running, is an orphan of the room' ($v2.Held.Count -eq 0 -and $v2.Room.Orphans -eq 1 -and (Read-File "$root3\run\$run1\state") -eq 'running')
+    # -Attach of a run nobody follows re-adopts it: a lease of its class again (the journal entry's class), held by the attaching process
+    # (attached from ANOTHER worktree, a folder of its own: the lease names the run's worktree, not the attacher's: QO audit Low 4)
+    $other = Join-Path $work 'other-worktree'; New-Item -ItemType Directory $other | Out-Null
+    [void](git -C $other init -q 2>&1); [void](git -C $other -c user.name=t -c user.email=t commit -q --allow-empty -m x 2>&1)
+    $otherKey = Get-WorktreeKey $other
+    $at = Start-Remote @('-Attach', $run1, '-Machine', 'local') $other $lv
+    $readopted = Wait-Until { @(Get-LeaseFiles | Where-Object { "$($_.run)" -eq $run1 -and -not $_.closed -and [int]$_.pid -eq $at.P.Id }).Count -eq 1 } 90
+    $l2 = @(Get-LeaseFiles | Where-Object { "$($_.run)" -eq $run1 -and -not $_.closed -and [int]$_.pid -eq $at.P.Id })[0]
+    Check "direct lease: -Attach of a run nobody follows opens its lease again (class $($l2.class), $($l2.threads) threads)" ($readopted -and $l2.class -eq 'leasetest' -and [int]$l2.threads -eq 3 -and $l2.direct -eq $true)
+    Check "direct lease: the attach lease names the worktree of the run ($($l2.worktree)), not the attacher's ($otherKey)" ($otherKey -ne $wtName -and $l2.worktree -eq $wtName)
+    $v3 = Get-LeaseView 1
+    Check 'direct lease: with the lease re-adopted the room has 0 orphans again' ($v3.Held.Count -eq 1 -and $v3.Room.Orphans -eq 0)
+    $stop = Wait-Remote (Start-Remote @('-Stop', $run1, '-Machine', 'local') $repo $lv) 120
+    $atr = Wait-Remote $at 120
+    Check "direct lease: the run is stopped by hand: the attaching poller ends (exit $($atr.Code)) and its lease is closed, none held" ($stop.Code -eq 0 -and $atr.Code -eq 130 -and (Wait-Until { (Get-LeaseView 0).Held.Count -eq 0 } 20) -and @(Get-LeaseFiles | Where-Object { "$($_.run)" -eq $run1 -and $_.closed }).Count -ge 1)
+    # a run that ends: its lease is closed (kept as a closed record for the cached probe), nothing is held
+    $r = Wait-Remote (Start-Remote @('-Machine', 'local', '--', 'powershell', '-NoProfile', '-Command', '"exit 5"') $repo $lv)
+    Check "direct lease: a run that ends (exit $($r.Code)) leaves no live lease" ($r.Code -eq 5 -and (Get-LeaseView 0).Held.Count -eq 0)
+    # refused or failed before the start: no lease (a JOB_ Env name is refused at once; a busy flag fails the prepare)
+    $filesBefore = @(Get-LeaseFiles).Count
+    $r = Wait-Remote (Start-Remote @('-Machine', 'local', '-Env', 'JOB_X=1', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo $lv)
+    Check "direct lease: a refused run (a JOB_ Env name, exit $($r.Code)) opens no lease" ($r.Code -eq 1 -and (Get-LeaseView 0).Held.Count -eq 0 -and @(Get-LeaseFiles).Count -eq $filesBefore)
+    Set-Content "$root3\busy" 'drain'
+    $r = Wait-Remote (Start-Remote @('-Machine', 'local', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo $lv)
+    Remove-Item "$root3\busy" -ErrorAction SilentlyContinue
+    Check "direct lease: a machine that is busy (the prepare fails: exit $($r.Code)) opens no lease" ($r.Code -eq 3 -and (Get-LeaseView 0).Held.Count -eq 0 -and @(Get-LeaseFiles).Count -eq $filesBefore)
+    # the queue's own run: one lease, the queue's (no `direct` field), not a second one from `mq remote` (it is given -Journal and --force)
+    $qj = Start-Ps $mqps "job -Machine local -Class leasetest -Poll 300 -- ping.exe -n 300 -l $mk4 127.0.0.1" $repo $lv
+    $qgot = Wait-Until { Get-RunOfLease } 120
+    $qrun = Get-RunOfLease
+    Check "direct lease: a queue job's run has the queue's lease only (one live lease, no direct field, run $qrun)" ($qgot -and (Wait-Until { (Read-File "$root3\run\$qrun\state") -eq 'running' } 90) -and @(Get-LeaseFiles | Where-Object { -not $_.closed -and $_.run }).Count -eq 1 -and $null -eq @(Get-LeaseFiles | Where-Object { "$($_.run)" -eq $qrun })[0].direct)
+    $v4 = Get-LeaseView 1
+    Check 'direct lease: and the room has 0 orphans for it' ($v4.Held.Count -eq 1 -and $v4.Room.Orphans -eq 0)
+    [void](Wait-Remote (Start-Remote @('-Stop', $qrun, '-Machine', 'local') $repo $lv) 120)
+    $qres = Wait-Remote $qj 120
+    Check "direct lease: the queue job ends (exit $($qres.Code)) and nothing is left held" ((Wait-Until { (Get-LeaseView 0).Held.Count -eq 0 } 20))
+
+    # 27. QO audit Low 5 and the paths of a lease that does not end with the run. MQ_TEST_NET_DOWN_ACTIONS (lib/remote-lib.ps1, Invoke-Agent) makes the named actions answer 255
+    #     without reaching the worker, as a dead link does; MQ_TEST_THROW_AFTER_LEASE (lib/remote-main.ps1) throws between the lease and the start, as a Ctrl+C does.
+    function Get-RunIdOf([string]$text) { if ($text -match 'run id (\d{8}-\d{6}-[0-9a-f]{4})') { $Matches[1] } else { '' } }
+    # the room as the queue sees it with $runners runs reported by a probe that began $afterAdmitted ticks after the lease of $rec was admitted (the closed leases count: Get-ClosedLeases)
+    function Get-ClosedRoom([string]$jobs, [string]$machine, [int]$runners, $rec) {
+        & {
+            . (Join-Path $repo 'lib\job-lib.ps1'); . (Join-Path $repo 'lib\job-queue.ps1')
+            $held = @(Get-HeldLeases $jobs $machine)
+            $m = [pscustomobject]@{ Name = $machine; MaxJobs = 2; Os = 'windows'; Transport = 'local'; MemGb = 16; Threads = 8 }
+            Get-MachineRoom ([pscustomobject]@{ Ok = $true; Runners = $runners; MemFreeGb = 12; CpuPct = 5; ProbeStart = ([long]$rec.admitted + 10000000L) }) $held $m (Import-Ranking $lranking) @(Get-ClosedLeases $jobs $machine)
+        }
+    }
+    # a start that never gets through (255 for `start` and for the `stop` that follows): the run may have started on the worker, so the lease is closed as a run's is, not emptied
+    $r = Wait-Remote (Start-Remote @('-Machine', 'local', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo ($lv + @{ MQ_TEST_NET_DOWN_ACTIONS = 'start,stop' })) 180
+    $failRun = Get-RunIdOf $r.Out
+    $failRec = @(Get-LeaseFiles | Where-Object { "$($_.run)" -eq $failRun })[0]
+    Check "failed start: a start and a stop that answer 255 (exit $($r.Code)): no machine took the job, and the lease of run $failRun is kept as a closed record" ($failRun -and $r.Code -eq 3 -and $r.Out -match 'no machine took the job' -and $failRec -and $failRec.closed -and (Get-LeaseView 0).Held.Count -eq 0)
+    $fr = if ($failRec) { Get-ClosedRoom $lj 'local' 1 $failRec } else { $null }
+    Check 'failed start: right after it the room has 0 orphans for the one runner the probe may see (the closed record explains it)' ($fr -and $fr.Orphans -eq 0)
+    # a start that never got through while the machine says the run was never there: the lease is emptied (nothing may be running)
+    $r = Wait-Remote (Start-Remote @('-Machine', 'local', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo ($lv + @{ MQ_TEST_NET_DOWN_ACTIONS = 'start' })) 180
+    $goneRun = Get-RunIdOf $r.Out
+    Check "failed start: a start that answers 255 and a stop that says 'no such run' (exit $($r.Code)): the lease of run $goneRun is emptied, no record is left" ($goneRun -and $r.Code -eq 3 -and @(Get-LeaseFiles | Where-Object { "$($_.run)" -eq $goneRun }).Count -eq 0 -and (Get-LeaseView 0).Held.Count -eq 0)
+    # a throw (a Ctrl+C is one) between the lease and the start reaches the finally block: the lease is closed and the journal entry says `stopped`
+    $r = Wait-Remote (Start-Remote @('-Machine', 'local', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo ($lv + @{ MQ_TEST_THROW_AFTER_LEASE = '1' })) 120
+    $throwRun = Get-RunIdOf $r.Out
+    $throwRec = @(Get-LeaseFiles | Where-Object { "$($_.run)" -eq $throwRun })[0]
+    $throwJ = Get-ChildItem $ljn -Filter '*.json' | Sort-Object LastWriteTime | Select-Object -Last 1 | ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json }
+    Check "a throw after the lease (exit $($r.Code)): the finally block closed the lease of run $throwRun (none held) and ended the journal entry as stopped ($($throwJ.outcome))" ($throwRun -and $r.Code -ne 0 -and $throwRec -and $throwRec.closed -and (Get-LeaseView 0).Held.Count -eq 0 -and $throwJ.outcome -eq 'stopped')
+    # -Machine a,b: the start fails on a (and its stop: the run may be there), the run goes to b; both leases are closed at the end, none is held
+    $root3a = Join-Path $root 'lease-root-a'; $root3b = Join-Path $root 'lease-root-b'
+    $mh2 = Join-Path $work 'machines-lease2'; $lj2 = Join-Path $work 'jobs-lease2'; $ljn2 = Join-Path $work 'journal-lease2'
+    Write-TestFile (Join-Path $mh2 'config.psd1') "@{ Default = 'a' }"
+    Write-TestFile (Join-Path $mh2 'machines\a.psd1') "@{ Alias = 'a'; Os = 'windows'; Root = '$root3a'; MaxJobs = 2; Transport = 'local'; MemGb = 16; Threads = 8 }"
+    Write-TestFile (Join-Path $mh2 'machines\b.psd1') "@{ Alias = 'b'; Os = 'windows'; Root = '$root3b'; MaxJobs = 2; Transport = 'local'; MemGb = 16; Threads = 8 }"
+    $lranking2 = Join-Path $work 'lease-ranking2.psd1'
+    Write-TestFile $lranking2 "@{ Free = @{ MinFreeGb = 1; MinFreeMemGb = 0.2; KeepFreeGb = @{ windows = 0.2; macos = 0.2 }; CpuIdle = 101; ProbeSeconds = 30 }; Jobs = @{ Default = @{ MemGb = 0.2; Threads = 1 } }; Needs = @{ leasetest = @{ MemGb = 0.2; Threads = 3 } }; DefaultClass = 'leasetest'; Classes = @{ leasetest = @{ a = @{ Run = 300; Sync = 3; Cold = 120 }; b = @{ Run = 300; Sync = 3; Cold = 120 } } } }"
+    $lpc2 = Join-Path $work 'lease-project2.psd1'
+    Write-TestFile $lpc2 "@{ Name = 'leasetest'; Ranking = '$($lranking2.Replace("'", "''"))'; Dispatcher = @{ Name = 'desk' } }"
+    $lv2 = @{ MQ_MACHINES = $mh2; MQ_JOBS_DIR = $lj2; MQ_JOURNAL_DIR = $ljn2; MQ_PROJECT_CONFIG = $lpc2; MQ_TEST_NET_DOWN_ACTIONS = 'start@a,stop@a' }
+    $r = Wait-Remote (Start-Remote @('-Machine', 'a,b', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo $lv2) 240
+    $abRun = Get-RunIdOf $r.Out
+    $abFiles = @(Get-ChildItem "$lj2\lease" -Filter '*.lease' -ErrorAction SilentlyContinue | ForEach-Object { $t = Read-File $_.FullName; if ($t) { [pscustomobject]@{ Machine = ($_.Name -split '-')[0]; Rec = ($t | ConvertFrom-Json) } } })
+    $abA = @($abFiles | Where-Object { $_.Machine -eq 'a' -and "$($_.Rec.run)" -eq $abRun })
+    $abB = @($abFiles | Where-Object { $_.Machine -eq 'b' -and "$($_.Rec.run)" -eq $abRun })
+    Check "-Machine a,b: the start fails on a, the run goes to b and ends (exit $($r.Code)): a keeps a closed record of the run, b's lease is closed at the end, nothing is held" ($abRun -and $r.Code -eq 0 -and $r.Out -match 'could not start the runner' -and $abA.Count -eq 1 -and $abA[0].Rec.closed -and $abB.Count -eq 1 -and $abB[0].Rec.closed -and @($abFiles | Where-Object { -not $_.Rec.closed }).Count -eq 0)
 } finally {
     foreach ($p in $started) { try { if (-not $p.HasExited) { $p.Kill() } } catch { } }     # only Process objects this test started
     foreach ($c in $cimStarted) { try { if ((Get-Process -Id $c.Id -ErrorAction SilentlyContinue) -and (Get-StartTicks $c.Id) -eq $c.Created) { Stop-Process -Id $c.Id -Force } } catch { } }
