@@ -14,9 +14,9 @@ $script:RankingTableKeys = @('Free', 'Jobs', 'Limit')
 function Get-RankingDefaults {
     @{
         Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; CpuIdle = 30; ProbeSeconds = 30 }
-        Jobs = @{ HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Share = 0.5 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300 }
+        Jobs = @{ HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Threads = 2 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300 }
         Limit = @{ Factor = 3; PlusSeconds = 120; ColdFactor = 2 }
-        Needs = @{}; Classes = @{}; First = @(); DefaultClass = ''; FallbackSeconds = 180
+        Needs = @{}; Classes = @{}; First = @(); Unforced = @(); DefaultClass = ''; FallbackSeconds = 180
     }
 }
 # $Path '' = no ranking file (every key at its default, no class). $Config = Get-ProjectConfig's result (or $null: the ranking file alone).
@@ -32,8 +32,15 @@ function Import-Ranking([string]$Path = '', $Config = $null) {
         elseif ($script:RankingTableKeys -contains $k -and $r[$k] -is [hashtable]) { foreach ($s in $def[$k].Keys) { if (-not $r[$k].ContainsKey($s)) { $r[$k][$s] = $def[$k][$s] } } }
     }
     $r.First = @($r.First | Where-Object { $_ } | ForEach-Object { "$_" })
+    $r.Unforced = @($r.Unforced | Where-Object { $_ } | ForEach-Object { "$_" })
     $disp = Get-DispatcherDefaults
-    if ($Config) { foreach ($k in $Config.Dispatcher.Keys) { $disp[$k] = $Config.Dispatcher[$k] } }
+    if ($Config) {
+        foreach ($k in $Config.Dispatcher.Keys) { $disp[$k] = $Config.Dispatcher[$k] }
+        # the old ranking keys still count for what the project config's Dispatcher does not set itself (a project that has its penalty and split wait in its ranking file)
+        $set = @($Config.DispatcherSet)
+        if ($r.ContainsKey('DesktopPenalty') -and $set -notcontains 'Penalty') { $disp.Penalty = $r.DesktopPenalty }
+        if ($r.ContainsKey('DesktopWaitMinutes') -and $set -notcontains 'SplitWaitMinutes') { $disp.SplitWaitMinutes = $r.DesktopWaitMinutes }
+    }
     else {
         if ($r.ContainsKey('DesktopPenalty')) { $disp.Penalty = $r.DesktopPenalty }
         if ($r.ContainsKey('DesktopWaitMinutes')) { $disp.SplitWaitMinutes = $r.DesktopWaitMinutes }
@@ -97,6 +104,7 @@ function Get-RankingWarnings($Ranking, [object[]]$Machines) {
 #   Convert-ProjectCommand($Command, $Machine, $Class, $Context)     -> $null (unchanged) or the new command; $Context = @{ Owner; Fake }; runs for every machine, the dispatcher included, before the core's own changes
 #   Test-DispatcherAdmission($Ticket, $Fresh)                          -> $true to admit; a reason text (or $false) to refuse; asked fresh under the dispatcher's admission lock and just before the run
 $script:HookNames = @('Get-ProjectJobClass', 'Convert-ProjectCommand', 'Test-DispatcherAdmission')
+$script:HookHelpers = @()     # the other functions of the hooks file, put in the script scope by Import-ProjectHooks
 # The hook functions of $Path as a table name -> script block. Only a function the file itself defines counts (a function of the same name from elsewhere does not).
 function Import-ProjectHooks([string]$Path) {
     $hooks = @{}
@@ -106,11 +114,22 @@ function Import-ProjectHooks([string]$Path) {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errs)
     if ($errs -and $errs.Count) { throw "hooks file $(Split-Path -Leaf $Path) does not parse: $($errs[0].Message)" }
     $defined = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
+    # a function the file defines that the core already has is an error: a helper that shares a core function's name would replace it for the core, or be replaced by it
+    # later, and no hook could tell which one it calls (the helpers of an earlier hooks file in this process are ours to replace)
+    foreach ($n in $defined) {
+        if ((Test-Path -LiteralPath "function:$n") -and $script:HookHelpers -notcontains $n) { throw "hooks file $(Split-Path -Leaf $Path) defines $n, which machine-queue already has: rename it" }
+    }
     . $Path
     foreach ($n in $script:HookNames) {
         if ($defined -notcontains $n) { continue }
         $f = Get-Item -LiteralPath "function:$n" -ErrorAction SilentlyContinue
         if ($f) { $hooks[$n] = $f.ScriptBlock }
+    }
+    # The file's other functions are the hooks' helpers. They were defined in this function's scope, which ends with it: a hook called later would not find them. Put them in the
+    # script scope (the scope of the code that calls the hooks).
+    foreach ($n in $defined) {
+        $f = Get-Item -LiteralPath "function:$n" -ErrorAction SilentlyContinue
+        if ($f) { Set-Item -Path "function:script:$n" -Value $f.ScriptBlock; if ($script:HookHelpers -notcontains $n) { $script:HookHelpers += $n } }
     }
     $hooks
 }
@@ -119,7 +138,7 @@ function Get-ProjectHook($Ranking, [string]$Name) {
 }
 # Calls the project's hook $Name with $HookArgs in a runspace of its own and waits at most $script:HookTimeoutSec (10) seconds: a hook that hangs (a share, a lock, a
 # prompt) must not hold the queue, least of all under an admission lock. The hooks file is dot-sourced into that runspace first (its own helper functions are there; a
-# runspace for a file is kept between calls, so script variables of the file keep their values), a hook with no file (a hand-made table) runs from its text.
+# runspace for a file is kept between calls, so script variables of the file keep their values; each call starts in the caller's current folder), a hook with no file (a hand-made table) runs from its text.
 # A timeout throws "timed out after N s" (the callers count a throw as a refusal or an error) and the stuck runspace is dropped; an error the hook throws is thrown again.
 # A call that a stop cannot end stays in its runspace (one per hook, $script:HookStuck): until it ends the hook's calls answer "timed out" at once and start no runspace.
 $script:HookTimeoutSec = 10
@@ -158,7 +177,8 @@ function Invoke-ProjectHook($Ranking, [string]$Name, [object[]]$HookArgs = @()) 
         $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
         if ($file) {
             $init = [powershell]::Create(); $init.Runspace = $rs
-            try { [void]$init.AddScript({ param($__mqHookFile) . $__mqHookFile; Remove-Variable __mqHookFile }).AddArgument($file); [void]$init.Invoke() } finally { $init.Dispose() }
+            # the runspace has none of the core's functions: the ones a hook may call (docs/scheduler.md "Hooks": the cargo preset, Get-LeafName, Get-JobsDir) are loaded before the file
+            try { [void]$init.AddScript({ param($__mqLib, $__mqHookFile) . (Join-Path $__mqLib 'config.ps1'); . (Join-Path $__mqLib 'presets\cargo.ps1'); . $__mqHookFile; Remove-Variable __mqHookFile, __mqLib }).AddArgument($PSScriptRoot).AddArgument($file); [void]$init.Invoke() } finally { $init.Dispose() }
             $script:HookRunspaces[$file] = $rs
         }
     }
@@ -166,7 +186,7 @@ function Invoke-ProjectHook($Ranking, [string]$Name, [object[]]$HookArgs = @()) 
     $done = $false
     try {
         # (the wrapper runs in a local scope with names no hooks file uses: a hosted runspace's script scope is its global scope, and a plain `$n` here would be the hooks file's `$script:n`)
-        [void]$ps.AddScript({ param($__mqName, $__mqText, $__mqArgs) if (Test-Path -LiteralPath "function:$__mqName") { & $__mqName @__mqArgs } else { & ([scriptblock]::Create($__mqText)) @__mqArgs } }, $true).AddArgument($(if ($file) { $Name } else { '-' })).AddArgument($hook.ToString()).AddArgument($HookArgs)
+        [void]$ps.AddScript({ param($__mqName, $__mqText, $__mqArgs, $__mqLoc) try { Set-Location -LiteralPath $__mqLoc -ErrorAction Stop } catch { }; if (Test-Path -LiteralPath "function:$__mqName") { & $__mqName @__mqArgs } else { & ([scriptblock]::Create($__mqText)) @__mqArgs } }, $true).AddArgument($(if ($file) { $Name } else { '-' })).AddArgument($hook.ToString()).AddArgument($HookArgs).AddArgument((Get-Location).ProviderPath)
         $ar = $ps.BeginInvoke()
         if (-not $ar.AsyncWaitHandle.WaitOne([int]($script:HookTimeoutSec * 1000))) {
             # stuck: stop it without waiting for it, and never use that runspace again
@@ -201,8 +221,6 @@ function Test-PresetOn($Ranking, [string]$name) { $Ranking -is [hashtable] -and 
 
 # Arguments as one command-line string for a process started with ProcessStartInfo / Start-Process (Windows PowerShell 5.1 has no ArgumentList list).
 function Join-QuotedArgs([string[]]$a) { ($a | ForEach-Object { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }) -join ' ' }
-# The last part of a path or program name (Split-Path -Leaf throws on some command words, a whole `cargo test ...` string among them in Windows PowerShell 5.1).
-function Get-LeafName([string]$s) { "$s" -replace '^.*[\\/]', '' }
 
 # ---- class of a command ----
 # The class of a command: @{ Class; Reason; Warning; Force; Source }. Order: the hook Get-ProjectJobClass, then the project's Classify rules in order (first match),
@@ -257,11 +275,12 @@ function Test-ClassifyRule($rule, [string[]]$cmd, [string]$text) {
     $true
 }
 # The class of a job as job-main starts it: the command's (Get-JobClass), replaced by -Class ($ClassArg) unless the command's class is forced (an Env rule or a hook
-# said so: a timing run that must be alone on a machine keeps its class whatever -Class says).
+# said so: a timing run that must be alone on a machine keeps its class whatever -Class says), except a -Class the ranking lists in `Unforced` (the caller who names it
+# knows better: a run that needs the desktop must not be moved off it by a variable).
 function Resolve-JobInfo([string[]]$Command, $Ranking, [string]$ClassArg = '') {
     $info = Get-JobClass $Command $Ranking
     if (-not $ClassArg) { return $info }
-    if ($info.Force -and $info.Class -ne $ClassArg) {
+    if ($info.Force -and $info.Class -ne $ClassArg -and @($Ranking.Unforced) -notcontains $ClassArg) {
         return [pscustomobject]@{ Class = $info.Class; Reason = "$($info.Reason) (forced: -Class $ClassArg is ignored)"; Warning = $info.Warning; Force = $true; Source = $info.Source }
     }
     [pscustomobject]@{ Class = $ClassArg; Reason = 'given with -Class'; Warning = $info.Warning; Force = $false; Source = 'arg' }
@@ -482,19 +501,40 @@ function Get-MachineCapacity($probe, $m, $Ranking) {
     }
     @{ MemGb = $mem; Cpus = $(if ($null -ne $cpu) { [int]$cpu } else { $null }); KeepFreeGb = [double]$keep }
 }
-function Get-ThreadShare([double]$share, $cap) { [Math]::Max(1, [int][Math]::Floor($share * [int]$cap.Cpus + 1e-9)) }
+# The threads of a need: $threads (an absolute count, at most the machine's CPUs) when given, else max(1, floor($share x the machine's CPUs)).
+function Get-ThreadShare([double]$share, $cap, $threads = $null) {
+    if ($null -ne $threads) { return [Math]::Min([int]$cap.Cpus, [Math]::Max(1, [int][Math]::Floor([double]$threads + 1e-9))) }
+    [Math]::Max(1, [int][Math]::Floor($share * [int]$cap.Cpus + 1e-9))
+}
+# The thread setting of a table entry layered on $spec (@{ Share; Threads }, one of them $null): the entry's Threads (an absolute count) wins over its Share, either
+# replaces what $spec held, an entry with neither leaves $spec as it was.
+function Update-ThreadSpec($spec, $entry) {
+    if (-not $entry) { return $spec }
+    $t = $entry.Threads; $s = $entry.Share
+    if ($null -ne $t) { return @{ Share = $null; Threads = [double]$t } }
+    if ($null -ne $s) { return @{ Share = [double]$s; Threads = $null } }
+    $spec
+}
+function Get-SpecThreads($spec, $cap) { if ($cap.Cpus) { Get-ThreadShare $(if ($null -ne $spec.Share) { $spec.Share } else { 0.0 }) $cap $spec.Threads } else { 0 } }
 function Get-ThreadLimit($cap, $Ranking) {
     $over = 1.0; if ($Ranking.Jobs -and $null -ne $Ranking.Jobs.ThreadOvercommit) { $over = [double]$Ranking.Jobs.ThreadOvercommit }
     [Math]::Max(1, [int][Math]::Floor([int]$cap.Cpus * $over + 1e-9))
 }
 # What the Default entry (a class without a Needs entry, a run no lease knows) reserves on the machine: @{ MemGb; Threads }.
 function Get-DefaultNeed($m, $cap, $Ranking) {
-    $mem = 6.0; $share = 0.5
-    if ($Ranking.Jobs -and $Ranking.Jobs.Default) { if ($null -ne $Ranking.Jobs.Default.MemGb) { $mem = [double]$Ranking.Jobs.Default.MemGb }; if ($null -ne $Ranking.Jobs.Default.Share) { $share = [double]$Ranking.Jobs.Default.Share } }
-    @{ MemGb = $mem; Threads = $(if ($cap.Cpus) { Get-ThreadShare $share $cap } else { 0 }) }
+    $mem = 6.0; $spec = Get-DefaultThreadSpec $Ranking
+    if ($Ranking.Jobs -and $Ranking.Jobs.Default -and $null -ne $Ranking.Jobs.Default.MemGb) { $mem = [double]$Ranking.Jobs.Default.MemGb }
+    @{ MemGb = $mem; Threads = Get-SpecThreads $spec $cap }
+}
+# Jobs.Default's thread setting: Threads (absolute) or Share (of the CPUs); with neither, 2 threads.
+function Get-DefaultThreadSpec($Ranking) {
+    $spec = @{ Share = $null; Threads = 2.0 }
+    if ($Ranking.Jobs -and $Ranking.Jobs.Default) { $spec = Update-ThreadSpec $spec $Ranking.Jobs.Default }
+    $spec
 }
 # What one job of $class reserves on machine $m: @{ MemGb; MinMemGb; Threads; Exclusive; Whole }. Needs[class] (Jobs.Default without one), the class's machine
-# entry overriding MemGb or Share; Threads = max(1, floor(Share x logical CPUs)), 0 = unknown capacity (no thread cap). Exclusive: the whole machine
+# entry overriding MemGb, Share or Threads; Threads = the entry's Threads (absolute, at most the CPUs; it wins over Share) else max(1, floor(Share x logical CPUs)), else
+# (Jobs.Default with neither) 2; 0 = unknown capacity (no thread cap). Exclusive: the whole machine
 # (MemGb = its memory, Threads = its CPUs). A need above the capacity (what an empty machine has room for) is clamped to it and marked Whole: it
 # fits only an empty machine, so it never waits for ever. A Whole or Exclusive job is not compared with the room (an empty machine has room for the
 # clamped need by definition), but it needs MinMemGb free memory. Exclusive: the class's MemGb (at most what an empty machine has room for, capacity minus
@@ -516,13 +556,12 @@ function Get-JobNeed([string]$class, $m, $Ranking, $cap = $null, $Estimate = $nu
         $xt = $(if ($cap.Cpus) { [int]$cap.Cpus } else { 0 })
         return @{ MemGb = $(if ($cap.MemGb) { [double]$cap.MemGb } else { 0.0 }); MinMemGb = [double]$floor; Threads = $xt; Grant = $xt; Exclusive = $true; Whole = $true; From = 'class'; Runs = 0; Match = '' }
     }
-    $mem = $def.MemGb; $share = 0.5; $from = if ($entry) { 'class' } else { 'default' }
-    if ($Ranking.Jobs -and $Ranking.Jobs.Default -and $null -ne $Ranking.Jobs.Default.Share) { $share = [double]$Ranking.Jobs.Default.Share }
-    if ($entry) { if ($entry.ContainsKey('MemGb')) { $mem = [double]$entry.MemGb }; if ($entry.ContainsKey('Share')) { $share = [double]$entry.Share } }
+    $mem = $def.MemGb; $spec = Get-DefaultThreadSpec $Ranking; $from = if ($entry) { 'class' } else { 'default' }
+    if ($entry) { if ($entry.ContainsKey('MemGb')) { $mem = [double]$entry.MemGb }; $spec = Update-ThreadSpec $spec $entry }
     $table = $Ranking.Classes[$class]
     $name = Get-MachineProp $m 'Name'
-    if ($table -and $name -and $table.ContainsKey($name)) { $e = $table[$name]; if ($e.ContainsKey('MemGb')) { $mem = [double]$e.MemGb; $from = 'class' }; if ($e.ContainsKey('Share')) { $share = [double]$e.Share; $from = 'class' } }
-    $threads = if ($cap.Cpus) { Get-ThreadShare $share $cap } else { 0 }
+    if ($table -and $name -and $table.ContainsKey($name)) { $e = $table[$name]; if ($e.ContainsKey('MemGb')) { $mem = [double]$e.MemGb; $from = 'class' }; if ($null -ne $e.Share -or $null -ne $e.Threads) { $from = 'class' }; $spec = Update-ThreadSpec $spec $e }
+    $threads = Get-SpecThreads $spec $cap
     # What the command used before (Get-NeedEstimate; the caller's, per ticket): its memory replaces the table's (it may be above it: reserving less than a job has used is how a
     # machine runs out of memory), its cores shrink the thread RESERVATION. The thread GRANT (CARGO_BUILD_JOBS, RUST_TEST_THREADS) is not learned: it stays the class's share.
     $learned = $false; $cores = 0

@@ -83,6 +83,8 @@ $r = Invoke-Main @('-Nope') $env1
 Assert-True ($r.Code -eq 1 -and $r.Text -match 'job: unknown switch -Nope') 'job: an unknown switch is exit 1'
 $r = Invoke-Main @('-SelfTest') $env1
 Assert-True ($r.Code -eq 2 -and $r.Text -match 'job: -SelfTest .* refused on the dispatcher machine' -and $r.Text -match 'mq job -Machine <worker>' -and $r.Text -match '-Local runs it here') '-SelfTest on the dispatcher machine without -Local or MQ_REMOTE_RUN: refused (exit 2), the text says how to run it on a worker or with -Local'
+$r = Invoke-Main @('-SelfTest') ($env1 + @{ MQ_CLI = 'scripts\job.ps1' })
+Assert-True ($r.Code -eq 2 -and $r.Text -match 'Run it on a worker: scripts\\job\.ps1 -Machine <worker> -- powershell -NoProfile -File scripts\\job\.ps1 -SelfTest' -and $r.Text -notmatch 'bin\\mq\.ps1') '-SelfTest refusal: MQ_CLI names the project wrapper instead of bin\mq.ps1'
 $noMachines = Join-Path $jobs 'no-such-machines'
 $r = Invoke-Main @('-Class', 'build', '--', 'make') @{ MQ_MACHINES = $noMachines; MQ_PROJECT_CONFIG = $proj; MQ_JOBS_DIR = (Join-Path $jobs 'state2'); MQ_REMOTE_RUN = '' }
 Assert-True ($r.Code -eq 3 -and $r.Text -match 'job: cannot read the machines config \(machines path .* not found' -and $r.Text -match 'nothing can run remotely') 'job: an unreadable machines config refuses a job not pinned to the dispatcher (exit 3), it does not run there'
@@ -189,6 +191,16 @@ try {
     Assert-True ($r -is [hashtable] -and $r.Code -eq 124 -and $r.Reason -match '^hung: no CPU for \d+ s' -and $sw.Elapsed.TotalSeconds -lt 60 -and $p2 -gt 0 -and -not (Alive0 $p2)) "dispatcher run: the hang rule (no CPU in the job for 3 s) ends a run that only waits, long before its 120 s limit: exit 124, `hung: no CPU for N s` ($([int]$sw.Elapsed.TotalSeconds) s, $($r.Reason))"
     $r = Invoke-DispatcherRun (& $SD $rkX) @('x') 'lbl' 'why' '' 'FALLBACK' 30 @{ Seconds = 600; CpuSeconds = 2 }
     Assert-True ($r -eq 7) 'dispatcher run: a run that ends by itself gives its own exit code back'
+    # a wrapper that exits at once with 7: the exit code is its own, 20 times in a row (Windows PowerShell 5.1's Start-Process -PassThru leaves ExitCode empty when the process
+    # ended before its handle was opened, which read as exit 3). Run 1 holds the job for 1.5 s after the start (MQ_JOB_START_DELAY_MS): the wrapper has ended long before anything
+    # reads its handle, every time, not by chance.
+    $badExit = @()
+    for ($n = 1; $n -le 20; $n++) {
+        if ($n -eq 1) { $env:MQ_JOB_START_DELAY_MS = '1500' } else { Remove-Item Env:MQ_JOB_START_DELAY_MS -ErrorAction SilentlyContinue }
+        try { $rx = Invoke-DispatcherRun (& $SD $rkX) @('x') 'lbl' 'why' '' 'FALLBACK' 30 @{ Seconds = 600; CpuSeconds = 2 } } finally { Remove-Item Env:MQ_JOB_START_DELAY_MS -ErrorAction SilentlyContinue }
+        if ($rx -ne 7) { $badExit += "run ${n}: $rx" }
+    }
+    Assert-True ($badExit.Count -eq 0) "dispatcher run: a wrapper that exits at once with 7 gives exit 7, 20 times in a row (no empty ExitCode read as exit 3)$(if ($badExit.Count) { ': ' + ($badExit -join '; ') })"
     # Q7F1: a wrapper waits 10 s for a shared slot with no CPU (no signal yet): the hang rule (5 s) does not count that wait; it counts once the command has started
     $env:MQ_STUB_PID = Join-Path $scratch 'wait.pid'
     $sw.Restart()
@@ -219,6 +231,14 @@ try {
     $S5.LimitArg = 90
     $null = Invoke-JobAttempt $S5 $disp5 @('make') ([pscustomobject]@{ Id = 'i10'; Class = 'rowed' }) '' $null $null; $a10 = $script:dLimit
     Assert-True ($a7 -eq 77 -and $a8 -eq 55 -and $a9 -eq 44 -and $a10 -eq 90) "dispatcher limit: the first matching rule, then the class's row, then the dispatcher entry's formula, then Dispatcher (here 77): got $a7, $a8, $a9, and -Limit 90 wins: $a10"
+    # the class's warning is said when an attempt starts on a machine that is not the dispatcher, once; never for the dispatcher's own run
+    $S5.ClassWarning = 'tests SKIP off the desktop'
+    $outW1 = @(& { Invoke-JobAttempt $S5 $disp5 @('make') ([pscustomobject]@{ Id = 'iw1'; Class = 'desktop-only' }) '' $null $null } 6>&1 | ForEach-Object { "$_" })
+    $dummyWorker = [pscustomobject]@{ Name = 'w1'; Transport = 'self'; IsDispatcher = $false }
+    $outW2 = @(& { try { Invoke-JobAttempt $S5 $dummyWorker @('make') ([pscustomobject]@{ Id = 'iw2'; Class = 'desktop-only' }) '' $null $null } catch { } } 6>&1 | ForEach-Object { "$_" })
+    $outW3 = @(& { try { Invoke-JobAttempt $S5 $dummyWorker @('make') ([pscustomobject]@{ Id = 'iw3'; Class = 'desktop-only' }) '' $null $null } catch { } } 6>&1 | ForEach-Object { "$_" })
+    Assert-True (@($outW1 | Where-Object { $_ -like 'job: warning:*' }).Count -eq 0 -and @($outW2 | Where-Object { $_ -eq 'job: warning: tests SKIP off the desktop' }).Count -eq 1 -and @($outW3 | Where-Object { $_ -like 'job: warning:*' }).Count -eq 0) 'class warning: not said when the attempt runs on the dispatcher; said once when it starts on another machine'
+    $S5.ClassWarning = ''
     # Q7F1F: a run the job object refused (Start-JobHoldProcess threw) ends the attempt as infrastructure with the reason: abandoned, exit 3, a `job:` line; any other error is not hidden
     function Invoke-DispatcherRun($S, [string[]]$cmd, [string]$label, [string]$reason, [string]$journalId = '', [string]$word = 'FALLBACK', [int]$limit = 0, $idle = $null) { throw (New-Object ComponentModel.Win32Exception 5, 'AssignProcessToJobObject failed: 5') }
     $out11 = @(& { Invoke-JobAttempt $S5 $disp5 @('make') ([pscustomobject]@{ Id = 'i11'; Class = 'desktop-only' }) '' $null $null } 6>&1)

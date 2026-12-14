@@ -100,9 +100,9 @@ Every key is optional; paths are absolute or relative to the config file. The re
 | `Presets` | built-in presets by name (`lib/presets/<name>.ps1`) |
 | `Classify` | ordered rules `@{ Match; Part = 'all'\|'head'; Position; Env; Class; Reason }`; each needs a `Class` and one of `Match`, `Position`, `Env` |
 | `CargoClasses`, `Cargo` | settings of the `cargo` preset |
-| `Toolchain` | the toolchain a worker must match; unset means not compared |
+| `Toolchain` | the toolchain a worker must match. Unset: with the `cargo` preset the channel of `<top>/rust-toolchain.toml` (`channel = "..."` or `'...'`; `stable` when the file names none; a project with no such file compares nothing); without the preset not compared |
 | `SyncDenyPath`, `SyncMaxMb` | paths never synced to a worker, and the size limit of a sync |
-| `Dispatcher` | the controller as a machine: `Name` (default `desktop`), `Penalty` (60), `SplitWaitMinutes` (60), `Wrapper` (a program and its leading arguments that hold the controller's one slot; `{label}` in a word is replaced by `<prefix> job <class> <worktree>`), `Node` (the program that runs `lib/hidden-run.js`, default `node`), `Env` (variables set for a run on the dispatcher), `Required` (no wrapper = a job that could run there is refused, exit 1) |
+| `Dispatcher` | the controller as a machine: `Name` (default `desktop`), `Penalty` (60), `SplitWaitMinutes` (60), `Wrapper` (a program and its leading arguments that hold the controller's one slot; `{label}` in a word is replaced by `<prefix> job <class> <worktree>`), `Node` (the program that runs `lib/hidden-run.js`, default `node`), `Env` (variables set for a run on the dispatcher; an empty value removes the variable from that run), `Required` (no wrapper = a job that could run there is refused, exit 1). A data file holds literals only, so `%NAME%` in a `Wrapper` word or in `Node` is replaced by the environment variable (a variable that is not set stays as written). The ranking file's old keys `DesktopPenalty` and `DesktopWaitMinutes` are still read for `Penalty` and `SplitWaitMinutes` when this section does not set them |
 | `MachineDefaults` | keys every machine file gets when it does not set them. Never `Transport`, `Alias`, `Os`, `Root` or the state keys |
 | `NeedKey` | how the queue keys what it measures ([needs.md](needs.md)): `Wrappers` (file names of scripts that only run the rest of their line, such as `run-in-session.ps1`), and the samples kept: `Window` (10 per entry), `MaxAgeDays` (30), `MaxEntries` (1000) |
 
@@ -162,6 +162,7 @@ goes to a disabled machine at all (it is absent for placement, [scheduler.md](sc
 | `MQ_MACHINES` | machines folder or legacy file |
 | `MQ_PROJECT_CONFIG` | project config file |
 | `MQ_JOBS_DIR` | jobs dir |
+| `MQ_CLI` | the command a project's wrapper offers in place of `mq job` (for example `scripts\job.ps1`); only the `-SelfTest` refusal text uses it |
 | `MQ_BLOCKED_SECONDS` (`MQ_UNREACHABLE_SECONDS`), `MQ_MAX_WAIT_SECONDS`, `MQ_PUSH_LIMIT_SECONDS`, `MQ_FALLBACK_SECONDS`, `MQ_HOLD_SECONDS`, `MQ_SHORT_SECONDS`, `MQ_SPLIT_WAIT_MINUTES` | queue timings and bounds (seconds; the split wait in minutes): [scheduler.md](scheduler.md#nothing-waits-for-ever) |
 | `MQ_ADMIT_DELAY_MS`, `MQ_REMOTE_RUN` | a test hook of the admission lock; the run id the runners set (`mq job -SelfTest` is allowed on a worker because of it) |
 | `MQ_JOURNAL_DIR`, `MQ_JOURNAL_SWEEP_SECONDS` | the job journal's folder and the age at which a dead dispatcher's entry is swept ([journal.md](journal.md)) |

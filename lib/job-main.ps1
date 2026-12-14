@@ -333,6 +333,7 @@ function Get-RemoteAttemptArgs($S, $m, [string[]]$cmd, $ticket, [string]$runId, 
 function Invoke-JobAttempt($S, $m, [string[]]$cmd, $ticket, [string]$runId = '', $need = $null, $placement = $null) {
     $cmd2 = @(Convert-CommandForMachine $cmd $m $ticket.Class ([bool]$S.Local) ([bool]$S.Fake) $S.Ranking)
     if (($cmd2 -join ' ') -ne ($cmd -join ' ')) { Write-JobLine "job: command on $($m.Name): $($cmd2 -join ' ')" }
+    if ($S.ClassWarning -and -not [bool](Get-MachineProp $m 'IsDispatcher') -and -not $S.ClassWarningShown) { Write-JobLine "job: warning: $($S.ClassWarning)"; $S.ClassWarningShown = $true }
     # the time limit: -Limit, else the class's row of the limits file, else 3 x the class median + 120 s; the hang rule (the runner ends a command whose tree used no CPU for that long)
     $limit = if ($S.LimitArg -gt 0) { $S.LimitArg } else { Get-ClassLimit $ticket.Class $m.Name $S.Ranking $S.Limits $cmd }
     $idle = Get-ClassIdle $ticket.Class $S.Limits
@@ -500,7 +501,10 @@ function Invoke-JobMain([string[]]$ArgList = @()) {
 function Invoke-JobMainCore($o) {
     $Local = [bool]$o.Local
     if ($o.SelfTest -and -not (Test-SelfTestAllowed $Local)) {
-        Write-JobError ('-SelfTest runs a queue with real processes, and is refused on the dispatcher machine (this controller). Run it on a worker: mq job -Machine <worker> -- powershell -NoProfile -File bin\mq.ps1 job -SelfTest' + "`n" + '      (-Local runs it here)')
+        # MQ_CLI: the command a project's wrapper gives for `mq job` (for example scripts\job.ps1); without it the repo's own bin\mq.ps1 job
+        $cli = if ($env:MQ_CLI) { $env:MQ_CLI } else { 'mq job' }
+        $selfCmd = if ($env:MQ_CLI) { $env:MQ_CLI } else { 'bin\mq.ps1 job' }
+        Write-JobError ('-SelfTest runs a queue with real processes, and is refused on the dispatcher machine (this controller). Run it on a worker: ' + $cli + ' -Machine <worker> -- powershell -NoProfile -File ' + $selfCmd + ' -SelfTest' + "`n" + '      (-Local runs it here)')
         return 2
     }
     if ($o.Fake -or $o.SelfTest) { . (Join-Path $PSScriptRoot 'job-selftest.ps1') }
@@ -609,7 +613,9 @@ function Invoke-JobMainCore($o) {
     $info = Resolve-JobInfo $o.Command $ranking $o.Class
     if (-not $info.Class) { Write-JobError "no class for this command: the project's rules and ranking name none (give -Class <name>; have: $(@($ranking.Classes.Keys | Sort-Object) -join ', '))"; return 1 }
     Write-JobLine "job: class $($info.Class) ($($info.Reason))"
-    if ($info.Warning) { Write-JobLine "job: warning: $($info.Warning)" }
+    # The class's warning (a hook's: what goes wrong when the job runs off the dispatcher) is said when an attempt starts on a machine that is not the dispatcher
+    # (Invoke-JobAttempt), once; a -Plan has no placement and says nothing.
+    $S.ClassWarning = "$($info.Warning)"
     if ($o.Plan) {
         $now = Get-Date
         foreach ($m in $machines) {

@@ -1024,6 +1024,12 @@ $pr = Import-Ranking $cfg.Ranking $cfg
 
 # ---- the ranking with the project config ----
 Check 'ranking: the project config gives the ranking its Dispatcher, Classify, Presets, CargoClasses, Cargo and name' ($pr.Dispatcher.Name -eq 'desktop' -and $pr.Classify.Count -eq 5 -and @($pr.Presets) -contains 'cargo' -and $pr.CargoClasses.build -eq 'build' -and $pr.Cargo.Cross.Tool -eq 'xwin' -and $pr.ProjectName -eq 'app' -and $pr.Classes.ContainsKey('gate'))
+CheckTry 'ranking: under a project config the old ranking keys DesktopPenalty and DesktopWaitMinutes fill what its Dispatcher section does not set (DispatcherSet) and lose to what it sets' {
+    $rf = Join-Path $xRoot 'oldkeys.psd1'; Write-TestFile $rf "@{ DesktopPenalty = 7; DesktopWaitMinutes = 15; Classes = @{} }"
+    $mk = { param($set) [pscustomobject]@{ Dispatcher = @{ Name = 'desktop'; Penalty = 60; SplitWaitMinutes = 60; Wrapper = @(); Env = @{}; Required = $false; Node = '' }; DispatcherSet = $set; Classify = @(); Presets = @(); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'x'; Hooks = '' } }
+    $a = Import-Ranking $rf (& $mk @()); $b = Import-Ranking $rf (& $mk @('Penalty', 'SplitWaitMinutes'))
+    $a.Dispatcher.Penalty -eq 7 -and (Get-SplitWaitSeconds $a) -eq 900 -and $b.Dispatcher.Penalty -eq 60 -and (Get-SplitWaitSeconds $b) -eq 3600
+}
 CheckTry 'ranking: a Dispatcher section sets the name, the penalty and the split wait: the placement score and the limit follow; the old ranking keys DesktopPenalty and DesktopWaitMinutes still work without one' {
     $r = Import-Ranking $rankingFile ([pscustomobject]@{ Dispatcher = @{ Name = 'edge'; Penalty = 5; SplitWaitMinutes = 10; Wrapper = @(); Env = @{}; Required = $false; Node = '' }; Classify = @(); Presets = @(); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'x'; Hooks = '' })
     $r2 = Import-Ranking; $r2 = $null
@@ -1085,7 +1091,10 @@ CheckTry 'class: an Env rule forces its class when the variable is set (not empt
     $env:MQ_TEST_TIMING = ''
     try { $empty = ClassOf 'cargo test -p x' } finally { Remove-Item Env:MQ_TEST_TIMING -ErrorAction SilentlyContinue }
     $arg = Resolve-JobInfo @('cargo', 'test') $pr 'build'; $tg = Resolve-JobInfo @('x', '-TimingGate') $pr 'build'
-    $before.Class -eq 'test' -and $on.Class -eq 'timing' -and $on.Force -and $forced.Class -eq 'timing' -and $forced.Reason -match 'forced' -and $same.Class -eq 'timing' -and $empty.Class -eq 'test' -and $arg.Class -eq 'build' -and $arg.Reason -eq 'given with -Class' -and $tg.Class -eq 'build'
+    $pru = @{} + $pr; $pru.Unforced = @('build')
+    $env:MQ_TEST_TIMING = '1'
+    try { $uf = Resolve-JobInfo @('cargo', 'test') $pru 'build'; $ufo = Resolve-JobInfo @('cargo', 'test') $pru 'gate' } finally { Remove-Item Env:MQ_TEST_TIMING -ErrorAction SilentlyContinue }
+    $before.Class -eq 'test' -and $on.Class -eq 'timing' -and $on.Force -and $forced.Class -eq 'timing' -and $forced.Reason -match 'forced' -and $same.Class -eq 'timing' -and $empty.Class -eq 'test' -and $arg.Class -eq 'build' -and $arg.Reason -eq 'given with -Class' -and $tg.Class -eq 'build' -and $uf.Class -eq 'build' -and -not $uf.Force -and $ufo.Class -eq 'timing' -and @($pr.Unforced).Count -eq 0
 }
 # a hooks file for the tests: the three hooks, and a helper function that is not one
 $hooksFile = Join-Path $xRoot 'hooks.ps1'
@@ -1119,10 +1128,41 @@ CheckTry 'hooks: Import-ProjectHooks takes the three hook functions the file def
     $thrown = 0; try { Import-ProjectHooks (Join-Path $xRoot 'missing.ps1') } catch { $thrown++ }; try { Import-ProjectHooks $bad } catch { $thrown++ }
     (@($h.Keys | Sort-Object) -join ',') -eq 'Convert-ProjectCommand,Get-ProjectJobClass,Test-DispatcherAdmission' -and $h2.Count -eq 0 -and $thrown -eq 2 -and $hr.Hooks.Count -eq 3
 }
+CheckTry 'hooks: the other functions of the hooks file are helpers the hooks can call after the import (they are put in the script scope); a name the core already has is refused, and the core''s function stays as it was' {
+    $hf = Join-Path $xRoot 'helperhooks.ps1'
+    Write-TestFile $hf "function Get-HookTestHelper { 'helped' }`nfunction Get-ProjectJobClass(`$Command) { @{ Class = (Get-HookTestHelper); Reason = (Get-LeafName 'a\b') } }"
+    $hk = Import-ProjectHooks $hf
+    $r = & $hk['Get-ProjectJobClass'] @('x')
+    $clash = Join-Path $xRoot 'clashhooks.ps1'
+    Write-TestFile $clash "function Get-LeafName { 'stolen' }`nfunction Get-ProjectJobClass(`$Command) { @{ Class = 'x' } }"
+    $m = ''; try { Import-ProjectHooks $clash | Out-Null } catch { $m = $_.Exception.Message }
+    $r.Class -eq 'helped' -and $r.Reason -eq 'b' -and $m -eq 'hooks file clashhooks.ps1 defines Get-LeafName, which machine-queue already has: rename it' -and (Get-LeafName 'a\b') -eq 'b'
+}
 CheckTry 'hooks: Get-ProjectJobClass runs first: a Class decides (Force: -Class cannot replace it), a result with only a Warning adds the warning to the class the rules decide, $null passes' {
     $a = ClassOf 'special-tool run' $hr; $b = ClassOf 'cargo test -p app-core' $hr; $c = ClassOf 'cargo test -p x' $hr
     $f = Resolve-JobInfo @('force-timing') $hr 'build'; $nf = Resolve-JobInfo @('special-tool') $hr 'build'
     $a.Class -eq 'desktop-only' -and $a.Source -eq 'hook' -and $b.Class -eq 'test' -and $b.Warning -match 'skip off the dispatcher' -and $c.Warning -eq '' -and $f.Class -eq 'timing' -and $nf.Class -eq 'build'
+}
+CheckTry 'hooks: a hook runs in a runspace of its own and still calls the cargo preset, Get-LeafName and Get-JobsDir (the functions docs/scheduler.md names), and its own helpers' {
+    $cf = Join-Path $xRoot 'callcore.ps1'
+    Write-TestFile $cf "function Get-Mine { 'mine' }`nfunction Get-ProjectJobClass(`$Command) { @{ Class = 'c'; Reason = ((Get-LeafName 'a\b') + '|' + (Get-CargoCall @('cargo', 'test')).Sub + '|' + (Test-TrustedProgram 'cargo' 'cargo') + '|' + [bool](Get-JobsDir) + '|' + (Get-Mine)) } }"
+    $cc = [pscustomobject]@{ Dispatcher = @{ Name = 'desktop' }; Classify = @(); Presets = @('cargo'); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'app'; Hooks = $cf }
+    $r = Import-Ranking $rankingFile $cc
+    $x = Invoke-ProjectHook $r 'Get-ProjectJobClass' @(, @('x'))
+    $x.Reason -eq 'b|test|True|True|mine'
+}
+CheckTry 'hooks: a hook starts in the caller''s current folder (the runspace is kept between calls, the folder is not)' {
+    $lf = Join-Path $xRoot 'where.ps1'
+    Write-TestFile $lf 'function Get-ProjectJobClass($Command) { @{ Class = ''c''; Reason = (Get-Location).ProviderPath } }'
+    $cc = [pscustomobject]@{ Dispatcher = @{ Name = 'desktop' }; Classify = @(); Presets = @(); CargoClasses = @{}; Cargo = @{}; Toolchain = ''; Name = 'app'; Hooks = $lf }
+    $r = Import-Ranking $rankingFile $cc
+    $d1 = Join-Path $xRoot 'where1'; $d2 = Join-Path $xRoot 'where2'; New-Item -ItemType Directory -Force $d1, $d2 | Out-Null
+    $here = Get-Location
+    try {
+        Set-Location $d1; $a = (Invoke-ProjectHook $r 'Get-ProjectJobClass' @(, @('x'))).Reason
+        Set-Location $d2; $b = (Invoke-ProjectHook $r 'Get-ProjectJobClass' @(, @('x'))).Reason
+    } finally { Set-Location $here }
+    $a -eq $d1 -and $b -eq $d2
 }
 CheckTry 'hooks: a hook that throws names itself in the error' {
     $r = Import-Ranking $rankingFile $hkCfg; $r.Hooks['Get-ProjectJobClass'] = { param($c) throw 'boom' }
@@ -1591,11 +1631,32 @@ CheckTry 'knobs: the hold time (MQ_HOLD_SECONDS over Jobs.HoldSeconds over 120),
     (Get-HoldSeconds $none) -eq 120 -and (Get-HoldSeconds $own) -eq 30 -and $envHold -eq 45 -and (Get-RampSeconds $none) -eq 120 -and (Get-RampSeconds $own) -eq 15 -and
         (Get-ThreadShare 0.5 $cap) -eq 16 -and (Get-ThreadShare 0.07 $cap) -eq 2 -and (Get-ThreadShare 0.001 $cap) -eq 1 -and (Get-ThreadLimit $cap $none) -eq 32 -and (Get-ThreadLimit $cap $own) -eq 48
 }
-CheckTry 'knobs: the Default need (6 GB and half the threads, or Jobs.Default), with unknown capacity no threads; Format-Gb prints one decimal at most; a number from a probe may be a string or empty' {
+CheckTry 'knobs: the Default need (6 GB and 2 threads, or Jobs.Default), with unknown capacity no threads; Format-Gb prints one decimal at most; a number from a probe may be a string or empty' {
     $c8 = @{ Cpus = 8 }; $c0 = @{ Cpus = $null }
     $d = Get-DefaultNeed $mBuilder $c8 @{ Jobs = @{} }; $d2 = Get-DefaultNeed $mBuilder $c8 @{ Jobs = @{ Default = @{ MemGb = 3; Share = 0.25 } } }; $d0 = Get-DefaultNeed $mBuilder $c0 @{ Jobs = @{} }
-    $d.MemGb -eq 6 -and $d.Threads -eq 4 -and $d2.MemGb -eq 3 -and $d2.Threads -eq 2 -and $d0.Threads -eq 0 -and (Format-Gb 6) -eq '6' -and (Format-Gb 5.5) -eq '5.5' -and (Format-Gb 4.04) -eq '4' -and
+    $d.MemGb -eq 6 -and $d.Threads -eq 2 -and $d2.MemGb -eq 3 -and $d2.Threads -eq 2 -and $d0.Threads -eq 0 -and (Format-Gb 6) -eq '6' -and (Format-Gb 5.5) -eq '5.5' -and (Format-Gb 4.04) -eq '4' -and
         (ConvertTo-OptionalNumber ' 12.5 ') -eq 12.5 -and $null -eq (ConvertTo-OptionalNumber '') -and $null -eq (ConvertTo-OptionalNumber 'junk') -and $null -eq (ConvertTo-OptionalNumber $null) -and (ConvertTo-OptionalTicks '123') -eq 123 -and (ConvertTo-OptionalTicks 'x') -eq 0
+}
+CheckTry 'threads: Threads = 2 is 2 on 32 and on 12 CPUs; Threads beats Share (in an entry, in a machine override and in Jobs.Default); 64 on 32 CPUs is capped at 32; Share = 0.5 is still 16; a machine override of Share replaces the entry''s Threads' {
+    $c32 = @{ Cpus = 32; MemGb = 64; KeepFreeGb = 2 }; $c12 = @{ Cpus = 12; MemGb = 64; KeepFreeGb = 2 }
+    $rk = @{ Jobs = @{}; Free = @{ MinFreeMemGb = 8 }
+        Needs = @{ t2 = @{ MemGb = 1; Threads = 2 }; both = @{ MemGb = 1; Share = 0.5; Threads = 2 }; big = @{ MemGb = 1; Threads = 64 }; half = @{ MemGb = 1; Share = 0.5 }; ovr = @{ MemGb = 1; Threads = 2 }; ovs = @{ MemGb = 1; Share = 0.25 } }
+        Classes = @{ t2 = @{}; both = @{}; big = @{}; half = @{}; ovr = @{ builder = @{ Share = 0.5 } }; ovs = @{ builder = @{ Threads = 3 } } } }
+    $n = { param($c, $cap, $r = $rk) Get-JobNeed $c $mBuilder $r $cap }
+    $dEx = Get-JobNeed 'none' $mBuilder @{ Jobs = @{ Default = @{ MemGb = 6; Threads = 64 } }; Needs = @{}; Classes = @{}; Free = @{ MinFreeMemGb = 8 } } $c32
+    $dSh = Get-JobNeed 'none' $mBuilder @{ Jobs = @{ Default = @{ MemGb = 6; Threads = 4; Share = 0.5 } }; Needs = @{}; Classes = @{}; Free = @{ MinFreeMemGb = 8 } } $c32
+    (& $n 't2' $c32).Threads -eq 2 -and (& $n 't2' $c12).Threads -eq 2 -and (& $n 'both' $c32).Threads -eq 2 -and (& $n 'both' $c12).Threads -eq 2 -and (& $n 'big' $c32).Threads -eq 32 -and
+        (& $n 'half' $c32).Threads -eq 16 -and (& $n 'half' $c12).Threads -eq 6 -and (& $n 'ovr' $c32).Threads -eq 16 -and (& $n 'ovs' $c32).Threads -eq 3 -and $dEx.Threads -eq 32 -and $dSh.Threads -eq 4 -and
+        (& $n 't2' $c32).Grant -eq 2 -and -not (& $n 't2' $c32).Whole
+}
+CheckTry 'threads: the built-in Jobs.Default (and a Default with no thread key) is 6 GB and 2 threads whatever the CPUs; a class with no Needs entry takes it; DefaultClass names a class with Threads = 2; an Exclusive class is unchanged (the whole machine, floor = its MemGb); Threads above the CPUs is capped at them' {
+    $c32 = @{ Cpus = 32; MemGb = 64; KeepFreeGb = 2 }; $c12 = @{ Cpus = 12; MemGb = 64; KeepFreeGb = 2 }; $c8 = @{ Cpus = 8; MemGb = 16; KeepFreeGb = 2 }
+    $dr = Import-Ranking; $dr.Needs['other'] = @{ MemGb = 6; Threads = 2 }; $dr.Needs['x'] = @{ Exclusive = $true; MemGb = 12 }; $dr.Needs['w'] = @{ MemGb = 4; Threads = 64 }; $dr.DefaultClass = 'other'
+    $nm = Get-JobNeed 'nothing' $mBuilder $dr $c32; $nm12 = Get-JobNeed 'nothing' $mBuilder $dr $c12; $oc = Get-JobNeed (Get-JobClass @('make') $dr).Class $mBuilder $dr $c32
+    $noThr = Get-JobNeed 'nothing' $mBuilder @{ Jobs = @{ Default = @{ MemGb = 3 } }; Needs = @{}; Classes = @{}; Free = @{ MinFreeMemGb = 8 } } $c12
+    $x = Get-JobNeed 'x' $mBuilder $dr $c32; $w = Get-JobNeed 'w' $mBuilder $dr $c8
+    $nm.MemGb -eq 6 -and $nm.Threads -eq 2 -and $nm12.Threads -eq 2 -and $nm.From -eq 'default' -and $oc.MemGb -eq 6 -and $oc.Threads -eq 2 -and $noThr.MemGb -eq 3 -and $noThr.Threads -eq 2 -and
+        $x.Exclusive -and $x.Threads -eq 32 -and $x.MemGb -eq 64 -and $x.MinMemGb -eq 12 -and -not $w.Exclusive -and $w.Threads -eq 8 -and -not $w.Whole -and $w.MinMemGb -eq 4 -and $w.MemGb -eq 4
 }
 CheckTry 'journal text: the need and the room as the journal keeps them: rounded to 0.1, an unknown value left out, no threads for a need without a grant' {
     $n = ConvertTo-JournalNeed @{ MemGb = 6.04; Threads = 16; Exclusive = $false }; $n0 = ConvertTo-JournalNeed @{ MemGb = $null; Threads = 0; Exclusive = $true }
@@ -1784,6 +1845,10 @@ CheckTry 'orphans: two runs the probe has no line for hold Default each (ledger 
 CheckTry 'orphans: an old agent (a runner count, no run= lines) is the same: Default each' {
     $r = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 2; Runs = @() }) @() $lapM $ranking
     $r.MemGb -eq 14 -and $r.Threads -eq 0 }
+CheckTry 'orphans: with the built-in Jobs.Default (6 GB, 2 threads) an unsampled orphan reserves 6 GB and 2 threads: 32 - 6 - 6 = 20 GB (ledger 32 free), 30 threads, 1 job; two reserve 12 GB and 4 threads' {
+    $dr = Import-Ranking
+    $r = Get-MachineRoom (& $lp @{ MemFreeGb = 32; Runners = 1 }) @() $lapM $dr; $r2 = Get-MachineRoom (& $lp @{ MemFreeGb = 32; Runners = 2; Runs = @() }) @() $lapM $dr
+    $r.Orphans -eq 1 -and $r.Jobs -eq 1 -and $r.MemGb -eq 20 -and $r.Threads -eq 30 -and $r2.Orphans -eq 2 -and $r2.MemGb -eq 14 -and $r2.Threads -eq 28 }
 CheckTry 'orphans: two runs with 0.5 GB and 1 core sampled reserve 2 x 0.575 GB and 2 x 2 threads: 32 - 6 - 1.15 = 24.85 GB and 28 threads, so four 2-thread, 1 GB jobs fit beside them (a builder with MaxJobs 6); unsampled they leave none' {
     $m6 = & $dyn 'builder' 32 32 6 6 16
     $s = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 2; Runs = $o2 }) @() $m6 $ranking

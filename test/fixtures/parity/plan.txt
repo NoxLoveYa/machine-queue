@@ -1,0 +1,263 @@
+== build-pkg ==
+args: -- cargo build -p app-core
+job: class build (compile only (build, check, clippy, test --no-run))
+  builder  can  cargo build -p app-core
+  mini     can  cargo xwin build -p app-core --target x86_64-pc-windows-msvc
+  desktop  can  cargo build -p app-core
+exit: 0
+== build-b-alias ==
+args: -- cargo b -p app-cli
+job: class build (compile only (build, check, clippy, test --no-run))
+  builder  can  cargo b -p app-cli
+  mini     can  cargo xwin b -p app-cli --target x86_64-pc-windows-msvc
+  desktop  can  cargo b -p app-cli
+exit: 0
+== check-workspace ==
+args: -- cargo check --workspace
+job: class build (compile only (build, check, clippy, test --no-run))
+  builder  can  cargo check --workspace
+  mini     can  cargo xwin check --workspace --target x86_64-pc-windows-msvc
+  desktop  can  cargo check --workspace
+exit: 0
+== clippy-deny ==
+args: -- cargo clippy --workspace --all-targets -- -D warnings
+job: class build (compile only (build, check, clippy, test --no-run))
+  builder  can  cargo clippy --workspace --all-targets -- -D warnings
+  mini     can  cargo xwin clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+  desktop  can  cargo clippy --workspace --all-targets -- -D warnings
+exit: 0
+== test-no-run ==
+args: -- cargo test -p app-core --no-run
+job: class build (compile only (build, check, clippy, test --no-run))
+  builder  can  cargo test -p app-core --no-run
+  mini     can  cargo xwin test -p app-core --no-run --target x86_64-pc-windows-msvc
+  desktop  can  cargo test -p app-core --no-run
+exit: 0
+== check-toolchain ==
+args: -- cargo +nightly-2026-01-01 check -p app-cli
+job: class build (compile only (build, check, clippy, test --no-run))
+  builder  can  cargo +nightly-2026-01-01 check -p app-cli
+  mini     can  cargo +nightly-2026-01-01 xwin check -p app-cli --target x86_64-pc-windows-msvc
+  desktop  can  cargo +nightly-2026-01-01 check -p app-cli
+exit: 0
+== xwin-check ==
+args: -- cargo xwin check -p app-core --target x86_64-pc-windows-msvc
+job: class build (compile only (build, check, clippy, test --no-run))
+  builder  can  cargo check -p app-core
+  mini     can  cargo xwin check -p app-core --target x86_64-pc-windows-msvc
+  desktop  can  cargo check -p app-core
+exit: 0
+== build-target-eq ==
+args: -- cargo.exe build --target=x86_64-pc-windows-msvc
+job: class build (compile only (build, check, clippy, test --no-run))
+  builder  can  cargo.exe build
+  mini     can  cargo.exe xwin build --target=x86_64-pc-windows-msvc
+  desktop  can  cargo.exe build
+exit: 0
+== doc-no-deps ==
+args: -- cargo doc --no-deps
+job: class build (compile only (build, check, clippy, test --no-run))
+  builder  can  cargo doc --no-deps
+  mini     can  cargo xwin doc --no-deps --target x86_64-pc-windows-msvc
+  desktop  can  cargo doc --no-deps
+exit: 0
+== release-build ==
+args: -- cargo build --release -p app-cli
+job: class release (a release-profile build whose artifacts something may read)
+  builder  can  cargo build --release -p app-cli
+  mini     cannot  cargo xwin build --release -p app-cli --target x86_64-pc-windows-msvc
+  desktop  can  cargo build --release -p app-cli
+exit: 0
+== release-profile-eq ==
+args: -- cargo b --profile=release -p app-core
+job: class release (a release-profile build whose artifacts something may read)
+  builder  can  cargo b --profile=release -p app-core
+  mini     cannot  cargo xwin b --profile=release -p app-core --target x86_64-pc-windows-msvc
+  desktop  can  cargo b --profile=release -p app-core
+exit: 0
+== release-test-norun ==
+args: -- cargo test --release --no-run
+job: class release (a release-profile build whose artifacts something may read)
+  builder  can  cargo test --release --no-run
+  mini     cannot  cargo xwin test --release --no-run --target x86_64-pc-windows-msvc
+  desktop  can  cargo test --release --no-run
+exit: 0
+== test-filter ==
+args: -- cargo test -p app-core state::
+job: class test (a test run)
+  builder  can  cargo test -p app-core state::
+  mini     cannot  cargo test -p app-core state::
+  desktop  can  cargo test -p app-core state::
+exit: 0
+== test-workspace ==
+args: -- cargo test --workspace
+job: class test (a test run)
+  builder  can  cargo test --workspace
+  mini     cannot  cargo test --workspace
+  desktop  can  cargo test --workspace
+exit: 0
+== test-bare ==
+args: -- cargo test
+job: class test (a test run)
+  builder  can  cargo test
+  mini     cannot  cargo test
+  desktop  can  cargo test
+exit: 0
+== test-integration ==
+args: -- cargo test -p app-cli --test smoke
+job: class test (a test run)
+  builder  can  cargo test -p app-cli --test smoke
+  mini     cannot  cargo test -p app-cli --test smoke
+  desktop  can  cargo test -p app-cli --test smoke
+exit: 0
+== portable-lib ==
+args: -- cargo test -p app-core --lib
+job: class portable (only portable test binaries of app-core)
+  builder  can  cargo test -p app-core --lib
+  mini     can  cargo test -p app-core --lib
+  desktop  can  cargo test -p app-core --lib
+exit: 0
+== portable-unit ==
+args: -- cargo test -p app-core --lib unit::
+job: class portable (only portable test binaries of app-core)
+  builder  can  cargo test -p app-core --lib unit::
+  mini     can  cargo test -p app-core --lib unit::
+  desktop  can  cargo test -p app-core --lib unit::
+exit: 0
+== portable-mixed ==
+args: -- cargo test -p app-core --lib --test smoke
+job: class test (a test run)
+  builder  can  cargo test -p app-core --lib --test smoke
+  mini     cannot  cargo test -p app-core --lib --test smoke
+  desktop  can  cargo test -p app-core --lib --test smoke
+exit: 0
+== test-after-dashes ==
+args: -- cargo test -p app-core -- --lib
+job: class test (a test run)
+  builder  can  cargo test -p app-core -- --lib
+  mini     cannot  cargo test -p app-core -- --lib
+  desktop  can  cargo test -p app-core -- --lib
+exit: 0
+== test-explicit-path ==
+args: -- C:\tools\cargo.exe test -p app-core
+job: class test (a test run)
+  builder  can  C:\tools\cargo.exe test -p app-core
+  mini     cannot  C:\tools\cargo.exe test -p app-core
+  desktop  can  C:\tools\cargo.exe test -p app-core
+exit: 0
+== shell-test ==
+args: -- bash test/run.sh
+job: class shell-test (a shell test script)
+  builder  can  C:\Program Files\Git\bin\bash.exe test/run.sh
+  mini     can  bash test/run.sh
+  desktop  cannot  C:\Program Files\Git\bin\bash.exe test/run.sh
+exit: 0
+== script-test ==
+args: -- powershell -NoProfile -File scripts\tests\config.test.ps1
+job: class script-test (a PowerShell test script)
+  builder  can  powershell -NoProfile -File scripts\tests\config.test.ps1
+  mini     cannot  powershell -NoProfile -File scripts\tests\config.test.ps1
+  desktop  can  powershell -NoProfile -File scripts\tests\config.test.ps1
+exit: 0
+== gate-check-all ==
+args: -- powershell -NoProfile -File scripts\check-all.ps1
+job: class gate (the full check)
+  builder  can  powershell -NoProfile -File scripts\check-all.ps1
+  mini     cannot  powershell -NoProfile -File scripts\check-all.ps1
+  desktop  can  powershell -NoProfile -File scripts\check-all.ps1
+exit: 0
+== gate-check-all-full ==
+args: -- powershell -NoProfile -File scripts\check-all.ps1 -Full
+job: class gate (the full check)
+  builder  can  powershell -NoProfile -File scripts\check-all.ps1 -Full
+  mini     cannot  powershell -NoProfile -File scripts\check-all.ps1 -Full
+  desktop  can  powershell -NoProfile -File scripts\check-all.ps1 -Full
+exit: 0
+== window-position ==
+args: -- app-window --audit
+job: class window (a window test)
+  builder  can  app-window --audit
+  mini     cannot  app-window --audit
+  desktop  can  app-window --audit
+exit: 0
+== timing-position ==
+args: -- app-timing --run 3
+job: class timing (a timing run)
+  builder  can  app-timing --run 3
+  mini     cannot  app-timing --run 3
+  desktop  can  app-timing --run 3
+exit: 0
+== stress-match ==
+args: -- python tools/stress.py --rounds 10
+job: class stress (a stress run)
+  builder  can  python tools/stress.py --rounds 10
+  mini     cannot  python tools/stress.py --rounds 10
+  desktop  can  python tools/stress.py --rounds 10
+exit: 0
+== position-in-arg ==
+args: -- echo app-window --audit
+job: class test (no rule matched: the default class)
+  builder  can  echo app-window --audit
+  mini     cannot  echo app-window --audit
+  desktop  can  echo app-window --audit
+exit: 0
+== unknown-default ==
+args: -- make all
+job: class test (no rule matched: the default class)
+  builder  can  make all
+  mini     cannot  make all
+  desktop  can  make all
+exit: 0
+== class-given ==
+args: -Class build -- make all
+job: class build (given with -Class)
+  builder  can  make all
+  mini     can  make all
+  desktop  can  make all
+exit: 0
+== class-unknown ==
+args: -Class no-such-class -- make all
+job: unknown class 'no-such-class' (have: build, desktop-only, gate, portable, prepared, release, script-test, shell-test, stress, test, timing, unix-only, window)
+exit: 1
+== class-prepared ==
+args: -Class prepared -- powershell -NoProfile -File scripts\prepared.ps1
+job: class prepared (given with -Class)
+  builder  can  powershell -NoProfile -File scripts\prepared.ps1
+  mini     cannot  powershell -NoProfile -File scripts\prepared.ps1
+  desktop  cannot  powershell -NoProfile -File scripts\prepared.ps1
+exit: 0
+== class-unix-only ==
+args: -Class unix-only -- bash test/unix.sh
+job: class unix-only (given with -Class)
+  builder  cannot  C:\Program Files\Git\bin\bash.exe test/unix.sh
+  mini     can  bash test/unix.sh
+  desktop  cannot  C:\Program Files\Git\bin\bash.exe test/unix.sh
+exit: 0
+== class-desktop-only ==
+args: -Class desktop-only -- app-tool --local
+job: class desktop-only (given with -Class)
+  builder  cannot  app-tool --local
+  mini     cannot  app-tool --local
+  desktop  can  app-tool --local
+exit: 0
+== local-test ==
+args: -Local -- cargo test -p app-core
+job: class test (a test run)
+  desktop  can  cargo test -p app-core
+exit: 0
+== machine-mini ==
+args: -Machine mini -- cargo build -p app-core
+job: class build (compile only (build, check, clippy, test --no-run))
+  mini     can  cargo xwin build -p app-core --target x86_64-pc-windows-msvc
+exit: 0
+== machine-builder-mini ==
+args: -Machine builder,mini -- cargo test -p app-core --lib
+job: class portable (only portable test binaries of app-core)
+  builder  can  cargo test -p app-core --lib
+  mini     can  cargo test -p app-core --lib
+exit: 0
+== machine-mini-gate ==
+args: -Machine mini -- powershell -NoProfile -File scripts\check-all.ps1
+job: class gate (the full check)
+  mini     cannot  powershell -NoProfile -File scripts\check-all.ps1
+exit: 0

@@ -18,7 +18,7 @@ them, `mq job` (`lib/job-main.ps1`), starts a job. The functions and their argum
 
 `Get-JobClass` returns `@{ Class; Reason; Warning; Force; Source }`, in this order:
 
-1. The hook `Get-ProjectJobClass($Command)`. `$null` passes. `@{ Class; Reason; Force }` decides. `@{ Warning }` alone adds the warning to the class the rest decides.
+1. The hook `Get-ProjectJobClass($Command)`. `$null` passes. `@{ Class; Reason; Force }` decides. `@{ Warning }` alone adds the warning to the class the rest decides. The warning is printed (`job: warning: ...`) once, when an attempt starts on a machine that is not the dispatcher; never for a dispatcher run or `-Plan`.
 2. The project's `Classify` rules, in order, first match. A rule needs a `Class` and any of these conditions; all it has must hold:
    - `Match`: a regular expression on the whole command (words joined by a space), or with `Part = 'head'` on the words before the first ` -- `.
    - `Position`: wildcard patterns for the command's first words (`@('bash', 'test/*.sh')`); word 0 is compared by its file name without `.exe`. It never sees text inside an argument.
@@ -26,7 +26,7 @@ them, `mq job` (`lib/job-main.ps1`), starts a job. The functions and their argum
 3. The presets the project lists (`Presets = @('cargo')`).
 4. The ranking's `DefaultClass`. With none the class is `''` and the caller must give `-Class`.
 
-`Resolve-JobInfo` applies `-Class`: it replaces the class unless the class is forced (an `Env` rule, or a hook that said `Force`).
+`Resolve-JobInfo` applies `-Class`: it replaces the class unless the class is forced (an `Env` rule, or a hook that said `Force`). A `-Class` the ranking lists in `Unforced` wins over a forced class.
 
 ### The cargo preset
 
@@ -47,7 +47,7 @@ them, `mq job` (`lib/job-main.ps1`), starts a job. The functions and their argum
 
 ## The ranking file
 
-`examples/ranking.example.psd1` has every key. In short: `Classes` (class -> machine -> entry), `Needs`, `Jobs`, `Free`, `Limit`, `First`, `DefaultClass`, `FallbackSeconds`, and `Kinds` (class -> `test`, `build` or `run`: the journal's job kind for a class whose name does not say it, [journal.md](journal.md)).
+`examples/ranking.example.psd1` has every key. In short: `Classes` (class -> machine -> entry), `Needs`, `Jobs`, `Free`, `Limit`, `First`, `Unforced`, `DefaultClass`, `FallbackSeconds`, and `Kinds` (class -> `test`, `build` or `run`: the journal's job kind for a class whose name does not say it, [journal.md](journal.md)).
 `Import-Ranking $path $projectConfig` fills the keys a file lacks and adds the project config's `Dispatcher`, `Classify`, `Presets`, `CargoClasses`, `Cargo`, `Toolchain`, `Hooks`.
 The old keys `DesktopPenalty` and `DesktopWaitMinutes` are read when no project config is given.
 
@@ -81,8 +81,10 @@ no entry for any enabled machine fails at once with exit 3 ([Jobs that can never
 
 - `Get-MachineFree`: reachable, a busy flag file (`drain` or `now`, optional `until=`; a flag with no `until=` has no end and is permanent, like a disable with no end), the toolchain (when the project sets `Toolchain`, the probe's must equal the controller's), disk, AC power,
   and, with none of our jobs there, the CPU under `Free.CpuIdle`. "Free" is binary.
-- `Get-MachineRoom` + `Test-JobFits`: memory and threads. A job's **need** (`Get-JobNeed`) is `Needs[class]` (or `Jobs.Default`), the class entry of the machine overriding `MemGb` or `Share`;
-  `Exclusive` takes the whole machine. The room is the smaller of the ledger (capacity less KeepFree less every lease at its reservation) and the probe (what is free now, counting the jobs
+- `Get-MachineRoom` + `Test-JobFits`: memory and threads. A job's **need** (`Get-JobNeed`) is `Needs[class]` (or `Jobs.Default`), the class entry of the machine overriding `MemGb`, `Share` or `Threads`;
+  `Exclusive` takes the whole machine. The threads are `Threads` (an absolute count, at most the machine's CPUs) or `Share` (`max(1, floor(Share x CPUs))`); `Threads` wins when both are given, and a later layer
+  (Default, `Needs`, the machine's entry) replaces an earlier one. The built-in `Jobs.Default` is `MemGb = 6; Threads = 2`: a class with no `Needs` entry, and an orphan with no usage sample, reserve 6 GB and 2 threads
+  (L2's correction raises a heavier one at the first probe that sees it). A ranking that sets `Jobs.Default.Share` keeps its old meaning. A light `DefaultClass` is a class with `Threads = 2` in `Needs`. The room is the smaller of the ledger (capacity less KeepFree less every lease at its reservation) and the probe (what is free now, counting the jobs
   admitted after the probe started). Unknown capacity means one job at a time. `MaxJobs` caps the jobs.
 - **Heavy.** A machine's `Heavy` key (`Match`, `Ignore`, `MemGb`, `Threads`, `StateGlob`) names a long run the queue leaves room for. The probe's `heavy` field says it is there (any value but empty, `0`, `no`,
   `none`, `false`); `heavy_heap` and `heavy_cpu` give what it really uses. Its memory and threads are reserved in the room (`Get-HeavyReserve`: the probe's values, then the machine's `Heavy.MemGb` /
@@ -310,7 +312,7 @@ invalid machines, the admission lock, exclusive drains, short-job jumps, thread 
 ## Hooks
 
 `Import-ProjectHooks` dot-sources the project's hooks file and keeps the three functions it defines (`Get-ProjectJobClass`, `Convert-ProjectCommand`, `Test-DispatcherAdmission`); a function of the
-same name from elsewhere is not taken. An error in a hook names the hook. A hook runs in a runspace of its own that has loaded the hooks file (its helper functions are there; script
+same name from elsewhere is not taken. A hooks file that defines a function machine-queue already has is refused (`hooks file X defines Y, which machine-queue already has: rename it`). An error in a hook names the hook. A hook runs in a runspace of its own that has loaded the hooks file (its helper functions are there, and so are the ones a hook may call: the cargo preset's, `Get-LeafName` and `Get-JobsDir`; script
 variables of the file keep their values between calls) and ends after 10 s (`timed out after 10 s`). `examples/hooks.example.ps1`.
 
 ## Functions a caller uses

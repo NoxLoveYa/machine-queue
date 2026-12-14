@@ -1,0 +1,498 @@
+== build-idle ==
+args: -Class build
+exit: 0
+stdout:
+  job: class build (given with -Class)
+  job: class build -> mini (slot 1), waited <n> s
+  job: finished on mini in <n> s, exit 0
+child env: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6
+runs.log:
+  build-idle|mini|start
+  build-idle|mini|exit 0
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "build"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-build-idle\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-build-idle\\child.ps1 0 0"
+  class: "build"
+  project: "app"
+  worktree: "build-idle"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "done"
+  wait: null
+  placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":22,"threads":11,"jobs":0,"cap":3,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"mini","started":"<ms>","ended":"<ms>","outcome":"ok","threads":6,"exit":0}]
+  exit: 0
+  outcome: "ok"
+  updated: "<ms>"
+== build-mini-drain ==
+args: -Class build
+exit: 0
+stdout:
+  job: class build (given with -Class)
+  job: class build -> builder (slot 1), waited <n> s
+  job: finished on builder in <n> s, exit 0
+child env: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16
+runs.log:
+  build-mini-drain|builder|start
+  build-mini-drain|builder|exit 0
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "build"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-build-mini-drain\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-build-mini-drain\\child.ps1 0 0"
+  class: "build"
+  project: "app"
+  worktree: "build-mini-drain"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "done"
+  wait: null
+  placement: {"kind":"fastest","machine":"builder","preferred":"mini","reason":"fastest free (mini busy flag)","skipped":[{"machine":"mini","why":"busy flag"}],"need":{"memGb":4,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"builder","started":"<ms>","ended":"<ms>","outcome":"ok","threads":16,"exit":0}]
+  exit: 0
+  outcome: "ok"
+  updated: "<ms>"
+== build-mini-mem-tight ==
+args: -Class build
+exit: 0
+stdout:
+  job: class build (given with -Class)
+  job: class build -> builder (slot 1), waited <n> s
+  job: finished on builder in <n> s, exit 0
+child env: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16
+runs.log:
+  build-mini-mem-tight|builder|start
+  build-mini-mem-tight|builder|exit 0
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "build"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-build-mini-mem-tight\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-build-mini-mem-tight\\child.ps1 0 0"
+  class: "build"
+  project: "app"
+  worktree: "build-mini-mem-tight"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "done"
+  wait: null
+  placement: {"kind":"fastest","machine":"builder","preferred":"mini","reason":"fastest free (mini full: 2.5 GB free, needs 3)","skipped":[{"machine":"mini","why":"full: 2.5 GB free, needs 3"}],"need":{"memGb":4,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"builder","started":"<ms>","ended":"<ms>","outcome":"ok","threads":16,"exit":0}]
+  exit: 0
+  outcome: "ok"
+  updated: "<ms>"
+== test-idle ==
+args: -Class test
+exit: 0
+stdout:
+  job: class test (given with -Class)
+  job: class test -> builder (slot 1), waited <n> s
+  job: finished on builder in <n> s, exit 0
+child env: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16
+runs.log:
+  test-idle|builder|start
+  test-idle|builder|exit 0
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-test-idle\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-test-idle\\child.ps1 0 0"
+  class: "test"
+  project: "app"
+  worktree: "test-idle"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "done"
+  wait: null
+  placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"builder","started":"<ms>","ended":"<ms>","outcome":"ok","threads":16,"exit":0}]
+  exit: 0
+  outcome: "ok"
+  updated: "<ms>"
+== portable-idle ==
+args: -Class portable
+exit: 0
+stdout:
+  job: class portable (given with -Class)
+  job: class portable -> mini (slot 1), waited <n> s
+  job: finished on mini in <n> s, exit 0
+child env: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3
+runs.log:
+  portable-idle|mini|start
+  portable-idle|mini|exit 0
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-portable-idle\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-portable-idle\\child.ps1 0 0"
+  class: "portable"
+  project: "app"
+  worktree: "portable-idle"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "done"
+  wait: null
+  placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":2,"threads":3,"exclusive":false},"room":{"memGb":22,"threads":11,"jobs":0,"cap":3,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"mini","started":"<ms>","ended":"<ms>","outcome":"ok","threads":3,"exit":0}]
+  exit: 0
+  outcome: "ok"
+  updated: "<ms>"
+== shell-test-idle ==
+args: -Class shell-test
+exit: 0
+stdout:
+  job: class shell-test (given with -Class)
+  job: class shell-test -> mini (slot 1), waited <n> s
+  job: finished on mini in <n> s, exit 0
+child env: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3
+runs.log:
+  shell-test-idle|mini|start
+  shell-test-idle|mini|exit 0
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-shell-test-idle\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-shell-test-idle\\child.ps1 0 0"
+  class: "shell-test"
+  project: "app"
+  worktree: "shell-test-idle"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "done"
+  wait: null
+  placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":1,"threads":3,"exclusive":false},"room":{"memGb":22,"threads":11,"jobs":0,"cap":3,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"mini","started":"<ms>","ended":"<ms>","outcome":"ok","threads":3,"exit":0}]
+  exit: 0
+  outcome: "ok"
+  updated: "<ms>"
+== gate-idle ==
+args: -Class gate
+exit: 0
+stdout:
+  job: class gate (given with -Class)
+  job: class gate -> builder (slot 1), waited <n> s
+  job: finished on builder in <n> s, exit 0
+child env: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16
+runs.log:
+  gate-idle|builder|start
+  gate-idle|builder|exit 0
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-gate-idle\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-gate-idle\\child.ps1 0 0"
+  class: "gate"
+  project: "app"
+  worktree: "gate-idle"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "done"
+  wait: null
+  placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class gate has one machine: builder","skipped":[],"need":{"memGb":32,"threads":32,"exclusive":true},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"builder","started":"<ms>","ended":"<ms>","outcome":"ok","threads":32,"exit":0}]
+  exit: 0
+  outcome: "ok"
+  updated: "<ms>"
+== timing-idle ==
+args: -Class timing
+exit: 0
+stdout:
+  job: class timing (given with -Class)
+  job: class timing -> builder (slot 1), waited <n> s
+  job: finished on builder in <n> s, exit 0
+child env: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16
+runs.log:
+  timing-idle|builder|start
+  timing-idle|builder|exit 0
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-timing-idle\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-timing-idle\\child.ps1 0 0"
+  class: "timing"
+  project: "app"
+  worktree: "timing-idle"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "done"
+  wait: null
+  placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class timing has one machine: builder","skipped":[],"need":{"memGb":32,"threads":32,"exclusive":true},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"builder","started":"<ms>","ended":"<ms>","outcome":"ok","threads":32,"exit":0}]
+  exit: 0
+  outcome: "ok"
+  updated: "<ms>"
+== pinned-builder ==
+args: -Class build -Machine builder
+exit: 0
+stdout:
+  job: class build (given with -Class)
+  job: class build -> builder (slot 1), waited <n> s
+  job: finished on builder in <n> s, exit 0
+child env: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16
+runs.log:
+  pinned-builder|builder|start
+  pinned-builder|builder|exit 0
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "build"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-pinned-builder\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-pinned-builder\\child.ps1 0 0"
+  class: "build"
+  project: "app"
+  worktree: "pinned-builder"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "done"
+  wait: null
+  placement: {"kind":"pinned","machine":"builder","preferred":"mini","reason":"-Machine builder given","skipped":[],"need":{"memGb":4,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"builder","started":"<ms>","ended":"<ms>","outcome":"ok","threads":16,"exit":0}]
+  exit: 0
+  outcome: "ok"
+  updated: "<ms>"
+== owner-local ==
+args: -Class test -Local
+exit: 0
+stdout:
+  job: class test (given with -Class)
+  job: class test -> desktop (slot 1), waited <n> s
+  job: finished on desktop in <n> s, exit 0
+child env: CARGO_BUILD_JOBS= RUST_TEST_THREADS=
+runs.log:
+  owner-local|desktop|start
+  owner-local|desktop|exit 0
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-owner-local\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-owner-local\\child.ps1 0 0"
+  class: "test"
+  project: "app"
+  worktree: "owner-local"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "done"
+  wait: null
+  placement: {"kind":"owner","machine":"desktop","preferred":"builder","reason":"owner asked (-Local)","skipped":[],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"desktop","started":"<ms>","ended":"<ms>","outcome":"ok","exit":0}]
+  exit: 0
+  outcome: "ok"
+  updated: "<ms>"
+== desktop-only-first ==
+args: -Class desktop-only
+exit: 0
+stdout:
+  job: class desktop-only (given with -Class)
+  job: class desktop-only -> desktop (slot 1), waited <n> s
+  job: finished on desktop in <n> s, exit 0
+child env: CARGO_BUILD_JOBS= RUST_TEST_THREADS=
+runs.log:
+  desktop-only-first|desktop|start
+  desktop-only-first|desktop|exit 0
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "run"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-desktop-only-first\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-desktop-only-first\\child.ps1 0 0"
+  class: "desktop-only"
+  project: "app"
+  worktree: "desktop-only-first"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "done"
+  wait: null
+  placement: {"kind":"fixed","machine":"desktop","preferred":"desktop","reason":"class desktop-only runs on the dispatcher (desktop) only","skipped":[],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"desktop","started":"<ms>","ended":"<ms>","outcome":"ok","exit":0}]
+  exit: 0
+  outcome: "ok"
+  updated: "<ms>"
+== fail-first-fails ==
+args: -Class test -FailFirst
+exit: 1
+stdout:
+  job: class test (given with -Class)
+  job: class test -> builder (slot 1), waited <n> s
+  job: finished on builder in <n> s, exit 1
+child env: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16
+runs.log:
+  fail-first-fails|builder|start
+  fail-first-fails|builder|exit 1
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-fail-first-fails\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-fail-first-fails\\child.ps1 1 0"
+  class: "test"
+  project: "app"
+  worktree: "fail-first-fails"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "failed"
+  wait: null
+  placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"builder","started":"<ms>","ended":"<ms>","outcome":"failed","threads":16,"exit":1}]
+  exit: 1
+  outcome: "failed"
+  updated: "<ms>"
+  expect: "fail"
+== fail-first-passes ==
+args: -Class test -FailFirst
+exit: 0
+stdout:
+  job: class test (given with -Class)
+  job: class test -> builder (slot 1), waited <n> s
+  job: finished on builder in <n> s, exit 0
+child env: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16
+runs.log:
+  fail-first-passes|builder|start
+  fail-first-passes|builder|exit 0
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-fail-first-passes\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-fail-first-passes\\child.ps1 0 0"
+  class: "test"
+  project: "app"
+  worktree: "fail-first-passes"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "done"
+  wait: null
+  placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"builder","started":"<ms>","ended":"<ms>","outcome":"ok","threads":16,"exit":0}]
+  exit: 0
+  outcome: "ok"
+  updated: "<ms>"
+  expect: "fail"
+== plain-failure ==
+args: -Class test
+exit: 1
+stdout:
+  job: class test (given with -Class)
+  job: class test -> builder (slot 1), waited <n> s
+  job: finished on builder in <n> s, exit 1
+child env: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16
+runs.log:
+  plain-failure|builder|start
+  plain-failure|builder|exit 1
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-plain-failure\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-plain-failure\\child.ps1 1 0"
+  class: "test"
+  project: "app"
+  worktree: "plain-failure"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "failed"
+  wait: null
+  placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"builder","started":"<ms>","ended":"<ms>","outcome":"failed","threads":16,"exit":1}]
+  exit: 1
+  outcome: "failed"
+  updated: "<ms>"
+== exit-3-is-a-result ==
+args: -Class test
+exit: 3
+stdout:
+  job: class test (given with -Class)
+  job: class test -> builder (slot 1), waited <n> s
+  job: finished on builder in <n> s, exit 3
+child env: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16
+runs.log:
+  exit-3-is-a-result|builder|start
+  exit-3-is-a-result|builder|exit 3
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-exit-3-is-a-result\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-exit-3-is-a-result\\child.ps1 3 0"
+  class: "test"
+  project: "app"
+  worktree: "exit-3-is-a-result"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "failed"
+  wait: null
+  placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"builder","started":"<ms>","ended":"<ms>","outcome":"failed","threads":16,"exit":3}]
+  exit: 3
+  outcome: "failed"
+  updated: "<ms>"
+== time-limit ==
+args: -Class test -Limit 1
+exit: 124
+stdout:
+  job: class test (given with -Class)
+  job: class test -> builder (slot 1), waited <n> s
+  job: finished on builder in <n> s, exit 124
+child env: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16
+runs.log:
+  time-limit|builder|start
+  time-limit|builder|timeout
+journal entry (volatile values replaced):
+  schema: "job-journal/1"
+  id: "<id>"
+  parent: null
+  kind: "test"
+  label: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-time-limit\\child.ps1"
+  command: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <work>\\fake-time-limit\\child.ps1 0 30"
+  class: "test"
+  project: "app"
+  worktree: "time-limit"
+  origin: {"machine":"desktop","pid":"<pid>","pidStart":"<ms>"}
+  owner: {"pid":"<pid>","pidStart":"<ms>"}
+  state: "failed"
+  wait: null
+  placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+  times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
+  attempts: [{"n":1,"machine":"builder","started":"<ms>","ended":"<ms>","outcome":"limit","threads":16,"exit":124,"reason":"time limit 1 s"}]
+  exit: 124
+  outcome: "limit"
+  updated: "<ms>"
