@@ -286,10 +286,42 @@ try {
 } finally { $held9.Dispose() }
 Assert-True ($nBefore -eq 6) 'busy: three commands with a family each are six entries (the setup)'
 Assert-True ($got9 -eq $false) 'busy: Add-NeedSample on a store it cannot read returns $false'
-Assert-True ($null -eq $rd9) 'busy: Read-NeedStore answers nothing for it (and caches nothing)'
+Assert-True (@($rd9.entries).Count -eq 6) 'busy: Read-NeedStore still reads a file that a writer holds open (it opens with every share, so it never blocks that writer)'
 Assert-True (([Convert]::ToBase64String([IO.File]::ReadAllBytes($p9))) -ceq ([Convert]::ToBase64String($before)) -and -not (Test-Path "$p9.bad")) 'busy: the file is byte for byte what it was (the six entries remain), no .bad'
 Assert-True (Add-NeedSample $d9 (New-S @{ Now = ($t0 + 9000); Command = @('cargo', 'build', '-p', 'late') })) 'busy: free again, the next sample is stored'
 Assert-Equal @((Get-Store $d9).entries).Count 8 'busy: ... next to the six it had'
+
+# the rename: a holder that shares no Delete (an older controller, a scan) makes File.Replace fail for a moment, so the writer tries 3 times, 20 ms apart, under its lock
+$dRn = New-TestRoot; [void](Add-NeedSample $dRn (New-S)); $pRn = Join-Path $dRn 'needs.json'
+$heldRn = New-Object IO.FileStream $pRn, 'Open', 'Read', 'Read'
+$script:NeedHook = { param($n, $a) if ($n -eq 'replace' -and $a -eq 2) { $heldRn.Dispose() } }.GetNewClosure()      # the holder lets go before the second try
+try { $gotRn = Add-NeedSample $dRn (New-S @{ Now = ($t0 + 1000); PeakMb = 900 }) } finally { $script:NeedHook = $null; $heldRn.Dispose() }
+Assert-True $gotRn 'rename: a store that a holder (no Delete share) releases before the second try is written'
+Assert-Equal @(@((Get-Store $dRn).entries | Where-Object kind -eq 'exact')[0].samples).Count 2 'rename: ... with the new sample in it'
+Assert-True (@(Get-ChildItem $dRn -Filter 'needs.json.*.tmp').Count -eq 0) 'rename: ... and no temp file left'
+$beforeRn = [Convert]::ToBase64String([IO.File]::ReadAllBytes($pRn))
+$heldRn = New-Object IO.FileStream $pRn, 'Open', 'Read', 'Read'
+try { $gotRn2 = Add-NeedSample $dRn (New-S @{ Now = ($t0 + 2000); PeakMb = 950 }) } finally { $heldRn.Dispose() }
+Assert-True (-not $gotRn2) 'rename: a holder that stays through all 3 tries drops the sample (no throw)'
+Assert-True (([Convert]::ToBase64String([IO.File]::ReadAllBytes($pRn)) -ceq $beforeRn) -and -not (Test-Path "$pRn.bad") -and @(Get-ChildItem $dRn -Filter 'needs.json.*.tmp').Count -eq 0) 'rename: ... the store is byte for byte what it was, no .bad, no temp file'
+
+# the reader: a file it cannot open (held exclusively, as in a rename or a scan) answers with the last store this process read, else nothing; a store that is gone is none
+$dRd = New-TestRoot; $pRd = Join-Path $dRd 'needs.json'
+[void](Add-NeedSample $dRd (New-S))
+$rd1 = Read-NeedStore $dRd
+[void](Add-NeedSample $dRd (New-S @{ Now = ($t0 + 1000); PeakMb = 900 }))
+$exclRd = New-Object IO.FileStream $pRd, 'Open', 'Read', 'None'
+try {
+    $rdWarm = Read-NeedStore $dRd
+    $script:NeedStoreCache.Remove($pRd)
+    $rdCold = Read-NeedStore $dRd
+    $coldCached = $script:NeedStoreCache.ContainsKey($pRd)
+} finally { $exclRd.Dispose() }
+Assert-True ([object]::ReferenceEquals($rd1, $rdWarm)) 'reader: a file busy during a rename answers with the last store this process read, not nothing'
+Assert-True ($null -eq $rdCold -and -not $coldCached) 'reader: ... and with nothing when it never read one (the class table applies), caching nothing'
+Assert-True (@(@((Read-NeedStore $dRd).entries)[0].samples).Count -eq 2) 'reader: free again, the next read is the new store'
+Remove-Item -LiteralPath $pRd
+Assert-True ($null -eq (Read-NeedStore $dRd) -and -not $script:NeedStoreCache.ContainsKey($pRd)) 'reader: a store that is gone is none, and is forgotten'
 
 # L1: a poisoned sample (a field that is no number) is dropped, it does not stop every later write, and no .bad is made
 function New-FixSample([long]$t, $peak = 500) { [ordered]@{ t = $t; outcome = 'ok'; sec = 10; peakMemMb = $peak; avgCores = 1; peakCores = 1; cpuSec = 10 } }
@@ -344,6 +376,30 @@ try {
 } finally { $script:NeedFastJson = $null }
 Assert-Equal @(@((Get-Store $dF).entries | Where-Object key -eq 'p').samples | ForEach-Object { $_.peakMemMb }) @(600) 'json fallback: ... and a poisoned sample is dropped there too'
 Assert-Equal @(@((Get-Store $dF).entries | Where-Object kind -eq 'family')[0].samples).Count 1 'json fallback: a store written by one path is read by the other, the family entry takes the sample'
+
+# the fast serializer really runs on Windows PowerShell 5.1: a PSObject wrapper anywhere in the model made it throw ("circular reference ... PSParameterizedProperty")
+# and every write fell back to ConvertTo-Json (200-460 ms under the lock in a fresh process). pwsh 7 has no such assembly and always writes with ConvertTo-Json.
+$wantWriter = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'fast' } else { 'fallback' }
+$weirdKey = "cargo test -p cr$([char]0xE9)te $([char]::ConvertFromUtf32(0x1F980)) a&b<c>'d`"e\f"
+function Test-Writer([string]$what, [scriptblock]$write) {
+    $script:NeedLastWriter = ''
+    $stored = & $write
+    Assert-True ($stored -and $script:NeedLastWriter -ceq $wantWriter) "serializer: $what is written by the $wantWriter writer (got '$script:NeedLastWriter')"
+}
+$dW = New-TestRoot
+Test-Writer 'a first write (no file)' { Add-NeedSample $dW (New-S) }
+Test-Writer 'a write to an existing store, the same entries' { Add-NeedSample $dW (New-S @{ Now = ($t0 + 1000); PeakMb = 900 }) }
+Test-Writer 'a write that adds entries to it' { Add-NeedSample $dW (New-S @{ Now = ($t0 + 2000); Command = @('cargo', 'build', '-p', 'other') }) }
+$dW2 = New-TestRoot
+Write-Fixture $dW2 @((New-FixEntry 'untouched' @((New-FixSample ($t0 - 1000))) $t0), (New-FixEntry 'empty' @() $t0)) ($t0 - 2 * 3600000)
+Test-Writer 'a write that sweeps a store (untouched and empty entries)' { Add-NeedSample $dW2 (New-S) }
+Assert-Equal @((Get-Store $dW2).entries | ForEach-Object { $_.key } | Sort-Object) @('cargo test -p core --lib', 'cargo test -p core --lib', 'untouched') 'serializer: ... and the sweep dropped the empty entry'
+$dW3 = New-TestRoot
+Test-Writer 'a write with characters JSON escapes (accents, a surrogate pair, & < > quotes, a backslash)' { Add-NeedSample $dW3 (New-S @{ Key = @{ Exact = $weirdKey; Family = '' } }) }
+Assert-True (@((Get-Store $dW3).entries)[0].key -ceq $weirdKey) 'serializer: ... and ConvertFrom-Json reads the key back as it was'
+$script:NeedFastJson = $false
+try { [void](Add-NeedSample $dW3 (New-S @{ Now = ($t0 + 1000); Key = @{ Exact = $weirdKey; Family = '' } })) } finally { $script:NeedFastJson = $null }
+Assert-True (@((Get-Store $dW3).entries).Count -eq 1 -and @((Get-Store $dW3).entries)[0].key -ceq $weirdKey -and @(@((Get-Store $dW3).entries)[0].samples).Count -eq 2) 'serializer: ... and the other writer keeps it (a store from one path is written on by the other)'
 
 # H1: the cost of a write. A store of about 1 MB (700 entries of 10 samples) is cut to the size limit by one write, in well under a second; at the limit a write costs
 # about the same. The figures are printed. Two processes writing at the same time both store their sample.
@@ -417,6 +473,97 @@ Assert-True ((($outA + $outB) -split 'waited=True').Count -eq 2) 'writers: exact
 $stC = Get-Store $dC
 Assert-Equal @($stC.entries | ForEach-Object { $_.key } | Sort-Object) @('family a', 'family b', 'job a', 'job b') 'writers: the store holds both samples'
 Assert-True (-not (Test-Path (Join-Path $dC 'needs.json.bad')) -and @(Get-ChildItem $dC -Filter 'needs.json.*.tmp').Count -eq 0) 'writers: no .bad, no temp file left'
+
+# Fresh processes, as the ends of jobs are: each one loads the library, then writes once. A writer waits for the `go` file (no sleeps to guess a start), so they all
+# start together; a reader process spins on the store. Child processes run Windows PowerShell 5.1 (the fast writer).
+$dX = New-TestRoot
+$childFresh = Join-Path $dX 'fresh-writer.ps1'
+Write-TestFile $childFresh @'
+param([string]$Lib, [string]$Dir, [string]$Sync, [string]$Me, [long]$NowAt)
+. $Lib
+[IO.File]::WriteAllText("$Sync\ready-$Me", 'x')
+$until = [DateTime]::UtcNow.AddSeconds(120)
+while (-not [IO.File]::Exists("$Sync\go") -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 2 }
+$at = @{ locked = -1.0 }; $sw = [Diagnostics.Stopwatch]::StartNew()
+$script:NeedHook = { param($n, $a) if ($n -eq 'locked') { $at.locked = $sw.Elapsed.TotalMilliseconds } }.GetNewClosure()
+$ok = Add-NeedSample $Dir @{ Machine = 'builder'; Os = 'windows'; Class = 'unit'; Key = @{ Exact = "fresh $Me"; Family = "fresh family $Me" }; Outcome = 'ok'; Sec = 30; PeakMb = 800; AvgCores = 1; PeakCores = 1; CpuSec = 30; Now = $NowAt; LockSeconds = 90 }
+$total = $sw.Elapsed.TotalMilliseconds
+Write-Output ("stored=$ok writer=$script:NeedLastWriter total={0} held={1}" -f [int]$total, [int]($total - $at.locked))
+'@
+$childReader = Join-Path $dX 'spinning-reader.ps1'
+Write-TestFile $childReader @'
+param([string]$Lib, [string]$Dir, [string]$Sync)
+. $Lib
+$p = Join-Path $Dir 'needs.json'
+$first = Read-NeedStore $Dir
+$reads = 0; $nulls = 0
+[IO.File]::WriteAllText("$Sync\reader-ready", $(if ($first) { 'store' } else { 'none' }))
+$until = [DateTime]::UtcNow.AddSeconds(150)
+while (-not [IO.File]::Exists("$Sync\stop") -and [DateTime]::UtcNow -lt $until) {
+    $hit = $script:NeedStoreCache[$p]; if ($hit) { $hit.Stamp = '' }      # the file is opened every round; the last store read stays, as it does for a poll across a rename
+    $reads++
+    if ($null -eq (Read-NeedStore $Dir)) { $nulls++ }
+}
+Write-Output "reads=$reads nulls=$nulls"
+'@
+function Start-TestPs([string]$script, [string[]]$argv) {
+    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', ('-NoProfile -ExecutionPolicy Bypass -File "' + $script + '" ' + (($argv | ForEach-Object { '"' + $_ + '"' }) -join ' '))
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    @{ P = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
+}
+function Wait-TestPs($c, [int]$ms = 180000) {      # the output of a child that ended, 'timeout' (the child is killed, by its pid) when it did not
+    if (-not $c.P.WaitForExit($ms)) { try { $c.P.Kill() } catch { }; return 'timeout' }
+    $c.P.WaitForExit(); ($c.Out.Result + $c.Err.Result).Trim()
+}
+function Wait-TestFile([string]$path, [int]$seconds = 120) {
+    $until = [DateTime]::UtcNow.AddSeconds($seconds)
+    while (-not [IO.File]::Exists($path) -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 5 }
+    [IO.File]::Exists($path)
+}
+$libPath = Join-Path $root 'lib\job-needs.ps1'
+
+# 8 writer processes at the end of their jobs, all released together onto a store at its size limit: every sample is stored, by the fast writer
+$dN = New-TestRoot; $syncN = New-TestRoot
+[void](New-BigFixture $dN ($t0 + 700000) 262000)
+$ws = @(1..8 | ForEach-Object { Start-TestPs $childFresh @($libPath, $dN, $syncN, "$_", "$($t0 + 800000 + $_)") })
+$allReady = @(1..8 | ForEach-Object { Wait-TestFile (Join-Path $syncN "ready-$_") }) -notcontains $false
+[IO.File]::WriteAllText((Join-Path $syncN 'go'), 'x')
+$outs = @($ws | ForEach-Object { Wait-TestPs $_ })
+Assert-True $allReady 'fresh writers: all 8 processes were ready before they were released'
+Assert-True (@($outs | Where-Object { $_ -match '^stored=True writer=fast ' }).Count -eq 8) "fresh writers: all 8 stored their sample with the fast writer ($(($outs | ForEach-Object { $_ -replace '\s+', ' ' }) -join ' | '))"
+$keysN = @((Get-Store $dN).entries | ForEach-Object { $_.key })
+Assert-True (@(1..8 | Where-Object { $keysN -contains "fresh $_" -and $keysN -contains "fresh family $_" }).Count -eq 8) 'fresh writers: the store holds the exact and the family entry of each of the 8'
+Assert-True ((Get-Item (Join-Path $dN 'needs.json')).Length -le 262144 -and -not (Test-Path (Join-Path $dN 'needs.json.bad')) -and @(Get-ChildItem $dN -Filter 'needs.json.*.tmp').Count -eq 0) 'fresh writers: the store is within its size limit, no .bad, no temp file left'
+
+# one fresh process writing alone to a store at its limit with no sweep due: the cost of a job's end (the figures go to docs/needs.md, "Limits")
+$freshMs = @()
+foreach ($bytes in 262000, 205000) {      # (262000: over 90% of the limit, so the write also cuts the store to 80%; 205000: about what a cut leaves, the usual write)
+    $runs = @(1..3 | ForEach-Object {
+        $dOne = New-TestRoot; $syncOne = New-TestRoot; [void](New-BigFixture $dOne ($t0 + 700000) $bytes)
+        [IO.File]::WriteAllText((Join-Path $syncOne 'go'), 'x')
+        Wait-TestPs (Start-TestPs $childFresh @($libPath, $dOne, $syncOne, "$_", "$($t0 + 800000)"))
+    })
+    $freshMs += $runs
+    Write-Host "info - one fresh process, one write to a $([int]($bytes / 1024)) KB store, no sweep due (total = from the call to its return, held = under the lock): $(($runs | ForEach-Object { $_ -replace '\s+', ' ' }) -join ' | ') ms"
+}
+Assert-True (@($freshMs | Where-Object { $_ -match '^stored=True writer=fast ' }).Count -eq 6) 'fresh writer: alone, six times, it stores with the fast writer'
+
+# a reader spinning on the store (it opens the file every round) while 100 writes happen: no write is lost to a sharing violation, and the reader never gets nothing
+$dRace = New-TestRoot; $syncRace = New-TestRoot
+[void](Add-NeedSample $dRace (New-S))
+$rdr = Start-TestPs $childReader @($libPath, $dRace, $syncRace)
+$rdrReady = Wait-TestFile (Join-Path $syncRace 'reader-ready')
+$storedRace = 0
+foreach ($i in 1..100) { if (Add-NeedSample $dRace (New-S @{ Now = ($t0 + $i); Key = @{ Exact = "race $i"; Family = 'race family' } })) { $storedRace++ } }
+[IO.File]::WriteAllText((Join-Path $syncRace 'stop'), 'x')
+$rdrOut = Wait-TestPs $rdr 60000
+Write-Host "info - the spinning reader: $rdrOut"
+Assert-True ($rdrReady -and $rdrOut -match '^reads=(\d+) nulls=(\d+)$' -and [int]$Matches[1] -gt 0) 'reader race: the reader process ran next to the writes'
+Assert-True ($rdrOut -match 'nulls=0$') 'reader race: the reader never got nothing once the store existed'
+Assert-Equal $storedRace 100 'reader race: all 100 writes were stored (a reader never makes the rename fail)'
+$keysRace = @((Get-Store $dRace).entries | ForEach-Object { $_.key })
+Assert-True (@(1..100 | Where-Object { $keysRace -contains "race $_" }).Count -eq 100) 'reader race: ... and all 100 entries are in the store'
 
 # the sample of a direct run (mq remote: lib/remote-main.ps1 builds $st.Need, Exit-With adds the outcome and the runner's figures)
 $dD = New-TestRoot

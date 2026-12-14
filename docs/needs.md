@@ -72,18 +72,29 @@ the exact key with 1 usable sample, then the family with 2, then the class table
   entries, the least recently used first out (`used` is the last sample written to the entry), and **at most `MaxBytes` (256 KB)**: a write that would pass it measures each
   entry once and keeps the most recently used ones down to 80% of the limit (so the next writes do not measure again). An entry over 16 KB (a command line of that size) is
   never stored. About 150 entries of 10 samples fill it; a store of short jobs holds the full 1000.
+  **The age limit is not a promise to readers.** The age of samples is checked for the entries a write touches, and over the whole store only once an hour (the sweep
+  runs on a write, never on a read), so the file may hold samples older than `MaxAgeDays` (an entry nobody ran for weeks, until the next sweep): **a reader filters by
+  age itself.**
 - **Cost.** One write reads and writes at most 256 KB (JSON through `System.Web.Extensions`' serializer on Windows PowerShell 5.1, `ConvertFrom-Json` elsewhere), trims
   only the entries of its sample, and checks the age of every other entry once an hour (the `swept` stamp, epoch ms, in the file; a file without it is swept at its next
-  write). Measured on the laptop (PS 5.1, `test/needs.test.ps1` prints them): 40-50 ms at the size limit, 140-170 ms for the one write that cuts a 1 MB store
-  to the limit, about 200 ms for the first write of an older store that has no stamp. Before this the cost was 0.8-1 s at 1 MB and 10 s above it, under the lock.
-  The store stays one file (not one append-only file per key): one read, one rename, and a cut that sees every entry.
-- **Writing.** Under `needs.lock` (an exclusive open, tried every 50 ms for 2 s), through a temp file and a rename; the stale `needs.json.<pid>.tmp` of a dead writer are
-  deleted under the lock. No lock in time: the sample is dropped, never a failed job. Nothing in it throws. **A store that exists but cannot be read (held open, no access)
+  write). **Measured in a fresh process per write, as a job's end runs it** (laptop, PS 5.1; `test/needs.test.ps1` prints them), 256 KB store, no sweep due: **87-108 ms
+  under the lock** (200 KB: 87-90 ms; 256 KB, which also cuts the store to 80%: 98-108 ms), and 340-390 ms from the call to its return, because the first run of every
+  step (loading the serializer's assembly, compiling the functions) is paid once per process, **before** the lock (`Initialize-NeedWriter`). Eight such processes released
+  together on a 256 KB store all store their sample (the last one returns after 1.2 s, the lock wait 2 s is not reached). Before this fix every write threw in the fast
+  serializer (a PSObject wrapper in the model) and fell back to `ConvertTo-Json`: 200-460 ms under the lock in a fresh process, and samples lost with about 8 writers.
+  In one process that writes again and again (the tests): 30-55 ms at the size limit, 90-150 ms for the one write that cuts a 1 MB store to the limit, about 200-240 ms
+  for the first write of an older store that has no stamp. The store stays one file (not one append-only file per key): one read, one rename, and a cut that sees every entry.
+- **Writing.** Under `needs.lock` (an exclusive open, tried every 50 ms for 2 s), through a temp file and a rename (3 tries, 20 ms apart, when a holder that shares no Delete
+  blocks it); the stale `needs.json.<pid>.tmp` of a dead writer are deleted under the lock. The serializer's assembly is loaded **before** the lock is taken. The fast
+  writer is used on Windows PowerShell 5.1 only (`PSEdition` Desktop); `$script:NeedLastWriter` says which one made the last text (`fast` or `fallback`), and the tests assert
+  `fast` there. No lock in time: the sample is dropped, never a failed job. Nothing in it throws. **A store that exists but cannot be read (held open, no access)
   is never written**: the sample is dropped and the file stays as it is. Only a file that is not a store at all (not JSON, no `schema`, `entries` not a list) is moved to
   `needs.json.bad` (an older `.bad` is replaced), by the holder of the lock, and the store starts afresh.
-- **Reading.** `Read-NeedStore <dir>`, cached by the file's write time and size, so a poll costs a stat. A reader takes no lock and **never changes a file**: it answers
-  `$null` (the class table applies), with one warning per process, for a file that is busy, not JSON, or of a schema it does not know. **A schema `job-needs/<n>` other than 1
-  (a newer controller sharing the folder) is read-only for this code: not renamed, not written, its samples dropped.**
+- **Reading.** `Read-NeedStore <dir>`, cached by the file's write time and size, so a poll costs a stat. A reader takes no lock and **never changes a file**. It opens the
+  file with every share (Read, Write, Delete), so it never makes a writer's rename fail. A file that is busy or missing at the instant of a rename (4 tries, 20 ms apart; a
+  store this process read before is looked for 3 times before it counts as gone) answers with **the last store this process read**; a store it never read is `$null`.
+  It answers `$null` (the class table applies), with one warning per process, for a file that is not JSON or of a schema it does not know. **A schema `job-needs/<n>` other
+  than 1 (a newer controller sharing the folder) is read-only for this code: not renamed, not written, its samples dropped.**
 - **Where the jobs folder is.** `Get-JobsDir`: `MQ_JOBS_DIR`, else `machine-queue` under the temp folder (`%TEMP%` on Windows). Disk cleaners and `Storage Sense` may clear
   it, and the store with it; the store is a cache of what was measured, so it starts again, but set `MQ_JOBS_DIR` to a folder that is kept (for example under
   `%LOCALAPPDATA%`) to keep the history across cleanups. The default is not moved here: the queue's tickets live in the same folder.
