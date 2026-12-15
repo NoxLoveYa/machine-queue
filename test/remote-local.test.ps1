@@ -1849,6 +1849,17 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
         $hgOut = Invoke-Agent $m 'stop' @{ RunId = (Split-Path $hgRd -Leaf) } 60
         Check "runner busy after its result (Q5T L1, $($case.Name)): a stop that is not by hand ends the runner by pid and closes the run with its result: exit $($case.Code), not 3 (exit $(Read-File "$hgRd\exit"), infra: $(Read-File "$hgRd\infra"))" ($hgOut.Out -match 'RC-STOPPED' -and (Read-File "$hgRd\log") -match 'did not answer -Stop' -and (Read-File "$hgRd\exit") -eq $case.Code -and (Read-File "$hgRd\infra") -eq $case.Infra)
     }
+    # 10h. (Q6T nice) a hand stop that lands after the command ended on its own (exit 0; the runner is held 25 s after it) is 130 on both OSes, not the command's 0
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('-IdleLimit', '0', '-NoProgress', '0', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo @{ MQ_REMOTE_TEST_DELAY_AFTER_RUN_MS = 25000 }
+    Check 'hand stop after a natural exit (Q6T): the run starts' (Wait-Until { & $watch } 60)
+    $hnRd = (& $watch).FullName
+    try { $poller.P.Kill() } catch { }
+    Check 'hand stop after a natural exit (Q6T): the command ended on its own and the runner is held (no exit yet)' (Wait-Until { (Read-File "$hnRd\log") -match 'command took' -and -not (Test-Path "$hnRd\exit") } 60)
+    [void](Invoke-Agent $m 'stop' @{ RunId = (Split-Path $hnRd -Leaf); Why = 'hand' } 60)
+    Check 'hand stop after a natural exit (Q6T): the run ends' (Wait-Until { Test-Path "$hnRd\exit" } 60)
+    Check "hand stop after a natural exit (Q6T): 130 'stopped by hand', not the command's 0 (exit $(Read-File "$hnRd\exit"), infra: $(Read-File "$hnRd\infra"))" ((Read-File "$hnRd\exit") -eq '130' -and (Read-File "$hnRd\infra") -match 'stopped by hand')
+
     # the closers of a run whose runner is gone (`gone`, `prepare`), in the runner's order: hand 130, else result, else limit/hung 124, else 3; a torn result is ignored
     $dr = @{}
     $drIds = [ordered]@{ rl = '20261215-130040-ff01'; rh = '20261215-130041-ff02'; rn = '20261215-130042-ff03'; rt = '20261215-130043-ff04'; pr = '20261215-130044-ff05'; ph = '20261215-130045-ff06' }
