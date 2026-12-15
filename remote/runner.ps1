@@ -1017,17 +1017,19 @@ try {
         $gone = Get-WatchdogDeath
         if ($gone) { Log "the watchdog thread stopped while the command ran ($gone): its result is not trusted"; Set-Infra "the watchdog thread stopped: $gone"; $code = 3 }
     }
-    elseif (Test-Path "$RunDir\stop") {
-        # a stop comes first (as in Test-Abort): a `-Stop` that came with the busy flag is a hand stop (130, never run again), not a preemption (3, retried)
-        if (Test-StopByHand) { Log 'stopped by hand (-Stop)'; Set-Infra 'stopped by hand: -Stop'; $code = 130 }      # not infrastructure: never retried
-        else { Log 'stopped by -Stop'; Set-Infra 'stopped by -Stop'; $code = 3 }
+    elseif ((Test-Path "$RunDir\stop") -and (Test-StopByHand)) {
+        # a hand stop comes first (as in Test-Abort): a `-Stop` that came with the busy flag is a hand stop (130, never run again), not a preemption (3, retried)
+        Log 'stopped by hand (-Stop)'; Set-Infra 'stopped by hand: -Stop'; $code = 130      # not infrastructure: never retried
+    } elseif ((Test-Path "$RunDir\hung") -or (Test-Path "$RunDir\limit")) {
+        # the run's own watchdog ended it: a failed job (exit 124, never retried), not infrastructure; the reason is the one the journal and the poller print.
+        # It comes before a stop that is not by hand: a job that hit its limit never runs again, whatever stop landed after the watchdog wrote its file.
+        $why = (Get-Content -Raw "$(if (Test-Path "$RunDir\hung") { "$RunDir\hung" } else { "$RunDir\limit" })").Trim()
+        Log "stopped: $why"; Set-Infra $why; $code = 124
+    } elseif (Test-Path "$RunDir\stop") {
+        Log 'stopped by -Stop'; Set-Infra 'stopped by -Stop'; $code = 3
     } elseif (Test-Path "$RunDir\preempted") {
         $why = "the busy flag says '$((Get-Content -Raw "$RunDir\preempted").Trim())'"
         Log "stopped: $why; the job moves to another machine"; Set-Infra "preempted: $why"; $code = 3
-    } elseif ((Test-Path "$RunDir\hung") -or (Test-Path "$RunDir\limit")) {
-        # the run's own watchdog ended it: a failed job (exit 124, never retried), not infrastructure; the reason is the one the journal and the poller print
-        $why = (Get-Content -Raw "$(if (Test-Path "$RunDir\hung") { "$RunDir\hung" } else { "$RunDir\limit" })").Trim()
-        Log "stopped: $why"; Set-Infra $why; $code = 124
     }
     elseif (Test-Path "$RunDir\nopoller") {
         $why = "no poller for $((Get-Content -Raw "$RunDir\nopoller").Trim()) s (nobody follows this run)"

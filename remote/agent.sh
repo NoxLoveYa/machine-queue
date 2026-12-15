@@ -204,12 +204,13 @@ run_bounded() {
 # fails each ref is deleted alone, (3) the count is what a new listing no longer shows. Each call is ended after 30 s / 20 s (a hook that never ends); the first one that is ended
 # stops the rest, also of later calls in this run of the agent (REFS_HUNG: `prepare` closing several dead runs waits for one hook, not for each).
 # The seconds a bounded step may take: $1 (its own bound), or what is left of this call before the CALLER gives up on it (MQ_CALL_SEC, set by watchdog.sh: the caller's timeout, not the
-# watchdog's, which fires 20 s later; SECONDS counts from the start of this shell) less 3 s, when that is less; 0 = nothing is left. The ref deletions after a `stop` must not be the thing
+# watchdog's, which fires 20 s later; SECONDS counts from the start of this shell) less 10 s, when that is less; 0 = nothing is left. The 10 s: the caller's clock starts before the ssh handshake
+# (up to the 8 s ConnectTimeout), this shell's after it (agent.ps1: Get-CallLeftMs does the same). The wait and the ref deletions of a `stop` must not be the thing
 # that runs the call past its caller's timeout (the answer would be lost, the stop reported as failed though the run closed).
 time_left() {
   local l
   [ -n "$MQ_CALL_SEC" ] || { echo "$1"; return 0; }
-  l=$(( MQ_CALL_SEC - SECONDS - 3 )); [ "$l" -gt 0 ] || l=0
+  l=$(( MQ_CALL_SEC - SECONDS - 10 )); [ "$l" -gt 0 ] || l=0
   [ "$l" -lt "$1" ] && echo "$l" || echo "$1"
 }
 delete_refs() {
@@ -492,7 +493,8 @@ stop)
     # The runner's own worst case after TERM: the command's tree 5 s (TERM, then KILL) + the usage lock 2 s + the git sync's tree 5 s + the run's refs 20 s (remove_run_refs, a hook
     # that never ends) + the exit file = 32 s; 40 s covers it with room (the call's own timeout is 60 s).
     kill -TERM "$p" 2>/dev/null
-    i=0; while [ "$i" -lt 80 ] && [ ! -f "$RD/exit" ]; do sleep 0.5; i=$((i + 1)); done
+    wmax=$(( $(time_left 40) * 2 ))      # (40 s, or what the caller's timeout leaves)
+    i=0; while [ "$i" -lt "$wmax" ] && [ ! -f "$RD/exit" ]; do sleep 0.5; i=$((i + 1)); done
     if [ ! -f "$RD/exit" ]; then
       if is_runner "$pt" "$RD"; then
         cf="$(small "$RD/child")"; c="${cf%% *}"; cs=; [ "$cf" != "$c" ] && cs="${cf#* }"      # `child` is `<pid> <start>`

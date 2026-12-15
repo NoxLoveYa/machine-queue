@@ -1328,27 +1328,35 @@ rm -f "$N/root/repo.git/refs/mq-base/$NK.lock" "$N/root/wt/n/.git/refs/mq/base.l
 # Q3T 1: the runner deletes its refs in a `capped` git call (a hook that never ends); the call's `<pid> <start>` is in <run>/capped. A `-Stop` (TERM: on_stop) or a `kill -9` of the runner (the
 # watcher's dead-runner path) in the middle of it must end the git call's group too, not leave it with parent pid 1. The hook is taken away once the call hangs: the deletion that `finish` / the watcher
 # makes after it is quick, and only the first call's hook is what could be left.
-for QM in stop kill; do
-  HQ=$((600 + RANDOM % 300)); if [ $QM = stop ]; then QRUN=20261214-130009-aa000009; else QRUN=20261214-130010-aa000010; fi
+# (`late`: the stop comes during the deletion in `finish`, after the command ended on its own with 0; Q4T L1)
+for QM in stop kill late; do
+  HQ=$((600 + RANDOM % 300)); case $QM in stop) QRUN=20261214-130009-aa000009 ;; kill) QRUN=20261214-130010-aa000010 ;; late) QRUN=20261214-130011-aa000011 ;; esac
   cat > "$N/root/repo.git/hooks/reference-transaction" <<EOS
 #!/bin/bash
 [ "\$1" = prepared ] || exit 0
-if grep -q ' 0\{40\} refs/heads/wip-run/'; then exec sleep $HQ; fi
+if [ -f "$N/hook-on" ] && grep -q ' 0\{40\} refs/heads/wip-run/'; then exec sleep $HQ; fi
 exit 0
 EOS
   chmod +x "$N/root/repo.git/hooks/reference-transaction"
-  N_NOWAIT=1 n_run "$QRUN" "fq-$QM.txt" shared true
+  rm -f "$N/hook-on" "$N/late-go"; [ $QM = late ] || : > "$N/hook-on"
+  # (late: the command waits for a go file; the hook hangs only from then on, so the deletion before the command is quick and the one in `finish` hangs)
+  # (the command puts the run's ref back before it ends: the runner's deletion in `finish` has something to delete, and so runs the hook)
+  printf '#!/bin/bash\ni=0; while [ ! -f "%s" ] && [ $i -lt 600 ]; do sleep 0.2; i=$((i + 1)); done\ngit --git-dir "%s" update-ref "refs/heads/wip-run/%s" "$(git --git-dir "%s" rev-parse refs/mq-base/%s)"\n' "$N/late-go" "$N/root/repo.git" "$QRUN" "$N/root/repo.git" "$NK" > "$N/late-cmd.sh"
+  if [ $QM = late ]; then N_NOWAIT=1 n_run "$QRUN" "fq-$QM.txt" shared "bash $N/late-cmd.sh"; else N_NOWAIT=1 n_run "$QRUN" "fq-$QM.txt" shared true; fi
   QRD="$N/root/run/$QRUN"
+  if [ $QM = late ]; then wait_for "$QRD/child" '^[0-9]+ ' 300; track "$(cpid "$QRD/child")"; : > "$N/hook-on"; : > "$N/late-go"; wait_for "$QRD/log" 'command took' 300; fi
   wait_for "$QRD/capped" '^[0-9]+ [A-Z][a-z][a-z] ' 300
   track "$(cpid "$QRD/capped")"
   # (the hook must be hanging before it is taken away: `capped` is recorded when git starts, the hook runs a moment later)
   i=0; while ! pgrep -f "sleep $HQ" >/dev/null && [ $i -lt 300 ]; do sleep 0.2; i=$((i + 1)); done
   check "capped ended with its runner (Q3T 1, $QM): the hook of the refs deletion hangs while the run is stopped / killed" pgrep -f "sleep $HQ"
   rm -f "$N/root/repo.git/hooks/reference-transaction"
-  if [ $QM = stop ]; then env ACTION=stop ROOT="$N/root" RUN_ID="$QRUN" bash "$REMOTE_DIR/agent.sh" > "$N/stop-$QRUN.out" 2>&1
+  if [ $QM != kill ]; then env ACTION=stop ROOT="$N/root" RUN_ID="$QRUN" bash "$REMOTE_DIR/agent.sh" > "$N/stop-$QRUN.out" 2>&1
   else kill -KILL "$N_PID" 2>/dev/null; fi
   wait_for "$QRD/exit" '^[0-9]+$' 400
-  check "capped ended with its runner (Q3T 1, $QM): the run is closed (exit 3), no capped record and no hook process (sleep $HQ) is left" bash -c "grep -qx 3 '$QRD/exit' && [ ! -e '$QRD/capped' ] && ! pgrep -f 'sleep $HQ'"
+  # (a late stop, after the command `true` ended on its own with 0, keeps that 0 (Q4T L1); a stop before the command, or a killed runner, is 3)
+  QWANT=3; [ $QM = late ] && QWANT=0
+  check "capped ended with its runner (Q3T 1, $QM): the run is closed (exit $QWANT), no capped record and no hook process (sleep $HQ) is left" bash -c "grep -qx $QWANT '$QRD/exit' && [ ! -e '$QRD/capped' ] && ! pgrep -f 'sleep $HQ'"
   [ $QM = kill ] && check "capped ended with its runner (Q3T 1, kill -9): the watcher's log says it ended the runner's git call on the refs" grep -q 'its git call on the refs was ended' "$QRD/log"
   find "$N/root/repo.git" -name '*.lock' -delete 2>/dev/null
 done
@@ -1684,8 +1692,31 @@ echo "now" > "$RDSB/preempted"; echo hand > "$RDSB/stop"
 wait_for "$RDSB/exit" '^[0-9]+$' 300
 check "stop with busy (Q3T 7): stop (hand) and preempted both stand: the run ends with exit 130 'stopped by hand', not 3 'preempted'" bash -c "grep -qx 130 '$RDSB/exit' && grep -q 'stopped by hand' '$RDSB/infra'"
 
+# 15h (Q4T L1). A stop that is NOT by hand comes while the runner is held after the command (JOB_TEST_DELAY_AFTER_RUN_MS) and the run's own `limit` stands: the run ends with 124
+# 'time limit 2 s' (a job that hit its limit is never run again), not 3 (a requeue). Again with a command that ended on its own with 0: the stop does not turn that 0 into 3.
+RSL=20261215-130020-f110; RDSL="$W/root/run/$RSL"
+start_with "$RSL" sl1 "bash -c 'i=0; while [ \$i -lt 1500 ]; do sleep 0.2; i=\$((i + 1)); done'" "$(printf 'JOB_LIMIT=2\nJOB_IDLE_SECONDS=0\nJOB_POLL_LIMIT=300\nJOB_TEST_DELAY_AFTER_RUN_MS=30000')"
+wait_for "$RDSL/child" '^[0-9]+ ' 300; track "$(cpid "$RDSL/child")"
+wait_for "$RDSL/log" 'command took' 400
+check "limit then stop (Q4T L1): the limit ended the command (a limit file, no stop yet) and the runner is held" bash -c "[ -f '$RDSL/limit' ] && [ ! -f '$RDSL/stop' ] && [ ! -f '$RDSL/exit' ]"
+env ACTION=stop ROOT="$W/root" RUN_ID="$RSL" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RSL.out" 2>&1
+wait_for "$RDSL/exit" '^[0-9]+$' 300
+check "limit then stop (Q4T L1): a stop that is not by hand while limit stands: exit 124 'time limit 2 s', not 3" bash -c "grep -qx 124 '$RDSL/exit' && grep -qx 'time limit 2 s' '$RDSL/infra' && [ \"\$(cat '$RDSL/stop')\" = stop ]"
+RSK=20261215-130021-f111; RDSK="$W/root/run/$RSK"
+start_with "$RSK" sk1 "bash -c 'exit 0'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_POLL_LIMIT=300\nJOB_TEST_DELAY_AFTER_RUN_MS=30000')"
+wait_for "$RDSK/log" 'command took' 400
+env ACTION=stop ROOT="$W/root" RUN_ID="$RSK" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RSK.out" 2>&1
+wait_for "$RDSK/exit" '^[0-9]+$' 300
+check "command ended then stop (Q4T L1): a stop that is not by hand after the command ended on its own with 0: exit 0 (no infra), not 3" bash -c "grep -qx 0 '$RDSK/exit' && [ ! -s '$RDSK/infra' ]"
+
+# 15i (Q4T N1). time_left counts the caller's clock, which starts before the ssh handshake (up to 8 s): MQ_CALL_SEC less the shell's seconds less 10, at most its own bound, never below 0.
+eval "$(sed -n '/^time_left() {/,/^}/p' "$REMOTE_DIR/agent.sh")"
+check "time_left (Q4T N1): no caller timeout: the step's own bound" bash -c "$(declare -f time_left); unset MQ_CALL_SEC; [ \"\$(time_left 40)\" = 40 ]"
+check "time_left (Q4T N1): a 60 s caller at second 0 has 50 s left (10 s margin), a bound of 40 stays 40" bash -c "$(declare -f time_left); MQ_CALL_SEC=60; SECONDS=0; [ \"\$(time_left 100)\" = 50 ] && [ \"\$(time_left 40)\" = 40 ]"
+check "time_left (Q4T N1): at second 45 of a 60 s caller 5 s are left; at second 55 nothing (0, never negative)" bash -c "$(declare -f time_left); MQ_CALL_SEC=60; SECONDS=45; [ \"\$(time_left 40)\" = 5 ] && SECONDS=55 && [ \"\$(time_left 40)\" = 0 ]"
+
 # 15d (N4, Q3T 2). The ref deletion of a `stop` has only the time its call has left before the CALLER gives up (MQ_CALL_SEC, SECONDS), not before its watchdog (20 s later): a hook that never ends
-# cost it 30 s on top of the 40 s wait. Here the caller's timeout is 5 s and the watchdog's 25 s: the batch is given what is left (at most 2 s), is ended with the hook, and the call answers within 5 s.
+# cost it 30 s on top of the 40 s wait. Here the caller's timeout is 15 s and the watchdog's 35 s: the batch is given what is left (15 - 10 = 5 s at most), is ended with the hook, and the call answers within 15 s.
 HZ4=$((900 + RANDOM % 90)); NB="$ROOT_TMP/q2t-budget"; mkdir -p "$NB/root/run"
 git init -q --bare "$NB/root/repo.git"; mkdir -p "$NB/root/repo.git/hooks"
 cat > "$NB/root/repo.git/hooks/reference-transaction" <<EOS
@@ -1699,9 +1730,19 @@ RNB=20261215-130005-f106; mkdir -p "$NB/root/run/$RNB"
 git -C "$W/src" push -q "$NB/root/repo.git" "HEAD:refs/heads/wip-run/$RNB"
 printf '%s Mon Jan  1 00:00:00 2001' "$DEADPID" > "$NB/root/run/$RNB/pid"; : > "$NB/root/run/$RNB/claim"
 NB0=$SECONDS
-{ dog 25 5; cat "$REMOTE_DIR/agent.sh"; } | env ACTION=stop ROOT="$NB/root" RUN_ID="$RNB" bash -s > "$NB/stop.out" 2>&1
+{ dog 35 15; cat "$REMOTE_DIR/agent.sh"; } | env ACTION=stop ROOT="$NB/root" RUN_ID="$RNB" bash -s > "$NB/stop.out" 2>&1
 NBT=$((SECONDS - NB0))
-check "stop budget (Q2T N4, Q3T 2): a stop whose caller waits 5 s (its watchdog 25 s) answers within the 5 s although the ref deletion hangs ($NBT s), the run is closed (exit 3), no hook process is left" bash -c "grep -q '^RC-STOPPED' '$NB/stop.out' && grep -qx 3 '$NB/root/run/$RNB/exit' && [ $NBT -le 6 ] && ! pgrep -f 'sleep $HZ4'"
+check "stop budget (Q2T N4, Q3T 2): a stop whose caller waits 15 s (its watchdog 35 s) answers within the 15 s although the ref deletion hangs ($NBT s), the run is closed (exit 3), no hook process is left" bash -c "grep -q '^RC-STOPPED' '$NB/stop.out' && grep -qx 3 '$NB/root/run/$RNB/exit' && [ $NBT -le 15 ] && ! pgrep -f 'sleep $HZ4'"
+
+# 15j (Q4T N2). The wait of a `stop` for a live runner's exit file (40 s) is bounded by what the call has left: a runner that ignores TERM, a caller that waits 15 s (watchdog 35 s): the wait is
+# cut to 5 s (15 - 10), the runner is killed by pid, the run closed (exit 3), and the call answers within the 15 s.
+RNW=20261215-130022-f112; RDNW="$W/root/run/$RNW"; mkrun "$RNW" "x" 10
+bash -c 'trap "" TERM INT HUP; while :; do sleep 1; done' "$RDNW/bin/runner.sh" & NWL=$!; track "$NWL"
+printf '%s %s' "$NWL" "$(pstart_of "$NWL")" > "$RDNW/pid"
+NW0=$SECONDS
+{ dog 35 15; cat "$REMOTE_DIR/agent.sh"; } | env ACTION=stop ROOT="$W/root" RUN_ID="$RNW" bash -s > "$W/stop-$RNW.out" 2>&1
+NWT=$((SECONDS - NW0))
+check "stop wait (Q4T N2): a runner that ignores TERM and a 15 s caller: RC-STOPPED within the 15 s ($NWT s), the runner killed by pid, the run closed (exit 3)" bash -c "grep -q '^RC-STOPPED' '$W/stop-$RNW.out' && grep -qx 3 '$RDNW/exit' && grep -q 'killed by pid' '$RDNW/log' && [ $NWT -le 14 ] && ! kill -0 $NWL 2>/dev/null"
 
 # ---- the end: nothing this test started outlives it ----
 # every tracked process is ended (TERM, a bounded wait, KILL), then: no tracked pid lives, no process of this test's own process group is left (its descendants and orphans: a `sleep 300`

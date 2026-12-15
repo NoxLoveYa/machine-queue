@@ -1,3 +1,4 @@
+$MqCallSec = @@CALL@@      # the caller's own timeout in seconds (the limit less the margin): agent.ps1 reads it to know how much of the call is left (Get-CallLeftMs)
 $MqDog = [PowerShell]::Create()
 [void]$MqDog.AddScript({
     param([int]$me, [int]$sec)

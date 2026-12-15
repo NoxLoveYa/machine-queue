@@ -168,6 +168,14 @@ function Invoke-GitBounded([string[]]$a, [string]$text, [int]$ms) {
 # The time the ref deletions of this call may take in all (`prepare` closing several dead runs, behind a hook that never ends, would wait 50 s for each): $script:RefClock / $script:RefBudgetMs
 # are set by the action that wants a bound (`prepare`, ~30 s; what is left over, the prune deletes later). $ms = the time a git call would be given: the lesser of it and what is left.
 $script:RefClock = $null; $script:RefBudgetMs = 0; $script:RefHung = $false
+# The ms of this call that are left before its CALLER gives up on it, less 10 s: $MqCallSec (remote/watchdog.ps1: the caller's own timeout, not the watchdog's, which fires 20 s later) less the time
+# since this process started, less 10 s (the caller's clock starts before the ssh handshake, up to the 8 s ConnectTimeout; agent.sh: time_left does the same). -1 = no caller timeout known (no bound).
+# A `stop`'s waits and ref deletions must not be what runs the call past its caller's timeout (the answer would be lost, the stop reported as failed though the run closed).
+function Get-CallLeftMs {
+    if (-not $MqCallSec) { return -1 }
+    $up = 0.0; try { $up = ((Get-Date) - (Get-Process -Id $PID).StartTime).TotalSeconds } catch { }
+    [int][Math]::Max(0, ([int]$MqCallSec - 10 - $up) * 1000)
+}
 function Get-RefMs([int]$want) { if (-not $script:RefClock) { return $want }; [int][Math]::Max(0, [Math]::Min($want, $script:RefBudgetMs - $script:RefClock.ElapsedMilliseconds)) }
 # Deletes the refs $names from repo.git with `git update-ref --stdin`, one `delete <ref>` line per name, and returns how many are gone. A failure never fails the caller.
 # One `update-ref --stdin` is all or nothing: one ref that cannot be locked keeps every other one. So (1) a `.lock` file older than an hour under the ref folders of the names (and
@@ -512,6 +520,9 @@ switch ($Action) {
         if (Test-Path "$rd\exit") { Out-Line 'RC-STOPPED already finished'; exit 0 }
         $pt = Read-Small "$rd\pid"
         $rid = (Get-PidInfo $pt).Id
+        # What this call has left before its caller gives up bounds the wait for the runner and the ref deletions below (no caller timeout known: as before)
+        $leftMs = Get-CallLeftMs
+        if ($leftMs -ge 0) { $script:RefClock = [Diagnostics.Stopwatch]::StartNew(); $script:RefBudgetMs = $leftMs }
         # `stop` first, whatever the runner turns out to be: a live runner's watchdog reads it (and keeps ending the job while it stands),
         # and nothing below can undo it.
         # `Why` = hand: a person ran `mq remote -Stop`. The run then ends with exit 130, not 3: a stop by hand is not infrastructure, the queue does
@@ -526,7 +537,8 @@ switch ($Action) {
         if ($st -eq 'live') {
             # A live runner (same pid and start, its command line names this run): its watchdog ends the command's Job Object
             # within 2 s and the runner writes `exit` 3 itself. Only when it does not answer is it ended by pid.
-            for ($i = 0; $i -lt 24 -and -not (Test-Path "$rd\exit"); $i++) { Start-Sleep -Milliseconds 500 }
+            $waitMs = Get-RefMs 12000      # (12 s, or what the caller's timeout leaves)
+            for ($i = 0; $i * 500 -lt $waitMs -and -not (Test-Path "$rd\exit"); $i++) { Start-Sleep -Milliseconds 500 }
             if (-not (Test-Path "$rd\exit")) {
                 if ((Get-RunnerState $pt $rd) -eq 'live') { Stop-Process -Id $rid -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }   # its job objects close with it and take the command's tree, or the sync's git calls, down
                 Remove-RunLocks $rd $pt

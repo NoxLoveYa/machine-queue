@@ -289,6 +289,7 @@ Check 'ssh call: a call with a timeout over 480 s uses the long bootstrap' ((Get
 foreach ($os in $a, $b) {
     $w = Get-WatchdogText $os 80
     $ok = (Test-Ascii $w) -and ($w -match '\b80\b') -and ($os.Os -ne 'windows' -or ((Test-PsSyntax $w) -and $w -match 'Exit\(124\)')) -and ($os.Os -ne 'macos' -or ($w -notmatch "`r" -and $w -match '(?m)^MQ_CALL_SEC=60$' -and ((-not $bash) -or (Test-ShSyntax $w)) -and $w -match 'runner\\\.sh'))
+    if ($os.Os -eq 'windows') { Check "watchdog (windows, Q4T L2): names the caller's own timeout for the agent (`$MqCallSec = limit less the 20 s margin)" ($w -match '(?m)^\$MqCallSec = 60\b') }
     Check "watchdog ($($os.Os)): ASCII, parses, names its limit$(if ($os.Os -eq 'windows') { ', exits 124' } else { ', skips a runner, names the caller''s timeout (MQ_CALL_SEC = limit less the 20 s margin)' })" $ok
 }
 $pre = Get-AgentScript $a 'prepare' ([ordered]@{ Interactive = 0 })
@@ -428,6 +429,15 @@ $bq = Invoke-BoundedProcess $hx @('-NoProfile', '-Command', 'Write-Output hi; [C
 Check 'bounded process (M2): one that ends in time gives its exit code and both outputs' (-not $bq.TimedOut -and $bq.Code -eq 5 -and $bq.Out -match 'hi' -and $bq.Err -match 'oops')
 $bn = Invoke-BoundedProcess 'no-such-program-q7.exe' @() 5
 Check 'bounded process (M2): a program that cannot start is code 127 with the reason' (-not $bn.TimedOut -and $bn.Code -eq 127 -and $bn.Err)
+# Q4T N3: the call's child ends at once, but a process it started (an ssh ProxyCommand or ProxyJump) inherited its pipes and holds them: the answer is not waited for for ever (5 s per stream),
+# the call counts as lost (255), and nothing here blocks. (cmd's `start /b` hands its own stdout and stderr on to a ping that lives 40 s.)
+$realCallArgs = ${function:Get-CallArgs}
+function Get-CallArgs($m, [bool]$long = $false) { @{ File = 'cmd.exe'; Args = '/c start "" /b ping.exe -n 40 -l 31341 127.0.0.1' } }
+$sw3Start = Get-Date; $sw3 = [Diagnostics.Stopwatch]::StartNew()
+$r3 = Invoke-RemoteText $a 'x' 30
+Remove-Item Function:\Get-CallArgs; Set-Item Function:\Get-CallArgs $realCallArgs
+Check "Invoke-RemoteText (Q4T N3): a child that ended but whose pipe a grandchild holds: answered within 15 s ($([Math]::Round($sw3.Elapsed.TotalSeconds, 1)) s) as a lost call (255) that says why" ($r3.Code -eq 255 -and $r3.Err -match 'stayed open' -and $sw3.Elapsed.TotalSeconds -lt 15)
+foreach ($c in @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object { $_.CommandLine -like '*-l 31341*' -and $_.CreationDate -ge $sw3Start })) { Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue }
 
 # ---- scripts that travel: ASCII and parse ----
 foreach ($m in $a, $b) {

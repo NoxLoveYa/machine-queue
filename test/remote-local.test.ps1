@@ -1734,6 +1734,15 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     $hpOut = (Invoke-Agent $mh 'prepare' @{ Interactive = 0 } 150).Out
     $hpSec = [int]$swP.Elapsed.TotalSeconds
     Check "hung ref hook (Q7T 3): the prepare closes the old dead run within the bound ($hpSec s): exit 3, RC-OK" ($hpOut -match 'RC-OK' -and (Read-File "$dhp\exit") -eq '3' -and $hpSec -lt 75)
+    # Q4T L2: the ref deletion of a `stop` has only the time its call has left before the CALLER gives up ($MqCallSec, less 10 s and the time since the call started), not before its watchdog (20 s
+    # later): without it the batch alone would wait 30 s. The caller waits 20 s here: the answer comes within them, the run is closed (exit 3), the hook is ended with its git call.
+    $hb = '20261215-120005-ee06'
+    & { $ErrorActionPreference = 'Continue'; git --git-dir $hrg update-ref "refs/heads/wip-run/$hb" $seedH *> $null }
+    $dhb = New-DeadRun $hr $hb
+    $swB = [Diagnostics.Stopwatch]::StartNew()
+    $hbR = Invoke-Agent $mh 'stop' @{ RunId = $hb } 20
+    $hbSec = [int]$swB.Elapsed.TotalSeconds
+    Check "stop budget (Q4T L2): a stop whose caller waits 20 s answers RC-STOPPED within them ($hbSec s, code $($hbR.Code)) although the ref deletion hangs, and has written its exit (3)" ($hbR.Code -eq 0 -and $hbR.Out -match 'RC-STOPPED' -and (Read-File "$dhb\exit") -eq '3' -and $hbSec -lt 20)
     Check "hung ref hook (Q7T 3): no hook process (sleep $hz) is left" (Wait-Until { @(Get-CimInstance Win32_Process -Filter "Name='sleep.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match "sleep(\.exe)?""?\s+$hz" }).Count -eq 0 } 30)
     Remove-Item "$hrg\hooks\reference-transaction" -Force -ErrorAction SilentlyContinue
 
@@ -1812,6 +1821,18 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     [void](Wait-Remote (Start-Remote @('-Stop', (Split-Path $sbRd -Leaf))) 60)
     $r = Wait-Remote $poller 60
     Check "stop with busy (Q3T 7): the run ends with 130 (stopped by hand), not 3 (preempted) (exit $($r.Code), infra: $(Read-File "$sbRd\infra"))" ($r.Code -eq 130 -and (Read-File "$sbRd\infra") -match 'stopped by hand')
+
+    # 10f. (Q4T L1) a stop that is NOT by hand lands while the run's own `limit` stands (the runner is held 25 s after the command): the run ends with 124 'time limit 4 s' (a job that hit its limit is never
+    # run again), not 3 (a requeue). Nobody follows (the poller is killed): the runner's own limit ended the command, and the stop file is written by this test.
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('-Limit', '4', '-IdleLimit', '0', '-NoProgress', '0', '--', 'ping', '-n', '60', $marker, '127.0.0.1') $repo @{ MQ_REMOTE_TEST_DELAY_AFTER_RUN_MS = 25000 }
+    Check 'limit then stop (Q4T L1): the run is running' (Wait-Until { $d = & $watch; $d -and ((Get-Content "$($d.FullName)\state" -ErrorAction SilentlyContinue) -eq 'running') })
+    $slRd = (& $watch).FullName
+    try { $poller.P.Kill() } catch { }
+    Check 'limit then stop (Q4T L1): the runner ended the command at its limit (limit file) and is held' (Wait-Until { (Test-Path "$slRd\limit") -and (Read-File "$slRd\log") -match 'command took' } 60)
+    [IO.File]::WriteAllText("$slRd\stop", 'stop')
+    Check 'limit then stop (Q4T L1): the run ends' (Wait-Until { Test-Path "$slRd\exit" } 60)
+    Check "limit then stop (Q4T L1): a stop that is not by hand while limit stands: exit 124 'time limit 4 s', not 3 (exit $(Read-File "$slRd\exit"), infra: $(Read-File "$slRd\infra"))" ((Read-File "$slRd\exit") -eq '124' -and (Read-File "$slRd\infra") -eq 'time limit 4 s')
 
     # 12. a lock folder with no pid file dated in the future (the clock stepped back) is old: the grace of 10 s does not grow with the step, prune takes it over and deletes the stale folder
     New-Item -ItemType Directory -Force "$zr\wt\lg-stale", "$zr\lock\lg-stale" | Out-Null
