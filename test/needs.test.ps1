@@ -196,7 +196,12 @@ $d4 = New-TestRoot
 [void](Add-NeedSample $d4 (New-S @{ Now = ($t0 + 29 * $day); PeakMb = 222 }))
 Assert-Equal @(@((Get-Store $d4).entries | Where-Object kind -eq 'exact')[0].samples).Count 2 'store: a sample 29 days old stays'
 [void](Add-NeedSample $d4 (New-S @{ Now = ($t0 + 31 * $day); PeakMb = 333 }))
-Assert-Equal @(@((Get-Store $d4).entries | Where-Object kind -eq 'exact')[0].samples | ForEach-Object { $_.peakMemMb }) @(222, 333) 'store: a sample over 30 days old (MaxAgeDays) goes'
+# (the store's age clock moves at most one day per sweep, whatever the writer's clock says: a store idle for 29 days keeps the 31-day-old sample in its file for now; the readers do not count it)
+Assert-Equal @(@((Get-Store $d4).entries | Where-Object kind -eq 'exact')[0].samples | ForEach-Object { $_.peakMemMb }) @(111, 222, 333) 'store: a sample over 30 days old (MaxAgeDays) stays in the file while the store''s age clock catches up (one day per sweep) ...'
+$kD4 = @{ Exact = 'cargo test -p core --lib'; Family = 'cargo test -p core --lib' }
+Assert-Equal (Get-NeedEstimate (Read-NeedStore $d4) 'builder' $kD4 $null ($t0 + 31 * $day)).Runs 2 'store: ... and the estimate does not count it (the reader filters by the real age: 2 runs)'
+foreach ($i in 1..3) { [void](Add-NeedSample $d4 (New-S @{ Now = ($t0 + 31 * $day + $i * 61 * 60000); PeakMb = 400 + $i })) }
+Assert-Equal @(@((Get-Store $d4).entries | Where-Object kind -eq 'exact')[0].samples).Count 6 'store: ... it is still there after three more hourly sweeps (the age clock is 5 days on, the window of 10 not full); it goes when the clock has caught up (see the idle store of 50 days)'
 $d4b = New-TestRoot
 [void](Add-NeedSample $d4b (New-S @{ Now = $t0; Config = @{ Presets = @('cargo'); Window = 3; MaxAgeDays = 1 } }))
 [void](Add-NeedSample $d4b (New-S @{ Now = ($t0 + 2 * $day); Command = @('cargo', 'build'); Config = @{ Presets = @('cargo'); Window = 3; MaxAgeDays = 1 } }))
@@ -953,8 +958,12 @@ $script:NeedWarned = $false
 $wC1 = @(Add-NeedSample $dC1 (New-SK 'toolc x' ($t0 + 40 * $day)) 3>&1)
 $stC1 = Get-Store $dC1
 $keysC1 = @($stC1.entries | ForEach-Object { $_.key })
-Assert-True (@($wC1 | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wC1).Count -eq 1 -and "$(Get-Warnings $wC1)" -match 'clock is ahead of the store by 41 days') 'clock ahead (A1): a write 40 days ahead is stored, with one warning that names the clock'
+Assert-True (@($wC1 | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wC1).Count -eq 1 -and "$(Get-Warnings $wC1)" -match 'store is 40 days behind this clock') 'clock ahead (A1): a write 40 days ahead is stored, with one warning that names the clock'
 Assert-True (($keysC1 -contains 'toola x') -and ($keysC1 -contains 'toolb x') -and ($keysC1 -contains 'toolc x')) 'clock ahead (A1): ... A and B are still in the store (the sweep did not age them from the wrong clock)'
+# H1 (round 3): the protection held for one hour only: the next sweep (a second write 2 hours later under the same clock) took the future-dated sample for the store's newest and dropped everything older than 30 days from it
+$wC1c = @(Add-NeedSample $dC1 (New-SK 'toold x' ($t0 + 40 * $day + 2 * $hr)) 3>&1)
+$keysC1c = @((Get-Store $dC1).entries | ForEach-Object { $_.key })
+Assert-True (@($wC1c | Where-Object { $_ -is [bool] })[0] -eq $true -and ($keysC1c -contains 'toola x') -and ($keysC1c -contains 'toolb x') -and ($keysC1c -contains 'toolc x') -and ($keysC1c -contains 'toold x')) 'clock ahead (H1): a second write 2 hours later under the same clock still drops nothing: A, B and C stay'
 $script:NeedWarned = $false
 [void](Add-NeedSample $dC1 (New-SK 'toold x' $t0))
 $stC1b = Read-NeedStore $dC1
@@ -974,6 +983,53 @@ $keysC2 = @((Get-Store $dC2).entries | ForEach-Object { $_.key })
 Assert-True ($keysC2 -contains 'toolg x' -and $stored[0] -eq $true -and $stored[2] -eq $true) 'clock ahead (A2): a new key written at T is stored although the store is full of entries with a `used` a year ahead'
 $gEntry = @((Get-Store $dC2).entries | Where-Object { $_.key -eq 'toolg x' })
 Assert-True ($gEntry.Count -ge 1 -and @($gEntry | ForEach-Object { @($_.samples).Count } | Measure-Object -Maximum).Maximum -eq 3) 'clock ahead (A2): ... and it keeps collecting samples (3 runs of G)'
+
+# H1 (round 3): a jump smaller than MaxAgeDays (25 days) was no "jump": the store was aged from the new clock and lost the entries older than 5 real days
+$dC4 = New-TestRoot
+[void](Add-NeedSample $dC4 (New-SK 'toola x' ($t0 - 10 * $day)))
+[void](Add-NeedSample $dC4 (New-SK 'toolb x' ($t0 - $hr)))
+[void](Add-NeedSample $dC4 (New-SK 'toolc x' ($t0 + 25 * $day)))
+$keysC4 = @((Get-Store $dC4).entries | ForEach-Object { $_.key })
+Assert-True (($keysC4 -contains 'toola x') -and ($keysC4 -contains 'toolb x') -and ($keysC4 -contains 'toolc x')) 'clock ahead (H1): a clock 25 days ahead drops no entry (an entry 10 days old stays)'
+# a clock that stays 40 days ahead for many hours: the store ages one day per sweep (once an hour of the writer's clock), not one day per write
+$dC5 = New-TestRoot
+[void](Add-NeedSample $dC5 (New-SK 'toola x' ($t0 - $hr)))
+$swept0 = (Get-Store $dC5).swept
+foreach ($i in 0..39) { [void](Add-NeedSample $dC5 (New-SK 'toolw x' ($t0 + 40 * $day + $i * 60000))) }
+$stC5 = Get-Store $dC5
+Assert-True (@($stC5.entries | Where-Object { $_.key -eq 'toola x' }).Count -eq 1 -and $stC5.swept -eq $swept0 + $day) 'clock ahead (H1): 40 writes in 40 minutes under a wrong clock are one sweep: the store aged one day, A is still there'
+foreach ($i in 1..9) { [void](Add-NeedSample $dC5 (New-SK 'toolw x' ($t0 + 40 * $day + $i * 61 * 60000 + 3600000))) }
+$stC5b = Get-Store $dC5
+Assert-True (@($stC5b.entries | Where-Object { $_.key -eq 'toola x' }).Count -eq 1 -and $stC5b.swept -eq $swept0 + 10 * $day) 'clock ahead (H1): ... and 9 more hours of writes age it 9 more days, one per sweep (the stamp moved 10 days in all)'
+# an idle store catches up the same way: 50 idle days are no reason to drop what is 49 days old at once, the stamp walks to this clock one day per sweep
+$dC6 = New-TestRoot
+[void](Add-NeedSample $dC6 (New-SK 'toola x' ($t0 - 50 * $day)))
+[void](Add-NeedSample $dC6 (New-SK 'toolw x' $t0))
+Assert-True (@((Get-Store $dC6).entries | Where-Object { $_.key -eq 'toola x' }).Count -eq 1) 'clock ahead (H1): a store idle for 50 days keeps its entry at the first write (its age clock moved one day)'
+foreach ($i in 1..60) { [void](Add-NeedSample $dC6 (New-SK 'toolw x' ($t0 + $i * 61 * 60000))) }
+$stC6 = Get-Store $dC6
+Assert-True (@($stC6.entries | Where-Object { $_.key -eq 'toola x' }).Count -eq 0 -and $stC6.swept -eq $t0 + 60 * 61 * 60000) 'clock ahead (H1): ... it ages out by the real age once the stamp has caught up (60 hourly writes), and the stamp is then this clock'
+
+# Low 1 (round 3): a key written while the clock was far behind is aged out after the correction: the warning says so
+$dC7 = New-TestRoot
+[void](Add-NeedSample $dC7 (New-SK 'toola x' ($t0 - 2 * $hr)))
+$script:NeedWarned = $false
+$wC7 = @(Add-NeedSample $dC7 (New-SK 'toola x' ($t0 - 40 * $day)) 3>&1)
+Assert-True ((Get-Warnings $wC7).Count -eq 1 -and "$(Get-Warnings $wC7)" -match 'clock is behind the store' -and "$(Get-Warnings $wC7)" -match 'loses its history when the clock is corrected') 'clock behind (L1): the warning says that a key written this far behind loses its history once the clock is corrected'
+
+# Low 2 (round 3): a full store cuts the writer's own new key when its clock is a little behind (its `used` is the oldest)
+$dC8 = New-TestRoot; $cfgC8 = @{ MaxEntries = 4 }
+foreach ($k in 1..4) { [void](Add-NeedSample $dC8 (New-SK "tool$k x" ($t0 + $k * 1000) $cfgC8)) }
+$stC8 = Add-NeedSample $dC8 (New-SK 'tool9 x' ($t0 - 3 * $hr) $cfgC8)
+$keysC8 = @((Get-Store $dC8).entries | ForEach-Object { $_.key })
+Assert-True ($stC8 -eq $true -and ($keysC8 -contains 'tool9 x') -and @($keysC8).Count -le 4) 'full store (L2): the new key of a writer whose clock is 3 hours behind stays (the entries of the write come first), the oldest others go'
+
+# Low 4 (round 3): a needs.lock held by a hung process stops the learning, and says so
+$dC9 = New-TestRoot
+$heldC9 = New-Object IO.FileStream (Join-Path $dC9 'needs.lock'), 'OpenOrCreate', 'ReadWrite', 'None'
+$script:NeedWarned = $false
+try { $wC9 = @(Add-NeedSample $dC9 (New-S @{ LockSeconds = 0.2 }) 3>&1) } finally { $heldC9.Dispose() }
+Assert-True (@($wC9 | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $wC9).Count -eq 1 -and "$(Get-Warnings $wC9)" -match 'needs\.lock.*busy for 0\.2 s.*sample is dropped') 'lock (L4): a needs.lock held for the whole wait drops the sample with one warning that names the lock and the wait'
 
 # Low 5: the seed's absurd-peak guard knows the machine by its cached probe when the machine file has no MemGb
 $dS5 = New-TestRoot

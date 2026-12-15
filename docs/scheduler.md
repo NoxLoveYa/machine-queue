@@ -53,6 +53,8 @@ them, `mq job` (`lib/job-main.ps1`), starts a job. The functions and their argum
 
 ## The ranking file
 
+How the file's values are read (numbers written as text, booleans, unknown keys): [config.md](config.md), "The ranking file is read leniently".
+
 `examples/ranking.example.psd1` has every key. In short: `Classes` (class -> machine -> entry), `Needs`, `Jobs`, `Free`, `Limit`, `First`, `Unforced`, `DefaultClass`, `FallbackSeconds`, and `Kinds` (class -> `test`, `build` or `run`: the journal's job kind for a class whose name does not say it, [journal.md](journal.md)), and `Project` (`@{ ... }`: a project's own keys; the queue never reads inside it). `mq job -Status` names every other key it does not know (`Jobs.HoldSecnds`, a class entry's `Fallbak`: a typo is never silently ignored), a machine's `Classes` entry the ranking lacks, and a `Jobs.Learn.Window` or `MaxAgeDays` over its cap (1000, 3650) or over what `NeedKey` keeps.
 `Import-Ranking $path $projectConfig` fills the keys a file lacks and adds the project config's `Dispatcher`, `Classify`, `Presets`, `CargoClasses`, `Cargo`, `Toolchain`, `Hooks`.
 The old keys `DesktopPenalty` and `DesktopWaitMinutes` are read when no project config is given.
@@ -137,9 +139,10 @@ The class table is the **first-run guess**. After a command has run on a machine
   forward) and one with a field that is no number are skipped, here and by the writer. A writer whose own clock is more than a day behind the store (a sample of an entry it writes, or the sweep stamp,
   is further ahead) drops the samples dated past its day from the entries it writes (one warning names them and the clock: `the clock is behind the store`), stores its new sample and leaves every other
   entry as it is: a key poisoned by a forward step that was corrected heals when it is written, and a sweep stamp more than a day ahead is brought down to this clock
-  (the sweep itself never drops a sample for its date, only by age and window). A writer whose clock is more than `MaxAgeDays` **ahead** of the newest sample of the store ages the store from that
-  sample, not from its own clock (a wrong clock drops no entry), and warns once (`the clock is ahead of the store`); a `used` stamp past the writer's day counts as now when the entries
-  are cut to `MaxEntries`, so entries written under a wrong clock do not push out the new keys.
+  (the sweep itself never drops a sample for its date, only by age and window). The store's own age clock (the `swept` stamp) moves at most one day per sweep, a sweep being due once an hour of the writer's clock: a clock that
+  jumped ahead (by 25 days or 40), or a store idle for weeks, ages the store one day per hour of writes instead of all at once, and warns once (`the store is N days behind this clock`) when the
+  stamp is more than `MaxAgeDays` behind; readers filter by the real age. A `used` stamp past the writer's day counts as now when the entries are cut to `MaxEntries`, and the entries of the write
+  come first there, so entries written under a wrong clock do not push out the new keys, nor does a clock a little behind cut its own key.
   `Window` is at most 1000 and `MaxAgeDays` between 1 and 3650: a larger value is cut to that and learning stays on; `0` or below is not valid (the default applies, `mq job -Status` says so).
 - Threads: `ceil(p75(avgCores) x (1 + CoresMarginPct))`, at least 1, over the samples that measured cores. The **grant** (what `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` are set to) is not learned: it
   stays the class's own setting (`Share` or `Threads`; a class with no `Needs` entry has `Jobs.Default`'s: **2 threads unless the ranking says otherwise, and that count is the grant as well as the

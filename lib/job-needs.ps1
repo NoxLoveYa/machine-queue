@@ -9,7 +9,8 @@ $script:NeedScriptPattern = '\.(ps1|sh|js|mjs|cjs|py|cmd|bat)$'
 $script:NeedStoreCache = @{}      # needs.json path -> @{ Stamp; Store } (Store $null: a file that is not usable, cached so a poll costs a stat)
 $script:NeedWarned = $false       # one warning per process for a store that could not be read
 $script:NeedDefaults = @{ Window = 10; MaxAgeDays = 30; MaxEntries = 1000; MaxBytes = 262144; LockSeconds = 2 }
-$script:NeedSweepMs = 3600000     # the age of samples is checked over the whole store at most this often (the `swept` stamp in the file)
+$script:NeedSweepMs = 3600000     # the age of samples is checked over the whole store at most this often (the `sweptAt` stamp in the file: the writer's clock at the last sweep)
+$script:NeedAgeStepMs = 86400000L     # the store's own clock (the `swept` stamp) moves at most this far per sweep, whatever the writer's clock says
 $script:NeedSep = [string][char]31
 $script:NeedFutureMs = 86400000L     # a sample dated further ahead than this (a clock that stepped forward) is dropped: it would stay "the latest" for a year
 $script:NeedSampleNumbers = 't', 'sec', 'peakMemMb', 'avgCores', 'peakCores', 'cpuSec'
@@ -342,7 +343,7 @@ function Enter-NeedLock([string]$Dir, [double]$Seconds = 2) {
         try { return (New-Object IO.FileStream (Join-Path $Dir 'needs.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
         catch [IO.DirectoryNotFoundException], [UnauthorizedAccessException] { Write-NeedWarning "cannot open $(Join-Path $Dir 'needs.lock') ($($_.Exception.Message)): the sample is dropped, learning stops until it can"; return $null }      # no folder, no access: lasting, not a lock held by somebody
         catch [IO.IOException] { if (-not $waited) { $waited = $true; Invoke-NeedHook 'lock-wait' $Dir } }
-        if ($clock.Elapsed.TotalSeconds -ge $Seconds) { return $null }
+        if ($clock.Elapsed.TotalSeconds -ge $Seconds) { Write-NeedWarning "$(Join-Path $Dir 'needs.lock') busy for $Seconds s (a process that hangs holds it?): the sample is dropped, learning stops until it is free"; return $null }
         Start-Sleep -Milliseconds 50
     }
 }
@@ -350,8 +351,9 @@ function Enter-NeedLock([string]$Dir, [double]$Seconds = 2) {
 # Cuts the entries (an ArrayList) in place to at most $maxEntries and to about $budget bytes of JSON, keeping the most recently used. The size of an entry is estimated from
 # its text and its number of samples (no serializing); an entry over 16 KB (a command line of that size) is never kept. Removed entries leave $touched too.
 function Limit-NeedEntries($entries, $touched, [int]$maxEntries, [long]$budget, [long]$now = [long]::MaxValue, [long]$newest = [long]::MaxValue) {
-    # the order of use: a `used` past $newest (written by a clock that stepped forward) counts as $now, and on a tie the entries of this write come first
-    $byUse = @($entries | Sort-Object -Property @{ Expression = { $u = [long]$_['used']; if ($u -gt $newest) { $now } else { $u } }; Descending = $true }, @{ Expression = { [int]$touched.Contains($_) }; Descending = $true })
+    # the order: the entries of this write first (a writer whose clock is a little behind must not lose its own new key to a full store), then by use: a `used` past $newest
+    # (written by a clock that stepped forward) counts as $now
+    $byUse = @($entries | Sort-Object -Property @{ Expression = { [int]$touched.Contains($_) }; Descending = $true }, @{ Expression = { $u = [long]$_['used']; if ($u -gt $newest) { $now } else { $u } }; Descending = $true })
     $total = 80L; $keep = New-Object 'Collections.Generic.HashSet[object]'
     foreach ($e in $byUse) {
         $b = 150 + "$($e['key'])".Length + "$($e['machine'])".Length + "$($e['class'])".Length + 115 * $e['samples'].Count
@@ -426,7 +428,7 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
             $tmp = "$path.$PID.tmp"
             # temp files of writers that died (only the holder of the lock writes one)
             foreach ($old in [IO.Directory]::GetFiles($Dir, 'needs.json.*.tmp')) { try { [IO.File]::Delete($old) } catch { } }
-            $fileBytes = 0; $swept = 0L; $model = @{ List = (New-Object Collections.ArrayList); Index = (New-Object Collections.Hashtable ([StringComparer]::Ordinal)) }
+            $fileBytes = 0; $swept = 0L; $sweptAt = 0L; $model = @{ List = (New-Object Collections.ArrayList); Index = (New-Object Collections.Hashtable ([StringComparer]::Ordinal)) }
             if ([IO.File]::Exists($path)) {
                 try { $text = [IO.File]::ReadAllText($path) } catch { return 0 }      # busy or unreadable: the file stays exactly as it is
                 $fileBytes = $text.Length
@@ -440,6 +442,7 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
                 } else {
                     $model = ConvertTo-NeedEntries $doc
                     $sw = ConvertTo-NeedNumber (Get-NeedValue $doc 'swept'); if ($null -ne $sw -and -not [double]::IsNaN($sw)) { $swept = [long][Math]::Max(0.0, [Math]::Min(9e18, $sw)) }
+                    $sa = ConvertTo-NeedNumber (Get-NeedValue $doc 'sweptAt'); if ($null -ne $sa -and -not [double]::IsNaN($sa)) { $sweptAt = [long][Math]::Max(0.0, [Math]::Min(9e18, $sa)) }
                 }
             }
             $entries = $model.List; $index = $model.Index
@@ -447,23 +450,21 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
             $stored = 0
             $newest = $now + $script:NeedFutureMs      # (a sample further ahead than a day is from a clock that stepped forward: never kept, it would stay "the latest")
             $maxAgeMs = [long]$lim.MaxAgeDays * 86400000
-            # The age rules' "now". A clock more than MaxAgeDays ahead of the newest sample of the store (read before this write adds its own) would age out every entry that is not touched:
-            # then the newest sample stands for "now" (the readers filter by the real age anyway), and one warning names the clock. Only worked out when the hourly sweep is due: it reads every sample.
-            $sweepDue = -not ($swept -gt $newest) -and ($swept -le 0 -or $swept -gt $now -or ($now - $swept) -ge $script:NeedSweepMs)
-            $ageNow = $now
-            if ($sweepDue) {
-                $storeNewest = 0L
-                foreach ($e in $entries) { foreach ($x0 in @($e['samples'])) { $xt = ConvertTo-NeedNumber (Get-NeedValue $x0 't'); if ($null -ne $xt -and -not [double]::IsNaN($xt) -and $xt -gt $storeNewest -and $xt -le $newest) { $storeNewest = [long]$xt } } }
-                if ($storeNewest -gt 0 -and ($now - $storeNewest) -gt $maxAgeMs) {
-                    $ageNow = $storeNewest
-                    Write-NeedWarning "the clock is ahead of the store by $([Math]::Floor(($now - $storeNewest) / 86400000)) days (a clock that jumped ahead, or a store idle that long; now $now): samples are aged from the newest one in the store, not from this clock, so none is dropped for its age"
-                }
+            # The age rules' "now": this clock, but the store's own clock (the `swept` stamp) moves at most one day per sweep. A clock that jumped ahead (or a store idle for weeks) would
+            # age out every entry that is not touched; so the store ages one day per sweep, a sweep is due once an hour of the writer's clock (`sweptAt`), and the readers filter by the
+            # real age anyway. A stamp more than a day ahead of this clock is no base: this clock stands (the stamp comes down to it below).
+            $last = if ($sweptAt -gt 0) { $sweptAt } else { $swept }      # (this clock at the last sweep; a store from an older version has none: the stamp itself)
+            $sweepDue = -not ($swept -gt $newest) -and ($swept -le 0 -or $swept -gt $now -or $last -gt $now -or ($now - $last) -ge $script:NeedSweepMs)
+            $ageNow = if ($swept -gt 0 -and $swept -le $newest) { [Math]::Min($now, $swept + $script:NeedAgeStepMs) } else { $now }
+            if ($sweepDue -and ($now - $ageNow) -gt $maxAgeMs) {
+                Write-NeedWarning "the store is $([Math]::Floor(($now - $ageNow) / 86400000)) days behind this clock (a clock that jumped ahead, or a store idle that long; now $now): its samples are aged one day per hour of writes, from the stamp of the last sweep, so none is dropped for its age yet"
             }
+            $sweptAt = $last
             # A store that is ahead of this writer's clock by more than a day (the sweep stamp, or a sample of an entry this write touches) is from a clock that stepped forward and was corrected,
             # or this clock is wrong (stepped back). Either way the loss is bounded to the keys written: the samples dated past the writer's day in an entry THIS write touches are dropped (one
             # warning names them, and the clock) and the new sample is stored, so a key that a forward step poisoned heals when it is written; every other entry stays exactly as it is, and the
             # sweep below never drops a sample "from the future" (the readers skip those alone, and they count again when the clock is right).
-            $ahead = New-Object Collections.ArrayList; $aheadSamples = 0
+            $ahead = New-Object Collections.ArrayList; $aheadSamples = 0; $aheadBy = 0L
             foreach ($it in $items) {
                 $key = $it.Key; $outcome = $it.Outcome; $peak = $it.Peak; $itAdded = $false
                 $targets = @(, @('exact', "$($key.Exact)")); if ("$($key.Family)") { $targets += , @('family', "$($key.Family)") }
@@ -474,7 +475,7 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
                     if (-not $touched.Contains($entry)) { [void]$touched.Add($entry) }
                     $entry['class'] = $it.Class; $entry['used'] = $it.Now
                     # (the samples dated past the writer's day go, and are counted for the warning)
-                    $na = 0; foreach ($x0 in @($entry['samples'])) { $xt = ConvertTo-NeedNumber (Get-NeedValue $x0 't'); if ($null -ne $xt -and -not [double]::IsNaN($xt) -and $xt -gt $newest) { $na++ } }
+                    $na = 0; foreach ($x0 in @($entry['samples'])) { $xt = ConvertTo-NeedNumber (Get-NeedValue $x0 't'); if ($null -ne $xt -and -not [double]::IsNaN($xt) -and $xt -gt $newest) { $na++; if ($xt - $now -gt $aheadBy) { $aheadBy = [long]($xt - $now) } } }
                     if ($na) { $aheadSamples += $na; $nm = "$($it.Machine)/$($tg[0])/$($tg[1])"; if ($ahead -notcontains $nm) { [void]$ahead.Add($nm) } }
                     $entry['samples'] = (Select-NeedSamples $entry['samples'] 0 ([int]::MaxValue) $newest).PSObject.BaseObject      # (the samples we are about to compare with must be usable ones)
                     $top = 0; foreach ($x in $entry['samples']) { if ($x['peakMemMb'] -gt $top) { $top = $x['peakMemMb'] } }
@@ -484,7 +485,7 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
                 if ($itAdded) { $stored++ }
             }
             if (-not $stored) { return 0 }       # (nothing changed, nothing is written)
-            if ($ahead.Count) { Write-NeedWarning "the clock is behind the store (now $now): dropped $aheadSamples sample(s) dated more than a day ahead of it from $(($ahead | Select-Object -First 3) -join ', ')$(if ($ahead.Count -gt 3) { ' and ' + ($ahead.Count - 3) + ' more' }); the new sample is stored, every other entry is left as it is" }
+            if ($ahead.Count) { Write-NeedWarning "the clock is behind the store (now $now): dropped $aheadSamples sample(s) dated more than a day ahead of it from $(($ahead | Select-Object -First 3) -join ', ')$(if ($ahead.Count -gt 3) { ' and ' + ($ahead.Count - 3) + ' more' }); the new sample is stored, every other entry is left as it is$(if ($aheadBy -gt $maxAgeMs) { ". A key written more than $($lim.MaxAgeDays) days behind loses its history when the clock is corrected: its new sample is then older than that and ages out" })" }
             # trim the entries of these samples: samples older than MaxAgeDays go, then all but the newest Window
             $oldest = $ageNow - $maxAgeMs
             foreach ($e in $touched) { $e['samples'] = (Select-NeedSamples $e['samples'] $oldest $lim.Window $newest).PSObject.BaseObject }
@@ -495,8 +496,9 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
             if ($fileBytes -gt $lim.MaxBytes * 0.9) { Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]($lim.MaxBytes * 0.8)) $now $newest }
             # the other entries are aged out once an hour (the `swept` stamp), and every sample is checked then: by age and window only, never by the date past the writer's day (that is the
             # touched entries' rule above): a wrong clock would drop every sample "from the future" of the whole store. A stamp more than a day ahead is from a clock that stepped forward
-            # (or this one is wrong): no sweep, and the stamp comes down to this clock (min(stamp, now)), so the next sweep is an hour from now.
-            if ($swept -gt $newest) { $swept = [Math]::Min($swept, $now) }
+            # (or this one is wrong): no sweep, and the stamp comes down to this clock (min(stamp, now)), so the next sweep is an hour from now. The stamp a sweep leaves is the store's
+            # age clock ($ageNow, at most a day past the old stamp), `sweptAt` is this clock.
+            if ($swept -gt $newest) { $swept = [Math]::Min($swept, $now); $sweptAt = $now }
             elseif ($sweepDue) {
                 foreach ($e in @($entries)) {
                     if ($touched.Contains($e)) { continue }
@@ -504,13 +506,13 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
                     if (-not $e['samples'].Count) { $entries.Remove($e); continue }
                     if ($e['used'] -gt $newest) { $e['used'] = $now }      # (a `used` from a clock that stepped forward would keep the entry "recent" for the length of the step)
                 }
-                $swept = $now
+                $swept = $ageNow; $sweptAt = $now
             }
-            $text = ConvertTo-NeedText (ConvertTo-NeedDict ([ordered]@{ schema = 'job-needs/1'; swept = $swept; entries = $entries }))
+            $text = ConvertTo-NeedText (ConvertTo-NeedDict ([ordered]@{ schema = 'job-needs/1'; swept = $swept; sweptAt = $sweptAt; entries = $entries }))
             # over the size after all (the estimate is rough): cut to 80%, then 60% ... of the limit until it fits, so the next writes do not cut again
             for ($frac = 0.8; $utf8.GetByteCount($text) -gt $lim.MaxBytes -and $entries.Count -gt 1 -and $frac -gt 0.1; $frac -= 0.2) {
-                Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]($lim.MaxBytes * $frac))
-                $text = ConvertTo-NeedText (ConvertTo-NeedDict ([ordered]@{ schema = 'job-needs/1'; swept = $swept; entries = $entries }))
+                Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]($lim.MaxBytes * $frac)) $now $newest
+                $text = ConvertTo-NeedText (ConvertTo-NeedDict ([ordered]@{ schema = 'job-needs/1'; swept = $swept; sweptAt = $sweptAt; entries = $entries }))
             }
             if (-not $entries.Count) { return 0 }
             [IO.File]::WriteAllText($tmp, $text, $utf8)

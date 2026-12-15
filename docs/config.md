@@ -112,6 +112,10 @@ Every key is optional; paths are absolute or relative to the config file. The re
 A key of the wrong type stops the command with a message that names it. An unknown key is a warning. Which of these keys a
 command acts on grows with each release: this release reads and validates all of them.
 
+**The ranking file is read leniently** (the project config above is strict). A number written as text that parses (`'30'`) is that number; other text (`'2m'`, `'6GB'`) gives the key's
+default, and `mq job -Status` warns, naming the key, the value and the default. A boolean accepts only `$true` and `$false`: any other value (`'false'`, `'no'`, `0`) is a warning and counts as
+false. An unknown key is a warning. None of these stops a command.
+
 ## The snapshot
 
 Every `mq` command that loads the machines writes `<jobs dir>/machines.json` when its content changed (a temp file, then a
