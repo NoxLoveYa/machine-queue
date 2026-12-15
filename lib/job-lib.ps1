@@ -687,6 +687,18 @@ function Get-HoldSeconds($Ranking) {
     if ($Ranking.Jobs) { return (ConvertTo-NumberOrDefault $Ranking.Jobs.HoldSeconds 120.0) }
     120.0
 }
+# The total cap of a job's wait, always more than 0 (no job waits for ever): the first source that gives a number above 0, else 21600. A 0 (or less, or text) in a source
+# is skipped as "not set", as the dispatcher's limit does. $c: @{ MaxWaitSeconds; Ranking } (the queue's context; a reader that has only its ranking passes @{ Ranking = ... }).
+function Get-MaxWaitSeconds([hashtable]$c, [string]$class) {
+    $pick = { param($v) $n = 0; try { $n = [int]$v } catch { }; $n }
+    $n = & $pick $c.MaxWaitSeconds; if ($n -gt 0) { return $n }
+    $n = & $pick $env:MQ_MAX_WAIT_SECONDS; if ($n -gt 0) { return $n }
+    if ($c.Ranking -is [hashtable]) {
+        if ($c.Ranking.Needs -is [hashtable] -and $c.Ranking.Needs[$class] -is [hashtable]) { $n = & $pick $c.Ranking.Needs[$class].MaxWaitSeconds; if ($n -gt 0) { return $n } }
+        if ($c.Ranking.Jobs -is [hashtable]) { $n = & $pick $c.Ranking.Jobs.MaxWaitSeconds; if ($n -gt 0) { return $n } }
+    }
+    21600
+}
 # Seconds a job needs to reach its peak memory: a job admitted that recently before a probe started is not yet at its reservation in that probe.
 # What a running heavy run (the probe's `heavy` field is not empty) reserves on the machine: MemGb and Threads. Counted in the room like a job of ours that nobody asked
 # for; the probe's free memory and CPU already show what it uses now, the reservation is what it may still grow into.
@@ -1140,6 +1152,10 @@ function Get-ExclusiveBackoffWhy($room, $need) {
 function Test-NeedHeldByForeignLoad($need, $room, [int]$ours) {
     if (-not $room) { return $false }
     if ($ours -eq 0 -and (Test-RoomForeignGate $room)) { return $true }
+    # A need for the whole machine that is no exclusive class has no duty cycle to release its hold, and a run no lease explains (an orphan) is no job of ours that ends by itself: the need cannot
+    # start beside it (Test-JobFits), so it keeps no hold and its wait is unbounded (a Split entry opens, the other jobs fit around the orphan) for as long as the orphan is there. Whether our own
+    # leases are there or not does not matter: the orphan stays when they have ended.
+    if ($need -and $need.Whole -and -not $need.Exclusive -and [int](Get-Field $room 'Orphans') -gt 0) { return $true }
     [bool]($need -and $need.Exclusive -and (Test-RoomExclusiveBackoff $room $need))
 }
 # The variables that carry an attempt's thread grant, from the presets the project lists (cargo: CARGO_BUILD_JOBS and RUST_TEST_THREADS, at most the machine's own
@@ -1627,16 +1643,21 @@ function Format-WaitMinutes([double]$seconds, [bool]$up = $false) {
 }
 # Does ticket $a count toward the queue of machine $n? Its class can run there, it was not dropped there or pinned away, it is no -Local ticket, and $n is its first
 # choice among the machines that are free now (a build ticket is the first machine's, the next only when the first is not an option).
-# $FirstChoice: the ticket's first choice when the caller has worked it out already (Get-Assignments: once per ticket and round); '?' = work it out here.
-function Test-TicketLeansOn($a, [string]$n, [object[]]$states, $Ranking, [string]$FirstChoice = '?') {
-    $tb = $Ranking.Classes["$($a.Class)"]
-    if (-not $tb -or -not $tb.ContainsKey($n) -or "$($a.Only)") { return $false }
+# $FirstChoice: the ticket's first choice when the caller has worked it out already (Get-Assignments: once per ticket and round); '?' = work it out here. $NowT: the clock for Get-FirstChoice.
+# A ticket that carries its hold (Get-TicketCarriedOrder) leans on the machine it holds whatever this ranking says of its class: the table is the queuing process's, and a reader without the class
+# must count the held ticket in its estimates all the same.
+function Test-TicketLeansOn($a, [string]$n, [object[]]$states, $Ranking, [string]$FirstChoice = '?', [long]$NowT = 0) {
+    if ("$($a.Only)") { return $false }
+    if (@(Get-TicketCarriedOrder $a $Ranking $NowT).Count -eq 0) {
+        $tb = $Ranking.Classes["$($a.Class)"]
+        if (-not $tb -or -not $tb.ContainsKey($n)) { return $false }
+    }
     if (@($a.Exclude) -contains $n) { return $false }
     $pin = @(Get-TicketPinned $a); if ($pin.Count -and $pin -notcontains $n) { return $false }
     # a ticket that skips the machine for its toolchain does not wait on it (Get-TicketToolchainRefusal)
     $ns = @($states | Where-Object { $_.Name -eq $n }) | Select-Object -First 1
     if ($ns -and (Get-TicketToolchainRefusal $a $ns)) { return $false }
-    $fc = if ($FirstChoice -eq '?') { Get-FirstChoice $a $states $Ranking } else { $FirstChoice }
+    $fc = if ($FirstChoice -eq '?') { Get-FirstChoice $a $states $Ranking $NowT } else { $FirstChoice }
     "$fc" -eq $n
 }
 # Machines that could ever run the class (not excluded): zero means the job can never be placed.
@@ -1748,7 +1769,7 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
                 if ($skip.ContainsKey("$mn")) { continue }
                 $ms = $copy | Where-Object { $_.Name -eq $mn } | Select-Object -First 1
                 if (-not $ms) { continue }
-                $ahead = @($waitingAhead | Where-Object { Test-TicketLeansOn $_ $mn $copy $Ranking $fcOf["$($_.Id)"] })
+                $ahead = @($waitingAhead | Where-Object { Test-TicketLeansOn $_ $mn $copy $Ranking $fcOf["$($_.Id)"] $nowT })
                 $sec = Get-MachineWaitSeconds $t $ms $ahead $Ranking $Durations $now $round
                 # a machine the job cannot fit even empty (a load that is not ours holds the memory) gives no estimate: that load passes, the job waits for it
                 # (except a machine a gate of its own load shuts and none of our jobs is on: nothing of ours can end that, so it is an unbounded wait, not "the load will pass")
@@ -1764,7 +1785,7 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
         $name = Get-Placement $t.Class $view $Ranking @($t.Exclude) "$($t.Worktree)" "$($t.Only)" $names $holds $w "$($t.Id)" (Get-TicketPinned $t) $est $Durations $t
         foreach ($sk in $skip.Keys) { if (-not "$($w[$sk])") { $w[$sk] = $skip[$sk] } }
         $whys["$($t.Id)"] = $w
-        if (-not $name) { $waitingAhead += $t; $fcOf["$($t.Id)"] = [string](Get-FirstChoice $t $view $Ranking) }
+        if (-not $name) { $waitingAhead += $t; $fcOf["$($t.Id)"] = [string](Get-FirstChoice $t $view $Ranking $nowT) }
         if ($name) {
             $s = $copy | Where-Object { $_.Name -eq $name }
             # a short job that went first on a machine held for a gate: the jump counts against the holder's budget (the next ticket of this round sees it)
@@ -1790,7 +1811,7 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
                 # a hold keeps the machine free for the ticket: only worth it when the ticket would fit with none of our jobs there; when what stops it is
                 # foreign use (a load on the machine that is not ours) a hold would only idle the machine
                 $could = $true
-                $carried = [bool](Get-TicketHoldMachine $t)      # an exclusive ticket carries its hold (Get-TicketHoldMachine): another project's ranking has no such class, and the hold must stand all the same
+                $carried = [bool](@(Get-TicketCarriedOrder $t $Ranking $nowT).Count)      # an exclusive ticket carries its hold (Get-TicketCarriedOrder): another project's ranking has no such class, and the hold must stand all the same
                 $fs = $copy | Where-Object { $_.Name -eq $fc } | Select-Object -First 1
                 if ($fs -and $fs.Room) {
                     # (a class or a machine this ranking has no entry for: the need is the ticket's own, the whole machine, whatever this ranking says of the class: a Default-sized need would let a hold stand against a heavy run)
@@ -1810,16 +1831,19 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
 }
 # The machine a waiting ticket holds: the lowest score among the machines of its class that are free, reachable, not a Fallback entry, not excluded and not
 # running the ticket's worktree (a ticket pinned with -Local holds nothing: the dispatcher is its only machine). $null = none.
-function Get-FirstChoice($t, [object[]]$states, $Ranking) {
+function Get-FirstChoice($t, [object[]]$states, $Ranking, [long]$NowT = 0) {
     if ("$($t.Only)") { return $null }
     $table = $Ranking.Classes["$($t.Class)"]
     $pinned = @(Get-TicketPinned $t)
-    # An exclusive ticket carries its hold (Get-TicketHoldMachine): a process whose ranking has no entry for it (another project's: its class, or its machine, is not in that ranking) holds
-    # the machine the ticket names, as long as the machine is there for the ticket (free, reachable, not dropped by it); a ranking that has the entry works the machine out as it always did.
-    $carried = Get-TicketHoldMachine $t
-    if ($carried -and -not ($table -and $table.ContainsKey($carried))) {
-        $cs = @($states | Where-Object { $_.Name -eq $carried }) | Select-Object -First 1
-        if ($cs -and $cs.Free -and $cs.Reachable -and @($t.Exclude) -notcontains $carried -and (-not $pinned.Count -or $pinned -contains $carried)) { return $carried }
+    # An exclusive ticket carries its hold (Get-TicketCarriedOrder: the class's machines in the order of the process that queued it): EVERY reader, whatever its own ranking says of the class (the
+    # queuing process's too, whose ranking is recomputed every round), takes the first of them that is there for the ticket (free, reachable, not dropped by it, within its pins, not refused for its
+    # toolchain: $states are the ticket's own view), so all of them hold the one machine. None of them there: no hold.
+    $order = @(Get-TicketCarriedOrder $t $Ranking $NowT)
+    if ($order.Count) {
+        foreach ($n in $order) {
+            $cs = @($states | Where-Object { $_.Name -eq $n }) | Select-Object -First 1
+            if ($cs -and $cs.Free -and ($null -eq $cs.PSObject.Properties['Reachable'] -or $cs.Reachable) -and @($t.Exclude) -notcontains $n -and (-not $pinned.Count -or $pinned -contains $n)) { return $n }
+        }
         return $null
     }
     if (-not $table) { return $null }
@@ -1834,27 +1858,47 @@ function Get-FirstChoice($t, [object[]]$states, $Ranking) {
     }
     $best
 }
-# The machine an exclusive ticket carries as its hold: its `Exclusive` ($true) and `FirstChoice` fields (New-Ticket writes both from the ranking of the process that queued it, Get-ClassFirstChoice).
-# '' = none: a ticket of an older queue version, a class that is not exclusive, or a -Local ticket. The hold is read from the ticket, not from the ranking of whoever reads it: another project's
-# ranking may have no such class, and its jobs must still leave the machine to drain (Get-FirstChoice, Get-Assignments).
-function Get-TicketHoldMachine($t) {
-    if ($t -and $t.PSObject.Properties['Exclusive'] -and $t.Exclusive -eq $true -and $t.PSObject.Properties['FirstChoice'] -and "$($t.FirstChoice)") { return "$($t.FirstChoice)" }
-    ''
+# The machines an exclusive ticket carries as its hold, in the order it takes them: its `HoldOrder` (New-Ticket writes it from the ranking of the process that queued it, Get-ClassHoldOrder), else the
+# one machine of an older ticket's `FirstChoice`. Empty = none: a ticket of an older queue version without either, a class that is not exclusive, or a -Local ticket. The hold is read from the ticket, not
+# from the ranking of whoever reads it: another project's ranking may have no such class, or rank its machines otherwise, and its jobs must still leave the machine to drain (Get-FirstChoice, Get-Assignments).
+function Get-TicketHoldOrder($t) {
+    if (-not $t -or -not $t.PSObject.Properties['Exclusive'] -or $t.Exclusive -ne $true) { return @() }
+    if ($t.PSObject.Properties['HoldOrder'] -and $null -ne $t.HoldOrder -and $t.HoldOrder -isnot [string]) {
+        $o = @(@($t.HoldOrder) | Where-Object { $_ -is [string] -and $_ })
+        if ($o.Count) { return $o }
+    }
+    if ($t.PSObject.Properties['FirstChoice'] -and "$($t.FirstChoice)") { return @("$($t.FirstChoice)") }
+    @()
 }
-# The class's first-choice machine from the ranking alone (no states): the lowest Run + Sync among its entries that are not Fallback or Split, within the machines in $pinned when there are any.
-# '' = none. What a ticket writes as its `FirstChoice`.
-function Get-ClassFirstChoice([string]$class, $Ranking, [string[]]$pinned = @()) {
+# The first machine of the ticket's hold order ('' = none): what the ticket was queued to hold. The state of the machines (busy flag, a dropped machine) is Get-FirstChoice's.
+function Get-TicketHoldMachine($t) { $o = @(Get-TicketHoldOrder $t); if ($o.Count) { $o[0] } else { '' } }
+# The hold order a reader goes by: Get-TicketHoldOrder, but none once the ticket is older than the reader's max wait plus the hold time. A ticket that old has no waiter that is alive and not stuck
+# (its own process gives up at its max wait); a carried hold that nobody steps (its process is stuck, or its ticket was made by hand) would keep the machine idle for ever otherwise. $NowT = 0: the clock.
+function Get-TicketCarriedOrder($t, $Ranking, [long]$NowT = 0) {
+    $order = @(Get-TicketHoldOrder $t)
+    if (-not $order.Count) { return @() }
+    if ($NowT -le 0) { $NowT = [DateTime]::UtcNow.Ticks }
+    $age = ($NowT - (ConvertTo-TicketTime $t.Time)) / 1e7
+    if ($age -ge (Get-MaxWaitSeconds @{ Ranking = $Ranking } "$($t.Class)") + (Get-HoldSeconds $Ranking)) { return @() }
+    $order
+}
+# The class's machines in the order a ticket of it holds them, from the ranking alone (no states): by Run + Sync, lowest first (a tie by name), the entries that are not Fallback or Split only, within
+# the machines in $pinned when there are any. Empty = none. What a ticket writes as its `HoldOrder`.
+function Get-ClassHoldOrder([string]$class, $Ranking, [string[]]$pinned = @()) {
     $table = $Ranking.Classes[$class]
-    if (-not $table) { return '' }
+    if (-not $table) { return @() }
     $pinned = @($pinned | Where-Object { $_ })
-    $best = ''; $bestScore = [double]::MaxValue
-    foreach ($n in @($table.Keys | Sort-Object { "$_" })) {
+    $rows = @(foreach ($n in @($table.Keys | Sort-Object { "$_" })) {
         if ($pinned.Count -and $pinned -notcontains $n) { continue }
         if (Test-FallbackEntry $class "$n" $Ranking) { continue }
-        $score = Get-ClassRunScore $table[$n]
-        if ($score -lt $bestScore) { $best = "$n"; $bestScore = $score }
-    }
-    $best
+        [pscustomobject]@{ Name = "$n"; Score = [double](Get-ClassRunScore $table[$n]) }
+    })
+    @($rows | Sort-Object { $_.Score }, { $_.Name } | ForEach-Object { $_.Name })
+}
+# The class's first-choice machine from the ranking alone: the first of Get-ClassHoldOrder. '' = none. What a ticket writes as its `FirstChoice`.
+function Get-ClassFirstChoice([string]$class, $Ranking, [string[]]$pinned = @()) {
+    $o = @(Get-ClassHoldOrder $class $Ranking $pinned)
+    if ($o.Count) { $o[0] } else { '' }
 }
 
 # ---- why a job runs where it runs (the job journal's `placement`, docs/journal.md) ----
