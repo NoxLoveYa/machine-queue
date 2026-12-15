@@ -370,11 +370,17 @@ function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60) {
         try { $p.StandardInput.Close() } catch { }
     }
     if (-not $p.WaitForExit([Math]::Max(0, [int]($timeoutSec * 1000 - $sw.ElapsedMilliseconds)))) { return (& $timedOut) }
-    $p.WaitForExit()
-    $err = $errTask.Result
+    # The child ended, but a grandchild that inherited its pipes (an ssh ProxyCommand or ProxyJump) may hold them open: neither the end of the streams nor the exit event is waited for
+    # for ever (5 s each, as Invoke-BoundedProcess does); what was read until then is the answer.
+    [void]$p.WaitForExit(5000)
+    $err = ''; $out = ''; $open = $false
+    try { if ($errTask.Wait(5000)) { $err = $errTask.Result } else { $open = $true } } catch { }
+    try { if ($outTask.Wait(5000)) { $out = $outTask.Result } else { $open = $true } } catch { }
+    # a stream still open: the answer cannot be read whole, so the call counts as one that did not get through (255: the callers retry or fail it as they do any lost call)
+    if ($open) { return [pscustomobject]@{ Code = 255; Out = ''; Err = 'the output of the call stayed open 5 s after it ended (a process it started holds the pipe)'; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length } }
     # the watchdog writes nothing (a stderr write could block its exit): its exit code says it
     if ($p.ExitCode -eq 124 -and -not $err.Trim()) { $err = 'rc: this call was ended by its watchdog (exit 124)' }
-    [pscustomobject]@{ Code = $p.ExitCode; Out = $outTask.Result; Err = $err; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length }
+    [pscustomobject]@{ Code = $p.ExitCode; Out = $out; Err = $err; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length }
 }
 
 # Runs a program with stdin closed and stdout and stderr captured, and waits at most $timeoutSec seconds: past it the program and everything it started is ended (taskkill /T:

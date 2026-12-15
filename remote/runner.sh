@@ -62,6 +62,7 @@ SLOT_LIMIT="${JOB_SLOT_LIMIT:-600}"
 HELD=()
 CHILD=
 CHILD_START=
+CMD_CODE=           # the command's own exit code once it ended on its own (nothing ended it): a later stop keeps it
 USAGE_WAIT=200      # x 0.05 s: how long the final usage line waits for a sampler tick that holds the usage lock (on_stop shortens it)
 
 log() { echo "remote: $*"; }
@@ -233,11 +234,19 @@ finish() {
   exit "$code"
 }
 on_stop() {
-  local code=3
+  local code=3 why
   STOPPING=1
-  # `stop` says `hand` when a person ran `mq remote -Stop`: exit 130, not infrastructure (the queue does not retry it); any other stop is exit 3
+  # `stop` says `hand` when a person ran `mq remote -Stop`: exit 130, not infrastructure (the queue does not retry it); any other stop is exit 3,
+  # except after the run's own end: a `limit`/`hung` the watchdog wrote stays a failed job (124, never run again), and a command that ended on its own
+  # keeps its exit code (CMD_CODE, set after the wait) when the stop comes in the post-command phase (as Windows' KilledWhileRunning)
   if [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then log "stopped by hand"; infra "stopped by hand: -Stop"; code=130
-  else log "stopped"; infra "stopped by -Stop"; fi
+  elif [ -f "$RUNDIR/hung" ] || [ -f "$RUNDIR/limit" ]; then
+    why="$(cat "$RUNDIR/hung" "$RUNDIR/limit" 2>/dev/null | head -1)"
+    log "stopped: $why"; infra "$why"; code=124
+  else
+    if [ -n "$CMD_CODE" ]; then log "stopped after the command ended (exit $CMD_CODE)"; code=$CMD_CODE
+    else log "stopped"; infra "stopped by -Stop"; fi
+  fi
   # the command is ended and reaped first (its CPU is then in `times`), and only then the usage's final line is written: a stopped run reports what it used
   # (the usage lock is waited for 2 s, not 10: the agent's -Stop waits 20 s for the exit file, and the command's tree (5 s) and the git sync's (5 s) take their share around it)
   if [ -n "$CHILD" ]; then USAGE_WAIT=40; killtree "$CHILD" "$CHILD_START"; wait "$CHILD" 2>/dev/null; CHILD=; end_command; fi
@@ -690,19 +699,23 @@ trap on_stop TERM INT HUP
 wait "$CHILD"
 code=$?
 CHILD=
+# the command's own end: when no file says something ended it, a stop that comes later (on_stop, in the post-command phase) does not turn this code into 3
+if [ ! -f "$RUNDIR/stop" ] && [ ! -f "$RUNDIR/preempted" ] && [ ! -f "$RUNDIR/hung" ] && [ ! -f "$RUNDIR/limit" ] && [ ! -f "$RUNDIR/nopoller" ] && [ ! -f "$RUNDIR/blind" ]; then CMD_CODE=$code; fi
 end_command
 log "command took $(( (RUN_MS + 500) / 1000 )) s, exit $code"
-# a stop comes first (as in check_poller and sync_fail): a `-Stop` that came with the busy flag is a hand stop (130, never run again), not a preemption (3, retried)
-if [ -f "$RUNDIR/stop" ]; then
-  if [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then log "stopped by hand (-Stop)"; infra "stopped by hand: -Stop"; code=130
-  else log "stopped by -Stop"; infra "stopped by -Stop"; code=3; fi
-elif [ -f "$RUNDIR/preempted" ]; then
-  why="the busy flag says '$(cat "$RUNDIR/preempted")'"
-  log "stopped: $why; the job moves to another machine"; infra "preempted: $why"; code=3
+# test hook: the runner is held after the command (in steps of 0.2 s, so that a TERM is answered at once)
+if [ -n "$JOB_TEST_DELAY_AFTER_RUN_MS" ]; then i=0; while [ "$i" -lt $(( JOB_TEST_DELAY_AFTER_RUN_MS / 200 )) ]; do sleep 0.2; i=$((i + 1)); done; fi
+# a hand stop comes first (as in check_poller and sync_fail): a `-Stop` that came with the busy flag is a hand stop (130, never run again), not a preemption (3, retried);
+# then the watchdog's own end (124: a job that hit its limit never runs again, whatever stop landed after the watchdog wrote its file), then a stop that is not by hand
+if [ -f "$RUNDIR/stop" ] && [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then log "stopped by hand (-Stop)"; infra "stopped by hand: -Stop"; code=130
 elif [ -f "$RUNDIR/hung" ] || [ -f "$RUNDIR/limit" ]; then
   # the run's own watchdog ended it: a failed job (exit 124, never retried), not infrastructure
   why="$(cat "$RUNDIR/hung" "$RUNDIR/limit" 2>/dev/null | head -1)"
   log "stopped: $why"; infra "$why"; code=124
+elif [ -f "$RUNDIR/stop" ]; then log "stopped by -Stop"; infra "stopped by -Stop"; code=3
+elif [ -f "$RUNDIR/preempted" ]; then
+  why="the busy flag says '$(cat "$RUNDIR/preempted")'"
+  log "stopped: $why; the job moves to another machine"; infra "preempted: $why"; code=3
 elif [ -f "$RUNDIR/nopoller" ]; then
   why="no poller for $(cat "$RUNDIR/nopoller") s (nobody follows this run)"
   log "stopped: $why"; infra "$why"; code=3

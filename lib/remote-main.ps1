@@ -462,7 +462,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                     }
                     # a stalled call may have started it all the same (its answer was lost), and so may a start that answered RC-FAIL (the runner was slow to
                     # begin): the run id is never used again, so end it (a no-op when it never started), through the retrying call: a stalled stop would leave it
-                    $stopR = Invoke-AgentRetry $m 'stop' @{ RunId = $runId } 30 3 2
+                    $stopR = Invoke-AgentRetry $m 'stop' @{ RunId = $runId } 60 3 2
                     # The lease is emptied only when the machine says the run was never there (no run folder: nothing started). Any other answer (the call did not get through, the run is
                     # there) may mean a runner that goes on: the lease is closed as a finished run's is, and its record explains the runner to the room for a while (Get-ClosedKeepSeconds).
                     Close-RunLease -Discard:("$($stopR.Out)" -match 'RC-STOPPED no such run')
