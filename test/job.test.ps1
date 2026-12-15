@@ -279,8 +279,8 @@ try {
         $lease = Open-Lease $dir 'idle4' 4 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); admitted = $fake.T }); Close-Lease $lease
         $fake.T += 31 * 10000000L; $b = Get-ProbeCached $dir $im4 $rk (& $icp '50') $clk      # (settling)
         $fake.T += 31 * 10000000L; $c = Get-ProbeCached $dir $im4 $rk (& $icp '60' '1') $clk      # (a runner: ours)
-        $fake.T += 31 * 10000000L; $d = Get-ProbeCached $dir $im4 $rk (& $icp '20') $clk      # (clean, still inside the window: settling)
-        $fake.T += 62 * 10000000L; $e = Get-ProbeCached $dir $im4 $rk (& $icp '21') $clk      # (past the window: stored)
+        $fake.T += 31 * 10000000L; $d = Get-ProbeCached $dir $im4 $rk (& $icp '45') $clk      # (clean but loud, still inside the window: settling)
+        $fake.T += 62 * 10000000L; $e = Get-ProbeCached $dir $im4 $rk (& $icp '21') $clk      # (quiet: the tail is over, stored)
         $torn = Join-Path $dir 'lease\idle4-3.lease'; [IO.File]::WriteAllText($torn, '{"pid":')
         $fake.T += 31 * 10000000L; $g = Get-ProbeCached $dir $im4 $rk (& $icp '22') $clk      # (a torn file: no reading)
         Remove-Item $torn; [IO.File]::WriteAllText((Join-Path $dir 'lease\idle4-4.lease'), '')
@@ -290,28 +290,62 @@ try {
             "$($g.IdleCpuPct)" -eq '21' -and "$($h.IdleCpuPct)" -eq '23'
     }
     # F1: a post-job CPU tail of two probe periods or more (a scan of the build output, a linker) must not be stored as a clean reading: counting probes made the exclusive job refused for ever
-    # (refused, its hold dropped, the shared jobs refill, the next drain makes the same tail). Settled by time: Free.SettleSeconds (120) after the last close of one of our leases.
-    CheckTry 'probe cache (F1): a 70 s tail seen by three probes (6, 37 and 68 s after the lease closed, 50 % each) stores no reading, nor does the quiet probe at 99 s; the first probe past 120 s (130 s) stores it; Free.SettleSeconds moves the window (30 s: the probe at 37 s stores)' {
+    # (refused, its hold dropped, the shared jobs refill, the next drain makes the same tail). Round 2: a fixed window of Free.SettleSeconds (120) was no answer either when the tail outlasts it (a
+    # scan of the build folder by an antivirus: 150 s and more). The settle ends on quiet (the CPU under the limit: the tail is over and measured, `TailSeconds`) or at a cap: max(SettleSeconds,
+    # 1.5 x the last tail), 600 s at most (the hard limit), the whole 600 s with no tail measured and a quiet reading before, SettleSeconds when the reading before was loud (a load that is not ours);
+    # a CPU still falling at the cap extends it to the hard limit.
+    # $first: the CPU of the probe before the close; $cycles: per cycle, the CPU of each probe, one every 31 s from 6 s after the lease of ours closed (the close is at +25 s): 6, 37, 68, 99, 130, 161 ... s after it.
+    $f1run = { param($name, $rkx, $first, $cycles)
+        $dir = Join-Path $td $name; Initialize-JobsDir $dir; $imx = [pscustomobject]@{ Name = $name }
+        $fake.T = [DateTime]::UtcNow.Ticks
+        $out = New-Object Collections.ArrayList
+        [void]$out.Add((Get-ProbeCached $dir $imx $rkx (& $icp $first) $clk))
+        foreach ($cy in $cycles) {
+            [IO.File]::WriteAllText((Join-Path $dir "lease\$name-1.lease"), (@{ pid = 1; start = 1; admitted = 1; closed = [long]($fake.T + 25 * 10000000L) } | ConvertTo-Json -Compress))
+            $row = @(); foreach ($cpu in $cy) { $fake.T += 31 * 10000000L; $row += Get-ProbeCached $dir $imx $rkx (& $icp $cpu) $clk }
+            [void]$out.Add($row)
+        }
+        , $out }
+    CheckTry 'probe cache (F1): a 70 s tail seen by three probes (6, 37 and 68 s after the lease closed, 50 % each) stores no reading; the quiet probe at 99 s stores it and measures the tail (TailSeconds 99)' {
+        $saveT = $fake.T; $x = & $f1run 'f1a' $rk '5' @(, @('50', '50', '50', '6', '12')); $fake.T = $saveT
+        $kept = { param($p) "$($p.IdleCpuPct)" -eq '5' -and "$($p.IdleCpuAt)" -eq "$($x[0].IdleCpuAt)" -and "$($p.Settling)" -eq '1' -and "$($p.TailSeconds)" -eq '' }
+        $c1 = $x[1]
+        (& $kept $c1[0]) -and (& $kept $c1[1]) -and (& $kept $c1[2]) -and "$($c1[3].IdleCpuPct)" -eq '6' -and "$($c1[3].Settling)" -eq '' -and "$($c1[3].TailSeconds)" -eq '99' -and "$($c1[4].IdleCpuPct)" -eq '12' -and "$($c1[4].TailSeconds)" -eq '99'
+    }
+    CheckTry 'probe cache (F1, round 2): a 150 s tail (50 % for 150 s, then quiet) with a quiet reading before is waited out: no reading at 6 to 130 s after the close, the probe at 161 s stores the quiet reading and the tail (161: the probe sees it first)' {
+        $saveT = $fake.T; $x = & $f1run 'f1t' $rk '5' @(, @('50', '50', '50', '50', '50', '4')); $fake.T = $saveT
+        $c1 = $x[1]; $ok = $true; foreach ($k in 0..4) { if ("$($c1[$k].Settling)" -ne '1' -or "$($c1[$k].IdleCpuPct)" -ne '5') { $ok = $false } }
+        $ok -and "$($c1[5].IdleCpuPct)" -eq '4' -and "$($c1[5].Settling)" -eq '' -and "$($c1[5].TailSeconds)" -eq '161'
+    }
+    CheckTry 'probe cache (F1, round 2): with a load that is not ours (40 % before, 50 % after), Free.SettleSeconds is the cap: 120 s settles 6 to 99 s, the probe at 130 s stores the load (50 %, no tail measured); 30 s: the probe at 37 s stores it' {
         $saveT = $fake.T
-        $run = { param($name, $rkx)
-            $dir = Join-Path $td $name; Initialize-JobsDir $dir; $imx = [pscustomobject]@{ Name = $name }
-            $fake.T = [DateTime]::UtcNow.Ticks
-            $a = Get-ProbeCached $dir $imx $rkx (& $icp '5') $clk
-            # a lease of ours that closed at +25 s of the fake clock (Close-Lease stamps the real clock: the record is written again with the fake time)
-            $lease = Open-Lease $dir $name 4 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); admitted = $fake.T }); Close-Lease $lease
-            $lf = Join-Path $dir "lease\$name-1.lease"; $j = [IO.File]::ReadAllText($lf) | ConvertFrom-Json; $j.closed = [long]($fake.T + 25 * 10000000L); [IO.File]::WriteAllText($lf, ($j | ConvertTo-Json -Compress))
-            $fake.T += 31 * 10000000L; $b = Get-ProbeCached $dir $imx $rkx (& $icp '50') $clk
-            $fake.T += 31 * 10000000L; $c = Get-ProbeCached $dir $imx $rkx (& $icp '50') $clk
-            $fake.T += 31 * 10000000L; $d = Get-ProbeCached $dir $imx $rkx (& $icp '50') $clk
-            $fake.T += 31 * 10000000L; $e = Get-ProbeCached $dir $imx $rkx (& $icp '6') $clk
-            $fake.T += 31 * 10000000L; $f = Get-ProbeCached $dir $imx $rkx (& $icp '12') $clk
-            ,@($a, $b, $c, $d, $e, $f) }
-        $x = & $run 'f1a' $rk
-        $rk30 = @{ Free = @{ ProbeSeconds = 30; SettleSeconds = 30 } }; $y = & $run 'f1b' $rk30
+        $x = & $f1run 'f1b' $rk '40' @(, @('50', '50', '50', '50', '50'))
+        $y = & $f1run 'f1c' @{ Free = @{ ProbeSeconds = 30; SettleSeconds = 30 } } '40' @(, @('50', '50', '50'))
         $fake.T = $saveT
-        $kept = { param($p) "$($p.IdleCpuPct)" -eq '5' -and "$($p.IdleCpuAt)" -eq "$($x[0].IdleCpuAt)" -and "$($p.Settling)" -eq '1' }
-        (& $kept $x[1]) -and (& $kept $x[2]) -and (& $kept $x[3]) -and (& $kept $x[4]) -and "$($x[5].IdleCpuPct)" -eq '12' -and "$($x[5].Settling)" -eq '' -and
-            "$($y[1].Settling)" -eq '1' -and "$($y[2].IdleCpuPct)" -eq '50' -and "$($y[2].Settling)" -eq '' -and (Get-SettleSeconds $rk) -eq 120 -and (Get-SettleSeconds @{ Free = @{ SettleSeconds = 0 } }) -eq 120 -and (Get-SettleSeconds @{ Free = @{ SettleSeconds = 'x' } }) -eq 120 -and (Get-SettleSeconds @{ Free = @{ SettleSeconds = 99999 } }) -eq 3600
+        $c1 = $x[1]; $ok = $true; foreach ($k in 0..3) { if ("$($c1[$k].Settling)" -ne '1' -or "$($c1[$k].IdleCpuPct)" -ne '40') { $ok = $false } }
+        $ok -and "$($c1[4].IdleCpuPct)" -eq '50' -and "$($c1[4].Settling)" -eq '' -and "$($c1[4].TailSeconds)" -eq '' -and
+            "$($y[1][0].Settling)" -eq '1' -and "$($y[1][1].IdleCpuPct)" -eq '50' -and "$($y[1][1].Settling)" -eq ''
+    }
+    CheckTry 'probe cache (F1, round 2): a CPU still falling at the cap (50, 50, 50, 50, 40, 40 against a reading of 45 before) extends the settle one probe; the probe after it, no longer falling, stores the load' {
+        $saveT = $fake.T; $x = & $f1run 'f1d' $rk '45' @(, @('50', '50', '50', '50', '40', '40')); $fake.T = $saveT
+        $c1 = $x[1]
+        "$($c1[4].Settling)" -eq '1' -and "$($c1[4].IdleCpuPct)" -eq '45' -and "$($c1[5].Settling)" -eq '' -and "$($c1[5].IdleCpuPct)" -eq '40'
+    }
+    CheckTry 'probe cache (F1, round 2): the second tail is longer than the first (99 s, then more than the cap of 1.5 x 99 = 148 s): settling to 130 s, the probe at 161 s stores the load and the tail grows to 161 s; the cap is the hard limit at most' {
+        $saveT = $fake.T; $x = & $f1run 'f1e' $rk '40' @(@('50', '50', '50', '6'), @('50', '50', '50', '50', '50', '50')); $fake.T = $saveT
+        $c1 = $x[1]; $c2 = $x[2]; $ok = $true; foreach ($k in 0..4) { if ("$($c2[$k].Settling)" -ne '1') { $ok = $false } }
+        $ok -and "$($c1[3].TailSeconds)" -eq '99' -and "$($c2[5].Settling)" -eq '' -and "$($c2[5].IdleCpuPct)" -eq '50' -and "$($c2[5].TailSeconds)" -eq '161'
+    }
+    CheckTry 'probe cache (F1, round 2): with no tail measured and a quiet reading before, the load is taken for the tail up to the hard limit (600 s): 20 probes (6 to 595 s) settle, the one at 626 s stores it' {
+        $saveT = $fake.T; $x = & $f1run 'f1f' $rk '5' @(, @(1..21 | ForEach-Object { '50' })); $fake.T = $saveT
+        $c1 = $x[1]; $ok = $true; foreach ($k in 0..19) { if ("$($c1[$k].Settling)" -ne '1' -or "$($c1[$k].IdleCpuPct)" -ne '5') { $ok = $false } }
+        $ok -and "$($c1[20].Settling)" -eq '' -and "$($c1[20].IdleCpuPct)" -eq '50' -and "$($c1[20].TailSeconds)" -eq ''
+    }
+    CheckTry 'settle cap: max(SettleSeconds, 1.5 x tail) up to the hard limit max(600, SettleSeconds); no tail: the hard limit, or SettleSeconds when the reading before was loud; a value that is no number is the default' {
+        $r9 = @{ Free = @{ SettleSeconds = 900 } }
+        (Get-SettleCapSeconds $rk '' $false) -eq 600 -and (Get-SettleCapSeconds $rk '' $true) -eq 120 -and (Get-SettleCapSeconds $rk '100' $false) -eq 150 -and (Get-SettleCapSeconds $rk 30 $true) -eq 120 -and
+            (Get-SettleCapSeconds $rk 1000 $false) -eq 600 -and (Get-SettleHardSeconds $rk) -eq 600 -and (Get-SettleHardSeconds $r9) -eq 900 -and (Get-SettleCapSeconds $r9 '' $false) -eq 900 -and (Get-SettleCapSeconds $rk 'x' $true) -eq 120 -and
+            (Get-SettleSeconds $rk) -eq 120 -and (Get-SettleSeconds @{ Free = @{ SettleSeconds = 0 } }) -eq 120 -and (Get-SettleSeconds @{ Free = @{ SettleSeconds = 'x' } }) -eq 120 -and (Get-SettleSeconds @{ Free = @{ SettleSeconds = 99999 } }) -eq 3600
     }
     CheckTry 'probe cache (F1): a lease whose `closed` stamp is a year ahead (the clock stepped back) blocks no reading, and one 30 s old still settles' {
         $saveT = $fake.T; $dir = Join-Path $td 'f1fut'; Initialize-JobsDir $dir; $imf = [pscustomobject]@{ Name = 'f1fut' }
@@ -1438,6 +1472,16 @@ CheckTry 'os: a class entry that names a machine that is not configured is repor
     $w = @(Get-RankingWarnings $pr @($mBuilder))
     @($w | Where-Object { $_ -match 'class build names the machine mini' }).Count -eq 1 -and @(Get-RankingWarnings $pr @($mBuilder, $mMini, $mCi) | Where-Object { $_ -match 'names the machine' }).Count -eq 0
 }
+CheckTry 'round 2 numbers: a ranking number written as text (or no finite number) is named by Get-RankingWarnings with its key, value and default; a number as text that parses, and every number of the fixture, do not warn' {
+    $rk = Import-Ranking $rankingFile
+    $rk.Jobs.HoldSeconds = '2m'; $rk.Jobs.ThreadOvercommit = 'x'; $rk.Jobs.Default.MemGb = '6GB'; $rk.Jobs.BlockedSeconds = '30m'; $rk.Free.MinFreeGb = '20GB'; $rk.Free.ProbeSeconds = '30s'; $rk.Free.KeepFreeGb.windows = '6GB'
+    $rk.Free.SettleSeconds = 'long'; $rk.FallbackSeconds = '3m'; $rk.Needs.test.MemGb = '4GB'; $rk.Classes.test.builder.Run = '10s'; $rk.Jobs.RampSeconds = '90'
+    $w = @(Get-RankingWarnings $rk @($mBuilder) | Where-Object { $_ -match 'is not a number' })
+    $names = @('Jobs.HoldSeconds', 'Jobs.ThreadOvercommit', 'Jobs.Default.MemGb', 'Jobs.BlockedSeconds', 'Free.MinFreeGb', 'Free.ProbeSeconds', 'Free.KeepFreeGb.windows', 'Free.SettleSeconds', 'FallbackSeconds', 'Needs.test.MemGb', 'Classes.test.builder.Run')
+    $missing = @($names | Where-Object { $n = $_; -not @($w | Where-Object { $_ -like "ranking: $n = '*' is not a number: the default (*) applies" }).Count })
+    $clean = @(Get-RankingWarnings (Import-Ranking $rankingFile) @($mBuilder) | Where-Object { $_ -match 'is not a number' })
+    $missing.Count -eq 0 -and $w.Count -eq $names.Count -and $clean.Count -eq 0 -and ($w -join ' ') -match "Jobs.HoldSeconds = '2m' is not a number: the default \(120\)"
+}
 CheckTry 'env: a class entry whose Env names a JOB_ or MQ_ variable is named by Get-RankingWarnings (mq remote refuses every run of it); a clean Env does not warn' {
     $rk = $pr.Clone(); $rk.Classes = @{ build = @{ builder = @{ Env = @{ MQ_X = '1'; OK_VAR = '2' } } }; 'script-test' = @{ builder = @{ Env = @{ OK_VAR = '2' } } } }
     $w = @(Get-RankingWarnings $rk @($mBuilder) | Where-Object { $_ -match 'Env' })
@@ -2546,15 +2590,18 @@ CheckTry 'exclusive CPU (MAF5, S15, F1): the tail of a job that ended (50 % on t
     $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test')); $rk3 = @{ Free = @{ ProbeSeconds = 30 } }
     $flow = { param($second)
         $dir = Join-Path $td ('s15-' + [guid]::NewGuid().ToString('N').Substring(0, 6)); Initialize-JobsDir $dir; $m3 = [pscustomobject]@{ Name = 'builder' }
-        $fk = @{ T = [DateTime]::UtcNow.Ticks }; $ck = { [DateTime]::new($fk.T, [DateTimeKind]::Utc) }; $cpuNow = @{ v = '50' }
+        $fk = @{ T = [DateTime]::UtcNow.Ticks }; $ck = { [DateTime]::new($fk.T, [DateTimeKind]::Utc) }; $cpuNow = @{ v = $second }
         $pf = { param($mm) [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = '28'; CpuPct = $cpuNow.v; Runners = '0'; Cpus = '16'; MemTotalGb = '32' } }.GetNewClosure()
+        # (the reading before our job ran: a real load of 50 % was there before it too, the tail case was quiet)
+        [void](Get-ProbeCached $dir $m3 $rk3 $pf $ck)
+        $cpuNow.v = '50'
         $lease = Open-Lease $dir 'builder' 4 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); admitted = $fk.T }); Close-Lease $lease
         $round = { param($pr) $st = & $stateOf $bldM $pr @(); $a = Get-Assignments $tk @($st) $ranking $null (& $nowAt 300); [pscustomobject]@{ Probe = $pr; Assign = $a.Assign; Hold = $a.Hold; Why = $a.Why['t1']['builder'] } }
         $fk.T += 31 * 10000000L; $r1 = & $round (Get-ProbeCached $dir $m3 $rk3 $pf $ck)
         $fk.T += 100 * 10000000L; $cpuNow.v = $second; $r2 = & $round (Get-ProbeCached $dir $m3 $rk3 $pf $ck)
         @($r1, $r2) }
     $tail = & $flow '5'; $real = & $flow '50'
-    $tail[0].Why -eq 'waits for the CPU to settle' -and $tail[0].Hold['builder'].Id -eq 't1' -and -not $tail[0].Assign.ContainsKey('t1') -and "$($tail[0].Probe.IdleCpuPct)" -eq '' -and
+    $tail[0].Why -eq 'waits for the CPU to settle' -and $tail[0].Hold['builder'].Id -eq 't1' -and -not $tail[0].Assign.ContainsKey('t1') -and "$($tail[0].Probe.IdleCpuPct)" -eq '5' -and "$($tail[0].Probe.Settling)" -eq '1' -and
         $tail[1].Assign['t1'] -eq 'builder' -and "$($tail[1].Probe.IdleCpuPct)" -eq '5' -and
         $real[0].Why -eq 'waits for the CPU to settle' -and $real[0].Hold['builder'].Id -eq 't1' -and
         $real[1].Why -eq 'cpu 50 % (exclusive needs under 30)' -and $real[1].Hold.Count -eq 0 -and "$($real[1].Probe.IdleCpuPct)" -eq '50' }

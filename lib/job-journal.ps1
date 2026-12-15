@@ -409,23 +409,26 @@ function Invoke-JournalSweep([int]$ageSeconds = -1) {
             if (-not $s) { [void](Set-AsideBadJournalFile $f); continue }
             if ($s.State -notin 'queued', 'waiting', 'running') { continue }
             $j = $null; try { $j = $s.Text | ConvertFrom-Json } catch { continue }
-            if (-not $j.updated -or ($nowMs - [long]$j.updated) -lt ($ageSeconds * 1000)) { continue }
-            if (Test-JournalOwnerAlive $j.owner 30000) { continue }
-            # again, now: the owner may have changed (an adoption) or the entry been written since the first read
-            $s2 = Read-JournalSummary $f
-            if (-not $s2 -or $s2.State -notin 'queued', 'waiting', 'running') { continue }
-            $j2 = $null; try { $j2 = $s2.Text | ConvertFrom-Json } catch { continue }
-            if ([long]$j2.updated -ne [long]$j.updated -or [int]$j2.owner.pid -ne [int]$j.owner.pid -or [long]$j2.owner.pidStart -ne [long]$j.owner.pidStart) { continue }
-            $j = $j2
-            $upd = [long]$j.updated
-            $att = @($j.attempts)
-            if ($att.Count -gt 0 -and $att[-1].outcome -eq 'running') {
-                $att[-1].outcome = 'stopped'; $att[-1].ended = $upd
-                if ($att[-1].PSObject.Properties['reason']) { $att[-1].reason = 'dispatcher gone' } else { $att[-1] | Add-Member -NotePropertyName reason -NotePropertyValue 'dispatcher gone' }
-            }
-            $j.state = 'stopped'; $j.outcome = 'stopped'; $j.wait = $null; $j.times.ended = $upd; $j.updated = $nowMs
-            try { Write-AtomicText $f (ConvertTo-Json $j -Depth 8 -Compress) $script:JournalSaveTries } catch { Write-JournalWarning (Format-JournalError $_); break }
-            $swept++
+            # (an entry whose `updated`, `owner.pid` or `pidStart` is no number must not end the sweep of every entry after it: it is skipped, with the warning)
+            try {
+                if (-not $j.updated -or ($nowMs - [long]$j.updated) -lt ($ageSeconds * 1000)) { continue }
+                if (Test-JournalOwnerAlive $j.owner 30000) { continue }
+                # again, now: the owner may have changed (an adoption) or the entry been written since the first read
+                $s2 = Read-JournalSummary $f
+                if (-not $s2 -or $s2.State -notin 'queued', 'waiting', 'running') { continue }
+                $j2 = $null; try { $j2 = $s2.Text | ConvertFrom-Json } catch { continue }
+                if ([long]$j2.updated -ne [long]$j.updated -or [int]$j2.owner.pid -ne [int]$j.owner.pid -or [long]$j2.owner.pidStart -ne [long]$j.owner.pidStart) { continue }
+                $j = $j2
+                $upd = [long]$j.updated
+                $att = @($j.attempts)
+                if ($att.Count -gt 0 -and $att[-1].outcome -eq 'running') {
+                    $att[-1].outcome = 'stopped'; $att[-1].ended = $upd
+                    if ($att[-1].PSObject.Properties['reason']) { $att[-1].reason = 'dispatcher gone' } else { $att[-1] | Add-Member -NotePropertyName reason -NotePropertyValue 'dispatcher gone' }
+                }
+                $j.state = 'stopped'; $j.outcome = 'stopped'; $j.wait = $null; $j.times.ended = $upd; $j.updated = $nowMs
+                try { Write-AtomicText $f (ConvertTo-Json $j -Depth 8 -Compress) $script:JournalSaveTries } catch { Write-JournalWarning (Format-JournalError $_); break }
+                $swept++
+            } catch { Write-JournalWarning "journal sweep: $(Split-Path -Leaf $f) skipped: $(Format-JournalError $_)" }
         }
     } catch { Write-JournalWarning (Format-JournalError $_) }
     $swept

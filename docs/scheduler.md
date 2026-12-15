@@ -10,9 +10,13 @@ them, `mq job` (`lib/job-main.ps1`), starts a job. The functions and their argum
   class never gets it.
 - A **ticket** is a waiting job (a file in `<jobs dir>/queue`). A **lease** is a running job's slot on a machine (a file `<jobs dir>/lease/<machine>-<n>.lease` held
   open by the job's process: the OS frees it when the process dies). There is no daemon: every waiting process reads the same files each second and works out the
-  same assignment (`Get-Assignments`), then takes its machine's admission lock and re-checks before it writes its lease. The assignment is worked out only as far as the process's own ticket
-  (`-StopAfter`: the tickets after it cannot change its answer), and only when something changed: the round's text (`Get-AssignmentSignature`: the tickets, each machine's room, leases, toolchain, the run
-  statistics, the clock in 5-s steps) is the same as the last round's, the last result is reused. 20 waiting jobs cost about 10 CPU-seconds a second when each worked out the whole assignment each second.
+  same assignment (`Get-Assignments`), then takes its machine's admission lock and re-checks before it writes its lease (so a shared or reused answer admits nothing the room would refuse). The assignment is worked out only
+  when something changed: the round's text (`Get-AssignmentSignature`: the tickets, each machine's room, leases, toolchain, the run statistics, the clock in 5-s steps) is the same as the last round's, the last result is
+  reused. And it is worked out **once per round for all of them** (`Get-SharedRound`): the first process whose signature is new takes `queue/assign.lock`, works the whole queue out and writes it, with the hash of the signature, to
+  `queue/assign.json` (the answer per ticket, the reasons, the wait estimates the admission reuses); the others read that file and work out their own round only when their signature differs (their files changed under them).
+  A process that does not get the lock polls for the file at most 5 s (`Get-SharedRoundWaitMs`), then works the round out itself: a hung holder stalls nobody, a lock that cannot be made, or an `assign.json` that cannot be
+  written, means no sharing, not a failure. With a dispatcher admission hook (its answer is per ticket) each process works its own round out, as far as its own ticket (`-StopAfter`). 20 waiting jobs cost about 10 CPU-seconds
+  a second when each worked out the whole assignment each second, 40 about 4.7 cores with `-StopAfter` per process; the shared round costs one assignment per signature change.
 - The **dispatcher** is this controller as a machine (`Dispatcher` in the project config: `Name`, `Penalty`, `SplitWaitMinutes`, `Wrapper`, `Required`). It has no
   resource model: one job at a time, run through the `self` transport.
 
@@ -98,11 +102,16 @@ no entry for any enabled machine fails at once with exit 3 ([Jobs that can never
   In between, the **last clean reading** decides: the probe cache keeps
   `IdleCpuPct` and `IdleCpuAt` (the CPU and start of the last probe that saw none of ours: no runner, no run line, no heavy run, no lease of ours held or closed since the probe started; a probe that saw ours or failed keeps
   the previous reading). The room trusts it for `Free.IdleCpuTrustSeconds` (default 600) before the probe: a trusted reading at or over the limit means no hold, a lower one or none trusted keeps the hold (the drain it causes
-  makes a clean reading, so a hidden load costs one drain, and the next ten minutes are free of holds; after that one more drain at most). The reading is **settled by time**: a probe that started less than
-  `Free.SettleSeconds` (default 120, at most 3600) after a lease of ours closed may show only the tail of the job (a scan of fresh build output, a linker, a virus scan), so it is marked `Settling` and stores no reading, however
-  many probes that takes; the first clean probe past the window stores it. (Counting probes instead made a tail of two probe periods or more a "foreign load" for ever: the job was refused, its hold dropped, the shared jobs refilled
-  and the next drain made the same tail.) While a `Settling` probe's CPU would refuse the job (`Test-RoomWaitsToSettle`) the job says `waits for the CPU to settle`, keeps its hold, no short job jumps it, and its wait estimate is
-  `ProbeSeconds`; the first probe past the window stores the reading (a real foreign load then refuses the job with the CPU and drops the hold). A tail longer than the window is stored as a reading, as foreign load. A probe that saw ours,
+  makes a clean reading, so a hidden load costs one drain, and the next ten minutes are free of holds; after that one more drain at most). The reading is **settled on quiet** (`Get-ProbeCached`): a probe that
+  saw none of ours after a lease of ours closed may show only the tail of the job (a scan of fresh build output, a linker, an antivirus pass over the output: 150 s and more), so it is marked `Settling` and stores no reading until
+  the CPU reads under `Free.ExclusiveCpuIdle` (the tail is over: that reading is stored, and the seconds since the close are the **measured tail**, `TailSeconds` in the probe file), or until the **cap** after the close:
+  `max(Free.SettleSeconds, 1.5 x the last measured tail)` (`Get-SettleCapSeconds`; `SettleSeconds` default 120, at most 3600), never beyond the **hard limit** `max(600, SettleSeconds)`. With no tail measured yet the cap is the hard limit
+  when the last clean reading was quiet or there is none (the load after the close is taken for our tail), and `SettleSeconds` when it was loud (a load that is not ours: the wait would be for nothing). A probe at the cap that
+  reads lower than the probe before it (the CPU is still falling) extends the settle, to the hard limit. A loud reading at the cap is stored as foreign load, as before (the job is refused, the hold drops); it makes a known
+  tail grow by 1.5 for the next settle, and when even the hard limit saw it loud the tail is forgotten. So the wait of a job that needs the whole machine for a settle is at most the hard limit, 600 s with the defaults,
+  and on a machine whose tail is 150 s it is 150 s, not an endless refuse-drop-refill cycle. (A fixed window did that whenever the tail outlasted it: refused, hold dropped, the shared jobs refilled and the next drain made the same
+  tail; only `MaxWaitSeconds` ended it.) While a `Settling` probe's CPU would refuse the job (`Test-RoomWaitsToSettle`) the job says `waits for the CPU to settle`, keeps its hold, no short job jumps it, and its wait estimate is
+  `ProbeSeconds`; a real foreign load refuses the job with the CPU, and drops the hold, once the cap has passed. A probe that saw ours,
   or a torn lease file (`Test-LeaseFilesWhole`: a lease being closed is read again, up to 3 times; a file that does not parse or has a pid or start with the wrong type and was last written more than 10 s ago is junk and counts as whole,
   an empty one older than 2 s is a discarded lease at once), stores no reading; a close stamp more than a minute ahead of the clock (a clock that stepped back) is ignored. When no hold is kept the job's wait estimate is unbounded, so a dispatcher may take the job (`Test-NeedHeldByForeignLoad`); the other jobs
   keep being placed. The CPU-full gate and memory pressure are held the same way only while none of our jobs is there (they may be ours). A heavy run there gives `a heavy run is there` and no hold.

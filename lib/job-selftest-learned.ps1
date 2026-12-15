@@ -164,8 +164,9 @@ Check 'learned 7: it then runs alone with the whole machine (16 GB, 16 threads, 
 New-Item "$rL7\g7g" -ItemType File | Out-Null
 [void](& $finish $g7)
 
-# 8. a probe at 97 % CPU blocks a job that fits
-$rL8 = & $newLearn 'l8'
+# 8. a probe at 97 % CPU blocks a job that fits. (The room must have a free thread at 97 %, else the thread room refuses the job first, "full: 0 threads free": on a 16-thread builder 97 % is 16 busy
+# threads, nothing is left of the thread limit. ThreadOvercommit 2 makes the room 32 threads: the job fits the room, and only the CPU gate says no.)
+$rL8 = & $newLearn 'l8' 'ThreadOvercommit = 2.0'
 $a8 = & $session 'L8A' 'L8A' 'test' (& $gateOf $rL8 'g8a') @() @{} $rL8
 [void](& $until { @(& $heldOf $rL8).Count -eq 1 })
 & $setProbe $rL8 97 1
