@@ -12,7 +12,9 @@ What to install on the controller and on each worker, and how to check it. Names
   `bin\mq.ps1` in a process of its own with `-ExecutionPolicy Bypass`: call `tools\machine-queue\bin\mq.cmd ...`, or put `bin` on
   `PATH` and call `mq.cmd` (type `mq` in `cmd.exe`). In PowerShell `mq` alone resolves to `mq.ps1`, which Windows PowerShell 5.1's
   default policy (Restricted) refuses to run. `mq.ps1` called from a PowerShell session starts its own process too, so a
-  `Set-Location` or an environment variable of a command never stays in your shell.
+  `Set-Location` or an environment variable of a command never stays in your shell. From a session it also keeps the
+   arguments as typed (`-Machine a,b` stays `a,b`, a bare `--` stays); a call where PowerShell cannot say where the `--` was
+   (a splatted call) is refused with a hint to use `mq.cmd`.
 - Nothing is installed or run in the background. Per-user config goes in `~/.machine-queue/`, the queue's state in the temp
   folder ([config.md](config.md#where-the-files-live)).
 

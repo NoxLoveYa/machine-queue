@@ -682,4 +682,22 @@ Assert-True (-not $mqAst.FindAll({ param($n) $n -is [Management.Automation.Langu
 $fx = Invoke-Session "& '$stubMq' job '2030-01-31T14:00:00+01:00' 2030-01-31 '12:30'; exit `$LASTEXITCODE"
 Assert-Match $fx.Out 'ARGS:\["2030-01-31T14:00:00\+01:00","2030-01-31","12:30"\]' 'relaunch: date-like arguments reach the command unchanged'
 
+# round 4: called from a session, `a,b` is one array argument and a bare `--` is gone from $args. The command must get what a -File run gives (mq remote -Probe -Machine builder,mini is in the setup guide)
+function Get-ArgsLine($r) { if ($r.Out -match '(?m)^ARGS:(.*)$') { $Matches[1].Trim() } else { "no ARGS line: out=[$($r.Out)] err=[$($r.Err)]" } }
+$sessWant = '["-Machine","mini,builder","--","cargo","test","-p","a,b","two words"]'
+$sf = Invoke-Session "& '$exe' -NoProfile -File '$stubMq' job -Machine 'mini,builder' '--' cargo test -p 'a,b' 'two words'; exit `$LASTEXITCODE"
+$ss = Invoke-Session "& '$stubMq' job -Machine mini,builder -- cargo test -p a,b 'two words'; exit `$LASTEXITCODE"
+Assert-Equal (Get-ArgsLine $sf) $sessWant 'session args: a -File run gives the command line as typed (the reference)'
+Assert-Equal (Get-ArgsLine $ss) (Get-ArgsLine $sf) 'session args: a call from a session gives the same arguments as the -File run (an array is "mini,builder", the -- stays)'
+$ss2 = Invoke-Session "Write-Host before; & '$stubMq' job -x a,b -- tool; Write-Host after; exit `$LASTEXITCODE"
+Assert-Equal (Get-ArgsLine $ss2) '["-x","a,b","--","tool"]' 'session args: ... also when the call is one statement of a longer line'
+$ss3 = Invoke-Session "& '$stubMq' job -Machine mini,builder cargo; exit `$LASTEXITCODE"
+Assert-Equal (Get-ArgsLine $ss3) '["-Machine","mini,builder","cargo"]' 'session args: with no -- on the line only the arrays change'
+$ss4 = Invoke-Session "`$mq = '$stubMq'; & `$mq job -Machine mini,builder -- cargo; exit `$LASTEXITCODE"
+Assert-Equal (Get-ArgsLine $ss4) '["-Machine","mini,builder","--","cargo"]' 'session args: ... and a call through a variable'
+$ss5 = Invoke-Session "`$extra = @('x', 'y'); & '$stubMq' job @extra -- cargo; exit `$LASTEXITCODE"
+Assert-True ($ss5.Code -eq 1 -and $ss5.Out -notmatch 'ARGS:' -and $ss5.Out -match 'mq\.cmd') 'session args: a -- whose place cannot be told (a splat on the line) is refused with a hint to use mq.cmd, nothing is run'
+$ss6 = Invoke-Session "& '$stubMq' job echo '--' 'a,b'; exit `$LASTEXITCODE"
+Assert-Equal (Get-ArgsLine $ss6) '["echo","--","a,b"]' 'session args: a quoted "--" is an ordinary argument, nothing is lost and no hint'
+
 Complete-Tests

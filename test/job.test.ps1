@@ -2586,12 +2586,12 @@ CheckTry 'hold (M2): a waiting ticket (waited past the hold time) holds no machi
     $mine = Get-Assignments @($tkOld) @((& $stG $bldM (& $hotProbe) @((& $leaseOf 1 1 ($T0 - 200 * $S10) $false 'test'))), $deskBusy) $rkG $null (& $nowAt 400)
     -not $none.Assign.ContainsKey('a1') -and $none.Hold.Count -eq 0 -and -not $mine.Assign.ContainsKey('a1') -and $mine.Hold.ContainsKey('builder') }
 # L2: the Learn knobs are parsed, a bad value is ignored and reported
-CheckTry 'learn config (L2): the strings "false" and "true" read as booleans, numbers as numbers (a culture-proof "0.5"); a value that is neither falls back to the default and is a ranking warning' {
+CheckTry 'learn config (L2): a flag is true only for $true (text and numbers count as false, with a warning), numbers as numbers (a culture-proof "0.5"); a number that is no number falls back to the default and is a ranking warning' {
     $k = Get-LearnConfig (& $withLearn @{ Enabled = 'false'; Live = 'False'; ProbeTerms = 0; AdmitPerProbe = '3'; MemPlusGb = '0.5'; CpuFullPct = 90 })
     $bad = & $withLearn @{ Enabled = 'maybe'; Window = 'abc'; MemMarginPct = -5; CpuFullPct = [double]::NaN; AdmitPerProbe = $true; Live = 7 }
     $kb = Get-LearnConfig $bad; $w = @(Get-RankingWarnings $bad @($bldM, $miniM) | Where-Object { $_ -match 'Jobs\.Learn' })
     -not $k.Enabled -and -not $k.Live -and -not $k.ProbeTerms -and $k.AdmitPerProbe -eq 3 -and $k.MemPlusGb -eq 0.5 -and $k.CpuFullPct -eq 90 -and
-        $kb.Enabled -and $kb.Window -eq 10 -and $kb.MemMarginPct -eq 20 -and $kb.CpuFullPct -eq 95 -and $kb.AdmitPerProbe -eq 2 -and $kb.Live -and
+        -not $kb.Enabled -and $kb.Window -eq 10 -and $kb.MemMarginPct -eq 20 -and $kb.CpuFullPct -eq 95 -and $kb.AdmitPerProbe -eq 2 -and -not $kb.Live -and
         $w.Count -eq 6 -and @($w | Where-Object { $_ -match 'Jobs\.Learn\.Enabled' }).Count -eq 1 -and @(Get-RankingWarnings $ranking @($bldM, $miniM)).Count -eq 0 }
 CheckTry 'learn config (L2): Enabled = "false" in the ranking really gives the class table (it read as true before); the same store with the default knobs gives history' {
     $store = @{ schema = 'job-needs/1'; entries = @(@{ machine = 'builder'; kind = 'exact'; key = 'x'; class = 'test'; used = 1; samples = @(@{ t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); outcome = 'ok'; sec = 30; peakMemMb = 300; avgCores = 0.5; peakCores = 1; cpuSec = 15 }) }) } | ConvertTo-Json -Depth 6 | ConvertFrom-Json

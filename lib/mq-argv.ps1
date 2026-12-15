@@ -6,6 +6,35 @@ function ConvertTo-MqArgvPack([string[]]$Argv) {
     if ($null -ne $Argv) { foreach ($a in $Argv) { [void]$items.Add([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$a"))) } }
     "$($items.Count):" + ($items -join ',')
 }
+# The arguments bin/mq.ps1 got when it was called from a PowerShell SESSION (`& bin\mq.ps1 job -Machine a,b -- cargo test -p x,y`), as the text the person typed. A script with no param block
+# gets `a,b` as ONE array argument (a process started with -File gets the text `a,b`) and loses a bare `--`, so: an array argument is its items joined with ",", and a `--` is put back at its
+# place, found by parsing the line of the call ($MyInvocation.Line, with $Offset = OffsetInLine) for the command that calls this script ($ScriptPath). Returns @{ Args = [string[]]; Lost = $bool };
+# Lost: the line has a `--` that could not be placed (a splatted call, a call through a variable on a line with several): the caller refuses and points to bin\mq.cmd.
+function Get-MqSessionArgv([object[]]$ArgList, [string]$Line, [int]$Offset, [string]$ScriptPath) {
+    $flat = New-Object Collections.Generic.List[string]
+    foreach ($a in $ArgList) { if ($a -is [Collections.IList] -and $a -isnot [string]) { $flat.Add((@($a | ForEach-Object { "$_" }) -join ',')) } else { $flat.Add("$a") } }
+    $result = @{ Args = [string[]]$flat.ToArray(); Lost = $false }
+    if (-not $Line -or $Line -notmatch '(^|\s)--(\s|$)') { return $result }
+    $tokens = $null; $errs = $null; $ast = $null
+    try { $ast = [Management.Automation.Language.Parser]::ParseInput($Line, [ref]$tokens, [ref]$errs) } catch { }
+    if (-not $ast -or -not @($tokens | Where-Object { $_.Text -ceq '--' }).Count) { return $result }      # (the `--` is part of a string, or the line cannot be read: nothing known to be lost)
+    $leaf = [IO.Path]::GetFileName("$ScriptPath")
+    $cmds = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true))
+    $byName = @($cmds | Where-Object { $e0 = @($_.CommandElements)[0]; $e0 -and $e0.Extent.Text.Trim('"', "'") -match ('(^|[\\/])' + [regex]::Escape($leaf) + '$') })
+    $byCol = @($cmds | Where-Object { $_.Extent.StartColumnNumber -eq $Offset })
+    $both = @($byName | Where-Object { $byCol -contains $_ })
+    $byDash = @($cmds | Where-Object { @($_.CommandElements | Select-Object -Skip 1 | Where-Object { $_.Extent.Text -ceq '--' }).Count -gt 0 })      # (a call through a variable: the one command of the line that has a `--`)
+    $c = if ($both.Count -eq 1) { $both[0] } elseif ($byName.Count -eq 1) { $byName[0] } elseif ($byDash.Count -eq 1) { $byDash[0] } elseif ($byCol.Count -eq 1) { $byCol[0] } else { $null }
+    if (-not $c) { $result.Lost = $true; return $result }
+    $els = @($c.CommandElements | Select-Object -Skip 1)
+    $marks = @($els | ForEach-Object { $_.Extent.Text -ceq '--' })
+    if (-not ($marks -contains $true)) { return $result }      # (this call has no `--`: the one on the line belongs to another command)
+    if (@($marks | Where-Object { -not $_ }).Count -ne $flat.Count) { $result.Lost = $true; return $result }      # (a splat or an expression that is more than one argument: the places cannot be told)
+    $out = New-Object Collections.Generic.List[string]; $i = 0
+    foreach ($m in $marks) { if ($m) { $out.Add('--') } else { $out.Add($flat[$i]); $i++ } }
+    $result.Args = [string[]]$out.ToArray()
+    $result
+}
 # The arguments of a pack, as a string array (wrap the call in @(): an empty list leaves the function as nothing). A text that is no pack throws.
 function ConvertFrom-MqArgvPack([string]$Pack) {
     $n = 0; $i = $Pack.IndexOf(':')

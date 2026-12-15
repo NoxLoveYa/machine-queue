@@ -196,19 +196,21 @@ $d4 = New-TestRoot
 [void](Add-NeedSample $d4 (New-S @{ Now = ($t0 + 29 * $day); PeakMb = 222 }))
 Assert-Equal @(@((Get-Store $d4).entries | Where-Object kind -eq 'exact')[0].samples).Count 2 'store: a sample 29 days old stays'
 [void](Add-NeedSample $d4 (New-S @{ Now = ($t0 + 31 * $day); PeakMb = 333 }))
-# (the store's age clock moves at most one day per sweep, whatever the writer's clock says: a store idle for 29 days keeps the 31-day-old sample in its file for now; the readers do not count it)
-Assert-Equal @(@((Get-Store $d4).entries | Where-Object kind -eq 'exact')[0].samples | ForEach-Object { $_.peakMemMb }) @(111, 222, 333) 'store: a sample over 30 days old (MaxAgeDays) stays in the file while the store''s age clock catches up (one day per sweep) ...'
+# (nothing is deleted for its age: the 31-day-old sample stays in the file, the readers do not count it)
+Assert-Equal @(@((Get-Store $d4).entries | Where-Object kind -eq 'exact')[0].samples | ForEach-Object { $_.peakMemMb }) @(111, 222, 333) 'store: a sample over 30 days old (MaxAgeDays) is not deleted for its age ...'
 $kD4 = @{ Exact = 'cargo test -p core --lib'; Family = 'cargo test -p core --lib' }
 Assert-Equal (Get-NeedEstimate (Read-NeedStore $d4) 'builder' $kD4 $null ($t0 + 31 * $day)).Runs 2 'store: ... and the estimate does not count it (the reader filters by the real age: 2 runs)'
 foreach ($i in 1..3) { [void](Add-NeedSample $d4 (New-S @{ Now = ($t0 + 31 * $day + $i * 61 * 60000); PeakMb = 400 + $i })) }
-Assert-Equal @(@((Get-Store $d4).entries | Where-Object kind -eq 'exact')[0].samples).Count 6 'store: ... it is still there after three more hourly sweeps (the age clock is 5 days on, the window of 10 not full); it goes when the clock has caught up (see the idle store of 50 days)'
+Assert-Equal @(@((Get-Store $d4).entries | Where-Object kind -eq 'exact')[0].samples).Count 6 'store: ... and it is still there after three more writes (the window of 10 is not full); only the window pushes a sample out'
 $d4b = New-TestRoot
 [void](Add-NeedSample $d4b (New-S @{ Now = $t0; Config = @{ Presets = @('cargo'); Window = 3; MaxAgeDays = 1 } }))
 [void](Add-NeedSample $d4b (New-S @{ Now = ($t0 + 2 * $day); Command = @('cargo', 'build'); Config = @{ Presets = @('cargo'); Window = 3; MaxAgeDays = 1 } }))
-# (the store was idle for more than MaxAgeDays: that is also what a clock that jumped ahead looks like, so the age is counted from the newest sample of the store, `clock ahead` below; the entry goes at the next write)
-Assert-True (@((Get-Store $d4b).entries | Where-Object { $_.key -eq 'cargo test -p core --lib' }).Count -ge 1) 'store: an idle store (older than MaxAgeDays at the writer''s clock) ages from its newest sample, so the old entry stays for this write'
 [void](Add-NeedSample $d4b (New-S @{ Now = ($t0 + 2 * $day + 2 * 3600000); Command = @('cargo', 'build'); Config = @{ Presets = @('cargo'); Window = 3; MaxAgeDays = 1 } }))
-Assert-True (@((Get-Store $d4b).entries | Where-Object { $_.key -eq 'cargo test -p core --lib' }).Count -eq 0) 'store: an entry whose samples all aged out is dropped, and Window / MaxAgeDays are the project''s when it sets them'
+Assert-True (@((Get-Store $d4b).entries | Where-Object { $_.key -eq 'cargo test -p core --lib' }).Count -eq 2) 'store: an entry whose samples are all older than MaxAgeDays is not deleted for its age (2 entries, exact and family), whatever the hours since'
+Assert-True ($null -eq (Get-NeedEstimate (Read-NeedStore $d4b) 'builder' @{ Exact = 'cargo test -p core --lib'; Family = 'cargo test -p core --lib' } @{ Window = 3; MaxAgeDays = 1; MemMarginPct = 20; MemPlusGb = 0.25; MemMinGb = 0.5; CoresMarginPct = 25 } ($t0 + 2 * $day + 2 * 3600000))) 'store: ... and a reader gets no estimate from it (the sample is older than the reader''s MaxAgeDays)'
+$d4c = New-TestRoot
+foreach ($i in 1..5) { [void](Add-NeedSample $d4c (New-S @{ Now = ($t0 + $i * 1000); PeakMb = 100 + $i; Config = @{ Presets = @('cargo'); Window = 3 } })) }
+Assert-Equal @(@((Get-Store $d4c).entries | Where-Object kind -eq 'exact')[0].samples | ForEach-Object { $_.peakMemMb }) @(103, 104, 105) 'store: Window is the project''s when it sets it (the newest 3 of 5)'
 
 # the least recently used entry goes at 1,000
 Assert-Equal $script:NeedDefaults.MaxEntries 1000 'store: the default limit is 1000 entries'
@@ -346,26 +348,26 @@ Write-Fixture $dP @(
 Assert-True (Add-NeedSample $dP (New-S @{ Now = $t0 })) 'poisoned: a write succeeds on a store with samples whose fields are not numbers'
 $pe = @((Get-Store $dP).entries)
 Assert-Equal @(@($pe | Where-Object { $_.kind -eq 'exact' -and $_.key -eq 'cargo test -p core --lib' }).samples | ForEach-Object { $_.peakMemMb }) @(400, 800) 'poisoned: the bad samples of the entry it touched are dropped, the good one and the new one stay'
-Assert-Equal @(@($pe | Where-Object { $_.key -eq 'cargo build' }).samples | ForEach-Object { $_.peakMemMb }) @(700) 'poisoned: the first sweep drops the bad sample of an entry it did not touch'
+Assert-Equal @(@($pe | Where-Object { $_.key -eq 'cargo build' }).samples | ForEach-Object { "$($_.peakMemMb)" }) @('abc', '700') 'poisoned: an entry it did not touch is left exactly as it was (readers skip the bad sample)'
 Assert-True (-not (Test-Path (Join-Path $dP 'needs.json.bad'))) 'poisoned: no .bad is made'
 $dP2 = New-TestRoot
 Write-Fixture $dP2 @((New-FixEntry '' @((New-FixSample $t0)) 0), (New-FixEntry 'k' @((New-FixSample $t0)) 0 'weird'), $null, 5, (New-FixEntry 'ok key' @((New-FixSample $t0)) 'later')) $t0
 Assert-True (Add-NeedSample $dP2 (New-S @{ Now = ($t0 + 1000) })) 'poisoned: entries with no key, another kind, no object or a `used` that is no number do not stop a write'
 Assert-Equal @((Get-Store $dP2).entries | ForEach-Object { $_.key } | Sort-Object) @('cargo test -p core --lib', 'cargo test -p core --lib', 'ok key') 'poisoned: only the usable entries are kept'
 
-# the age of the other entries is checked once an hour (the `swept` stamp in the file), the entries of the sample at every write
+# no sweep: nothing is deleted for its age, however long the store sat and whatever the writer's clock says; a `swept` / `sweptAt` field of an older version (damaged or not) is ignored and not written back
 $dS = New-TestRoot
 Write-Fixture $dS @((New-FixEntry 'old job' @((New-FixSample ($t0 - 40 * $day))) ($t0 - 40 * $day))) $t0
 [void](Add-NeedSample $dS (New-S @{ Now = ($t0 + 60000) }))
-Assert-True (@((Get-Store $dS).entries | Where-Object key -eq 'old job').Count -eq 1) 'sweep: within the hour an untouched entry with only old samples is not looked at'
-Assert-Equal (Get-Store $dS).swept $t0 'sweep: ... and the stamp stays'
+Assert-True (@((Get-Store $dS).entries | Where-Object key -eq 'old job').Count -eq 1) 'no sweep: an untouched entry with only old samples stays at the next write'
 [void](Add-NeedSample $dS (New-S @{ Now = ($t0 + 2 * 3600000) }))
-Assert-True (@((Get-Store $dS).entries | Where-Object key -eq 'old job').Count -eq 0) 'sweep: after an hour the whole store is aged out'
-Assert-Equal (Get-Store $dS).swept ($t0 + 2 * 3600000) 'sweep: ... and the stamp is the time of the sweep'
+Assert-True (@((Get-Store $dS).entries | Where-Object key -eq 'old job').Count -eq 1) 'no sweep: ... and an hour later too, and a year later'
+[void](Add-NeedSample $dS (New-S @{ Now = ($t0 + 365 * $day) }))
+Assert-True (@((Get-Store $dS).entries | Where-Object key -eq 'old job').Count -eq 1 -and $null -eq (Get-Store $dS).PSObject.Properties['swept'] -and $null -eq (Get-Store $dS).PSObject.Properties['sweptAt']) 'no sweep: ... and the file has no swept / sweptAt field (the one the fixture had is gone)'
 $dS2 = New-TestRoot
 Write-Fixture $dS2 @((New-FixEntry 'cargo test -p core --lib' @((New-FixSample ($t0 - 40 * $day)), (New-FixSample ($t0 - 1000))) $t0)) $t0
 [void](Add-NeedSample $dS2 (New-S @{ Now = ($t0 + 60000) }))
-Assert-Equal @(@((Get-Store $dS2).entries | Where-Object kind -eq 'exact')[0].samples).Count 2 'sweep: the entry of the sample is aged out at once, whatever the stamp (the 40-day-old sample went, the new one came)'
+Assert-Equal @(@((Get-Store $dS2).entries | Where-Object kind -eq 'exact')[0].samples).Count 3 'no sweep: the entry of the sample keeps its 40-day-old sample too (readers ignore it)'
 
 # stale temp files of dead writers are removed (under the lock); a live lock holder's file is not ours to touch (the lock excludes it)
 $dT = New-TestRoot
@@ -382,7 +384,7 @@ try {
     Write-Fixture $dF @((New-FixEntry 'p' @((New-FixSample ($t0 - 5000) 'abc'), (New-FixSample ($t0 - 4000) 600)) $t0)) $null
     [void](Add-NeedSample $dF (New-S @{ Now = ($t0 + 2000) }))
 } finally { $script:NeedFastJson = $null }
-Assert-Equal @(@((Get-Store $dF).entries | Where-Object key -eq 'p').samples | ForEach-Object { $_.peakMemMb }) @(600) 'json fallback: ... and a poisoned sample is dropped there too'
+Assert-Equal @(@((Get-Store $dF).entries | Where-Object key -eq 'p').samples | ForEach-Object { "$($_.peakMemMb)" }) @('abc', '600') 'json fallback: ... and an entry it did not touch (with a poisoned sample) is left as it was there too'
 Assert-Equal @(@((Get-Store $dF).entries | Where-Object kind -eq 'family')[0].samples).Count 1 'json fallback: a store written by one path is read by the other, the family entry takes the sample'
 
 # the fast serializer really runs on Windows PowerShell 5.1: a PSObject wrapper anywhere in the model made it throw ("circular reference ... PSParameterizedProperty")
@@ -400,8 +402,8 @@ Test-Writer 'a write to an existing store, the same entries' { Add-NeedSample $d
 Test-Writer 'a write that adds entries to it' { Add-NeedSample $dW (New-S @{ Now = ($t0 + 2000); Command = @('cargo', 'build', '-p', 'other') }) }
 $dW2 = New-TestRoot
 Write-Fixture $dW2 @((New-FixEntry 'untouched' @((New-FixSample ($t0 - 1000))) $t0), (New-FixEntry 'empty' @() $t0)) ($t0 - 2 * 3600000)
-Test-Writer 'a write that sweeps a store (untouched and empty entries)' { Add-NeedSample $dW2 (New-S) }
-Assert-Equal @((Get-Store $dW2).entries | ForEach-Object { $_.key } | Sort-Object) @('cargo test -p core --lib', 'cargo test -p core --lib', 'untouched') 'serializer: ... and the sweep dropped the empty entry'
+Test-Writer 'a write to a store with untouched and empty entries' { Add-NeedSample $dW2 (New-S) }
+Assert-Equal @((Get-Store $dW2).entries | ForEach-Object { $_.key } | Sort-Object) @('cargo test -p core --lib', 'cargo test -p core --lib', 'empty', 'untouched') 'serializer: ... and the entries it did not touch are left as they were'
 $dW3 = New-TestRoot
 Test-Writer 'a write with characters JSON escapes (accents, a surrogate pair, & < > quotes, a backslash)' { Add-NeedSample $dW3 (New-S @{ Key = @{ Exact = $weirdKey; Family = '' } }) }
 Assert-True (@((Get-Store $dW3).entries)[0].key -ceq $weirdKey) 'serializer: ... and ConvertFrom-Json reads the key back as it was'
@@ -662,8 +664,8 @@ Write-Fixture $dFut @((New-FixEntry 'cargo test -p core --lib' @((New-FixSample 
 $bytesFut = [IO.File]::ReadAllBytes((Join-Path $dFut 'needs.json')); $script:NeedWarned = $false
 $wFut = @(Add-NeedSample $dFut (New-S @{ Now = $t0 }) 3>&1)
 $eFut = @((Get-Store $dFut).entries); $eFutA = @($eFut | Where-Object { $_.key -eq 'cargo test -p core --lib' }); $eFutB = @($eFut | Where-Object { $_.key -eq 'cargo build' })
-Assert-True (@($wFut | Where-Object { $_ -is [bool] })[0] -eq $true -and @($wFut | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 1) 'future samples (N1): a write whose touched entry holds a sample a year ahead drops it with one warning (the clock may be the wrong one) and stores the new sample'
-Assert-True (@($eFutA | Where-Object { @($_.samples).Count -eq 2 }).Count -ge 1 -and @($eFutA | ForEach-Object { @($_.samples) } | Where-Object { $_.t -gt ($t0 + 100 * $day) }).Count -eq 0 -and $eFutB.Count -ge 1 -and @($eFutB | Where-Object { @($_.samples).Count -eq 2 }).Count -eq $eFutB.Count) 'future samples (N1): the touched key keeps its usable sample and the new one; the other key keeps both of its samples, the one a year ahead too (the readers skip it alone)'
+Assert-True (@($wFut | Where-Object { $_ -is [bool] })[0] -eq $true -and @($wFut | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 0) 'future samples (N1): a write whose touched entry holds a sample a year ahead stores the new sample, with no warning'
+Assert-True (@($eFutA | Where-Object { @($_.samples).Count -eq 3 }).Count -ge 1 -and @($eFutA | ForEach-Object { @($_.samples) } | Where-Object { $_.t -gt ($t0 + 100 * $day) }).Count -ge 1 -and $eFutB.Count -ge 1 -and @($eFutB | Where-Object { @($_.samples).Count -eq 2 }).Count -eq $eFutB.Count) 'future samples (N1): the touched key keeps its usable sample, the one a year ahead (as stored) and the new one; the other key keeps both of its samples (the readers skip the future one alone)'
 # L4: a sample whose number is junk is skipped alone; the entry still gives an estimate and nothing throws
 $smpJ = New-Smp 5000 1.0 ($t0 + 9000); $smpJ.avgCores = 'abc'
 $smpJ2 = New-Smp 6000 1.0 ($t0 + 9500); $smpJ2.sec = 'x'
@@ -752,6 +754,15 @@ $tnG = Get-TicketNeed $tkGate $mBuilder $rkS
 Assert-True ($tnG.Exclusive -and $tnG.From -eq 'class' -and $tnG.MemGb -eq 32) 'ticket need: an exclusive class ignores a full store (the same command, class gate: the whole machine)'
 $rkSOff = @{} + $rkS; $rkSOff.Jobs = @{} + $rk.Jobs; $rkSOff.Jobs.Learn = @{ Enabled = $false }
 Assert-True ((Get-TicketNeed $tkN $mBuilder $rkSOff).From -eq 'class') 'ticket need: Learn.Enabled = $false ignores the store'
+# round 4 (low 4): Exclusive is a flag like everywhere else (ConvertTo-RankingFlag): only the boolean $true is exclusive. Text and numbers are not, so the learned estimate is not dropped for them
+foreach ($ex in @('false', 'true', 1, $false, 0)) {
+    $rkX = @{} + $rkS; $rkX.Needs = @{} + $rk.Needs; $rkX.Needs.test = @{} + $rk.Needs.test; $rkX.Needs.test.Exclusive = $ex
+    $tnX = Get-TicketNeed $tkN $mBuilder $rkX
+    Assert-True ($tnX.From -eq 'history' -and -not $tnX.Exclusive) "ticket need (Exclusive = $ex, $($ex.GetType().Name)): not exclusive, so the learned estimate stays (From history)"
+}
+$rkX = @{} + $rkS; $rkX.Needs = @{} + $rk.Needs; $rkX.Needs.test = @{} + $rk.Needs.test; $rkX.Needs.test.Exclusive = $true
+$tnX = Get-TicketNeed $tkN $mBuilder $rkX
+Assert-True ($tnX.Exclusive -and $tnX.From -eq 'class') 'ticket need (Exclusive = $true): the whole machine, no learned estimate'
 # the queue's own use: the store of this poll, in the ranking
 $rkQ = @{} + $rk
 Set-RankingNeedStore $rkQ $dT
@@ -849,8 +860,7 @@ $kA1 = @{ Exact = 'cargo test -p core --lib'; Family = 'cargo test -p core --lib
 $cmdA2 = @('cargo', 'build', '-p', 'app'); $kA2 = @{ Exact = 'cargo build -p app'; Family = 'cargo build -p app' }
 function Get-Warnings($out) { @($out | Where-Object { $_ -is [Management.Automation.WarningRecord] }) }
 
-# 1: a writer whose clock is days behind the store loses at most the keys it writes (the sweep used to drop every sample "from the future" of every entry; N1: the write was refused instead, and
-# after a forward step that was corrected every write to those keys was refused until the date caught up): the touched entries drop the samples past its day (one warning), the new sample is stored
+# 1: a writer whose clock is days behind the store loses nothing: the samples dated past its day stay as stored (the window counts them apart), the new sample is stored, no warning
 $dB = New-TestRoot
 foreach ($i in 3, 2, 1) { [void](Add-NeedSample $dB (New-S @{ Now = ($t0 - $i * $hr); PeakMb = 3000 })) }
 [void](Add-NeedSample $dB (New-S @{ Now = ($t0 - $hr); PeakMb = 5000; Command = $cmdA2 }))
@@ -860,11 +870,14 @@ $script:NeedWarned = $false
 $wB = @(Add-NeedSample $dB (New-S @{ Now = ($t0 - 3 * $day); PeakMb = 700 }) 3>&1)
 $stB = Get-Store $dB
 $a1B = @($stB.entries | Where-Object { $_.key -eq 'cargo test -p core --lib' })
-Assert-True (@($wB | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wB).Count -eq 1 -and "$(Get-Warnings $wB)" -match 'clock is behind the store') 'clock: a sample written 3 days behind the store is stored, with one warning naming the clock'
-Assert-True ($a1B.Count -eq 2 -and @($a1B | Where-Object { @($_.samples).Count -eq 1 -and @($_.samples)[0].peakMemMb -eq 700 }).Count -eq 2) 'clock: ... the touched key keeps only the new sample (its three samples from the future are dropped)'
+Assert-True (@($wB | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wB).Count -eq 0) 'clock: a sample written 3 days behind the store is stored, with no warning'
+Assert-True ($a1B.Count -eq 2 -and @($a1B | Where-Object { @($_.samples).Count -eq 4 -and @(@($_.samples) | Where-Object { $_.peakMemMb -eq 700 }).Count -eq 1 }).Count -eq 2) 'clock: ... the touched key keeps its three samples dated past this clock (as stored) and the new one'
 Assert-True ((& $entryJson $stB 'cargo build -p app') -ceq $otherBefore -and @($stB.entries).Count -eq 4) 'clock: ... every other entry is exactly as it was (4 entries)'
-Assert-True ($stB.swept -le ($t0 - 3 * $day)) 'clock: ... the sweep stamp is not moved forward by the wrong clock (it comes down to it)'
-# a store poisoned by a clock that stepped a year forward and was corrected: the keys that are written heal, the others are left alone (no sweep of the whole store)
+Assert-True ($null -eq $stB.PSObject.Properties['swept']) 'clock: ... and the file keeps no sweep stamp'
+$wBc = @(Add-NeedSample $dB (New-S @{ Now = $t0; PeakMb = 3300 }) 3>&1)
+$a1Bc = @((Get-Store $dB).entries | Where-Object { $_.key -eq 'cargo test -p core --lib' -and $_.kind -eq 'exact' })
+Assert-True ((Get-Warnings $wBc).Count -eq 0 -and @($a1Bc[0].samples).Count -eq 5) 'clock: ... and once the clock is corrected the next write finds all of them (5 samples: nothing was lost)'
+# a store poisoned by a clock that stepped a year forward and was corrected: nothing is dropped, the key that is written takes its new sample beside them
 $dP = New-TestRoot; $yr = 365 * $day
 foreach ($i in 3, 2, 1) { [void](Add-NeedSample $dP (New-S @{ Now = ($t0 + $yr - $i * $hr); PeakMb = 3000 })) }
 [void](Add-NeedSample $dP (New-S @{ Now = ($t0 + $yr - $hr); PeakMb = 5000; Command = $cmdA2 }))
@@ -872,23 +885,29 @@ $stP0 = Get-Store $dP; $otherP = & $entryJson $stP0 'cargo build -p app'
 $script:NeedWarned = $false
 $wP = @(Add-NeedSample $dP (New-S @{ Now = $t0; PeakMb = 900 }) 3>&1)
 $stP = Get-Store $dP; $estP = Get-NeedEstimate (Read-NeedStore $dP) 'builder' $kA1 $null $t0
-Assert-True (@($wP | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wP).Count -eq 1 -and $stP0.swept -gt ($t0 + $yr - 4 * $hr)) 'clock: a store with a sweep stamp a year ahead takes the write of a corrected clock, with one warning'
-Assert-True ($null -ne $estP -and $estP.Runs -eq 1 -and $estP.PeakMb -eq 900) 'clock: ... the written key is healed: it learns from the new sample alone'
-Assert-True ((& $entryJson $stP 'cargo build -p app') -ceq $otherP -and @($stP.entries).Count -eq 4 -and $stP.swept -le $t0) 'clock: ... the other key is left exactly as it was (no sweep), and the stamp comes down to this clock'
+Assert-True (@($wP | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wP).Count -eq 0) 'clock: a store written a year ahead takes the write of a corrected clock, with no warning'
+Assert-True ($null -ne $estP -and $estP.Runs -eq 1 -and $estP.PeakMb -eq 900) 'clock: ... the written key learns from the new sample (the readers skip the ones from the future)'
+Assert-True ((& $entryJson $stP 'cargo build -p app') -ceq $otherP -and @($stP.entries).Count -eq 4 -and @(@($stP.entries | Where-Object { $_.key -eq 'cargo test -p core --lib' })[0].samples).Count -eq 4) 'clock: ... the other key is left exactly as it was, and the written key still holds the samples from the future (4 in all)'
 $wP2 = @(Add-NeedSample $dP (New-S @{ Now = ($t0 + 1000); PeakMb = 950 }) 3>&1)
 Assert-True (@($wP2 | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wP2).Count -eq 0 -and (Get-NeedEstimate (Read-NeedStore $dP) 'builder' $kA1 $null ($t0 + 1000)).Runs -eq 2) 'clock: ... and the next write of that key is an ordinary one: no warning, two runs'
-# a clock only 2 hours behind is fine (samples are within the day the writer allows)
+# a clock only 2 hours behind is fine
 $dB2 = New-TestRoot
 [void](Add-NeedSample $dB2 (New-S @{ Now = $t0; PeakMb = 3000 }))
 Assert-True (Add-NeedSample $dB2 (New-S @{ Now = ($t0 - 2 * $hr); PeakMb = 3100 })) 'clock: a clock 2 hours behind the store still writes'
-# a sample of the touched entry past the writer's day, with a sweep stamp that looks fine: that entry heals (the sample from the future goes, the new one is stored)
+# a sample of the touched entry past the writer's day stays as stored, and the new sample is stored beside it
 $dB3 = New-TestRoot
 [void](Add-NeedSample $dB3 (New-S @{ Now = ($t0 + 3 * $day); PeakMb = 3000 }))
-$pB3 = Join-Path $dB3 'needs.json'; [IO.File]::WriteAllText($pB3, ([regex]::Replace([IO.File]::ReadAllText($pB3), '"swept":\d+', '"swept":1')))
 $script:NeedWarned = $false
 $wB3 = @(Add-NeedSample $dB3 (New-S @{ Now = $t0; PeakMb = 800 }) 3>&1)
 $eB3 = @((Get-Store $dB3).entries)
-Assert-True (@($wB3 | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wB3).Count -eq 1 -and $eB3.Count -eq 2 -and @($eB3 | Where-Object { @($_.samples).Count -eq 1 -and @($_.samples)[0].peakMemMb -eq 800 }).Count -eq 2) 'clock: a touched entry that holds a sample past the writer''s day drops it, with one warning, and stores the new sample'
+Assert-True (@($wB3 | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wB3).Count -eq 0 -and $eB3.Count -eq 2 -and @($eB3 | Where-Object { @($_.samples).Count -eq 2 }).Count -eq 2) 'clock: a touched entry that holds a sample past the writer''s day keeps it, with no warning, and stores the new sample beside it'
+# the window counts the samples from the future apart: after 12 writes a year ahead (the window of 10 holds the newest 10), a corrected clock writing 15 times neither drops them nor is pushed out by them
+$dBw = New-TestRoot
+foreach ($i in 1..12) { [void](Add-NeedSample $dBw (New-S @{ Now = ($t0 + 365 * $day + $i * $hr); PeakMb = 2000 + $i })) }
+foreach ($i in 1..15) { [void](Add-NeedSample $dBw (New-S @{ Now = ($t0 + $i * $hr); PeakMb = 1000 + $i })) }
+$sBw = @(@((Get-Store $dBw).entries | Where-Object kind -eq 'exact')[0].samples)
+Assert-True ($sBw.Count -eq 20 -and @($sBw | Where-Object { $_.peakMemMb -lt 2000 }).Count -eq 10 -and @($sBw | Where-Object { $_.peakMemMb -ge 2000 }).Count -eq 10) 'clock: the window counts the samples from the future apart (10 of the corrected clock and the 10 of the wrong one, none dropped for its date)'
+Assert-Equal (Get-NeedEstimate (Read-NeedStore $dBw) 'builder' $kA1 $null ($t0 + 15 * $hr)).Runs 10 'clock: ... and the estimate counts the real ones only (10 runs)'
 
 # 2: a seed writes with the real clock: an old attempt cannot age out newer live samples or lower an estimate
 $seedClock = $t0 + 12 * $hr
@@ -951,16 +970,16 @@ $keyA = @{ Os = 'windows' }
 function New-SK([string]$cmd, [long]$now, [hashtable]$cfg = @{}, [int]$peak = 1000) { New-S @{ Command = @($cmd -split ' '); Class = 'test'; Config = $cfg; Now = $now; PeakMb = $peak } }
 function Get-KeyOf([string]$cmd) { Get-NeedKey @($cmd -split ' ') 'test' $null $keyA }
 
-# M1 (A1): a writer whose clock is 40 days AHEAD of the newest sample sweeps nothing away: A and B stay, and are still estimable once the clock is right again
+# M1 (A1): a writer whose clock is 40 days AHEAD of the newest sample deletes nothing: A and B stay, and are still estimable once the clock is right again
 $dC1 = New-TestRoot
 foreach ($c in 'toola x', 'toolb x') { [void](Add-NeedSample $dC1 (New-SK $c ($t0 - $day))) }
 $script:NeedWarned = $false
 $wC1 = @(Add-NeedSample $dC1 (New-SK 'toolc x' ($t0 + 40 * $day)) 3>&1)
 $stC1 = Get-Store $dC1
 $keysC1 = @($stC1.entries | ForEach-Object { $_.key })
-Assert-True (@($wC1 | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wC1).Count -eq 1 -and "$(Get-Warnings $wC1)" -match 'store is 40 days behind this clock') 'clock ahead (A1): a write 40 days ahead is stored, with one warning that names the clock'
-Assert-True (($keysC1 -contains 'toola x') -and ($keysC1 -contains 'toolb x') -and ($keysC1 -contains 'toolc x')) 'clock ahead (A1): ... A and B are still in the store (the sweep did not age them from the wrong clock)'
-# H1 (round 3): the protection held for one hour only: the next sweep (a second write 2 hours later under the same clock) took the future-dated sample for the store's newest and dropped everything older than 30 days from it
+Assert-True (@($wC1 | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wC1).Count -eq 0) 'clock ahead (A1): a write 40 days ahead is stored, with no warning'
+Assert-True (($keysC1 -contains 'toola x') -and ($keysC1 -contains 'toolb x') -and ($keysC1 -contains 'toolc x')) 'clock ahead (A1): ... A and B are still in the store'
+# H1 (round 3): a second write 2 hours later under the same clock drops nothing either
 $wC1c = @(Add-NeedSample $dC1 (New-SK 'toold x' ($t0 + 40 * $day + 2 * $hr)) 3>&1)
 $keysC1c = @((Get-Store $dC1).entries | ForEach-Object { $_.key })
 Assert-True (@($wC1c | Where-Object { $_ -is [bool] })[0] -eq $true -and ($keysC1c -contains 'toola x') -and ($keysC1c -contains 'toolb x') -and ($keysC1c -contains 'toolc x') -and ($keysC1c -contains 'toold x')) 'clock ahead (H1): a second write 2 hours later under the same clock still drops nothing: A, B and C stay'
@@ -991,31 +1010,63 @@ $dC4 = New-TestRoot
 [void](Add-NeedSample $dC4 (New-SK 'toolc x' ($t0 + 25 * $day)))
 $keysC4 = @((Get-Store $dC4).entries | ForEach-Object { $_.key })
 Assert-True (($keysC4 -contains 'toola x') -and ($keysC4 -contains 'toolb x') -and ($keysC4 -contains 'toolc x')) 'clock ahead (H1): a clock 25 days ahead drops no entry (an entry 10 days old stays)'
-# a clock that stays 40 days ahead for many hours: the store ages one day per sweep (once an hour of the writer's clock), not one day per write
+# Round 4 (the age sweep is gone): a clock 40 days ahead writing hourly for 72 hours keeps A (10 days old) and B (1 hour old); a year ahead alternating with a correct clock keeps every key; a clock a year behind,
+# then corrected, keeps everything. (On the sweep of the round-3 build A and B went at 30-39 hours, silently.)
 $dC5 = New-TestRoot
-[void](Add-NeedSample $dC5 (New-SK 'toola x' ($t0 - $hr)))
-$swept0 = (Get-Store $dC5).swept
-foreach ($i in 0..39) { [void](Add-NeedSample $dC5 (New-SK 'toolw x' ($t0 + 40 * $day + $i * 60000))) }
-$stC5 = Get-Store $dC5
-Assert-True (@($stC5.entries | Where-Object { $_.key -eq 'toola x' }).Count -eq 1 -and $stC5.swept -eq $swept0 + $day) 'clock ahead (H1): 40 writes in 40 minutes under a wrong clock are one sweep: the store aged one day, A is still there'
-foreach ($i in 1..9) { [void](Add-NeedSample $dC5 (New-SK 'toolw x' ($t0 + 40 * $day + $i * 61 * 60000 + 3600000))) }
-$stC5b = Get-Store $dC5
-Assert-True (@($stC5b.entries | Where-Object { $_.key -eq 'toola x' }).Count -eq 1 -and $stC5b.swept -eq $swept0 + 10 * $day) 'clock ahead (H1): ... and 9 more hours of writes age it 9 more days, one per sweep (the stamp moved 10 days in all)'
-# an idle store catches up the same way: 50 idle days are no reason to drop what is 49 days old at once, the stamp walks to this clock one day per sweep
+[void](Add-NeedSample $dC5 (New-SK 'toola x' ($t0 - 10 * $day)))
+[void](Add-NeedSample $dC5 (New-SK 'toolb x' ($t0 - $hr)))
+$warnC5 = 0
+foreach ($i in 0..71) { $script:NeedWarned = $false; $o = @(Add-NeedSample $dC5 (New-SK 'toolw x' ($t0 + 40 * $day + $i * $hr)) 3>&1); $warnC5 += (Get-Warnings $o).Count }
+$keysC5 = @((Get-Store $dC5).entries | ForEach-Object { $_.key })
+Assert-True (($keysC5 -contains 'toola x') -and ($keysC5 -contains 'toolb x') -and ($keysC5 -contains 'toolw x') -and $warnC5 -eq 0) 'clock ahead (round 4): 72 hourly writes 40 days ahead keep A and B, with no warning'
+$stC5 = Read-NeedStore $dC5
+$eA5 = Get-NeedEstimate $stC5 'builder' (Get-KeyOf 'toola x') $null $t0; $eB5 = Get-NeedEstimate $stC5 'builder' (Get-KeyOf 'toolb x') $null $t0
+Assert-True ($null -ne $eA5 -and $null -ne $eB5) 'clock ahead (round 4): ... and both are estimable once the clock is right again'
 $dC6 = New-TestRoot
-[void](Add-NeedSample $dC6 (New-SK 'toola x' ($t0 - 50 * $day)))
-[void](Add-NeedSample $dC6 (New-SK 'toolw x' $t0))
-Assert-True (@((Get-Store $dC6).entries | Where-Object { $_.key -eq 'toola x' }).Count -eq 1) 'clock ahead (H1): a store idle for 50 days keeps its entry at the first write (its age clock moved one day)'
-foreach ($i in 1..60) { [void](Add-NeedSample $dC6 (New-SK 'toolw x' ($t0 + $i * 61 * 60000))) }
-$stC6 = Get-Store $dC6
-Assert-True (@($stC6.entries | Where-Object { $_.key -eq 'toola x' }).Count -eq 0 -and $stC6.swept -eq $t0 + 60 * 61 * 60000) 'clock ahead (H1): ... it ages out by the real age once the stamp has caught up (60 hourly writes), and the stamp is then this clock'
+foreach ($i in 0..29) {
+    [void](Add-NeedSample $dC6 (New-SK "toolr$i x" ($t0 + $i * $hr)))
+    [void](Add-NeedSample $dC6 (New-SK "toolf$i x" ($t0 + 365 * $day + $i * $hr)))
+}
+$keysC6 = @((Get-Store $dC6).entries | Where-Object { $_.kind -eq 'exact' } | ForEach-Object { $_.key })
+Assert-True ($keysC6.Count -eq 60 -and $null -eq (Get-Store $dC6).PSObject.Properties['swept']) 'clock ahead (round 4): a year ahead alternating with a correct clock keeps all 60 keys (the count cap is far)'
+$dC6b = New-TestRoot; $cfgC6 = @{ MaxEntries = 20 }
+foreach ($i in 0..29) { [void](Add-NeedSample $dC6b (New-SK "toolr$i x" ($t0 + $i * $hr) $cfgC6)); [void](Add-NeedSample $dC6b (New-SK "toolf$i x" ($t0 + 365 * $day + $i * $hr) $cfgC6)) }
+[void](Add-NeedSample $dC6b (New-SK 'toolz x' ($t0 + 40 * $hr) $cfgC6))
+$keysC6b = @((Get-Store $dC6b).entries | ForEach-Object { $_.key })
+Assert-True ($keysC6b.Count -le 20 -and $keysC6b.Count -ge 18 -and ($keysC6b -contains 'toolz x')) 'clock ahead (round 4): ... and at the count cap (20 entries) the store is cut to the cap and the key just written by the correct clock stays'
 
-# Low 1 (round 3): a key written while the clock was far behind is aged out after the correction: the warning says so
+# a clock a year BEHIND, then corrected: the key keeps every sample, and the readers count the ones inside MaxAgeDays
 $dC7 = New-TestRoot
 [void](Add-NeedSample $dC7 (New-SK 'toola x' ($t0 - 2 * $hr)))
 $script:NeedWarned = $false
-$wC7 = @(Add-NeedSample $dC7 (New-SK 'toola x' ($t0 - 40 * $day)) 3>&1)
-Assert-True ((Get-Warnings $wC7).Count -eq 1 -and "$(Get-Warnings $wC7)" -match 'clock is behind the store' -and "$(Get-Warnings $wC7)" -match 'loses its history when the clock is corrected') 'clock behind (L1): the warning says that a key written this far behind loses its history once the clock is corrected'
+$wC7 = @(Add-NeedSample $dC7 (New-SK 'toola x' ($t0 - 365 * $day)) 3>&1)
+[void](Add-NeedSample $dC7 (New-SK 'toola x' $t0))
+$sC7 = @(@((Get-Store $dC7).entries | Where-Object { $_.kind -eq 'exact' })[0].samples)
+$eC7 = Get-NeedEstimate (Read-NeedStore $dC7) 'builder' (Get-KeyOf 'toola x') $null $t0
+Assert-True ((Get-Warnings $wC7).Count -eq 0 -and $sC7.Count -eq 3 -and $eC7.Runs -eq 2) 'clock behind (round 4): a key written a year behind, then corrected, keeps all 3 samples (no warning); readers count the 2 inside MaxAgeDays'
+
+# a damaged or missing `swept` / `sweptAt` (the round-4 repro: swept = "x", a clock 40 days ahead dropped A at once) matters no more
+$dC7b = New-TestRoot
+[void](Add-NeedSample $dC7b (New-SK 'toola x' ($t0 - $hr)))
+$pC7b = Join-Path $dC7b 'needs.json'; $jC7b = [IO.File]::ReadAllText($pC7b) | ConvertFrom-Json
+$jC7b | Add-Member -NotePropertyName swept -NotePropertyValue 'x' -Force; $jC7b | Add-Member -NotePropertyName sweptAt -NotePropertyValue 'y' -Force
+[IO.File]::WriteAllText($pC7b, ($jC7b | ConvertTo-Json -Depth 8 -Compress))
+$script:NeedWarned = $false
+$oC7b = @(Add-NeedSample $dC7b (New-SK 'toolw x' ($t0 + 40 * $day)) 3>&1)
+$keysC7b = @((Get-Store $dC7b).entries | ForEach-Object { $_.key })
+Assert-True (($keysC7b -contains 'toola x') -and ($keysC7b -contains 'toolw x') -and (Get-Warnings $oC7b).Count -eq 0 -and $null -eq (Get-Store $dC7b).PSObject.Properties['swept']) 'sweep stamp (round 4): a swept / sweptAt that is no number is ignored: A stays, no warning, the field is not written back'
+
+# the size stays bounded with thousands of distinct keys, under any clock (one write of 3,000 keys, then writes from a clock ahead and one behind)
+$dC10 = New-TestRoot
+$many = @(1..3000 | ForEach-Object { New-S @{ Key = @{ Exact = "tool$_ run"; Family = '' }; Now = ($t0 + $_) } })
+$nStored = Add-NeedSamples $dC10 $many
+$pC10 = Join-Path $dC10 'needs.json'
+Assert-True ($nStored -gt 0 -and (Get-Item $pC10).Length -le 262144 -and @((Get-Store $dC10).entries).Count -le 1000) "size (round 4): 3,000 distinct keys in one write leave a store of at most 256 KB and 1,000 entries ($([int]((Get-Item $pC10).Length / 1024)) KB, $(@((Get-Store $dC10).entries).Count) entries)"
+foreach ($shift in @((40 * $day), (-40 * $day), (365 * $day))) {
+    $more = @(1..1500 | ForEach-Object { New-S @{ Key = @{ Exact = "other$shift-$_ run"; Family = '' }; Now = ($t0 + $shift + $_) } })
+    [void](Add-NeedSamples $dC10 $more)
+}
+Assert-True ((Get-Item $pC10).Length -le 262144 -and @((Get-Store $dC10).entries).Count -le 1000) "size (round 4): ... and three more batches of 1,500 keys under clocks 40 days ahead, 40 days behind and a year ahead keep it there ($([int]((Get-Item $pC10).Length / 1024)) KB)"
 
 # Low 2 (round 3): a full store cuts the writer's own new key when its clock is a little behind (its `used` is the oldest)
 $dC8 = New-TestRoot; $cfgC8 = @{ MaxEntries = 4 }
@@ -1047,6 +1098,14 @@ Assert-Equal (Import-NeedSeed $dS5b (& $seedE $huge) @{ builder = $mNoMem } $see
 $rl0 = Read-LearnConfig @{ Jobs = @{ Learn = @{ MaxAgeDays = 0 } } }
 Assert-True ($rl0.Config.MaxAgeDays -eq 30 -and @($rl0.Problems).Count -eq 1 -and "$($rl0.Problems)" -match 'Jobs\.Learn\.MaxAgeDays') 'learn config: MaxAgeDays 0 is refused with a warning, the default (30) applies'
 Assert-True ((Get-LearnConfig @{ Jobs = @{ Learn = @{ MaxAgeDays = 1 } } }).MaxAgeDays -eq 1) 'learn config: MaxAgeDays 1 is fine'
+
+# round 4 (low 7): the flags of Jobs.Learn follow the rule of every ranking flag (docs/config.md): only $true is true; any other value counts as false, with a warning
+foreach ($case in @(@('$true', $true, 0), @('$false', $false, 0), @("'true'", $false, 1), @("'false'", $false, 1), @("'no'", $false, 1), @('1', $false, 1), @('0', $false, 1))) {
+    $rlF = Read-LearnConfig @{ Jobs = @{ Learn = @{ Live = (Invoke-Expression $case[0]) } } }
+    Assert-True ($rlF.Config.Live -eq $case[1] -and @($rlF.Problems).Count -eq $case[2] -and ($case[2] -eq 0 -or "$($rlF.Problems)" -match 'Jobs\.Learn\.Live = .* is not \$true or \$false: it counts as false')) "learn config: Live = $($case[0]) is $($case[1])$(if ($case[2]) { ', with one warning' })"
+}
+$rlE = Read-LearnConfig @{ Jobs = @{ Learn = @{ Enabled = 'false'; ProbeTerms = 'yes' } } }
+Assert-True (-not $rlE.Config.Enabled -and -not $rlE.Config.ProbeTerms -and @($rlE.Problems).Count -eq 2) 'learn config: Enabled and ProbeTerms follow the same rule (text counts as false, one warning each)'
 
 # Low 7: a NeedKey value past Int32 never throws in the key config (Test-ProjectConfig names it)
 $nkc = $null

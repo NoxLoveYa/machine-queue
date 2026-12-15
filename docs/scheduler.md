@@ -136,13 +136,10 @@ The class table is the **first-run guess**. After a command has run on a machine
   would reserve for the cached one and let the cold one run out of memory.
   `MemGb = round_up_0.1(est x (1 + MemMarginPct) + MemPlusGb)`, the margin doubled below 3 samples, at least `MemMinGb`. A heavier run raises it at once; it falls only as the heavy run leaves
   the window (10 runs, 30 days). A failed or limit run counts only when it raised the peak (the store keeps it only then). A sample dated more than a day ahead of now (a clock that stepped
-  forward) and one with a field that is no number are skipped, here and by the writer. A writer whose own clock is more than a day behind the store (a sample of an entry it writes, or the sweep stamp,
-  is further ahead) drops the samples dated past its day from the entries it writes (one warning names them and the clock: `the clock is behind the store`), stores its new sample and leaves every other
-  entry as it is: a key poisoned by a forward step that was corrected heals when it is written, and a sweep stamp more than a day ahead is brought down to this clock
-  (the sweep itself never drops a sample for its date, only by age and window). The store's own age clock (the `swept` stamp) moves at most one day per sweep, a sweep being due once an hour of the writer's clock: a clock that
-  jumped ahead (by 25 days or 40), or a store idle for weeks, ages the store one day per hour of writes instead of all at once, and warns once (`the store is N days behind this clock`) when the
-  stamp is more than `MaxAgeDays` behind; readers filter by the real age. A `used` stamp past the writer's day counts as now when the entries are cut to `MaxEntries`, and the entries of the write
-  come first there, so entries written under a wrong clock do not push out the new keys, nor does a clock a little behind cut its own key.
+  forward) and one with a field that is no number are skipped by readers. **No entry and no sample is ever deleted because of its age or its date** (a wrong clock, ahead or behind, would delete real
+  data): the store is bounded by `MaxEntries`, `MaxBytes` and the window of an entry (the least recently used entry first out, the entries of the write kept first, a `used` past the writer's
+  day counting as now); samples older than `MaxAgeDays` stay in the file until the window or that cut pushes them out, and readers ignore them by the real age. A writer keeps a sample dated
+  past its own day as stored (the window counts those apart), so a clock that was wrong and is corrected loses nothing. [needs.md](needs.md#the-store) has the details.
   `Window` is at most 1000 and `MaxAgeDays` between 1 and 3650: a larger value is cut to that and learning stays on; `0` or below is not valid (the default applies, `mq job -Status` says so).
 - Threads: `ceil(p75(avgCores) x (1 + CoresMarginPct))`, at least 1, over the samples that measured cores. The **grant** (what `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` are set to) is not learned: it
   stays the class's own setting (`Share` or `Threads`; a class with no `Needs` entry has `Jobs.Default`'s: **2 threads unless the ranking says otherwise, and that count is the grant as well as the
@@ -203,8 +200,8 @@ silence blocks nothing; `CpuFullPct = 0` = off).
   first of them ends and a hold stays.
 
 **Knobs** (`Jobs.Learn`, defaults in `Get-LearnConfig`): `Enabled` $true, `Live` $true, `ProbeTerms` $true, `Window` 10, `MaxAgeDays` 30, `MemMarginPct` 20, `MemPlusGb` 0.25, `MemMinGb` 0.5, `CoresMarginPct` 25,
-`FirstRunFloor` 0.5, `AdmitPerProbe` 2, `CpuFullPct` 95. A value that is no number or no boolean (`'maybe'`, `'abc'`, a negative number) is ignored: the default applies and `mq job -Status` warns
-(`'false'` and `'true'` read as booleans). `Live = $false` stops the correction of running jobs and the reading of the probe's `run=` lines (every orphan holds `Jobs.Default`). `ProbeTerms = $false`
+`FirstRunFloor` 0.5, `AdmitPerProbe` 2, `CpuFullPct` 95. A number that is no number (`'abc'`, a negative one) is ignored: the default applies and `mq job -Status` warns. A flag (`Enabled`, `Live`, `ProbeTerms`)
+follows the rule of every flag of the ranking: only the boolean `$true` is true, any other value (`'true'`, `'false'`, `'no'`, `1`, `0`) counts as false and `mq job -Status` warns. `Live = $false` stops the correction of running jobs and the reading of the probe's `run=` lines (every orphan holds `Jobs.Default`). `ProbeTerms = $false`
 drops the commit term and the memory pressure gate. `RampSeconds` and `ThreadOvercommit` stay in `Jobs`.
 
 **Rollback to the decisions before the learning briefs** (no code change):

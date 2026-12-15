@@ -116,4 +116,26 @@ foreach ($cmd in @('cargo', 'build'), @('cargo', 'build', '--release'), @('cargo
 }
 Assert-Equal (Count-Match @(Get-RankingWarnings $qx @($qb, $mini, $qd)) 'no Needs entry|not a known key|entry key') 0 'quick start: the two example files together raise no Needs or key warning (the class prepared has a Needs entry)'
 
+# ---- round 4: a Needs entry or a class's machine entry that is no table is ignored with one warning; Get-JobNeed never throws on it (it threw in the poll of every waiting job) ----
+$mR = & { $r = @{ Transport = 'ssh'; Alias = 'builder'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; MemGb = 32; Threads = 16 }; New-MachineObject 'builder' $r (Test-MachineConfig 'builder' $r) $false }
+foreach ($case in @(
+        @('Needs.unit = 6', "@{ Needs = @{ unit = 6 } }", 'ranking: Needs\.unit is not a table'),
+        @('Needs = ''x''', "@{ Needs = 'x' }", 'ranking: Needs is not a table'),
+        @('Classes.unit.builder = 5', "@{ Classes = @{ unit = @{ builder = 5 } } }", 'ranking: Classes\.unit\.builder is not a table'),
+        @('Classes.unit = ''x''', "@{ Classes = @{ unit = 'x' } }", 'ranking: Classes\.unit is not a table'))) {
+    $rf = Join-Path (New-TestRoot) 'ranking.psd1'; Write-TestFile $rf $case[1]
+    $rr = Import-Ranking $rf; $threw = ''; $need = $null
+    try { $need = Get-JobNeed 'unit' $mR (Expand-RankingForMachines $rr @($mR)) } catch { $threw = "$($_.Exception.Message)" }
+    $ww = @(Get-RankingWarnings $rr @($mR))
+    Assert-True ($threw -eq '' -and $need.From -eq 'default' -and $need.MemGb -eq 6 -and -not $need.Exclusive) "ranking shape ($($case[0])): the default need, no throw ($threw)"
+    Assert-True ((Count-Match $ww $case[2]) -eq 1 -and (Count-Match $ww 'is not a table') -eq 1) "ranking shape ($($case[0])): one warning that names it"
+}
+$rf = Join-Path (New-TestRoot) 'ranking.psd1'; Write-TestFile $rf "@{ Needs = @{ unit = 6; test = @{ MemGb = 9 } }; Classes = @{ unit = @{ builder = 5; desktop = @{ MemGb = 3 } } } }"
+$rr = Import-Ranking $rf
+Assert-True ($rr.Needs.ContainsKey('test') -and -not $rr.Needs.ContainsKey('unit') -and $rr.Classes.unit.ContainsKey('desktop') -and -not $rr.Classes.unit.ContainsKey('builder') -and (Get-JobNeed 'test' $mR $rr).MemGb -eq 9) 'ranking shape: only the entries that are no table are dropped; the others work'
+# a hand-made ranking (no Import-Ranking) with the same shapes: Get-JobNeed and Get-NeedTableEntry take them as no entry
+$rh = Import-Ranking ''; $rh.Needs = @{ unit = 6 }; $rh.Classes = @{ unit = @{ builder = 5 } }
+$thr = ''; try { $nh = Get-JobNeed 'unit' $mR $rh; $te = Get-NeedTableEntry 'unit' $mR $rh } catch { $thr = "$($_.Exception.Message)" }
+Assert-True ($thr -eq '' -and $nh.From -eq 'default' -and $te.Default) "ranking shape: a hand-made ranking with the same shapes does not throw either ($thr)"
+
 Complete-Tests
