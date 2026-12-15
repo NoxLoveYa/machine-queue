@@ -182,20 +182,28 @@ kill_sync() {
 # (below): what a run that never got that far leaves, the agent's prune deletes. One `git update-ref --stdin` in a subshell that is ended after 20 s: a git that hangs on it must not hold
 # up `finish` (which frees the locks) or the watcher. Never fails the run. (The subshell and its gits are this process's children: only ours are ended.)
 remove_run_refs() {
-  local gd="$JOB_ROOT/repo.git" p i=0
+  local gd="$JOB_ROOT/repo.git"
   [ -f "$gd/HEAD" ] || return 0
-  # (a process group of its own, so that what a hung git started - a hook - is ended with it)
+  capped 20 bash -c 'git --git-dir "$1" for-each-ref --format="delete %(refname)" "refs/heads/wip-run/$2" "refs/heads/wipsub-run/$2" | git --git-dir "$1" update-ref --stdin' _ "$gd" "$JOB_RUN_ID"
+  [ $? -eq 124 ] && log "deleting the run's refs did not end in 20 s: ended (the agent's prune deletes them)"
+  return 0
+}
+# Runs the command `$2...` in a process group of its own (so that what a hung git started - a hook - is ended with it), stdin and output closed, and ends it after $1 seconds.
+# Returns its exit code, 124 when it was ended. (The group and its gits are this process's children: only ours are ended.)
+capped() {
+  local secs=$1 p i=0 max timed=0; shift
+  max=$((secs * 5))
   set -m
-  ( git --git-dir "$gd" for-each-ref --format='delete %(refname)' "refs/heads/wip-run/$JOB_RUN_ID" "refs/heads/wipsub-run/$JOB_RUN_ID" 2>/dev/null | git --git-dir "$gd" update-ref --stdin 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+  ( "$@" ) </dev/null >/dev/null 2>&1 &
   p=$!
   set +m
-  while [ "$i" -lt 100 ]; do
+  while :; do
     case "$(ps -o stat= -p "$p" 2>/dev/null)" in ''|Z*) break ;; esac      # gone, or a zombie not reaped yet
+    [ "$i" -ge "$max" ] && { timed=1; break; }
     sleep 0.2; i=$((i + 1))
   done
-  if [ "$i" -ge 100 ]; then kill -KILL -- "-$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; log "deleting the run's refs did not end in 20 s: ended (the agent's prune deletes them)"; fi
-  wait "$p" 2>/dev/null
-  return 0
+  if [ "$timed" = 1 ]; then kill -KILL -- "-$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; wait "$p" 2>/dev/null; return 124; fi
+  wait "$p"
 }
 finish() {
   local code=$1 d
@@ -464,9 +472,19 @@ listed_sub() { local e; for e in "${JOB_SUBS[@]}"; do [ "${e%%=*}" = "$1" ] && {
 # The negotiation refs (docs/transport/sync.md, "The negotiation refs"): in repo.git `refs/mq-base/<key of the worktree>` (and `<key>-<key of the submodule>`), in each folder
 # `refs/mq/base`: the commit of the last verified checkout, never checked out by name. What the next push and fetch say they already have: a run sends the new objects, not the whole
 # history. A hint (the HEAD check is the guard); a failure never fails the run. $1 = the folder, $2 = the commit, $3 = the name under refs/mq-base/.
+# A lock file an hour old or more (a killed `update-ref` left it: no live git holds a ref lock that long) is removed first, or the ref stays where it is for ever. Both calls trigger the
+# repository's `reference-transaction` hook, so each is ended after 20 s (as remove_run_refs); the first one that is ended stops the rest of this run's updates (BASE_REFS_HUNG).
 set_base_refs() {
-  git -C "$1" update-ref refs/mq/base "$2" 2>/dev/null
-  git --git-dir "$JOB_ROOT/repo.git" update-ref "refs/mq-base/$3" "$2" 2>/dev/null
+  local gd="$JOB_ROOT/repo.git" l
+  [ -n "$BASE_REFS_HUNG" ] && return 0
+  for l in "$1/.git/refs/mq/base.lock" "$gd/refs/mq-base/$3.lock"; do
+    [ -f "$l" ] && [ -n "$(find "$l" -maxdepth 0 -mmin +60 2>/dev/null)" ] && rm -f "$l" && log "removed a stale $l (older than 1 h)"
+  done
+  capped 20 git -C "$1" update-ref refs/mq/base "$2"
+  if [ $? -eq 124 ]; then BASE_REFS_HUNG=1; log "updating the base refs did not end in 20 s: ended, the refs stay as they were (the next run sends more)"; return 0; fi
+  capped 20 git --git-dir "$gd" update-ref "refs/mq-base/$3" "$2"
+  [ $? -eq 124 ] && { BASE_REFS_HUNG=1; log "updating the base refs did not end in 20 s: ended, the refs stay as they were (the next run sends more)"; }
+  return 0
 }
 # A per-run folder is reused by the next run that takes its number: what the last run left untracked (or ignored) is not in the commit this run was given. The owner marker stays.
 clear_leftovers() { git -C "$1" clean -q -ffdx -e ".$PFX-owner" 2>/dev/null; }

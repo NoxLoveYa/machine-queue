@@ -1503,6 +1503,29 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     $ft1 = Get-ProbeFetchTotal $wH $folderH1
     Check "negotiation (H1): and so does the fetch of the next run into it ($ft1 objects)" ($ft1 -gt 0 -and $ft1 -lt 10)
 
+    # MBF2 (nice 1): a base ref with a lock that a killed `update-ref` left (older than 1 h) is updated by the next run all the same; a fresh lock is not touched
+    $lockRepo = "$root\repo.git\refs\mq-base\$baseH.lock"; $lockFolder = "$folderH\.git\refs\mq\base.lock"
+    $baseBefore = (& git --git-dir "$root\repo.git" rev-parse "refs/mq-base/$baseH" 2>$null)
+    foreach ($l in @($lockRepo, $lockFolder)) { [IO.File]::WriteAllText($l, ''); [IO.File]::SetLastWriteTimeUtc($l, [DateTime]::UtcNow.AddHours(-2)) }
+    $h5 = & $negRun 'f5.txt' @() 'exit 0' "$work\neg5.trace"
+    $head5 = (& git -C $folderH rev-parse HEAD 2>$null)
+    Check "stale base lock (nice 1): the run ends with exit $($h5.Code), refs/mq-base/<key> and refs/mq/base move to its HEAD ($head5, was $baseBefore), both old locks are gone" ($h5.Code -eq 0 -and $head5 -ne $baseBefore -and (& git --git-dir "$root\repo.git" rev-parse "refs/mq-base/$baseH" 2>$null) -eq $head5 -and (& git -C $folderH rev-parse refs/mq/base 2>$null) -eq $head5 -and -not (Test-Path $lockRepo) -and -not (Test-Path $lockFolder))
+    [IO.File]::WriteAllText($lockRepo, '')
+    $h6 = & $negRun 'f6.txt' @() 'exit 0' "$work\neg6.trace"
+    Check "stale base lock (nice 1): a lock of the last minutes stays (a live git may hold it): the base keeps the earlier commit, the run ends with exit $($h6.Code) all the same" ($h6.Code -eq 0 -and (Test-Path $lockRepo) -and (& git --git-dir "$root\repo.git" rev-parse "refs/mq-base/$baseH" 2>$null) -eq $head5)
+    Remove-Item -Force $lockRepo -ErrorAction SilentlyContinue
+
+    # MBF2 (nice 2): a `reference-transaction` hook that never ends for the base refs: the command still starts, the update is ended after 20 s with the hook, the run ends with exit 0
+    $hookSleep = 600 + (Get-Random -Maximum 300); $hookFile = "$root\repo.git\hooks\reference-transaction"
+    New-Item -ItemType Directory -Force "$root\repo.git\hooks" | Out-Null
+    [IO.File]::WriteAllText($hookFile, "#!/bin/sh`n[ `"`$1`" = prepared ] || exit 0`nif grep -q ' refs/mq-base/'; then exec sleep $hookSleep; fi`nexit 0`n")
+    $ranMark = Join-Path $work 'ran-hook.txt'; Remove-Item $ranMark -ErrorAction SilentlyContinue
+    try { $h7 = & $negRun 'f7.txt' @() "Set-Content '$ranMark' ran; exit 0" "$work\neg7.trace" } finally { Remove-Item $hookFile -Force -ErrorAction SilentlyContinue }
+    $hookLeft = @(Get-CimInstance Win32_Process -Filter "Name='sleep.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match "\b$hookSleep\b" })
+    Check "bounded base refs (nice 2): the command ran and the run ends with exit $($h7.Code) although updating the base refs hangs; the log says it was ended after 20 s" ($h7.Code -eq 0 -and (Test-Path $ranMark) -and $h7.Out -match 'updating the base refs did not end in 20 s')
+    Check "bounded base refs (nice 2): no hook process (sleep $hookSleep) is left ($($hookLeft.Count))" ($hookLeft.Count -eq 0)
+    Remove-Item -Force $lockRepo, $lockFolder -ErrorAction SilentlyContinue
+
     # M1: a run id that two controllers drew. The agent: a second `start` of the id with ANOTHER job is refused (and never answers the first run's pid), the same job again is the same pid
     $colId = New-RunId; $colRd = "$root\run\$colId"
     # (New-StartVars writes one file per run id: each job's vars are copied away before the next is made)
@@ -1593,6 +1616,23 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     $pb2 = (Invoke-Agent $mz 'prune' (Get-PruneVars 1) 120).Out
     $leftEnd = & $listZ
     Check 'prune bases: without the lock the per-run folder is stale and goes, and its base ref goes with it in the same prune' ((Get-WtLine $pb2 "$perKey@1") -match '\|stale\|1$' -and -not (Test-Path "$zr\wt\$perKey@1") -and $leftEnd -notcontains $perRef -and $leftEnd -contains $keptRef -and $pb2 -match '(?m)^BASES\|1\|deleted')
+
+    # MBF2 (should fix): one ref that cannot be locked must not keep the others. A fresh `.lock` on one of two dead run refs and on one of two orphan bases: the others are deleted and the
+    # report counts the refs gone (1 each, not the 2 listed); a `.lock` older than an hour (a killed `update-ref` left it) is removed and everything is deleted.
+    $zg = "$zr\repo.git"; $plK1 = Get-SubKey 'pl-gone-1'; $plK2 = Get-SubKey 'pl-gone-2'; $plD1 = 'refs/heads/wip-run/20200101-000000-d1'; $plD2 = 'refs/heads/wip-run/20200101-000000-d2'
+    $env:GIT_COMMITTER_DATE = '2020-01-01T00:00:00'; $env:GIT_AUTHOR_NAME = 't'; $env:GIT_AUTHOR_EMAIL = 't@t'; $env:GIT_COMMITTER_NAME = 't'; $env:GIT_COMMITTER_EMAIL = 't@t'
+    try { $oldZ = (& git --git-dir $zg commit-tree -m old "$seedZ^{tree}" 2>$null) } finally { foreach ($v in 'GIT_COMMITTER_DATE', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue } }
+    $plSeed = { param([string[]]$refs) & { $ErrorActionPreference = 'Continue'; foreach ($r in $refs) { git --git-dir $zg update-ref $r $oldZ *> $null } } }
+    $plLeft = { @(& git --git-dir $zg for-each-ref --format='%(refname)' refs/heads/wip-run refs/mq-base 2>$null | Where-Object { $_ -ne $keptRef }) }       # (the kept worktree's base stays all through)
+    & $plSeed @($plD1, $plD2, "refs/mq-base/$plK1", "refs/mq-base/$plK2")
+    $plL1 = "$zg\$($plD1 -replace '/', '\').lock"; $plL2 = "$zg\refs\mq-base\$plK1.lock"
+    [IO.File]::WriteAllText($plL1, ''); [IO.File]::WriteAllText($plL2, '')
+    $pl1 = (Invoke-Agent $mz 'prune' (Get-PruneVars 1) 120).Out; $plLeft1 = & $plLeft
+    Check "prune locks: a fresh lock on one of two dead run refs and on one of two orphan bases: the others are deleted and the report counts them (REFS|1|deleted, BASES|1|deleted; left: $($plLeft1 -join ' '))" ($pl1 -match '(?m)^REFS\|1\|deleted' -and $pl1 -match '(?m)^BASES\|1\|deleted' -and $plLeft1.Count -eq 2 -and $plLeft1 -contains $plD1 -and $plLeft1 -contains "refs/mq-base/$plK1" -and (Test-Path $plL1))
+    foreach ($l in @($plL1, $plL2)) { [IO.File]::SetLastWriteTimeUtc($l, [DateTime]::UtcNow.AddHours(-2)) }
+    & $plSeed @($plD2, "refs/mq-base/$plK2")
+    $pl2 = (Invoke-Agent $mz 'prune' (Get-PruneVars 1) 120).Out; $plLeft2 = & $plLeft
+    Check "prune locks: a lock older than an hour is removed and all are deleted (REFS|2|deleted, BASES|2|deleted; left: $($plLeft2 -join ' '))" ($pl2 -match '(?m)^REFS\|2\|deleted' -and $pl2 -match '(?m)^BASES\|2\|deleted' -and $plLeft2.Count -eq 0 -and -not (Test-Path $plL1) -and -not (Test-Path $plL2))
 
     # Low 6: a job file with no commit ends as infrastructure and runs nothing (the Windows twin of the macOS case)
     $nocId = New-RunId; $nocRd = "$root\run\$nocId"

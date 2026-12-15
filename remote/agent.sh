@@ -165,6 +165,41 @@ remove_run_refs_of() {
   return 0
 }
 
+# Runs the command `$3...` with stdin from the file $2 (/dev/null for none) in a process group of its own, and ends it with what it started when it is still there after $1 seconds.
+# Returns its exit code, 124 when it was ended.
+run_bounded() {
+  local secs=$1 in=$2 p i=0 max timed=0; shift 2
+  max=$((secs * 10))
+  set -m
+  ( "$@" ) <"$in" >/dev/null 2>&1 &
+  p=$!
+  set +m
+  while :; do
+    case "$(ps -o stat= -p "$p" 2>/dev/null)" in ''|Z*) break ;; esac      # gone, or a zombie not reaped yet
+    [ "$i" -ge "$max" ] && { timed=1; break; }
+    sleep 0.1; i=$((i + 1))
+  done
+  if [ "$timed" = 1 ]; then kill -KILL -- "-$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; wait "$p" 2>/dev/null; return 124; fi
+  wait "$p"
+}
+# Deletes the refs named in the file $1 (one `delete <ref>` line each) from repo.git, and prints how many are gone. $2... = the ref prefixes they are under.
+# One `update-ref --stdin` is all or nothing: one ref that cannot be locked keeps every other one. So (1) a `.lock` file older than an hour under those prefixes (and refs/mq-base) goes
+# first (no live git holds a ref lock that long: the one a killed `update-ref` left, which would stop every later prune), (2) when the batch fails each ref is deleted alone, (3) the
+# count is what a new listing no longer shows. Each call is ended after 30 s / 20 s (a hook that never ends); the first one that is ended stops the rest.
+delete_refs() {
+  local gd="$ROOT/repo.git" f="$1" r listed still; shift
+  for r in "$@" refs/mq-base; do [ -d "$gd/$r" ] && find "$gd/$r" -type f -name '*.lock' -mmin +60 -delete 2>/dev/null; done
+  listed="$(wc -l < "$f" | tr -d ' ')"
+  if ! run_bounded 30 "$f" git --git-dir "$gd" update-ref --stdin; then
+    while read -r _ r; do
+      run_bounded 20 /dev/null git --git-dir "$gd" update-ref -d "$r"
+      [ $? -eq 124 ] && break
+    done < "$f"
+  fi
+  still="$(git --git-dir "$gd" for-each-ref --format='delete %(refname)' "$@" refs/mq-base 2>/dev/null | grep -cxFf "$f")"
+  echo $((listed - still))
+}
+
 # A lock is a folder made atomically (mkdir) with its owner `<pid> <start>` inside (the same as the runner's). $1 = the folder, $PME = this
 # process's name. A stale lock (its owner is gone) is taken over by renaming it away. 0 = taken, 1 = held by a live owner.
 take_lock() {
@@ -410,7 +445,7 @@ prune)
   # runs (wip-run/<run id>, wipsub-run/<run id>/<key>: the runner deletes them after its checkout) and of the older layout (wip/<worktree key>, wipsub/<worktree key>/<key>: one per
   # worktree, overwritten by every run), when the commit (made by the controller just before the push) is older than 24 h: a run waits at most 10 minutes (worktree) + its slot limit (600 s, capped at 12 h) + 10 minutes (per-run folder) between push and fetch.
   # `BASES|<n>|deleted` counts the negotiation refs (refs/mq-base/<key of the worktree>[-<key of a submodule>], docs/transport/sync.md) of worktrees that have no folder left, deleted
-  # after the folders were (a worktree the pruned run just removed loses its base at once). All deletions of a kind are one `git update-ref --stdin`.
+  # after the folders were (a worktree the pruned run just removed loses its base at once). All deletions of a kind are one `git update-ref --stdin` (delete_refs: old `.lock` files go first, a failed batch falls back to one call per ref, the count is the refs gone).
   OLD_REFS=0; OLD_BASES=0
   if [ -f "$ROOT/repo.git/HEAD" ]; then
     REF_CUT=$(( $(date +%s) - 86400 ))
@@ -423,7 +458,7 @@ prune)
     done <<EOF
 $REF_LIST
 EOF
-    [ "${APPLY:-0}" = 1 ] && [ -s "$DELFILE" ] && git --git-dir "$ROOT/repo.git" update-ref --stdin < "$DELFILE" 2>/dev/null
+    [ "${APPLY:-0}" = 1 ] && [ -s "$DELFILE" ] && OLD_REFS="$(delete_refs "$DELFILE" refs/heads/wip-run refs/heads/wipsub-run refs/heads/wip refs/heads/wipsub)"
     rm -f "$DELFILE"
   fi
   KEEPFILE="$(mktemp)"
@@ -490,7 +525,7 @@ EOF
     done <<EOF
 $(git --git-dir "$ROOT/repo.git" for-each-ref '--format=%(refname)' refs/mq-base 2>/dev/null)
 EOF
-    [ "${APPLY:-0}" = 1 ] && [ -s "$DELFILE" ] && git --git-dir "$ROOT/repo.git" update-ref --stdin < "$DELFILE" 2>/dev/null
+    [ "${APPLY:-0}" = 1 ] && [ -s "$DELFILE" ] && OLD_BASES="$(delete_refs "$DELFILE")"
     rm -f "$DELFILE"
   fi
   echo "BASES|$OLD_BASES|$([ "${APPLY:-0}" = 1 ] && echo deleted || echo stale)"

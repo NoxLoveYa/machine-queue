@@ -17,8 +17,10 @@ infrastructure, `runner error: the checkout is at '<sha>', not at the commit thi
 **Who deletes a run's refs.** The runner, once the checkout (submodules included) has read them, and again on every way out. A runner that was ended without its own cleanup (killed by pid:
 a `finally` does not run; a crash) leaves them there, and they are deleted by whoever closes the run: the macOS runner's watcher (before it writes `exit`), the agent's `stop` and the
 agent's `prepare` (when they close a run whose runner is gone). What is left after that (a run that never started) is deleted by the agent's `prune` (`Apply = 1`): `wip-run`, `wipsub-run` and
-the older layout's `wip` and `wipsub` refs whose commit is more than 24 hours old, in one `git update-ref --stdin`, printed as `REFS|<n>|deleted` (`stale` without `Apply`; `mq job -Prune`
-says `refs of dead runs: <n> deleted|stale`). A run waits at most 10 minutes for the worktree's folder, `slotLimit` for a slot (600 s; `MQ_REMOTE_SLOT_LIMIT` is capped at 12 h) and 10 minutes
+the older layout's `wip` and `wipsub` refs whose commit is more than 24 hours old, printed as `REFS|<n>|deleted` (`stale` without `Apply`; `mq job -Prune`
+says `refs of dead runs: <n> deleted|stale`). The deletion is one `git update-ref --stdin` per kind, which is all or nothing, so: a `*.lock` file older than 1 hour under those refs
+and `refs/mq-base` goes first (no live git holds a ref lock that long; a killed `update-ref` leaves one), a batch that fails is repeated as one `update-ref -d` per ref (each ended after 20 s,
+the batch after 30 s, the first one ended stops the rest), and `<n>` is the number of refs a new listing no longer shows, not the number listed. A run waits at most 10 minutes for the worktree's folder, `slotLimit` for a slot (600 s; `MQ_REMOTE_SLOT_LIMIT` is capped at 12 h) and 10 minutes
 for its per-run folder between its push and its fetch, so 24 hours cannot delete a ref a waiting run still wants. Test hook: `testHoldSync` / `JOB_TEST_HOLD_SYNC` keeps a run pushed and
 started but not fetched until `<run folder>/sync-go` exists (60 s at most).
 
@@ -37,6 +39,10 @@ one ref that no run checks out by name, set **after the checkout is verified** (
 `git push` sends only what the refs `repo.git` advertises lack, and `git fetch` offers the folder's refs as what it has, so a run that has run before transfers what changed
 (the tests: the second push of two runs in a row packs under 10 objects, the second fetch is under 10 too; both systems, shared and per-run folders). The ref is a hint:
 a lost or wrong one only makes a transfer larger, the `HEAD` check stays the guard of what runs. Details:
+
+- The runner removes `refs/mq/base.lock` (folder) and `refs/mq-base/<key>.lock` (`repo.git`) when they are an hour old or more before it updates the refs (a killed `update-ref` left it, and the
+  ref would stay frozen); a younger one stays. Each of the two `update-ref` calls triggers the repository's `reference-transaction` hook, so each is ended with what it started after 20 s
+  (`log`: `updating the base refs did not end in 20 s`); the first one ended stops the run's other base updates, and the command starts.
 
 - Two runs of one worktree at once write the same `mq-base` ref: the last one wins. The ref is the worktree's, not the folder's; each per-run folder has its own `refs/mq/base`, so the first run
   in a new `@n` folder receives the whole tree (once per folder).
