@@ -168,6 +168,24 @@ function Read-LeaseRecords([string]$dir, [string]$machine) {
     }
     $out
 }
+# Is every lease file of the machine whole, so that Read-LeaseRecords has missed none? Close-Lease empties a file before it writes the closed record, and a reader that comes in
+# between skips it: the read is repeated (up to 3 times, $between runs before each repeat: 50 ms) while a file is empty, cannot be opened or does not parse. A file that is still
+# empty after that is a discarded lease (Close-Lease -Discard: it ran nothing) and counts as whole; one that does not parse or open is not.
+function Test-LeaseFilesWhole([string]$dir, [string]$machine, [scriptblock]$between = { Start-Sleep -Milliseconds 50 }) {
+    $mine = '^' + [regex]::Escape($machine) + '-\d+\.lease$'
+    for ($try = 1; $try -le 3; $try++) {
+        $empty = 0; $torn = 0
+        foreach ($f in Get-ChildItem (Join-Path $dir 'lease') -Filter "$machine-*.lease" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $mine }) {
+            $text = ''
+            try { $fs = New-Object IO.FileStream $f.FullName, 'Open', 'Read', 'ReadWrite'; try { $text = (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() } } catch { $torn++; continue }
+            if (-not $text) { $empty++; continue }
+            try { if (-not ($text | ConvertFrom-Json)) { $torn++ } } catch { $torn++ }
+        }
+        if ($empty -eq 0 -and $torn -eq 0) { return $true }
+        if ($try -lt 3) { & $between }
+    }
+    $torn -eq 0
+}
 # The leases that are in use now (their holder's pid lives): information for -Status and for the free-slot count. The file's last
 # JSON is the holder's; a file whose holder died, or one that was closed, is not listed.
 function Get-HeldLeases([string]$dir, [string]$machine) {
@@ -418,13 +436,26 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
                 # IdleCpuPct / IdleCpuAt: the last CLEAN CPU reading, the probe's CPU from a probe that saw none of our jobs (no runner, no run line, no heavy run, no lease of ours held now or
                 # closed since the probe started): the whole of it is foreign. IdleCpuAt = that probe's start. A probe that saw ours (or failed) keeps the previous reading; Get-MachineRoom
                 # trusts it for Free.IdleCpuTrustSeconds. The hold decision for a job that needs the whole machine reads it when the probe cannot tell our CPU from the foreign (Test-RoomForeignHold).
-                $idleCpu = ''; $idleAt = ''
+                # Two probes, like the CPU gate: the first probe that saw none of ours after ours ran there (a lease of ours closed in the last Get-ProbeTrustSeconds, after the last reading) may
+                # catch only the tail of our jobs (a scan of fresh build output), so it is marked `Settling` and the reading waits for the next probe (the room: Get-MachineRoom, 'waits for the CPU
+                # to settle'); at most one more probe, ProbeSeconds. A failed probe keeps the mark. No reading either while a lease file of the machine is torn (Test-LeaseFilesWhole): a lease
+                # that closes just now may be missed. An older controller's write keeps neither the reading nor the mark: at most one drain.
+                $idleCpu = ''; $idleAt = ''; $settling = ''
                 if ($old -and $old.PSObject.Properties['IdleCpuPct'] -and $old.PSObject.Properties['IdleCpuAt'] -and "$($old.IdleCpuPct)" -match '^\d+(\.\d+)?$' -and "$($old.IdleCpuAt)" -match '^[1-9]\d*$') { $idleCpu = "$($old.IdleCpuPct)"; $idleAt = "$($old.IdleCpuAt)" }
+                if ($old -and -not $p.Ok -and $old.PSObject.Properties['Settling']) { $settling = "$($old.Settling)" }
                 if ($p.Ok -and "$($p.CpuPct)" -match '^\d+(\.\d+)?$' -and "$($p.Runners)" -eq '0' -and -not (Test-HeavyProbe $p) -and @($p.Runs | Where-Object { $_ }).Count -eq 0) {
-                    $ours = @(Read-LeaseRecords $dir $m.Name | Where-Object { $_.PSObject.Properties['closed'] -and (ConvertTo-OptionalTicks $_.closed) -ge $probeStart }).Count + @(Get-HeldLeases $dir $m.Name).Count
-                    if ($ours -eq 0) { $idleCpu = "$($p.CpuPct)"; $idleAt = "$probeStart" }
-                }
-                $o = [ordered]@{ Time = $wroteAt; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; PrevCpuPct = $prevCpu; IdleCpuPct = $idleCpu; IdleCpuAt = $idleAt; Rustc = "$($p.Rustc)"; Toolchains = $tcs; ToolchainTimes = $tts; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)"
+                    $whole = Test-LeaseFilesWhole $dir $m.Name
+                    $recs = @(Read-LeaseRecords $dir $m.Name)
+                    $closedAts = @($recs | Where-Object { $_.PSObject.Properties['closed'] } | ForEach-Object { ConvertTo-OptionalTicks $_.closed })
+                    $ours = @($closedAts | Where-Object { $_ -ge $probeStart }).Count + @(Get-HeldLeases $dir $m.Name).Count
+                    if ($ours -eq 0 -and $whole) {
+                        $lastIdle = [long]0; if ($idleAt -match '^[1-9]\d*$') { $lastIdle = [long]$idleAt }
+                        $ranSince = @($closedAts | Where-Object { $_ -lt $probeStart -and $_ -gt $lastIdle -and (($probeStart - $_) / 1e7) -le (Get-ProbeTrustSeconds) }).Count
+                        $second = $old -and "$($old.Settling)" -eq '1' -and "$($old.Time)" -match '^[1-9]\d*$' -and $probeStart -ge [long]$old.Time -and (($probeStart - [long]$old.Time) / 1e7) -le (Get-ProbeTrustSeconds)
+                        if ($ranSince -gt 0 -and -not $second) { $settling = '1' } else { $idleCpu = "$($p.CpuPct)"; $idleAt = "$probeStart"; $settling = '' }
+                    } elseif ($p.Ok) { $settling = '' }
+                } elseif ($p.Ok) { $settling = '' }
+                $o = [ordered]@{ Time = $wroteAt; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; PrevCpuPct = $prevCpu; IdleCpuPct = $idleCpu; IdleCpuAt = $idleAt; Settling = $settling; Rustc = "$($p.Rustc)"; Toolchains = $tcs; ToolchainTimes = $tts; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)"
                     # what the live runs there use (the probe's `run=` lines), the Windows commit headroom and the macOS memory pressure: measured, no decision reads them yet
                     CommitFreeGb = "$($p.CommitFreeGb)"; MemPressure = "$($p.MemPressure)"; Runs = @($p.Runs | Where-Object { $_ } | ForEach-Object { [ordered]@{ Id = "$($_.Id)"; MemMb = [double]$_.MemMb; MemMax60Mb = [double]$_.MemMax60Mb; PeakMb = [double]$_.PeakMb; Cores30 = [double]$_.Cores30; RunSec = [double]$_.RunSec } }) }
                 # a write that keeps failing (a reader holds the file ~2 s) must not end the job: the probe answer is still good, only not shared

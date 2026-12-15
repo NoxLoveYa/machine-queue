@@ -796,10 +796,12 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
     $oursThere = ($seen.Count + $closedSeen.Count + $orphans) -gt 0 -or (Test-HeavyProbe $probe)
     $room.ForeignCpuPct = $(if ($oursThere -and (-not $cap.Cpus -or (Test-NoResourceModel $m))) { $null } else { $room.CpuPct })
     # the foreign CPU has two bounds (the hold decision, Test-RoomForeignHold): ForeignCpuPct is the LOW one (every seen lease explained by the most it could have used), ForeignCpuHiPct the
-    # HIGH one (every seen lease explained by its 30-s mean only). Where our use is not known they are the same figure. IdleCpuPct: the last clean reading (the probe cache's: a probe that saw none
+    # HIGH one (every seen lease, and one closed after the probe started, explained by the least it can have used: its run line's 30-s mean, 0 with no line). Where our use is not known they are the same figure.
+    # Settling: the probe is the first one that saw none of ours after ours ran there (the CPU may be the tail of our jobs: Get-ProbeCached), the clean reading waits for the next probe. IdleCpuPct: the last clean reading (the probe cache's: a probe that saw none
     # of our jobs), only while it is trusted (Free.IdleCpuTrustSeconds before this probe started); the foreign CPU when the bounds do not settle the hold.
     $room.ForeignCpuHiPct = $room.ForeignCpuPct
     $room.IdleCpuPct = $null
+    $room.Settling = ("$(Get-MachineProp $probe 'Settling')" -eq '1')
     $idleCpu = ConvertTo-OptionalNumber (Get-MachineProp $probe 'IdleCpuPct'); $idleAt = ConvertTo-OptionalTicks (Get-MachineProp $probe 'IdleCpuAt')
     if ($null -ne $idleCpu -and $idleAt -gt 0 -and $ps -gt 0) { $idleAge = ($ps - $idleAt) / 1e7; if ($idleAge -ge 0 -and $idleAge -le (Get-IdleCpuTrustSeconds $Ranking)) { $room.IdleCpuPct = [double]$idleCpu } }
     if (Test-NoResourceModel $m) { return $room }
@@ -847,8 +849,12 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
             $explainedF = 0.0; foreach ($r in $seen) { $explainedF += $(if ($r.U) { [Math]::Max([double]$r.U.Cores30, [double]$r.Thr) } else { [double]$r.Thr }) }
             $explainedF += (& $sum $closedSeen 'Thr') + $orphExplained + $gh.Threads
             $room.ForeignCpuPct = 100.0 * [Math]::Max(0.0, $room.CpuPct / 100.0 * $cap.Cpus - $explainedF) / $cap.Cpus
-            # the high bound: our seen leases at their 30-s mean (a lease with no run line: its reservation), what $explained above holds
-            $room.ForeignCpuHiPct = 100.0 * [Math]::Max(0.0, $room.CpuPct / 100.0 * $cap.Cpus - $explained) / $cap.Cpus
+            # the high bound: the least our leases can have used. A seen lease, or one closed after the probe started, at its run line's 30-s mean when the probe has a line for it, at 0 when it
+            # has none (it may have used nothing: a reservation is the most it could use, no figure of what it did); a lease that holds the whole machine keeps its reservation (it has no line here)
+            $leastOf = { param($r) if ($r.U) { [double]$r.U.Cores30 } elseif ($r.Excl) { [double]$r.Thr } else { 0.0 } }
+            $explainedHi = $orphExplained + $gh.Threads
+            foreach ($r in @($seen) + @($closedSeen)) { $explainedHi += (& $leastOf $r) }
+            $room.ForeignCpuHiPct = 100.0 * [Math]::Max(0.0, $room.CpuPct / 100.0 * $cap.Cpus - $explainedHi) / $cap.Cpus
         }
         $room.ThreadLimit = Get-ThreadLimit $cap $Ranking
         $room.Threads = [int][Math]::Floor($room.ThreadLimit - (& $sum $rows 'EffThr') - $orphThr - $gh.Threads - $foreign + 1e-9)
@@ -866,6 +872,8 @@ function Test-JobFits($need, $room) {
     $whole = $need.Exclusive -or $need.Whole
     if ($whole) {
         # a job that needs the whole machine measures it (a timing run's limits are 10-15 ms): foreign load on the CPU (the probe's, less what our own leases explain) refuses it, whether our jobs run there or not
+        # (the first probe that saw none of ours after ours ran may show only the tail of our jobs: one more probe says, at most ProbeSeconds, and the hold stays)
+        if (Test-RoomWaitsToSettle $room) { return (& $no 'waits for the CPU to settle') }
         if (Test-RoomExclusiveCpu $room) { return (& $no ("cpu {0} % (exclusive needs under {1})" -f [int][Math]::Round([double](Get-Field $room 'ForeignCpuPct'), [MidpointRounding]::AwayFromZero), [int][Math]::Round([double](Get-Field $room 'ExclusiveCpuIdle'), [MidpointRounding]::AwayFromZero))) }
         if ([int]$room.Jobs -gt 0) { return (& $no 'waits for the machine to empty') }
         if ($room.Heavy) { return (& $no 'a heavy run is there') }      # only a job that needs the whole machine waits for the heavy run
@@ -909,13 +917,17 @@ function Test-RoomExclusiveCpu($room) {
     $lim = Get-Field $room 'ExclusiveCpuIdle'; $cpu = Get-Field $room 'ForeignCpuPct'
     $null -ne $lim -and $null -ne $cpu -and [double]$cpu -ge [double]$lim
 }
+# The probe is the first one that saw none of ours after ours ran there (Settling) and its CPU would refuse a job that needs the whole machine: that CPU may be the tail of our own jobs
+# (a scan of fresh build output), so the job waits for the next probe (Get-ProbeCached stores the clean reading only from that one) and keeps its hold. At most one probe: ProbeSeconds.
+function Test-RoomWaitsToSettle($room) { [bool](Get-Field $room 'Settling') -and (Test-RoomExclusiveCpu $room) }
 # Does a foreign CPU keep a hold from being worth it (the hold decision; admission reads Test-RoomExclusiveCpu: with none of our jobs there the probe's CPU is all foreign)? While our jobs
 # run, the probe is a 2-s sample and a run line a 30-s mean, so our share is only bracketed: ForeignCpuPct (low: every seen lease at the most it could have used) and ForeignCpuHiPct (high: every
-# seen lease at its 30-s mean). Low at or over the limit: certainly foreign, no hold. High under it: certainly fine, the hold stays. In between the last clean reading decides (IdleCpuPct,
+# seen lease, and one closed after the probe started, at the least it can have used: its run line's 30-s mean, 0 with no line). Low at or over the limit: certainly foreign, no hold. High under it: the hold stays. In between the last clean reading decides (IdleCpuPct,
 # a probe that saw none of ours, trusted for Free.IdleCpuTrustSeconds): at or over the limit, no hold; under it, or none trusted, the hold stays (the drain it causes makes a clean reading at once).
 function Test-RoomForeignHold($room) {
     $lim = Get-Field $room 'ExclusiveCpuIdle'; $lo = Get-Field $room 'ForeignCpuPct'; $hi = Get-Field $room 'ForeignCpuHiPct'
     if ($null -eq $lim -or $null -eq $lo) { return $false }
+    if (Test-RoomWaitsToSettle $room) { return $false }      # (not decided yet: the next probe says whether the CPU is foreign)
     if ([double]$lo -ge [double]$lim) { return $true }
     if ($null -eq $hi -or [double]$hi -lt [double]$lim) { return $false }
     $idle = Get-Field $room 'IdleCpuPct'
@@ -1231,7 +1243,7 @@ function Test-ShortJobMayJump([string]$class, $s, $holder, $Ranking, $Durations 
     if ($need.Exclusive -or $need.Whole) { return $no }
     # the holder waits for a fresh probe (nothing of ours there, a lease closed after this probe started): a jump now would put a job there that the fresh probe has to see leave again, one more
     # ~ProbeSeconds wait per jump, and the budget does not count it: no jump until the holder has had that probe
-    if ($room -and [int](Get-Field $room 'Jobs') -eq 0 -and [int](Get-Field $room 'ClosedAfterProbe') -gt 0) { return $no }
+    if ($room -and [int](Get-Field $room 'Jobs') -eq 0 -and ([int](Get-Field $room 'ClosedAfterProbe') -gt 0 -or (Test-RoomWaitsToSettle $room))) { return $no }
     $short = 120.0; $budget = 300.0
     if ($Ranking.Jobs -and $null -ne $Ranking.Jobs.ShortJobSeconds) { $short = [double]$Ranking.Jobs.ShortJobSeconds }
     if ("$env:MQ_SHORT_SECONDS" -match '^\d+(\.\d+)?$') { $short = [double]$env:MQ_SHORT_SECONDS }      # (the self test's knob: 0 = no job is short, the strict hold)
@@ -1373,7 +1385,7 @@ function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durati
             if ((Test-JobFits $need (& $roomAt)).Fits) {
                 if ("$($q.Id)" -eq "$($ticket.Id)") {
                     # a job that needs the whole machine waits for a probe that started after a lease of ours closed (Test-JobFits, 'waits for a fresh probe'): at most ProbeSeconds
-                    if (($need.Exclusive -or $need.Whole) -and $room -and [int](Get-Field $room 'ClosedAfterProbe') -gt 0) { $pw = 30.0; if ($Ranking.Free -is [hashtable] -and $null -ne (ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds)) { $pw = [double](ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds) }; return [Math]::Max($t, $pw) }
+                    if (($need.Exclusive -or $need.Whole) -and $room -and ([int](Get-Field $room 'ClosedAfterProbe') -gt 0 -or (Test-RoomWaitsToSettle $room))) { $pw = 30.0; if ($Ranking.Free -is [hashtable] -and $null -ne (ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds)) { $pw = [double](ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds) }; return [Math]::Max($t, $pw) }
                     return $t
                 }
                 [void]$run.Add(@{ End = $t + [double](& $statsOf "$($q.Class)").Median; Need = $need })
