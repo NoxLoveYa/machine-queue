@@ -295,12 +295,13 @@ $pre = Get-AgentScript $a 'prepare' ([ordered]@{ Interactive = 0 })
 $legacyB = [regex]::Escape((Get-BootB64 $false 30000 $true)); $curB = [regex]::Escape((Get-BootB64 $false)); $longB = [regex]::Escape((Get-BootB64 $true))
 Check 'agent prepare (Windows): BootShort is the current bootstrap; the long one and the unbounded one of before (healthy calls of old code last long) are judged by the long limit; poll carries none' ($pre -match "(?m)^\`$BootShort = '$curB'\r?$" -and $pre -match "(?m)^\`$BootLong = '$longB\|$legacyB'\r?$" -and $pre -match 'StaleShortSec = 600' -and $pre -match 'StaleLongSec = 2400' -and (Get-AgentScript $a 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })) -notmatch '\$BootShort = ')
 $preMac = Get-AgentScript $b 'prepare' ([ordered]@{})
-Check 'agent prepare (macOS): the command to recognise (bash -s) and the long limit; poll carries none' ($preMac -match "(?m)^BOOT_CMD='bash -s'$" -and $preMac -match '(?m)^STALE_LONG_SEC=2400$' -and (Get-AgentScript $b 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })) -notmatch 'BOOT_CMD=')
+Check 'agent prepare (macOS): the command to recognise (bash -s mq-call) and the long limit; poll carries none' ($preMac -match "(?m)^BOOT_CMD='bash -s mq-call'$" -and $preMac -match '(?m)^STALE_LONG_SEC=2400$' -and (Get-AgentScript $b 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })) -notmatch 'BOOT_CMD=')
 $threw = ''; try { [void](Invoke-RemoteText $a "Write-Output 'a$([char]0)b'" 5) } catch { $threw = "$_" }
 Check 'Invoke-RemoteText: a script with a NUL character is refused (the bootstrap would end at it)' ($threw -match 'NUL')
 $threw = ''; try { [void](Invoke-RemoteText $a 'x' 2400) } catch { $threw = "$_" }
 Check 'Invoke-RemoteText: a timeout that outlives the stale limit (2400 s with the margins) is refused' ($threw -match 'stale limit')
-Check 'remote command (macOS): bash -s' ((Get-RemoteCommand $b) -eq 'bash -s')
+Check 'remote command (macOS): bash -s mq-call' ((Get-RemoteCommand $b) -eq 'bash -s mq-call')
+Check 'agent.sh knows our call by that exact command line (UNREG_CMD): an unrecorded stuck call is ended by it' ([IO.File]::ReadAllText((Join-Path $repo 'remote\agent.sh')) -match "(?m)^UNREG_CMD='$([regex]::Escape((Get-RemoteCommand $b)))'")
 $ca = Get-CallArgs $a
 Check 'ssh call: BatchMode, the alias, the command in quotes' ($ca.File -eq 'ssh' -and $ca.Args -like '-o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 bld-a "powershell *"')
 $la = Get-CallArgs (Resolve-Machine @{ Machines = @{ l = @{ Alias = 'l'; Os = 'windows'; Root = (Join-Path $work 'mq-test'); Transport = 'local' } } } 'l')

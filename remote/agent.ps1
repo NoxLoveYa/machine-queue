@@ -379,16 +379,25 @@ switch ($Action) {
             $w = Wait-RunnerPid 5; if ($w) { Out-Line "RC-STARTED $w"; exit 0 }
         }
         New-Item -ItemType Directory -Force $rd | Out-Null
-        # A claim an earlier start left and died after (killed, the machine went down before its job file was whole): no job file, no pid, no exit, and the claim older than 30 s (a live start
-        # writes the job within a moment of its claim). It goes with the half-written temp files, and this start takes the claim.
-        if ((Test-Path "$rd\claim") -and -not (Test-Path "$rd\job.json") -and -not (Test-Path "$rd\pid") -and -not (Test-Path "$rd\exit") -and ([DateTime]::UtcNow - (Get-Item -LiteralPath "$rd\claim").CreationTimeUtc).TotalSeconds -gt 30) {
+        # A claim an earlier start left and died after (killed, the machine went down before its job file was whole): no job file, no pid, no exit, its owner gone, and the claim older than 30 s
+        # (a live start writes the job within a moment of its claim). The owner is the claiming call: the claim file holds its `<pid> <start>`; a claim whose owner still lives (a start slowed
+        # down by a stalled disk, say) is never taken over, however old; an empty claim (the call died between creating and writing it, or an older agent made it) goes by age alone.
+        # It goes with the half-written temp files, and this start takes the claim.
+        if ((Test-Path "$rd\claim") -and -not (Test-Path "$rd\job.json") -and -not (Test-Path "$rd\pid") -and -not (Test-Path "$rd\exit") -and ([DateTime]::UtcNow - (Get-Item -LiteralPath "$rd\claim").CreationTimeUtc).TotalSeconds -gt 30 -and -not (Test-Alive (Read-Small "$rd\claim"))) {
             foreach ($rm in "$rd\job.json.tmp", "$rd\claim") { try { Remove-Item -LiteralPath $rm -Force -ErrorAction SilentlyContinue } catch { } }
         }
         # The claim: only the call that creates this file starts a runner. A second call with the same run id (the first one's answer was lost and
         # it is still waiting for the runner's pid) must not start another one: it waits for the pid and answers with it.
         $claimed = $false
         $claimErr = ''
-        try { $cf = [IO.File]::Open("$rd\claim", [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read); $cf.Dispose(); $claimed = $true } catch { $claimErr = $_.Exception.Message }
+        try {
+            $cf = [IO.File]::Open("$rd\claim", [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+            try {
+                # this call is the claim's owner (`<pid> <start>`; the pid alone when its start cannot be read): another start takes the claim over only when this call is gone (see above)
+                try { $os = Get-StartTicks $PID; $ob = [Text.Encoding]::ASCII.GetBytes($(if ($os -gt 0) { "$PID $os" } else { "$PID" })); $cf.Write($ob, 0, $ob.Length) } catch { }
+            } finally { $cf.Dispose() }
+            $claimed = $true
+        } catch { $claimErr = $_.Exception.Message }
         # A claim that is not there after a failed create was not made by an earlier start: the folder refuses new files (no room, no permission). Nobody is to be waited for;
         # the empty folder this call made goes (a non-recursive delete only removes an empty one), and the start ends with the reason.
         if (-not $claimed -and -not (Test-Path -LiteralPath "$rd\claim")) {

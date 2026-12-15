@@ -185,6 +185,34 @@ kill "$CRUNNER" 2>/dev/null; wait_gone "$CRUNNER" 30; wait_gone "$CRKID" 30
 check "cleanup: the fake runner and its sleep are gone when the test ended it" gone_pid "$CRKID"
 exec 7>&- 8>&- 9>&-
 
+# ---- 3b. (Q2T 5) a call stuck before its script arrived is on no record (the script writes the record): it is found by its exact command line alone ----
+# Our calls are `bash -s mq-call` (agent.sh UNREG_CMD); the test uses a command line of its own (TEST_UNREG_CMD, TEST_STALE_UNREG_SEC) so that it never ends another session's call. A call of
+# that exact shape, older than the limit, with no record, is ended with what it started; a plain `bash -s` (the user's own) and a call of another shape live.
+U="$ROOT_TMP/unreg"; mkdir -p "$U"
+UMARK="mq-test-unreg-$$-$RANDOM"
+mkfifo "$U/in1" "$U/in2" "$U/in3"
+bash -s "$UMARK" < "$U/in1" > /dev/null 2>&1 &
+STUCK=$!; track "$STUCK"
+bash -s < "$U/in2" > /dev/null 2>&1 &
+PLAIN=$!; track "$PLAIN"
+bash -s "other-$UMARK" < "$U/in3" > /dev/null 2>&1 &
+OTHER=$!; track "$OTHER"
+exec 7> "$U/in1" 8> "$U/in2" 9> "$U/in3"
+printf 'sleep 302 &\necho $! > "%s/kid.pid"\nwait\n' "$U" >&7
+printf 'wait\n' >&8; printf 'wait\n' >&9
+wait_for "$U/kid.pid" '^[0-9]+$' 100
+UKID="$(cat "$U/kid.pid" 2>/dev/null)"; track "$UKID"
+check "unregistered call: the stuck call has no record" bash -c "[ ! -e '$C/root/calls/$STUCK' ]"
+agent prepare TEST_UNREG_CMD="bash -s $UMARK" TEST_BOOT_CMD="bash -s nomatch-$UMARK" > "$U/p0.out" 2>&1
+check "unregistered call: younger than the limit (40 min here) it is left alone" alive "$STUCK"
+i=0; while [ "$(age_of "$STUCK")" -lt 2 ] 2>/dev/null && [ $i -lt 100 ]; do sleep 0.2; i=$((i + 1)); done
+agent prepare TEST_UNREG_CMD="bash -s $UMARK" TEST_STALE_UNREG_SEC=1 TEST_BOOT_CMD="bash -s nomatch-$UMARK" > "$U/p1.out" 2>&1
+check "unregistered call: the exact command line, older than the limit, no record: ended" dead "$STUCK"
+check "unregistered call: its sleep is ended with it" gone_pid "$UKID"
+check "unregistered call: a plain bash -s (the user's own) and a call of another shape live" bash -c "kill -0 $PLAIN && kill -0 $OTHER"
+check "unregistered call: one mq-cleanup line names it" has "$U/p1.out" "^mq-cleanup: stopped leftover agent call pid $STUCK \\(age [0-9]+ min, [0-9]+ processes\\)"
+exec 7>&- 8>&- 9>&-
+
 # ---- 4. the probe's capacity and the machine's `Heavy` section (a heavy job is busy; a process the section ignores, such as a server, is not) ----
 agent probe TEST_BOOT_CMD="bash -s $MARK-d2" > "$C/p5.out" 2>&1
 total_ok() { awk -F= '/^mem_total_gb=/ {t = $2} /^mem_free_gb=/ {f = $2} /^cpus=/ {c = $2} END {exit !(t > 0 && c > 0 && t >= f)}' "$C/p5.out"; }
@@ -1551,6 +1579,79 @@ env ACTION=stop ROOT="$HB11/root" RUN_ID="$RS11" bash "$REMOTE_DIR/agent.sh" > "
 CUR_ROOT=
 check "stop wait (Q7T 11): a runner whose refs deletion hangs 20 s ends the run itself before the stop gives up (RC-STOPPED, infra 'stopped by -Stop', not killed by pid)" bash -c "grep -q '^RC-STOPPED' '$HB11/stop.out' && grep -qx 3 '$RDS11/exit' && [ \"\$(cat '$RDS11/infra')\" = 'stopped by -Stop' ] && ! grep -q 'did not answer -Stop' '$RDS11/log' && [ ! -e '$HB11/ran' ]"
 check "stop wait (Q7T 11): its ref was deleted or left to the prune, and no hook process (sleep $HZ2) is left" bash -c "! pgrep -f 'sleep $HZ2'"
+
+# ---- 15. Q2T: the round-2 audit of the transport and the runners ----
+# 15a (Low 1). A REAL git call hangs in the sync (a `reference-transaction` hook in the worktree that never ends) and the poller polls during the hang, then goes away: the heartbeat loop ends
+# the call for nobody polling, and the run says `no poller`. The main flow's own poll age had restarted at each poll that came during the hang, so the failed fetch read "runner error: git fetch failed".
+HZ3=$((900 + RANDOM % 90)); NP="$ROOT_TMP/q2t-np"; mkdir -p "$NP/root/run" "$NP/root/wt"
+git init -q --bare "$NP/root/repo.git"; git -C "$W/src" push -q "$NP/root/repo.git" HEAD:refs/heads/wip/t
+git init -q "$NP/root/wt/np1"; git -C "$NP/root/wt/np1" remote add origin "$NP/root/repo.git"
+cat > "$NP/root/wt/np1/.git/hooks/reference-transaction" <<EOS
+#!/bin/bash
+touch "$NP/hook-ran"
+exec sleep $HZ3
+EOS
+chmod +x "$NP/root/wt/np1/.git/hooks/reference-transaction"
+RNP=20261215-130000-f101; RDNP="$NP/root/run/$RNP"
+CUR_ROOT="$NP/root"
+start_with "$RNP" np1 "bash -c 'echo ran > $NP/ran'" "$(printf 'JOB_POLL_LIMIT=8\nJOB_IDLE_SECONDS=0')"
+CUR_ROOT=
+i=0; while [ ! -f "$NP/hook-ran" ] && [ $i -lt 300 ]; do date +%s > "$RDNP/polled"; sleep 0.5; i=$((i + 1)); done
+date +%s > "$RDNP/polled"; sleep 1.2; date +%s > "$RDNP/polled"; sleep 1.2; date +%s > "$RDNP/polled"
+wait_for "$RDNP/exit" '^[0-9]+$' 300
+check "sync, no poller, polls during the hang (Q2T 1): the fetch hung in git itself, and the run ends with exit 3 and the reason 'no poller', not 'runner error: git fetch failed'" bash -c "[ -f '$NP/hook-ran' ] && [ \"\$(cat '$RDNP/exit')\" = 3 ] && grep -q '^no poller' '$RDNP/infra' && ! grep -q 'runner error' '$RDNP/infra' '$RDNP/log' && [ ! -e '$NP/ran' ]"
+check "sync, no poller, polls during the hang (Q2T 1): no hook process (sleep $HZ3) is left" bash -c "! pgrep -f 'sleep $HZ3'"
+
+# 15b (Low 2). One reading of the monotonic clock that fails (a `perl` that did not answer) is not the wall clock: the run is polled all the time and must not end for "no poller" (the wall
+# clock's seconds against the monotonic ones made the age huge). The hook fails the first reading after the command started.
+RMO=20261215-130001-f102; RDMO="$W/root/run/$RMO"; GOMO="$W/go-mo"
+start_with "$RMO" mo1 "bash -c 'i=0; while [ ! -f \"\$1\" ] && [ \$i -lt 600 ]; do sleep 0.2; i=\$((i + 1)); done' x '$GOMO'" "$(printf 'JOB_POLL_LIMIT=8\nJOB_IDLE_SECONDS=0\nJOB_TEST_MONO_FAIL_ONCE=1')"
+i=0; while [ ! -d "$RDMO/mono-failed" ] && [ $i -lt 600 ]; do date +%s > "$RDMO/polled"; sleep 0.5; i=$((i + 1)); done
+track "$(cpid "$RDMO/child")"
+i=0; while [ $i -lt 12 ]; do date +%s > "$RDMO/polled"; sleep 0.5; i=$((i + 1)); done      # two heartbeat loops and more after the failed reading, polled throughout
+check "poll clock (Q2T 2): the reading failed once while the run is polled (hook), and the run lives (no nopoller file)" bash -c "[ -d '$RDMO/mono-failed' ] && [ ! -e '$RDMO/nopoller' ] && [ ! -e '$RDMO/exit' ]"
+: > "$GOMO"
+wait_for "$RDMO/exit" '^[0-9]+$' 300
+check "poll clock (Q2T 2): the run ends with its own exit 0" bash -c "grep -qx 0 '$RDMO/exit' && [ ! -e '$RDMO/nopoller' ]"
+
+# 15c (Low 3). The 30 s takeover of a dead start's claim must not take a LIVE start's claim: `claim/owner` holds the claiming call's `<pid> <start>`. A claim older than 30 s whose owner lives stays
+# (the start answers that the claim is another's; the `stop` file ends its wait at once); the same claim with a dead owner is taken over and the run starts and ends with exit 0.
+RCL=20261215-130002-f103; RDCL="$W/root/run/$RCL"; mkdir -p "$RDCL/claim"
+sleep 603 & COWN=$!; track "$COWN"
+printf '%s %s\n' "$COWN" "$(pstart_of "$COWN")" > "$RDCL/claim/owner"
+touch -t "$(date -v-2M +%Y%m%d%H%M.%S)" "$RDCL/claim"; echo stop > "$RDCL/stop"
+write_job "$RCL" cl1 "true"
+start_run "$RCL" "$REMOTE_DIR/runner.sh" > "$W/start-live-claim.out" 2>&1
+check "live claim owner (Q2T 3): a claim older than 30 s whose owner lives is not taken over (RC-FAIL ... claimed by an earlier start, owner file and claim stay, no job file)" bash -c "grep -q '^RC-FAIL this run id was claimed' '$W/start-live-claim.out' && ! grep -q RC-STARTED '$W/start-live-claim.out' && [ -f '$RDCL/claim/owner' ] && [ ! -e '$RDCL/job.sh' ]"
+RCD=20261215-130003-f104; RDCD="$W/root/run/$RCD"; mkdir -p "$RDCD/claim"
+printf '%s %s\n' "$DEADPID" "Mon Jan  1 00:00:00 2001" > "$RDCD/claim/owner"; touch -t "$(date -v-2M +%Y%m%d%H%M.%S)" "$RDCD/claim"
+write_job "$RCD" cd1 "true"
+start_run "$RCD" "$REMOTE_DIR/runner.sh" > "$W/start-dead-claim.out" 2>&1
+track "$(sed -n 's/^RC-STARTED //p' "$W/start-dead-claim.out")"
+wait_for "$RDCD/exit" '^[0-9]+$' 300
+check "live claim owner (Q2T 3): the same claim with a dead owner is taken over: the start answers RC-STARTED and the run ends with exit 0" bash -c "grep -q '^RC-STARTED [0-9]' '$W/start-dead-claim.out' && grep -qx 0 '$RDCD/exit' && [ -f '$RDCD/job.sh' ]"
+OWT="$ROOT_TMP/q2t-owner"; mkdir -p "$OWT/run"
+env ACTION=start ROOT="$OWT" RUN_ID=20261215-130004-f105 RUNNER_B64="$(b64 "$REMOTE_DIR/runner.sh")" JOB_B64="$(b64 "$W/job-$RCD.sh")" TEST_DIE_BEFORE_JOB_RENAME=1 bash "$REMOTE_DIR/agent.sh" > "$OWT/out" 2>&1
+check "live claim owner (Q2T 3): a start writes its own owner file into the claim (pid and start); the killed start's claim is dead" bash -c "grep -qE '^[0-9]+ [A-Z][a-z][a-z] ' '$OWT/run/20261215-130004-f105/claim/owner' && ! kill -0 \$(cut -d' ' -f1 '$OWT/run/20261215-130004-f105/claim/owner')"
+
+# 15d (N4). The ref deletion of a `stop` has only the time its call has left before its own watchdog (MQ_DOG_SEC, SECONDS): a hook that never ends cost it 30 s on top of the 40 s wait. Here
+# the call's whole limit is 5 s: the batch is given what is left (at most 2 s), is ended with the hook, and the call answers within its limit.
+HZ4=$((900 + RANDOM % 90)); NB="$ROOT_TMP/q2t-budget"; mkdir -p "$NB/root/run"
+git init -q --bare "$NB/root/repo.git"; mkdir -p "$NB/root/repo.git/hooks"
+cat > "$NB/root/repo.git/hooks/reference-transaction" <<EOS
+#!/bin/bash
+[ "\$1" = prepared ] || exit 0
+if grep -q ' 0\{40\} refs/heads/wip-run/'; then exec sleep $HZ4; fi
+exit 0
+EOS
+chmod +x "$NB/root/repo.git/hooks/reference-transaction"
+RNB=20261215-130005-f106; mkdir -p "$NB/root/run/$RNB"
+git -C "$W/src" push -q "$NB/root/repo.git" "HEAD:refs/heads/wip-run/$RNB"
+printf '%s Mon Jan  1 00:00:00 2001' "$DEADPID" > "$NB/root/run/$RNB/pid"; : > "$NB/root/run/$RNB/claim"
+NB0=$SECONDS
+{ dog 5; cat "$REMOTE_DIR/agent.sh"; } | env ACTION=stop ROOT="$NB/root" RUN_ID="$RNB" bash -s > "$NB/stop.out" 2>&1
+NBT=$((SECONDS - NB0))
+check "stop budget (Q2T N4): a stop whose call has 5 s in all answers within them although the ref deletion hangs ($NBT s), the run is closed (exit 3), no hook process is left" bash -c "grep -q '^RC-STOPPED' '$NB/stop.out' && grep -qx 3 '$NB/root/run/$RNB/exit' && [ $NBT -le 6 ] && ! pgrep -f 'sleep $HZ4'"
 
 # ---- the end: nothing this test started outlives it ----
 # every tracked process is ended (TERM, a bounded wait, KILL), then: no tracked pid lives, no process of this test's own process group is left (its descendants and orphans: a `sleep 300`

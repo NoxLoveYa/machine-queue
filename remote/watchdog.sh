@@ -1,6 +1,7 @@
 # watchdog.sh -- goes in front of every agent script (the controller puts the call's limit in seconds where the one marker below stands):
 # ends this call's own process tree that long after it started, however the script blocks. A runner (bin/runner.sh) and what it started
-# are left alone. Writes nothing.
+# are left alone. Writes nothing. MQ_DOG_SEC (the same limit) lets the script know how much of the call is left (agent.sh: time_left).
+MQ_DOG_SEC=@@SEC@@
 MQ_ME=$$
 bash -c '
   mq_tree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do [ "$c" = "$$" ] && continue; ps -o command= -p "$c" 2>/dev/null | grep -q "bin/runner\.sh" || { mq_tree "$c"; echo "$c"; }; done; }
@@ -18,4 +19,3 @@ bash -c '
 ' mq-watchdog "$MQ_ME" @@SEC@@ >/dev/null 2>&1 </dev/null &
 MQ_DOG=$!
 trap 'kill "$MQ_DOG" 2>/dev/null' EXIT
-

@@ -201,16 +201,27 @@ run_bounded() {
 # the repository's `packed-refs.lock`, go first (no live git holds a ref lock that long: the one a killed `update-ref` left, which would stop every later delete), (2) when the batch
 # fails each ref is deleted alone, (3) the count is what a new listing no longer shows. Each call is ended after 30 s / 20 s (a hook that never ends); the first one that is ended
 # stops the rest, also of later calls in this run of the agent (REFS_HUNG: `prepare` closing several dead runs waits for one hook, not for each).
+# The seconds a bounded step may take: $1 (its own bound), or what is left of this call before its own watchdog ends it (MQ_DOG_SEC, set by watchdog.sh; SECONDS counts from the start of
+# this shell) less 3 s, when that is less; 0 = nothing is left. The ref deletions after a `stop` must not be the thing that runs the call into its watchdog (the answer would be lost).
+time_left() {
+  local l
+  [ -n "$MQ_DOG_SEC" ] || { echo "$1"; return 0; }
+  l=$(( MQ_DOG_SEC - SECONDS - 3 )); [ "$l" -gt 0 ] || l=0
+  [ "$l" -lt "$1" ] && echo "$l" || echo "$1"
+}
 delete_refs() {
-  local gd="$ROOT/repo.git" f="$1" r listed still; shift
+  local gd="$ROOT/repo.git" f="$1" r listed still b; shift
   [ -n "$REFS_HUNG" ] && { echo 0; return 0; }      # a deletion of this call was ended already (a hook that never ends): the next ones would wait as long again, and the prune deletes later
   # (`packed-refs.lock` is in the repository's top folder: every delete of a packed ref needs it, and a killed `update-ref` leaves it)
   [ -f "$gd/packed-refs.lock" ] && [ -n "$(find "$gd/packed-refs.lock" -maxdepth 0 -mmin +60 2>/dev/null)" ] && rm -f "$gd/packed-refs.lock"
   for r in "$@" refs/mq-base; do [ -d "$gd/$r" ] && find "$gd/$r" -type f -name '*.lock' -mmin +60 -delete 2>/dev/null; done
   listed="$(wc -l < "$f" | tr -d ' ')"
-  if ! run_bounded 30 "$f" git --git-dir "$gd" update-ref --stdin; then
+  b="$(time_left 30)"
+  if [ "$b" -lt 1 ]; then echo 0; return 0; fi      # no time left in this call: the refs stay, the prune deletes them
+  if ! run_bounded "$b" "$f" git --git-dir "$gd" update-ref --stdin; then
     while read -r _ r; do
-      run_bounded 20 /dev/null git --git-dir "$gd" update-ref -d "$r"
+      b="$(time_left 20)"; [ "$b" -ge 1 ] || { REFS_HUNG=1; break; }
+      run_bounded "$b" /dev/null git --git-dir "$gd" update-ref -d "$r"
       [ $? -eq 124 ] && { REFS_HUNG=1; break; }
     done < "$f"
   fi
@@ -267,11 +278,12 @@ call_tree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do ps -o command= 
 # Leftovers of older agent calls (a call whose client died while the script blocks).
 # Ours only: a call that is ON RECORD (`$ROOT/calls/<pid>` = `<pid> <start>`, written by every call at its start) with the start it still has, whose command line is EXACTLY
 # `$BOOT_CMD` (bash -s) and that is older than $STALE_LONG_SEC (every call here is judged by the long limit: a call is `bash -s` whatever its timeout), with its descendants. A
-# `bash -s` nobody here registered (a user's own `ssh host bash -s`) is never touched. Never this call or an ancestor of it, never a runner, never sshd. The
+# `bash -s` nobody here registered (a user's own `ssh host bash -s`) is never touched, but a call of ours that never got on record is: see below. Never this call or an ancestor of it, never a runner, never sshd. The
 # age is wall-clock (etime): a step of the clock forward by more than the limit could make a live call look stale (the call cannot outlive its limit
 # otherwise; remote-lib.ps1 refuses a timeout that does). At most 100 per run. One `<prefix>-cleanup:` line per call, also in $ROOT/agent-cleanup.log.
+UNREG_CMD='bash -s mq-call'      # the exact command line of every call of ours (remote-lib.ps1 Get-RemoteCommand); a user's own `bash -s` differs
 stop_stale_agent_calls() {
-  local limit="${TEST_STALE_LONG_SEC:-$STALE_LONG_SEC}" cmd="${TEST_BOOT_CMD:-$BOOT_CMD}" safe=" " x f rec pid st et cl age ids n calls=0 line
+  local limit="${TEST_STALE_LONG_SEC:-$STALE_LONG_SEC}" cmd="${TEST_BOOT_CMD:-$BOOT_CMD}" safe=" " x f rec pid st et cl age ids calls=0 ucmd ulimit
   [ -n "$limit" ] && [ -n "$cmd" ] || return 0
   x=$$
   while [ -n "$x" ] && [ "$x" -gt 1 ]; do safe="$safe$x "; x="$(ps -o ppid= -p "$x" 2>/dev/null | tr -d ' ')"; done
@@ -283,21 +295,47 @@ stop_stale_agent_calls() {
     if [ -z "$pid" ] || [ "$rec" = "$pid" ] || ! kill -0 "$pid" 2>/dev/null || [ "$(pstart "$pid")" != "$st" ]; then rm -f "$f"; continue; fi
     case "$safe" in *" $pid "*) continue ;; esac
     cl="$(ps -o command= -p "$pid" 2>/dev/null | sed -E 's/^ +//; s/ +$//')"
-    [ "$cl" = "$cmd" ] || continue
+    # (a call of an older controller is a plain `bash -s`: on record, so still ours)
+    [ "$cl" = "$cmd" ] || { [ -z "$TEST_BOOT_CMD" ] && [ "$cl" = 'bash -s' ]; } || continue
     et="$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ')"; [ -n "$et" ] || continue
     age="$(etime_sec "$et")"
     [ "$age" -gt "$limit" ] || continue
-    ids="$(call_tree "$pid" | tr '\n' ' ')"
-    kill -TERM $ids "$pid" 2>/dev/null
-    sleep 1
-    kill -KILL $ids "$pid" 2>/dev/null
-    rm -f "$f"
-    n=$(echo "$ids" | wc -w | tr -d ' '); n=$((n + 1)); calls=$((calls + 1))
-    line="$PFX-cleanup: stopped leftover agent call pid $pid (age $((age / 60)) min, $n processes)"
-    echo "$line"
-    echo "$(date '+%Y-%m-%dT%H:%M:%S') $line" >> "$ROOT/agent-cleanup.log" 2>/dev/null
+    end_stale_call "$pid" "$age" "$f"
+    calls=$((calls + 1))
   done
+  # A call that never got on record: it is stuck before its script arrived (the script is what writes the record), so only its command line tells it: every call of ours is exactly
+  # `bash -s mq-call` ($UNREG_CMD), which a user's own `ssh host bash -s` never is. Ended by the same rule (older than the long limit, never this call or an ancestor, never a runner).
+  # (Test hooks: TEST_UNREG_CMD and TEST_STALE_UNREG_SEC, a command line and a limit of the test's own, so that a test never ends another session's call.)
+  ucmd="${TEST_UNREG_CMD:-$UNREG_CMD}"; ulimit="${TEST_STALE_UNREG_SEC:-$STALE_LONG_SEC}"
+  if [ -n "$ulimit" ] && [ "$calls" -lt 100 ]; then
+    ids="$(ps -axo pid=,etime=,command= 2>/dev/null | awk -v c="$ucmd" '{ p = $1; e = $2; $1 = ""; $2 = ""; sub(/^ +/, ""); if ($0 == c) print p " " e }')"
+    while read -r pid et; do
+      [ -n "$pid" ] && [ -n "$et" ] || continue
+      case "$safe" in *" $pid "*) continue ;; esac
+      [ -f "$ROOT/calls/$pid" ] && continue
+      age="$(etime_sec "$et")"
+      [ "$age" -gt "$ulimit" ] || continue
+      [ "$(ps -o command= -p "$pid" 2>/dev/null | sed -E 's/^ +//; s/ +$//')" = "$ucmd" ] || continue
+      end_stale_call "$pid" "$age" ""
+      calls=$((calls + 1)); [ "$calls" -lt 100 ] || break
+    done <<EOF
+$ids
+EOF
+  fi
   return 0
+}
+# Ends the leftover call $1 (age $2 s) with its descendants, drops its record $3 (may be empty) and reports it.
+end_stale_call() {
+  local pid=$1 age=$2 f=$3 ids n line
+  ids="$(call_tree "$pid" | tr '\n' ' ')"
+  kill -TERM $ids "$pid" 2>/dev/null
+  sleep 1
+  kill -KILL $ids "$pid" 2>/dev/null
+  [ -z "$f" ] || rm -f "$f"
+  n=$(echo "$ids" | wc -w | tr -d ' '); n=$((n + 1))
+  line="$PFX-cleanup: stopped leftover agent call pid $pid (age $((age / 60)) min, $n processes)"
+  echo "$line"
+  echo "$(date '+%Y-%m-%dT%H:%M:%S') $line" >> "$ROOT/agent-cleanup.log" 2>/dev/null
 }
 
 case "$ACTION" in
@@ -358,11 +396,15 @@ start)
     rm -f "$t"
     return $rc
   }
-  # A claim an earlier start left and died after (killed, the machine went down before its job file was whole): no job file, no pid, no exit, and the claim older than 30 s (a live start
-  # writes the job within a moment of its claim). It goes with the half-written temp files, and this start takes the claim.
+  # A claim an earlier start left and died after (killed, the machine went down before its job file was whole): no job file, no pid, no exit, its owner gone, and the claim older than 30 s
+  # (a live start writes the job within a moment of its claim). The owner is the claiming call: `claim/owner` holds its `<pid> <start>`; a claim whose owner still lives (a start slowed down
+  # by a stalled disk, say) is never taken over, however old; a claim with no owner file (the call died between its mkdir and its first write, or an older agent made it) goes by age alone.
+  # It goes with the half-written temp files, and this start takes the claim.
   if [ -d "$RD/claim" ] && [ ! -e "$RD/job.sh" ] && [ ! -e "$RD/pid" ] && [ ! -e "$RD/exit" ]; then
     cm="$(stat -f %m "$RD/claim" 2>/dev/null)"
-    if [ -n "$cm" ] && [ $(( $(date +%s) - cm )) -gt 30 ]; then rm -f "$RD/job.sh.tmp" "$RD"/bin/runner.sh.* 2>/dev/null; rmdir "$RD/claim" 2>/dev/null; fi
+    if [ -n "$cm" ] && [ $(( $(date +%s) - cm )) -gt 30 ] && ! owner_alive "$(small "$RD/claim/owner")"; then
+      rm -f "$RD/job.sh.tmp" "$RD"/bin/runner.sh.* "$RD/claim/owner" 2>/dev/null; rmdir "$RD/claim" 2>/dev/null
+    fi
   fi
   # The claim: only the call whose mkdir succeeds starts a runner. `mq remote` repeats `start` with the same run id when ssh ends with 255 (the
   # answer of the first call was lost while it still ran): that call finds the claim, waits for the runner's pid and answers with it.
@@ -382,7 +424,9 @@ start)
   # whose agent still rewrites it, so this run keeps its own copy in its own folder (the path still names bin/runner.sh and the run folder).
   # A runner text that does not decode, is empty or does not parse starts nothing.
   # (the claim goes too: a repeated start may try again; nothing of this run's remains but what another start made)
-  fail_start() { rm -f "$RT" "$RD/bin/runner.sh" "$RD/job.sh"; rmdir "$RD/claim" "$RD/bin" "$RD" 2>/dev/null; echo "RC-FAIL $1"; exit 3; }
+  fail_start() { rm -f "$RT" "$RD/bin/runner.sh" "$RD/job.sh" "$RD/claim/owner"; rmdir "$RD/claim" "$RD/bin" "$RD" 2>/dev/null; echo "RC-FAIL $1"; exit 3; }
+  # this call is the claim's owner (`<pid> <start>`): another start takes the claim over only when this call is gone (see above)
+  echo "$$ ${CALL_START:-$(pstart $$)}" > "$RD/claim/owner" 2>/dev/null
   RT="$RD/bin/runner.sh.$$"
   mkdir -p "$RD/bin"
   { printf %s "$RUNNER_B64" | base64 -D > "$RT"; } 2>/dev/null && [ -s "$RT" ] && bash -n "$RT" 2>/dev/null || fail_start 'cannot write the runner'

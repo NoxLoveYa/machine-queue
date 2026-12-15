@@ -244,20 +244,28 @@ busy_now() {
   [ -z "$s" ] && return 0
   [ "$(date +%s)" -lt "$s" ]
 }
-# Seconds on a clock that only goes forward (perl's CLOCK_MONOTONIC; the wall clock when perl cannot answer: then a step of the clock is not told from time that passed).
+# Seconds on a clock that only goes forward (perl's CLOCK_MONOTONIC). The clock is chosen ONCE, here at the start (MONO_PERL): perl answers now, or it never does and the wall clock is
+# used throughout (a step of the machine's clock is then not told from time that passed). A reading that fails later prints nothing (the caller skips that tick): it never falls back to
+# the wall clock, whose seconds are not comparable with the ones POLL_AT holds (the difference would read as "nobody polls" for a run that is polled).
+mono_perl() { /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%d", clock_gettime(CLOCK_MONOTONIC)' 2>/dev/null; }
+MONO_PERL=; [ -n "$JOB_TEST_NO_PERL" ] || [ -z "$(mono_perl)" ] || MONO_PERL=1
 mono_s() {
   local t
-  [ -n "$JOB_TEST_NO_PERL" ] || t="$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%d", clock_gettime(CLOCK_MONOTONIC)' 2>/dev/null)"
-  [ -n "$t" ] && echo "$t" || date +%s
+  [ -n "$MONO_PERL" ] || { date +%s; return 0; }
+  # test hook: the first reading after the command started fails (one `perl` that did not answer)
+  if [ -n "$JOB_TEST_MONO_FAIL_ONCE" ] && [ -f "$RUNDIR/child" ] && mkdir "$RUNDIR/mono-failed" 2>/dev/null; then return 1; fi
+  t="$(mono_perl)"; [ -n "$t" ] && echo "$t"
 }
 # Sets POLL_AGE: seconds since somebody polled this run. The agent's `poll` rewrites <rundir>/polled; what counts is that its stamp CHANGED, and the time since it did is read on
 # this runner's own clock that only goes forward: a step of the machine's clock (an hour forward by a time sync, say) leaves the stamp's age unchanged and made every live run read
 # "nobody polls". Each process that asks (the main flow, the heartbeat loop) keeps its own POLL_STAMP / POLL_AT; not in a `$( )`, which would lose them.
+# A tick whose clock reading failed changes nothing (POLL_AGE stays as it was).
 POLL_STAMP=; POLL_AT="$(mono_s)"; POLL_AGE=0
 poll_tick() {
   local s m
-  s="$(stat -f %m "$RUNDIR/polled" 2>/dev/null)"; m="$(mono_s)"
-  if [ -z "$s" ] || [ "$s" != "$POLL_STAMP" ]; then POLL_STAMP="$s"; POLL_AT="$m"; fi
+  m="$(mono_s)"; [ -n "$m" ] || return 0
+  s="$(stat -f %m "$RUNDIR/polled" 2>/dev/null)"
+  if [ -z "$POLL_AT" ] || [ -z "$s" ] || [ "$s" != "$POLL_STAMP" ]; then POLL_STAMP="$s"; POLL_AT="$m"; fi
   POLL_AGE=$((m - POLL_AT)); [ "$POLL_AGE" -ge 0 ] || POLL_AGE=0
 }
 poll_tick      # the first reading is the runner's start (the stamp it wrote itself): the age counts from here, not from the first time somebody asks
@@ -493,7 +501,21 @@ check_poller() {
   fi
 }
 # A sync call that failed: when it was ended because nobody polls, the busy flag says now or a stop came (the heartbeat loop ends a call that hangs), the run says so, not "git fetch failed". $* = the text otherwise.
-sync_fail() { check_poller; fail "$*"; }
+# The reason the heartbeat loop left (`preempted`, `nopoller`) is read BEFORE check_poller: the main flow's own poll age restarts at every poll that came during the hang, so it may
+# say "somebody polls" about a run whose call was ended for nobody polling. A stop comes first (as in check_poller).
+sync_fail() {
+  local b n
+  [ -f "$RUNDIR/stop" ] && on_stop
+  if [ -f "$RUNDIR/preempted" ]; then
+    b="$(tr -d '\r\n' < "$RUNDIR/preempted")"
+    log "stopped: the busy flag says '$b'; the job moves to another machine"; infra "preempted: the busy flag says '$b'"; finish 3
+  fi
+  if [ -f "$RUNDIR/nopoller" ]; then
+    n="$(tr -d '\r\n' < "$RUNDIR/nopoller")"
+    log "stopped: no poller for $n s (nobody follows this run)"; infra "no poller for $n s (nobody follows this run)"; finish 3
+  fi
+  check_poller; fail "$*"
+}
 # Submodules (docs/transport/sync.md, "Submodules"): the controller pushed each initialised submodule's sync commit to repo.git as
 # refs/heads/wipsub-run/<run id>/<key of the submodule's path> (refs of this run alone), and the checked-out tree names that commit as the gitlink. Nothing here reads the
 # submodule's URL or the network: each one is a repository of its own in its folder whose origin is repo.git. A gitlink whose commit was not pushed
@@ -543,7 +565,7 @@ sync_subs() {
     [ "$sub_head" = "$want" ] || fail "submodule $full: the checkout is at '$sub_head', not at the commit the tree names ('$want')"
     [ "$JOB_CHECKOUT" = per-run ] && clear_leftovers "$sd"
     set_base_refs "$sd" "$want" "$(sub_key "$JOB_WORKTREE")-$key"
-    git -C "$sd" update-ref -d "refs/remotes/origin/$ref" 2>/dev/null
+    capped 20 git -C "$sd" update-ref -d "refs/remotes/origin/$ref"      # (the reference-transaction hook runs: bounded)
     log "submodule $full at ${want:0:10}"
     sync_subs "$sd" "$full/"
   done 3<<EOF
@@ -611,7 +633,7 @@ head_sha="$(git -C "$WT" rev-parse HEAD 2>/dev/null)"
 [ "$JOB_CHECKOUT" = per-run ] && clear_leftovers "$WT"
 # the checkout is verified: the commit becomes the negotiation base of the next push and fetch (kept in repo.git and in the folder), the run's own tracking ref goes
 set_base_refs "$WT" "$head_sha" "$(sub_key "$JOB_WORKTREE")"
-git -C "$WT" update-ref -d "refs/remotes/origin/$JOB_REF" 2>/dev/null
+capped 20 git -C "$WT" update-ref -d "refs/remotes/origin/$JOB_REF"      # (the reference-transaction hook runs: bounded)
 sync_subs "$WT" ""
 remove_run_refs
 check_poller

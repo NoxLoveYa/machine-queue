@@ -9,14 +9,14 @@ controller sends the agent (or the runner) text with every call.
 
 - **Windows worker:** the command is a fixed bootstrap, `powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand <base64>`. It reads
   the script from stdin (at most 30 s; the script ends with a NUL byte so the read does not wait for the end of stdin) and runs it.
-- **macOS worker:** the command is `bash -s`.
+- **macOS worker:** the command is `bash -s mq-call` (`mq-call` is an argument nothing reads: it makes our calls recognisable by their command line alone).
 - **Exit 255** means ssh failed or the call timed out. SSH options: `BatchMode=yes`, `ServerAliveInterval=4`, `ServerAliveCountMax=3`, `ConnectTimeout=8`.
 - **The watchdog** (`remote/watchdog.*`, `@@SEC@@` is the call's timeout plus 20 s) goes in front of every script and ends the call's own process tree
   when the call outlives it (Windows: exit 124, nothing written; macOS: a background subshell named `mq-watchdog`). A runner is never part of it.
 - **Leftovers:** `prepare` and `probe` stop calls of an older controller that outlived their limit (10 min, 40 min for a long call), recognised by their
   exact bootstrap command line. One `<prefix>-cleanup:` line per call stopped is printed and appended to `<root>/agent-cleanup.log`. On macOS a call is stopped only when it is
-  on record (`<root>/calls/<pid>` = `<pid> <start>`, written at its start, removed when it ends): a user's own `ssh host bash -s` is never ours.
-- **A `start` is whole or absent.** The job file is written to a temp file and renamed; a retried `start` whose earlier call died after its claim (no job file, no pid, the claim older than 30 s) takes the claim over.
+  on record (`<root>/calls/<pid>` = `<pid> <start>`, written at its start, removed when it ends), or has the exact command line `bash -s mq-call` and is older than the limit (a call stuck before its script arrived is on no record): a user's own `ssh host bash -s` is never ours.
+- **A `start` is whole or absent.** The job file is written to a temp file and renamed; a retried `start` whose earlier call died after its claim (no job file, no pid, the claim older than 30 s **and its owner gone**) takes the claim over. The owner is the claiming call: Windows writes its `<pid> <start>` into the `claim` file, macOS into `claim/owner` (the claim is a folder there); a claim whose owner lives is never taken over, however old, and a claim with no owner text (an older agent's, or a call that died between creating it and writing it) goes by its age alone.
 
 ### The bootstrap
 
