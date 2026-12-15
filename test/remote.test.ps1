@@ -288,8 +288,8 @@ Check 'bootstrap: the text names no prefix and no project (it is the same for ev
 Check 'ssh call: a call with a timeout over 480 s uses the long bootstrap' ((Get-CallArgs $a $true).Args -ne (Get-CallArgs $a).Args -and (Get-CallArgs $a $true).Args -like '*-EncodedCommand*')
 foreach ($os in $a, $b) {
     $w = Get-WatchdogText $os 80
-    $ok = (Test-Ascii $w) -and ($w -match '\b80\b') -and ($os.Os -ne 'windows' -or ((Test-PsSyntax $w) -and $w -match 'Exit\(124\)')) -and ($os.Os -ne 'macos' -or ($w -notmatch "`r" -and ((-not $bash) -or (Test-ShSyntax $w)) -and $w -match 'runner\\\.sh'))
-    Check "watchdog ($($os.Os)): ASCII, parses, names its limit$(if ($os.Os -eq 'windows') { ', exits 124' } else { ', skips a runner' })" $ok
+    $ok = (Test-Ascii $w) -and ($w -match '\b80\b') -and ($os.Os -ne 'windows' -or ((Test-PsSyntax $w) -and $w -match 'Exit\(124\)')) -and ($os.Os -ne 'macos' -or ($w -notmatch "`r" -and $w -match '(?m)^MQ_CALL_SEC=60$' -and ((-not $bash) -or (Test-ShSyntax $w)) -and $w -match 'runner\\\.sh'))
+    Check "watchdog ($($os.Os)): ASCII, parses, names its limit$(if ($os.Os -eq 'windows') { ', exits 124' } else { ', skips a runner, names the caller''s timeout (MQ_CALL_SEC = limit less the 20 s margin)' })" $ok
 }
 $pre = Get-AgentScript $a 'prepare' ([ordered]@{ Interactive = 0 })
 $legacyB = [regex]::Escape((Get-BootB64 $false 30000 $true)); $curB = [regex]::Escape((Get-BootB64 $false)); $longB = [regex]::Escape((Get-BootB64 $true))

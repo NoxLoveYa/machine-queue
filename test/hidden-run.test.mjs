@@ -131,6 +131,15 @@ test('a .cmd / .bat command runs through cmd.exe (Node >= 18.20.2 refuses to spa
       assert.equal(r.status, 0, r.stderr);
       assert.equal(r.stdout.trim(), '[a b][c&d]');
       assert.equal(t.run([bat]).status, 7, 'the batch file\'s exit code passes through');
+      // words with characters cmd.exe treats specially (delayed expansion, caret, pipe, parentheses, redirection): each arrives unchanged. The script has no delayed expansion of its own and shows
+      // the variable with `set` (an `echo` would run a pipe or redirection of the expanded text)
+      const show = path.join(dir, 'show args.cmd');
+      writeFileSync(show, '@echo off\r\nset "mqarg1=%~1"\r\nset mqarg\r\n');
+      for (const w of ['x!PATH!y', 'a^b', 'a|b', '(x)', '<y>']) {
+        const o = t.run([show, w]);
+        assert.equal(o.status, 0, w + ': ' + o.stderr);
+        assert.equal(o.stdout.trim(), 'mqarg1=' + w, w);
+      }
       const before = t.entries().length;
       for (const bad of ['50%PATH%', 'say "hi"']) {
         const o = t.run([echo, bad]);

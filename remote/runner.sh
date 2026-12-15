@@ -146,6 +146,7 @@ killtree() {
 # The record is written only with a start that could be read (a record with an empty start proves nothing, and `child` with one made a dead runner's command look like a stranger's);
 # the runner writes it itself right after the fork when the process did not.
 SPAWN_REG='f=$1; shift; s=$(/usr/bin/env -u TZ LC_ALL=C ps -o lstart= -p $$ 2>/dev/null | sed -E "s/^ +//; s/ +$//; s/ +/ /g"); [ -n "$s" ] && { echo "$$ $s" > "$f.tmp" && mv -f "$f.tmp" "$f"; } 2>/dev/null; exec "$@"'
+CAPPED_REG="$SPAWN_REG"      # `capped` registers without the test hook's stall below
 # test hook: the registration stalls (the window between the fork and the record)
 [ -n "$JOB_TEST_DELAY_IN_SPAWN_MS" ] && SPAWN_REG="sleep $(awk -v ms="$JOB_TEST_DELAY_IN_SPAWN_MS" 'BEGIN { print ms / 1000 }'); $SPAWN_REG"
 # One git call of the sync, as the leader of a process group of its own (`set -m`) with its `<pid> <start>` in <rundir>/sync while it runs: a runner that dies or is stopped meanwhile
@@ -169,15 +170,17 @@ run_sync() {
   rm -f "$RUNDIR/sync"
   return $rc
 }
-# Ends the sync's git call when <rundir>/sync names a process that is still the one it recorded (a reused pid is a stranger). 0 = it ended one. The file goes AFTER the kill: while the
-# call is being ended (up to 5 s) anyone else who looks (the agent's -Stop, prepare) still finds it and waits for the same end, before it frees the worktree's lock.
-kill_sync() {
+# Ends the process (and its group and tree) that <rundir>/$1 (`sync`, `capped`) names, when it is still the one it recorded (a reused pid is a stranger). 0 = it ended one. The file goes
+# AFTER the kill: while the call is being ended (up to 5 s) anyone else who looks (the agent's -Stop, prepare) still finds it and waits for the same end, before it frees the worktree's lock.
+kill_recorded() {
   local sf sp ss rc=1
-  sf="$(cat "$RUNDIR/sync" 2>/dev/null)"; sp="${sf%% *}"; ss="${sf#* }"
+  sf="$(cat "$RUNDIR/$1" 2>/dev/null)"; sp="${sf%% *}"; ss="${sf#* }"
   if [ -n "$sf" ] && [ "$sf" != "$sp" ] && [ -n "$sp" ] && [ "$(pstart "$sp")" = "$ss" ]; then killtree "$sp" "$ss"; rc=0; fi
-  rm -f "$RUNDIR/sync"
+  rm -f "$RUNDIR/$1"
   return $rc
 }
+kill_sync() { kill_recorded sync; }
+kill_capped() { kill_recorded capped; }
 # The run's own refs in repo.git (the worktree's commit and each submodule's) are deleted once the checkout has read them, in `finish`, and by the watcher of a runner that was killed
 # (below): what a run that never got that far leaves, the agent's prune deletes. One `git update-ref --stdin` in a subshell that is ended after 20 s: a git that hangs on it must not hold
 # up `finish` (which frees the locks) or the watcher. Never fails the run. (The subshell and its gits are this process's children: only ours are ended.)
@@ -193,20 +196,33 @@ remove_run_refs() {
 }
 # Runs the command `$2...` in a process group of its own (so that what a hung git started - a hook - is ended with it), stdin and output closed, and ends it after $1 seconds.
 # Returns its exit code, 124 when it was ended. (The group and its gits are this process's children: only ours are ended.)
+# Its `<pid> <start>` is in <rundir>/capped while it runs (as `sync`, registered by the process itself): a runner that is stopped (on_stop) or killed meanwhile has the group ended (kill_capped),
+# not left to a hook that never ends. Like run_sync, TERM/INT/HUP are held off from the fork until the record stands; the watcher (IN_WATCHER) has no trap of its own to set.
 capped() {
-  local secs=$1 p i=0 max timed=0; shift
+  local secs=$1 p s i=0 max timed=0 rc; shift
   max=$((secs * 5))
+  [ -z "$IN_WATCHER" ] && trap '' TERM INT HUP
   set -m
-  ( "$@" ) </dev/null >/dev/null 2>&1 &
+  ( trap - TERM INT HUP; exec bash -c "$CAPPED_REG" mq-capped "$RUNDIR/capped" "$@" ) </dev/null >/dev/null 2>&1 &
   p=$!
   set +m
+  if [ ! -f "$RUNDIR/capped" ]; then
+    s="$(pstart "$p")"
+    [ -n "$s" ] && { echo "$p $s" > "$RUNDIR/capped.tmp" && mv -f "$RUNDIR/capped.tmp" "$RUNDIR/capped"; } 2>/dev/null
+  fi
+  if [ -z "$IN_WATCHER" ]; then
+    trap on_stop TERM INT HUP
+    [ -z "$STOPPING" ] && [ -f "$RUNDIR/stop" ] && on_stop      # (on_stop itself ends in finish, which comes here: no second on_stop)
+  fi
   while :; do
     case "$(ps -o stat= -p "$p" 2>/dev/null)" in ''|Z*) break ;; esac      # gone, or a zombie not reaped yet
     [ "$i" -ge "$max" ] && { timed=1; break; }
     sleep 0.2; i=$((i + 1))
   done
-  if [ "$timed" = 1 ]; then kill -KILL -- "-$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; wait "$p" 2>/dev/null; return 124; fi
-  wait "$p"
+  if [ "$timed" = 1 ]; then kill -KILL -- "-$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; wait "$p" 2>/dev/null; rm -f "$RUNDIR/capped"; return 124; fi
+  wait "$p"; rc=$?
+  rm -f "$RUNDIR/capped"
+  return $rc
 }
 finish() {
   local code=$1 d
@@ -218,6 +234,7 @@ finish() {
 }
 on_stop() {
   local code=3
+  STOPPING=1
   # `stop` says `hand` when a person ran `mq remote -Stop`: exit 130, not infrastructure (the queue does not retry it); any other stop is exit 3
   if [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then log "stopped by hand"; infra "stopped by hand: -Stop"; code=130
   else log "stopped"; infra "stopped by -Stop"; fi
@@ -225,6 +242,7 @@ on_stop() {
   # (the usage lock is waited for 2 s, not 10: the agent's -Stop waits 20 s for the exit file, and the command's tree (5 s) and the git sync's (5 s) take their share around it)
   if [ -n "$CHILD" ]; then USAGE_WAIT=40; killtree "$CHILD" "$CHILD_START"; wait "$CHILD" 2>/dev/null; CHILD=; end_command; fi
   kill_sync
+  kill_capped      # a git call of the refs' deletion or the tracking refs (a hook that never ends) that this stop came in the middle of
   finish "$code"
 }
 trap on_stop TERM INT HUP
@@ -284,7 +302,7 @@ IDLE_CS="$(awk -v c="${JOB_IDLE_CPU:-2}" 'BEGIN { printf "%d", c * 100 }')"
 BLIND_MAX=$(( ${JOB_IDLE_SECONDS:-0} * 5 )); [ "$BLIND_MAX" -ge 60 ] || BLIND_MAX=60
 # the sample's one `ps` call (the hook makes it fail: the process list that cannot be read)
 sample_ps() { [ -n "$JOB_TEST_SAMPLE_PS_FAIL" ] && return 1; lps -axo pid=,ppid=,pgid=,rss=,time=,lstart=,comm= 2>/dev/null; }
-( peak=0
+( IN_WATCHER=1; peak=0
   t0=; cum=0; n=0; head=0; ST=(); SC=(); blind0=
   UT=(); UC=(); UM=(); upk=0; upc=0
   # the runner is alive while its pid lives AND still has the start time it had at the beginning (a start that cannot be read this time is no proof of death)
@@ -403,6 +421,8 @@ sample_ps() { [ -n "$JOB_TEST_SAMPLE_PS_FAIL" ] && return 1; lps -axo pid=,ppid=
     fi
     # a sync's git call (fetch, checkout) the runner was in the middle of: ended BEFORE the worktree lock below is freed, or it would go on writing into a worktree another run takes
     if kill_sync; then echo "remote: the runner died; its git sync was ended" >> "$RUNDIR/log"; ended="$ended; its git sync was ended"; fi
+    # a refs deletion (`capped`: a git whose hook never ends) the runner was in the middle of: ended too, it would outlive the run
+    if kill_capped; then echo "remote: the runner died; its git call on the refs was ended" >> "$RUNDIR/log"; fi
     while read -r d; do [ -n "$d" ] && [ "$(cat "$d/pid" 2>/dev/null)" = "$ME" ] && rm -rf "$d"; done < "$RUNDIR/held" 2>/dev/null
     rm -f "$RUNDIR/child"
     remove_run_refs      # the refs this run pushed (a runner killed before its checkout, or in `finish`, never deleted them); before `exit`: whoever sees the exit finds them gone
@@ -672,16 +692,17 @@ code=$?
 CHILD=
 end_command
 log "command took $(( (RUN_MS + 500) / 1000 )) s, exit $code"
-if [ -f "$RUNDIR/preempted" ]; then
+# a stop comes first (as in check_poller and sync_fail): a `-Stop` that came with the busy flag is a hand stop (130, never run again), not a preemption (3, retried)
+if [ -f "$RUNDIR/stop" ]; then
+  if [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then log "stopped by hand (-Stop)"; infra "stopped by hand: -Stop"; code=130
+  else log "stopped by -Stop"; infra "stopped by -Stop"; code=3; fi
+elif [ -f "$RUNDIR/preempted" ]; then
   why="the busy flag says '$(cat "$RUNDIR/preempted")'"
   log "stopped: $why; the job moves to another machine"; infra "preempted: $why"; code=3
 elif [ -f "$RUNDIR/hung" ] || [ -f "$RUNDIR/limit" ]; then
   # the run's own watchdog ended it: a failed job (exit 124, never retried), not infrastructure
   why="$(cat "$RUNDIR/hung" "$RUNDIR/limit" 2>/dev/null | head -1)"
   log "stopped: $why"; infra "$why"; code=124
-elif [ -f "$RUNDIR/stop" ]; then
-  if [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then log "stopped by hand (-Stop)"; infra "stopped by hand: -Stop"; code=130
-  else log "stopped by -Stop"; infra "stopped by -Stop"; code=3; fi
 elif [ -f "$RUNDIR/nopoller" ]; then
   why="no poller for $(cat "$RUNDIR/nopoller") s (nobody follows this run)"
   log "stopped: $why"; infra "$why"; code=3

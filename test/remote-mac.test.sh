@@ -76,7 +76,7 @@ has() { grep -qE -- "$2" "$1"; }
 cpid() { cut -d' ' -f1 "$1" 2>/dev/null; }
 lacks() { ! grep -qE -- "$2" "$1" 2>/dev/null; }
 # watchdog text with its limit
-dog() { sed "s/@@SEC@@/$1/" "$REMOTE_DIR/watchdog.sh"; }
+dog() { sed -e "s/@@SEC@@/$1/" -e "s/@@CALL@@/${2:-$1}/" "$REMOTE_DIR/watchdog.sh"; }      # $1 = the watchdog's limit, $2 = the caller's timeout (default: the same)
 
 # ---- etime_sec: the formats of ps -o etime ----
 eval "$(sed -n '/^etime_sec()/,/^}/p' "$REMOTE_DIR/agent.sh")"
@@ -1264,8 +1264,8 @@ n_run() {     # run id, the file to change, checkout mode, the command words: a 
   GIT_TRACE2_EVENT="$N/push-$1.trace" git -C "$N/src" push -q -f "$N/root/repo.git" "$N_SHA:refs/heads/wip-run/$1"
   n_job "$1" "$N_SHA" "$3" "$4"
   GIT_TRACE2_EVENT="$N/fetch-$1.trace" bash "$REMOTE_DIR/runner.sh" "$N/root/run/$1" </dev/null >/dev/null 2>&1 &
-  track "$!"
-  wait_for "$N/root/run/$1/exit" '^[0-9]+$' "${N_WAIT:-300}"
+  N_PID=$!; track "$N_PID"
+  [ -n "$N_NOWAIT" ] || wait_for "$N/root/run/$1/exit" '^[0-9]+$' "${N_WAIT:-300}"      # N_NOWAIT: the caller waits for what it needs
 }
 NK="$(sub_key_of n)"
 n_run 20261214-130001-aa000001 f1.txt shared true; n_run 20261214-130002-aa000002 f2.txt shared true
@@ -1324,6 +1324,35 @@ rm -f "$N/root/repo.git/hooks/reference-transaction"
 check "bounded base refs (nice 2): the command ran and the run ends with exit 0 although updating the base refs hangs; the log says it was ended after 20 s" bash -c "grep -qx 0 '$N/root/run/20261214-130008-aa000008/exit' && [ -f '$N/ran-hook' ] && grep -q 'updating the base refs did not end in 20 s' '$N/root/run/20261214-130008-aa000008/log'"
 check "bounded base refs (nice 2): no hook process (sleep $HSL) is left" bash -c "! pgrep -f 'sleep $HSL'"
 rm -f "$N/root/repo.git/refs/mq-base/$NK.lock" "$N/root/wt/n/.git/refs/mq/base.lock"
+
+# Q3T 1: the runner deletes its refs in a `capped` git call (a hook that never ends); the call's `<pid> <start>` is in <run>/capped. A `-Stop` (TERM: on_stop) or a `kill -9` of the runner (the
+# watcher's dead-runner path) in the middle of it must end the git call's group too, not leave it with parent pid 1. The hook is taken away once the call hangs: the deletion that `finish` / the watcher
+# makes after it is quick, and only the first call's hook is what could be left.
+for QM in stop kill; do
+  HQ=$((600 + RANDOM % 300)); if [ $QM = stop ]; then QRUN=20261214-130009-aa000009; else QRUN=20261214-130010-aa000010; fi
+  cat > "$N/root/repo.git/hooks/reference-transaction" <<EOS
+#!/bin/bash
+[ "\$1" = prepared ] || exit 0
+if grep -q ' 0\{40\} refs/heads/wip-run/'; then exec sleep $HQ; fi
+exit 0
+EOS
+  chmod +x "$N/root/repo.git/hooks/reference-transaction"
+  N_NOWAIT=1 n_run "$QRUN" "fq-$QM.txt" shared true
+  QRD="$N/root/run/$QRUN"
+  wait_for "$QRD/capped" '^[0-9]+ [A-Z][a-z][a-z] ' 300
+  track "$(cpid "$QRD/capped")"
+  # (the hook must be hanging before it is taken away: `capped` is recorded when git starts, the hook runs a moment later)
+  i=0; while ! pgrep -f "sleep $HQ" >/dev/null && [ $i -lt 300 ]; do sleep 0.2; i=$((i + 1)); done
+  check "capped ended with its runner (Q3T 1, $QM): the hook of the refs deletion hangs while the run is stopped / killed" pgrep -f "sleep $HQ"
+  rm -f "$N/root/repo.git/hooks/reference-transaction"
+  if [ $QM = stop ]; then env ACTION=stop ROOT="$N/root" RUN_ID="$QRUN" bash "$REMOTE_DIR/agent.sh" > "$N/stop-$QRUN.out" 2>&1
+  else kill -KILL "$N_PID" 2>/dev/null; fi
+  wait_for "$QRD/exit" '^[0-9]+$' 400
+  check "capped ended with its runner (Q3T 1, $QM): the run is closed (exit 3), no capped record and no hook process (sleep $HQ) is left" bash -c "grep -qx 3 '$QRD/exit' && [ ! -e '$QRD/capped' ] && ! pgrep -f 'sleep $HQ'"
+  [ $QM = kill ] && check "capped ended with its runner (Q3T 1, kill -9): the watcher's log says it ended the runner's git call on the refs" grep -q 'its git call on the refs was ended' "$QRD/log"
+  find "$N/root/repo.git" -name '*.lock' -delete 2>/dev/null
+done
+N_NOWAIT=
 
 # M1: two controllers drew one run id. The agent: a second `start` of the id with ANOTHER job is refused and never answers the first run's pid; the same job again answers that pid.
 RBN="$(base64 < "$REMOTE_DIR/runner.sh" | tr -d '\n')"
@@ -1634,8 +1663,29 @@ OWT="$ROOT_TMP/q2t-owner"; mkdir -p "$OWT/run"
 env ACTION=start ROOT="$OWT" RUN_ID=20261215-130004-f105 RUNNER_B64="$(b64 "$REMOTE_DIR/runner.sh")" JOB_B64="$(b64 "$W/job-$RCD.sh")" TEST_DIE_BEFORE_JOB_RENAME=1 bash "$REMOTE_DIR/agent.sh" > "$OWT/out" 2>&1
 check "live claim owner (Q2T 3): a start writes its own owner file into the claim (pid and start); the killed start's claim is dead" bash -c "grep -qE '^[0-9]+ [A-Z][a-z][a-z] ' '$OWT/run/20261215-130004-f105/claim/owner' && ! kill -0 \$(cut -d' ' -f1 '$OWT/run/20261215-130004-f105/claim/owner')"
 
-# 15d (N4). The ref deletion of a `stop` has only the time its call has left before its own watchdog (MQ_DOG_SEC, SECONDS): a hook that never ends cost it 30 s on top of the 40 s wait. Here
-# the call's whole limit is 5 s: the batch is given what is left (at most 2 s), is ended with the hook, and the call answers within its limit.
+# 15e (Q3T 5). A claim whose time lies in the future (the clock stepped back since it was made) with a dead owner is old: the start takes it over at once (a negative age would never pass 30 s).
+RFT=20261215-130006-f107; RDFT="$W/root/run/$RFT"; mkdir -p "$RDFT/claim"
+printf '%s %s\n' "$DEADPID" "Mon Jan  1 00:00:00 2001" > "$RDFT/claim/owner"; touch -t "$(date -v+3H +%Y%m%d%H%M.%S)" "$RDFT/claim"
+write_job "$RFT" ft1 "true"
+start_run "$RFT" "$REMOTE_DIR/runner.sh" > "$W/start-future-claim.out" 2>&1
+track "$(sed -n 's/^RC-STARTED //p' "$W/start-future-claim.out")"
+wait_for "$RDFT/exit" '^[0-9]+$' 300
+check "claim age (Q3T 5): a claim dated 3 h ahead whose owner is dead is taken over: RC-STARTED, the job file is written, the run ends with exit 0" bash -c "grep -q '^RC-STARTED [0-9]' '$W/start-future-claim.out' && grep -qx 0 '$RDFT/exit' && [ -f '$RDFT/job.sh' ]"
+# 15f (Q3T 6). A start that cannot read its own start time (`ps` fails) writes NO owner file (the age rule applies), not its pid alone: any process that holds the pid later would read as alive.
+OWU="$ROOT_TMP/q3t-owner-unread"; mkdir -p "$OWU/run" "$OWU/psstub"; printf '#!/bin/sh\nexit 1\n' > "$OWU/psstub/ps"; chmod +x "$OWU/psstub/ps"
+env PATH="$OWU/psstub:$PATH" ACTION=start ROOT="$OWU" RUN_ID=20261215-130007-f108 RUNNER_B64="$(b64 "$REMOTE_DIR/runner.sh")" JOB_B64="$(b64 "$W/job-$RCD.sh")" TEST_DIE_BEFORE_JOB_RENAME=1 bash "$REMOTE_DIR/agent.sh" > "$OWU/out" 2>&1
+check "claim owner (Q3T 6): the killed start whose own start time was unreadable left a claim with no owner file" bash -c "[ -d '$OWU/run/20261215-130007-f108/claim' ] && [ ! -e '$OWU/run/20261215-130007-f108/claim/owner' ]"
+
+# 15g (Q3T 7). A `-Stop` by hand that comes with the busy flag (`stop` = hand and `preempted` both stand when the command is ended): the run ends with 130 (never run again), not 3 (moved to another machine).
+RSB=20261215-130008-f109; RDSB="$W/root/run/$RSB"
+start_with "$RSB" sb1 "bash -c 'i=0; while [ \$i -lt 1500 ]; do sleep 0.2; i=\$((i + 1)); done'" "$(printf 'JOB_POLL_LIMIT=300\nJOB_IDLE_SECONDS=0')"
+wait_for "$RDSB/child" '^[0-9]+ ' 300; track "$(cpid "$RDSB/child")"
+echo "now" > "$RDSB/preempted"; echo hand > "$RDSB/stop"
+wait_for "$RDSB/exit" '^[0-9]+$' 300
+check "stop with busy (Q3T 7): stop (hand) and preempted both stand: the run ends with exit 130 'stopped by hand', not 3 'preempted'" bash -c "grep -qx 130 '$RDSB/exit' && grep -q 'stopped by hand' '$RDSB/infra'"
+
+# 15d (N4, Q3T 2). The ref deletion of a `stop` has only the time its call has left before the CALLER gives up (MQ_CALL_SEC, SECONDS), not before its watchdog (20 s later): a hook that never ends
+# cost it 30 s on top of the 40 s wait. Here the caller's timeout is 5 s and the watchdog's 25 s: the batch is given what is left (at most 2 s), is ended with the hook, and the call answers within 5 s.
 HZ4=$((900 + RANDOM % 90)); NB="$ROOT_TMP/q2t-budget"; mkdir -p "$NB/root/run"
 git init -q --bare "$NB/root/repo.git"; mkdir -p "$NB/root/repo.git/hooks"
 cat > "$NB/root/repo.git/hooks/reference-transaction" <<EOS
@@ -1649,9 +1699,9 @@ RNB=20261215-130005-f106; mkdir -p "$NB/root/run/$RNB"
 git -C "$W/src" push -q "$NB/root/repo.git" "HEAD:refs/heads/wip-run/$RNB"
 printf '%s Mon Jan  1 00:00:00 2001' "$DEADPID" > "$NB/root/run/$RNB/pid"; : > "$NB/root/run/$RNB/claim"
 NB0=$SECONDS
-{ dog 5; cat "$REMOTE_DIR/agent.sh"; } | env ACTION=stop ROOT="$NB/root" RUN_ID="$RNB" bash -s > "$NB/stop.out" 2>&1
+{ dog 25 5; cat "$REMOTE_DIR/agent.sh"; } | env ACTION=stop ROOT="$NB/root" RUN_ID="$RNB" bash -s > "$NB/stop.out" 2>&1
 NBT=$((SECONDS - NB0))
-check "stop budget (Q2T N4): a stop whose call has 5 s in all answers within them although the ref deletion hangs ($NBT s), the run is closed (exit 3), no hook process is left" bash -c "grep -q '^RC-STOPPED' '$NB/stop.out' && grep -qx 3 '$NB/root/run/$RNB/exit' && [ $NBT -le 6 ] && ! pgrep -f 'sleep $HZ4'"
+check "stop budget (Q2T N4, Q3T 2): a stop whose caller waits 5 s (its watchdog 25 s) answers within the 5 s although the ref deletion hangs ($NBT s), the run is closed (exit 3), no hook process is left" bash -c "grep -q '^RC-STOPPED' '$NB/stop.out' && grep -qx 3 '$NB/root/run/$RNB/exit' && [ $NBT -le 6 ] && ! pgrep -f 'sleep $HZ4'"
 
 # ---- the end: nothing this test started outlives it ----
 # every tracked process is ended (TERM, a bounded wait, KILL), then: no tracked pid lives, no process of this test's own process group is left (its descendants and orphans: a `sleep 300`

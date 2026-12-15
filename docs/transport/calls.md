@@ -11,7 +11,7 @@ controller sends the agent (or the runner) text with every call.
   the script from stdin (at most 30 s; the script ends with a NUL byte so the read does not wait for the end of stdin) and runs it.
 - **macOS worker:** the command is `bash -s mq-call` (`mq-call` is an argument nothing reads: it makes our calls recognisable by their command line alone).
 - **Exit 255** means ssh failed or the call timed out. SSH options: `BatchMode=yes`, `ServerAliveInterval=4`, `ServerAliveCountMax=3`, `ConnectTimeout=8`.
-- **The watchdog** (`remote/watchdog.*`, `@@SEC@@` is the call's timeout plus 20 s) goes in front of every script and ends the call's own process tree
+- **The watchdog** (`remote/watchdog.*`, `@@SEC@@` is the call's timeout plus 20 s; macOS: `@@CALL@@` is the call's own timeout, `MQ_CALL_SEC`) goes in front of every script and ends the call's own process tree
   when the call outlives it (Windows: exit 124, nothing written; macOS: a background subshell named `mq-watchdog`). A runner is never part of it.
 - **Leftovers:** `prepare` and `probe` stop calls of an older controller that outlived their limit (10 min, 40 min for a long call), recognised by their
   exact bootstrap command line. One `<prefix>-cleanup:` line per call stopped is printed and appended to `<root>/agent-cleanup.log`. On macOS a call is stopped only when it is
@@ -58,7 +58,7 @@ Actions and their answers (every answer is `RC...` lines; exit 3 with `RC-FAIL <
 | `prune` | lists the worktree folders of this repository and clone and deletes the stale ones (`Apply = 1`), the negotiation refs of worktrees with no folder left, and the refs of dead runs and of the older layout ([Sync](sync.md#sync-the-refs-and-the-checked-out-commit)) | `WT\|name\|MB\|last use\|status\|deleted` lines, `BASES\|n\|deleted`, `REFS\|n\|deleted` (`stale` without `Apply`), `RC-OK pruned` |
 | `probe` | what the queue needs to place a job | `key=value` lines |
 
-**Poll line.** `state` is `starting`, `waiting-worktree`, `waiting-slot`, `syncing`, `running`, `done` or `missing`. `exit` is empty until the run ends.
+**Poll line.** `state` is `starting`, `waiting-worktree`, `waiting-slot`, `syncing`, `running`, `ending` (Windows runner, while it deletes the run's refs), `done` or `missing`. `exit` is empty until the run ends.
 `age` is the seconds since the heartbeat (`-1` if none; a heartbeat dated in the future, after the worker's clock stepped back, is `0`: a negative age would read as none). `infra` (7th field, may be missing) is the reason when the runner itself set the exit;
 `peak` (8th, may be missing or empty) is the command's peak memory in MB; `usage` (9th, may be missing or empty) is the tokens of the final usage line
 ([Usage](limits-and-usage.md#usage)) joined by `,`, once the run has ended. A reader ignores fields it does not know, and a worker of before sends 8 fields: nothing is measured then.
