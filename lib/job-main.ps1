@@ -510,7 +510,8 @@ function Invoke-JobMainCore($o) {
         # MQ_CLI: the command a project's wrapper gives for `mq job` (for example scripts\job.ps1); without it the repo's own bin\mq.ps1 job
         $cli = if ($env:MQ_CLI) { $env:MQ_CLI } else { 'mq job' }
         $selfCmd = if ($env:MQ_CLI) { $env:MQ_CLI } else { 'bin\mq.ps1 job' }
-        Write-JobError ('-SelfTest runs a queue with real processes, and is refused on the dispatcher machine (this controller). Run it on a worker: ' + $cli + ' -Machine <worker> -- powershell -NoProfile -File ' + $selfCmd + ' -SelfTest' + "`n" + '      (-Local runs it here)')
+        # (-ExecutionPolicy Bypass: a worker's default policy may block a script file)
+        Write-JobError ('-SelfTest runs a queue with real processes, and is refused on the dispatcher machine (this controller). Run it on a worker: ' + $cli + ' -Machine <worker> -- powershell -NoProfile -ExecutionPolicy Bypass -File ' + $selfCmd + ' -SelfTest' + "`n" + '      (-Local runs it here)')
         return 2
     }
     if ($o.Fake -or $o.SelfTest) { . (Join-Path $PSScriptRoot 'job-selftest.ps1') }
@@ -624,6 +625,8 @@ function Invoke-JobMainCore($o) {
     $S.ClassWarning = "$($info.Warning)"
     if ($o.Plan) {
         $now = Get-Date
+        # a machine's Classes list that names a class the ranking lacks (the machine then takes no class: "cannot" below)
+        foreach ($cw in @(Get-MachineClassWarnings $machines @($ranking.Classes.Keys | ForEach-Object { "$_" }))) { Write-JobLine "job: warning: $cw" }
         foreach ($m in $machines) {
             $cap = (Get-CapableMachines $info.Class @($m.Name) $ranking @() $(if ($Local) { $dn } else { '' })).Count -gt 0
             $abs = Get-MachineAbsence $m $now
@@ -632,6 +635,11 @@ function Invoke-JobMainCore($o) {
         return 0
     }
     $disp = Get-DispatcherInfo $ranking
+    # a Wrapper or Node word that names an environment variable that is not set cannot start: a job the dispatcher could take is refused, naming it
+    if ("$($project.DispatcherProblem)" -and ($Local -or ($ranking.Classes[$info.Class] -and $ranking.Classes[$info.Class].ContainsKey($dn)))) {
+        Write-JobError "$($project.DispatcherProblem) (set it, or correct the Dispatcher section): refusing a job the dispatcher could take"
+        return 1
+    }
     if ([bool]$disp.Required -and -not @($disp.Wrapper).Count -and ($Local -or ($ranking.Classes[$info.Class] -and $ranking.Classes[$info.Class].ContainsKey($dn)))) {
         Write-JobError 'the project requires a dispatcher wrapper (Dispatcher.Required) and none is configured (the user config sets Dispatcher.Wrapper): refusing the job'
         return 1

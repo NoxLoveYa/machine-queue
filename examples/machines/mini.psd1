@@ -12,12 +12,15 @@
     # MemGb and Threads are what it reserves; StateGlob names the file that reports its heap and CPU settings.
     # Heavy = @{ Match = 'analyzer'; Ignore = '--serve'; MemGb = 16; Threads = 6; StateGlob = '~/mq/state/analyzer-*.log' }
 
-    # Variables the runner sets for every command, and folders it adds to PATH.
-    Env = @{ BUILD_MODE = 'ci' }
-    PathAppend = @('/opt/tools/bin')
+    # Variables the runner sets for every command, and folders it adds to PATH (an ssh session reads no shell profile: name the folders of your tools).
+    # Env = @{ BUILD_MODE = 'ci' }
+    # PathAppend = @('/opt/tools/bin')
 
-    # Disabled for a while, with the reason (shown by `mq machine list` and the monitor). Remove these three lines to enable it.
-    Enabled        = $false
-    DisabledUntil  = '2030-01-31T14:00:00+01:00'
-    DisabledReason = 'moved to another desk'
+    # State. Enabled as it is. To take the machine out for a while, use `mq machine disable mini --for 2h --reason "..."`, or replace the three lines by:
+    #   Enabled        = $false
+    #   DisabledUntil  = '2030-01-31T14:00:00+01:00'      # ISO 8601 with an offset; '' = until enabled
+    #   DisabledReason = 'moved to another desk'           # shown by `mq machine list` and the monitor
+    Enabled        = $true
+    DisabledUntil  = ''
+    DisabledReason = ''
 }

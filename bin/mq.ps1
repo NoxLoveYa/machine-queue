@@ -6,6 +6,26 @@
 # binds a splatted -p or -- as parameter syntax). Exit codes: 0 done, 1 bad use or failed validation; job and remote add 3 (infrastructure),
 # 124 (time limit or hang) and 130 (stopped by hand): the command's own code otherwise.
 $ErrorActionPreference = 'Stop'
+
+# One process of its own. Called from a PowerShell session (`& bin\mq.ps1 ...`) this script would run in the caller's session: `mq job` moves its location (Set-Location) and a
+# `-Fake` or `-SelfTest` run sets environment variables, and they would stay in the caller's shell. So unless this is already a process of its own (started with `-File` on this
+# script, as bin\mq.cmd and the queue do) or a process mq started (MQ_LAUNCHED), it starts one: `powershell -NoProfile -ExecutionPolicy Bypass -File mq.ps1 ...`, with the same
+# arguments, and returns its exit code. (The execution policy does not reach this far: a policy that blocks scripts blocks `mq.ps1` itself; call bin\mq.cmd then.)
+$own = [bool]$env:MQ_LAUNCHED
+if (-not $own) {
+    $cl = @([Environment]::GetCommandLineArgs())
+    for ($i = 0; $i -lt $cl.Count - 1; $i++) {
+        if ($cl[$i] -match '^-f(i(l(e)?)?)?$') { try { $own = ([IO.Path]::GetFullPath($cl[$i + 1]) -ieq $PSCommandPath) } catch { }; break }
+    }
+}
+if (-not $own) {
+    $env:MQ_LAUNCHED = '1'
+    $ErrorActionPreference = 'Continue'      # (a caller that redirects 2>&1 must not turn the child's stderr into a terminating error)
+    try { & ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @args }
+    finally { Remove-Item -Path Env:MQ_LAUNCHED -ErrorAction SilentlyContinue }
+    exit $LASTEXITCODE
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'lib\config.ps1')
 . (Join-Path $root 'lib\machines.ps1')

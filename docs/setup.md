@@ -8,8 +8,11 @@ What to install on the controller and on each worker, and how to check it. Names
 
 - Windows with Windows PowerShell 5.1 or PowerShell 7, git, the OpenSSH client (`ssh`, on by default in current Windows)
   and Node 22 (the job wrapper `lib/hidden-run.js` and the leak check).
-- Add the library to your project as a submodule (`tools/machine-queue`) or clone it anywhere. `bin/mq.cmd` starts
-  `bin/mq.ps1`; put `bin` on `PATH` to type `mq`.
+- Add the library to your project as a submodule (`tools/machine-queue`) or clone it anywhere. `bin\mq.cmd` starts
+  `bin\mq.ps1` in a process of its own with `-ExecutionPolicy Bypass`: call `tools\machine-queue\bin\mq.cmd ...`, or put `bin` on
+  `PATH` and call `mq.cmd` (type `mq` in `cmd.exe`). In PowerShell `mq` alone resolves to `mq.ps1`, which Windows PowerShell 5.1's
+  default policy (Restricted) refuses to run. `mq.ps1` called from a PowerShell session starts its own process too, so a
+  `Set-Location` or an environment variable of a command never stays in your shell.
 - Nothing is installed or run in the background. Per-user config goes in `~/.machine-queue/`, the queue's state in the temp
   folder ([config.md](config.md#where-the-files-live)).
 
@@ -78,10 +81,12 @@ Every call is `ssh` with `BatchMode=yes`: it never asks for a password or a pass
 Per machine, one file in `~/.machine-queue/machines/`. The name is the file name; `--ssh` is the `Host` alias:
 
 ```powershell
-mq machine add builder --ssh builder --os windows --root C:\mq
-mq machine add mini --ssh mini --os macos --root ~/mq
-mq machine list
+tools\machine-queue\bin\mq.cmd machine add builder --ssh builder --os windows --root C:\mq
+tools\machine-queue\bin\mq.cmd machine add mini --ssh mini --os macos --root ~/mq
+tools\machine-queue\bin\mq.cmd machine list
 ```
+
+(With `bin` on `PATH` these are `mq.cmd machine add ...`; the other pages write `mq ...` for the same command.)
 
 By hand: copy [`examples/machines/builder.psd1`](../examples/machines/builder.psd1) or
 [`mini.psd1`](../examples/machines/mini.psd1) to the machines folder and edit it. Every key is in

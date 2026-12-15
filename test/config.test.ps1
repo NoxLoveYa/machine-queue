@@ -190,11 +190,32 @@ Write-TestFile (Join-Path $d 'machine-queue.psd1') "@{ Dispatcher = @{ Wrapper =
 $p = Get-ProjectConfig -Dir $d
 Assert-Equal @($p.Dispatcher.Wrapper) @('C:\tools\helper.exe', '--label', '{label}', '--') 'Dispatcher.Wrapper expands %NAME% and keeps {label}'
 Assert-Equal $p.Dispatcher.Node 'C:\tools\helper.exe' 'Dispatcher.Node expands %NAME%'
+Assert-Equal $p.DispatcherProblem '' 'a set variable leaves no problem'
 Remove-Item Env:MQ_TEST_PROGRAM
 $p = Get-ProjectConfig -Dir $d
 Assert-Equal $p.Dispatcher.Node '%MQ_TEST_PROGRAM%' 'a variable that is not set stays as written (the program is then not found, and the job says so)'
+Assert-Match $p.DispatcherProblem '%MQ_TEST_PROGRAM%.*not set' 'L9: a word that still holds %NAME% after the expansion is named (lib/job-main.ps1 refuses a job the dispatcher could take)'
+Assert-Equal @($p.DispatcherProblem -split '%MQ_TEST_PROGRAM%').Count 2 'L9: the variable is named once, though two words hold it'
+Assert-True (@($p.Warnings) -match 'MQ_TEST_PROGRAM') 'L9: and a warning says so'
+Assert-Equal (Get-ProjectConfig -Dir (New-TestRoot)).DispatcherProblem '' 'L9: with no Dispatcher section there is no problem'
+$d9 = New-TestRoot
+Write-TestFile (Join-Path $d9 'machine-queue.psd1') "@{ Dispatcher = @{ Wrapper = @('C:\100%\x.exe', '--') } }"
+Assert-Equal (Get-ProjectConfig -Dir $d9).DispatcherProblem '' 'L9: a lone % in a path is no variable'
 Assert-Equal @($p.DispatcherSet | Sort-Object) @('Node', 'Penalty', 'Wrapper') 'DispatcherSet lists the Dispatcher keys the project set itself'
 Assert-Equal @((Get-ProjectConfig -Dir (New-TestRoot)).DispatcherSet).Count 0 'with no config nothing is set'
+
+# ---- MachineDefaults and Dispatcher.Env are checked with the machine rules (L4) ----
+$t8 = Test-ProjectConfig @{ MachineDefaults = @{ Root = 'C:\other'; Alias = 'x'; MaxJobs = 2; Typo = 1 } }
+Assert-True ($t8.Errors.Count -eq 0 -and @($t8.Warnings).Count -eq 3) 'L4 MachineDefaults: an identity key (Root, Alias) and an unknown key each warn, nothing else does'
+Assert-True (@($t8.Warnings) -match 'MachineDefaults\.Root is ignored' -and @($t8.Warnings) -match 'MachineDefaults\.Alias is ignored' -and @($t8.Warnings) -match 'MachineDefaults\.Typo is not a known machine key') 'L4 MachineDefaults: the warnings name the key'
+Assert-Equal @((Test-ProjectConfig @{ MachineDefaults = @{ MaxJobs = 2; KeepFreeGb = 3; Env = @{ A = '1' } } }).Warnings).Count 0 'L4 MachineDefaults: machine keys are fine'
+$t9 = Test-ProjectConfig @{ Dispatcher = @{ Env = @{ MQ_JOBS_DIR = 'C:\x'; JOB_X = 1; 'bad name' = 1; GOOD = 'ok'; N = 3; B = $true; T = @{} } } }
+Assert-Equal @($t9.Errors).Count 4 'L4 Dispatcher.Env: a runner name (MQ_, JOB_), a bad variable name and a value that is a table are errors; a string, a number and a boolean are fine'
+Assert-True (@($t9.Errors) -match 'Dispatcher\.Env: .MQ_JOBS_DIR. cannot be set' -and @($t9.Errors) -match 'JOB_X' -and @($t9.Errors) -match 'bad name. is not a variable name' -and @($t9.Errors) -match 'Env\.T must be a string or a number') 'L4 Dispatcher.Env: each error names the variable'
+Assert-Equal @((Test-ProjectConfig @{ Dispatcher = @{ Env = @{ PATH_X = ''; Other = 'v' } } }).Errors).Count 0 'L4 Dispatcher.Env: an empty value (it removes the variable) and plain names are fine'
+$d8 = New-TestRoot
+Write-TestFile (Join-Path $d8 'machine-queue.psd1') "@{ Dispatcher = @{ Env = @{ MQ_JOBS_DIR = 'C:\x' } } }"
+Assert-Throws { Get-ProjectConfig -Dir $d8 } 'MQ_JOBS_DIR' 'L4 Dispatcher.Env: a project config with a runner name stops the command with a message that names it'
 
 # ---- the cargo preset's default Toolchain: the channel of rust-toolchain.toml ----
 $d = New-TestRoot
@@ -223,5 +244,24 @@ Write-TestFile (Join-Path $d 'rust-toolchain') "[toolchain]`ncomponents = [`"rus
 Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'stable' 'cargo preset: a legacy TOML file with no channel is stable'
 Write-TestFile (Join-Path $d 'rust-toolchain.toml') "[toolchain]`nchannel = `"nightly-2026-04-04`""
 Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'nightly-2026-04-04' 'cargo preset: with both files the .toml wins'
+
+# ---- the smallest useful ranking of docs/scheduler.md works as written ----
+. (Join-Path $repo 'lib\machines.ps1')
+. (Join-Path $repo 'lib\job-lib.ps1')
+$doc = [IO.File]::ReadAllText((Join-Path $repo 'docs\scheduler.md'))
+$block = [regex]::Match($doc, '(?s)### The smallest useful ranking.*?```powershell\r?\n(.*?)```')
+Assert-True $block.Success 'the smallest useful ranking: the block is found in docs/scheduler.md'
+$sr = New-TestRoot
+Write-TestFile (Join-Path $sr 'ranking.psd1') $block.Groups[1].Value
+Write-TestFile (Join-Path $sr 'machine-queue.psd1') "@{ Ranking = 'ranking.psd1' }"
+$sp = Get-ProjectConfig -Dir $sr
+$r0 = Import-Ranking $sp.Ranking $sp
+$bw = [pscustomobject]@{ Name = 'builder'; Os = 'windows'; Classes = @(); Transport = 'ssh' }
+$mm = [pscustomobject]@{ Name = 'mini'; Os = 'macos'; Classes = @(); Transport = 'ssh' }
+$dd = New-DispatcherMachine $r0 $sr
+$rx = Expand-RankingForMachines $r0 @($bw, $mm, $dd)
+Assert-Equal (Get-JobClass @('cargo', 'test') $rx).Class 'test' 'the smallest ranking: a command with no rule gets the DefaultClass'
+Assert-Equal @($rx.Classes['test'].Keys | Sort-Object) @('builder', 'desktop') 'the smallest ranking: the Windows worker and the dispatcher take the class; the macOS worker (no os:macos entry) does not'
+Assert-Equal @(Get-RankingWarnings $rx @($bw, $mm, $dd)).Count 0 'the smallest ranking: no warning'
 
 Complete-Tests

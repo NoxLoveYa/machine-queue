@@ -30,20 +30,22 @@ Copy-Item tools/machine-queue/examples/ranking.example.psd1 .machine-queue/ranki
 
 # 2. Each worker: OpenSSH server, git, key login; a Host entry per worker in ~/.ssh/config (examples/ssh-config.example)
 #    The steps per OS are in docs/setup.md.
-tools/machine-queue/bin/mq machine add builder --ssh builder --os windows --root C:\mq
-tools/machine-queue/bin/mq machine add mini --ssh mini --os macos --root ~/mq
-tools/machine-queue/bin/mq machine probe              # every check ok, or the fix to make
+tools\machine-queue\bin\mq.cmd machine add builder --ssh builder --os windows --root C:\mq
+tools\machine-queue\bin\mq.cmd machine add mini --ssh mini --os macos --root ~/mq
+tools\machine-queue\bin\mq.cmd machine probe              # every check ok, or the fix to make
 
 # 3. Run jobs
-tools/machine-queue/bin/mq job -- cargo test -p app   # placed on a free worker; the log streams here
-tools/machine-queue/bin/mq job -Status
-tools/machine-queue/bin/mq job -History
+tools\machine-queue\bin\mq.cmd job -- cargo test -p app   # placed on a free worker; the log streams here
+tools\machine-queue\bin\mq.cmd job -Status
+tools\machine-queue\bin\mq.cmd job -History
 
 # Taking a worker out for a while
-tools/machine-queue/bin/mq machine disable builder --for 2h --reason "using it"
+tools\machine-queue\bin\mq.cmd machine disable builder --for 2h --reason "using it"
 ```
 
-Put `tools/machine-queue/bin` on `PATH` to type `mq`. The `mq machine add` commands write
+Call `bin\mq.cmd` (it starts `bin\mq.ps1` in a process of its own, whatever the execution policy). Put `tools\machine-queue\bin`
+on `PATH` and type `mq` (a shell resolves `mq` to `mq.cmd`; in PowerShell type `mq.cmd`, because `mq` alone finds `mq.ps1`,
+which the default execution policy of Windows PowerShell 5.1 blocks). The `mq machine add` commands write
 `~/.machine-queue/machines/builder.psd1` and `mini.psd1`; copying and editing `examples/machines/*.psd1` there does the
 same by hand. `mq machine probe` checks each worker and prints the fix for any failed check ([docs/setup.md](docs/setup.md#check-a-worker)).
 

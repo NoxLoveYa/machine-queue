@@ -318,16 +318,16 @@ $src = Join-Path (New-TestRoot) 'old.psd1'
 Write-TestFile $src @"
 # legacy
 @{
-    Default  = 'laptop'
+    Default  = 'builder'
     Machines = @{
-        laptop = @{
-            Alias = 'lap'; Os = 'windows'; Root = 'C:\mq'; Slots = 1; TestThreads = 16
-            MaxJobs = 6; KeepFreeGb = 3; MemGb = 27; Threads = 32; BudgetGb = 250
+        builder = @{
+            Alias = 'bld'; Os = 'windows'; Root = 'C:\mq'; Slots = 1; TestThreads = 6; SyncLimit = 900
+            MaxJobs = 5; KeepFreeGb = 3; MemGb = 20; Threads = 12; BudgetGb = 120
             Classes = @('win-run', 'win')
         }
-        'mac-1' = @{
-            Alias = 'mac'; Os = 'macos'; Root = '~/mq'; Slots = 2; Tool = `$true; ToolRoot = '~/dev'
-            KeepFreeGb = 2; MemGb = 18; Threads = 12
+        'mini-1' = @{
+            Alias = 'mini'; Os = 'macos'; Root = '~/mq'; Slots = 2; Tool = `$true; ToolRoot = '~/dev'
+            KeepFreeGb = 2; MemGb = 14; Threads = 8
             Classes = @('xcheck')
         }
     }
@@ -338,18 +338,19 @@ $mroot2 = Join-Path (New-TestRoot) 'new'
 $env:MQ_MACHINES = $mroot2
 $r = Invoke-MM 'import', $src
 Assert-True ($r.Code -eq 0 -and $r.Text -match 'imported 2 machine\(s\)') 'import: exit 0, two machines'
-Assert-Equal (@(Get-ChildItem (Join-Path $mroot2 'machines') -File | ForEach-Object { $_.Name } | Sort-Object)) @('laptop.psd1', 'mac-1.psd1') 'import: one file per machine'
+Assert-Equal (@(Get-ChildItem (Join-Path $mroot2 'machines') -File | ForEach-Object { $_.Name } | Sort-Object)) @('builder.psd1', 'mini-1.psd1') 'import: one file per machine'
 Assert-Equal (Get-Text $src) $srcBefore 'import: the legacy file is kept as it was'
-Assert-Match (Get-Text (Join-Path $mroot2 'config.psd1')) "Default = 'laptop'" 'import: the Default goes to config.psd1'
+Assert-Match (Get-Text (Join-Path $mroot2 'config.psd1')) "Default = 'builder'" 'import: the Default goes to config.psd1'
 $ic = Get-MachinesConfig -Path $mroot2 -Now $now -DispatcherName 'desk'
-$lp = $ic.Machines['laptop']; $mc = $ic.Machines['mac-1']
-Assert-True ($ic.Default -eq 'laptop' -and $lp.MaxJobs -eq 6 -and $lp.MemGb -eq 27 -and $lp.Threads -eq 32 -and $lp.TestThreads -eq 16 -and $lp.BudgetGb -eq 250 -and @($lp.Errors).Count -eq 0) 'import: the laptop keeps its values (MaxJobs wins over Slots)'
-Assert-True ($mc.MaxJobs -eq 2 -and $mc.Os -eq 'macos' -and $mc.Alias -eq 'mac' -and @($mc.Errors).Count -eq 0) 'import: Slots becomes MaxJobs where MaxJobs is not set'
+$lp = $ic.Machines['builder']; $mc = $ic.Machines['mini-1']
+Assert-True ($ic.Default -eq 'builder' -and $lp.MaxJobs -eq 5 -and $lp.MemGb -eq 20 -and $lp.Threads -eq 12 -and $lp.TestThreads -eq 6 -and $lp.BudgetGb -eq 120 -and @($lp.Errors).Count -eq 0) 'import: the builder keeps its values (MaxJobs wins over Slots)'
+Assert-Equal $lp.SyncLimit 900 'import: SyncLimit is kept (a key of the format the writer order list did not name)'
+Assert-True ($mc.MaxJobs -eq 2 -and $mc.Os -eq 'macos' -and $mc.Alias -eq 'mini' -and @($mc.Errors).Count -eq 0) 'import: Slots becomes MaxJobs where MaxJobs is not set'
 Assert-True (@($lp.Classes).Count -eq 0 -and @($mc.Classes).Count -eq 0) 'import: the legacy Classes list is dropped'
 Assert-True ((Get-MachineProjectKey $mc 'app' 'ToolRoot') -eq '~/dev' -and (Get-MachineProjectKey $mc 'app' 'Tool') -eq $true) 'import: Tool and ToolRoot (keys the format does not know) go under Project.<the current project> (read with Get-MachineProjectKey)'
-Assert-True ($r.Text -match 'laptop: the legacy Classes list \(win-run, win\) dropped' -and $r.Text -match 'laptop: Slots dropped \(MaxJobs is set\)' -and $r.Text -match 'mac-1: Slots = 2 became MaxJobs' -and $r.Text -match 'mac-1: Tool moved to Project.app' -and $r.Text -match 'mac-1: the legacy Classes list \(xcheck\) dropped') 'import: one line for each thing it dropped or moved'
+Assert-True ($r.Text -match 'builder: the legacy Classes list \(win-run, win\) dropped' -and $r.Text -match 'builder: Slots dropped \(MaxJobs is set\)' -and $r.Text -match 'mini-1: Slots = 2 became MaxJobs' -and $r.Text -match 'mini-1: Tool moved to Project.app' -and $r.Text -match 'mini-1: the legacy Classes list \(xcheck\) dropped') 'import: one line for each thing it dropped or moved'
 $r = Invoke-MM 'import', $src
-Assert-True ($r.Code -eq 1 -and $r.Text -match 'laptop.psd1 exists already; nothing was written') 'import: an existing machine file is refused, nothing is written'
+Assert-True ($r.Code -eq 1 -and $r.Text -match 'builder.psd1 exists already; nothing was written') 'import: an existing machine file is refused, nothing is written'
 $mroot3 = Join-Path (New-TestRoot) 'bad'
 $env:MQ_MACHINES = $mroot3
 $bsrc = Join-Path (New-TestRoot) 'bad.psd1'
@@ -369,7 +370,7 @@ $mroot4 = Join-Path (New-TestRoot) 'keep'
 Write-TestFile (Join-Path $mroot4 'config.psd1') "@{ Default = 'mine' }"
 $env:MQ_MACHINES = $mroot4
 $r = Invoke-MM 'import', $src
-Assert-True ($r.Code -eq 0 -and (Get-Text (Join-Path $mroot4 'config.psd1')) -eq "@{ Default = 'mine' }" -and $r.Text -match "config.psd1 exists: Default 'laptop' not written") 'import: an existing config.psd1 is not overwritten (and says so)'
+Assert-True ($r.Code -eq 0 -and (Get-Text (Join-Path $mroot4 'config.psd1')) -eq "@{ Default = 'mine' }" -and $r.Text -match "config.psd1 exists: Default 'builder' not written") 'import: an existing config.psd1 is not overwritten (and says so)'
 
 # ================= the QM audit's findings =================
 $e = [string][char]0xE9; $ag = [string][char]0xE0
@@ -400,10 +401,10 @@ Write-TestFile $nb "@{ Alias = 'nb'; Os = 'windows'; Root = 'D:\Bu${e}ild'; Enab
 Assert-True ((Test-Bom $nb) -and (Get-MachinesConfig -Path $hm -Now $now).Machines['nobom'].Root -ceq "D:\Bu${e}ild") 'H1 disable: a UTF-8 file with no BOM is rewritten with one and reads back with its e-acute'
 $ihe = Join-Path (New-TestRoot) 'imp-e'; $env:MQ_MACHINES = $ihe
 $leg = Join-Path (New-TestRoot) 'leg-e.psd1'
-Write-BomFile $leg "@{ Default = 'lap'; Machines = @{ lap = @{ Alias = 'lap'; Os = 'windows'; Root = '$hroot'; Slots = 2; Enabled = `$false; DisabledUntil = '2030-01-31T14:00:00+01:00'; DisabledReason = 'owner$($quotes[2])$($quotes[2])s trip'; Env = @{ NOTE = 'it$($quotes[1])$($quotes[1])s' } } } }"
+Write-BomFile $leg "@{ Default = 'bld'; Machines = @{ bld = @{ Alias = 'bld'; Os = 'windows'; Root = '$hroot'; Slots = 2; Enabled = `$false; DisabledUntil = '2030-01-31T14:00:00+01:00'; DisabledReason = 'owner$($quotes[2])$($quotes[2])s trip'; Env = @{ NOTE = 'it$($quotes[1])$($quotes[1])s' } } } }"
 $r = Invoke-MM 'import', $leg
-$lp = (Get-MachinesConfig -Path $ihe -Now $now -DispatcherName 'desk').Machines['lap']
-Assert-True ($r.Code -eq 0 -and $lp.Root -ceq $hroot -and (Test-Bom (Join-Path $ihe 'machines\lap.psd1')) -and (Test-Bom (Join-Path $ihe 'config.psd1'))) 'H1 import: a Root with an e-acute survives the import (the files have a BOM)'
+$lp = (Get-MachinesConfig -Path $ihe -Now $now -DispatcherName 'desk').Machines['bld']
+Assert-True ($r.Code -eq 0 -and $lp.Root -ceq $hroot -and (Test-Bom (Join-Path $ihe 'machines\bld.psd1')) -and (Test-Bom (Join-Path $ihe 'config.psd1'))) 'H1 import: a Root with an e-acute survives the import (the files have a BOM)'
 Assert-True ($lp.Why -ceq "owner$($quotes[2])s trip" -and $lp.Env['NOTE'] -ceq "it$($quotes[1])s") 'H1 import: a reason and an Env value with typographic quotes survive'
 # M5: the end of a disable is kept by import
 Assert-True ($lp.State -eq 'disabled' -and $lp.DisabledUntil -ceq '2030-01-31T14:00:00+01:00' -and $lp.Until -eq [DateTimeOffset]::Parse('2030-01-31T14:00:00+01:00')) 'M5 import: DisabledUntil of the legacy machine is written (the machine is disabled until then)'
@@ -562,21 +563,91 @@ Assert-True ((Test-Bom $p) -and (Import-MqDataFile $p).Root -ceq $cafe) 'QMF F2:
 # F3: import of a legacy file without a BOM, UTF-8: the Root keeps its e-acute (Windows PowerShell 5.1 alone would read it as the ANSI code page)
 $qi = Join-Path (New-TestRoot) 'qi'; $env:MQ_MACHINES = $qi
 $legQ = Join-Path (New-TestRoot) 'leg-nobom.psd1'
-[IO.File]::WriteAllBytes($legQ, (New-Object System.Text.UTF8Encoding($false)).GetBytes("@{ Default = 'lap'; Machines = @{ lap = @{ Alias = 'lap'; Os = 'windows'; Root = '$cafe' } } }"))
+[IO.File]::WriteAllBytes($legQ, (New-Object System.Text.UTF8Encoding($false)).GetBytes("@{ Default = 'bld'; Machines = @{ bld = @{ Alias = 'bld'; Os = 'windows'; Root = '$cafe' } } }"))
 $r = Invoke-MM 'import', $legQ
-$qlp = Join-Path $qi 'machines\lap.psd1'
+$qlp = Join-Path $qi 'machines\bld.psd1'
 Assert-True ($r.Code -eq 0 -and (Test-Path -LiteralPath $qlp) -and (Import-MqDataFile $qlp).Root -ceq $cafe -and (Test-Bom $qlp)) "QMF F3: import of a UTF-8 legacy file without a BOM keeps the e-acute ($($r.Text))"
 Assert-True (-not (Get-ChildItem $qi -Recurse -Filter '*.tmp')) 'QMF F3: import leaves no .tmp (the BOM copy of the legacy file is gone)'
 $qi2 = Join-Path (New-TestRoot) 'qi2'; $env:MQ_MACHINES = $qi2
 $legW = Join-Path (New-TestRoot) 'leg-wide.psd1'
-[IO.File]::WriteAllBytes($legW, [byte[]]([Text.Encoding]::Unicode.GetPreamble() + [Text.Encoding]::Unicode.GetBytes("@{ Machines = @{ lap = @{ Alias = 'lap'; Os = 'windows'; Root = '$cafe' } } }")))
+[IO.File]::WriteAllBytes($legW, [byte[]]([Text.Encoding]::Unicode.GetPreamble() + [Text.Encoding]::Unicode.GetBytes("@{ Machines = @{ bld = @{ Alias = 'bld'; Os = 'windows'; Root = '$cafe' } } }")))
 $r = Invoke-MM 'import', $legW
-Assert-True ($r.Code -eq 0 -and (Import-MqDataFile (Join-Path $qi2 'machines\lap.psd1')).Root -ceq $cafe) 'QMF F3: import of a UTF-16 legacy file keeps the e-acute'
+Assert-True ($r.Code -eq 0 -and (Import-MqDataFile (Join-Path $qi2 'machines\bld.psd1')).Root -ceq $cafe) 'QMF F3: import of a UTF-16 legacy file keeps the e-acute'
 $qi3 = Join-Path (New-TestRoot) 'qi3'; $env:MQ_MACHINES = $qi3
 $legBad = Join-Path (New-TestRoot) 'leg-bad.psd1'
 Write-TestFile $legBad '@{ Machines = '
 $r = Invoke-MM 'import', $legBad
 Assert-True ($r.Code -eq 1 -and $r.Text -match 'leg-bad\.psd1 is not valid PowerShell data' -and $r.Text -notmatch 'legacy\.psd1\.import' -and -not (Test-Path $qi3)) 'QMF F3: a legacy file that does not parse is named by its own name, and no folder is left'
+
+# ================= the Q7C audit's findings (config and machines) =================
+# L2: a machine file that is half written for a moment is no machine gone for good: the job that only it can take waits for the next reading
+$st = Join-Path (New-TestRoot) 'settle'
+$stf = Join-Path $st 'machines\half.psd1'
+Write-TestFile $stf ''
+$s1 = (Get-MachinesConfig -Path $st -Now $now).Machines['half']
+$a1 = Get-MachineAbsence $s1 $now
+Assert-True ($s1.State -eq 'invalid' -and $a1 -and -not $a1.Permanent) 'L2: an empty (half written) machine file is absent, not permanently: a waiting job survives the reading'
+Write-TestFile $stf "@{ Alias = 'half'; Os = 'windows'; Root = 'C:\mq' }"
+$s2 = (Get-MachinesConfig -Path $st -Now $now).Machines['half']
+Assert-True ($null -eq (Get-MachineAbsence $s2 $now)) 'L2: the next reading finds the complete file: the machine takes jobs'
+Write-TestFile $stf ''; (Get-Item $stf).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(-30)
+$s3 = (Get-MachinesConfig -Path $st -Now $now).Machines['half']
+Assert-True ((Get-MachineAbsence $s3 $now).Permanent) 'L2: an invalid file that is 30 s old is permanently absent (as before)'
+Assert-True ((Get-MachineAbsence ([pscustomobject]@{ Name = 'x'; Errors = @('e'); Enabled = $false; Maintenance = @(); Why = 'e' }) $now).Permanent) 'L2: a hand-made invalid machine (no Settling field) is permanently absent (as before)'
+
+# L5: a drain wait counts a Stopwatch, not the wall clock (a stepped clock stands for the Stopwatch)
+$script:el = [TimeSpan]::Zero
+$mono = New-MonotonicClock { $script:el }
+$m0 = & $mono; $script:el = [TimeSpan]::FromSeconds(7); $m1 = & $mono
+Assert-Equal (($m1 - $m0).TotalSeconds) 7 'L5: New-MonotonicClock reads start + elapsed: 7 s on the stepped source are 7 s on the clock, whatever the wall clock does'
+$lease5 = Open-Lease $jobs 'steady' 1 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); worktree = 'w5'; class = 'test'; since = (Get-Date).ToString('s'); slot = 0; admitted = [DateTime]::UtcNow.Ticks })
+$script:el = [TimeSpan]::Zero; $script:polls = 0
+$d = Wait-MachineDrained $jobs 'steady' 10 $null 2000 { param($ms) $script:el += [TimeSpan]::FromMilliseconds($ms); $script:polls++ } (New-MonotonicClock { $script:el })
+Assert-True (-not $d.Drained -and $script:polls -eq 5 -and [int]$d.Waited -eq 10) 'L5: the drain wait on the monotonic clock gives up after its 10 s (5 polls of 2 s on the stepped source)'
+$d = Wait-MachineDrained $jobs 'steady' 1 $null 200
+Assert-True (-not $d.Drained -and $d.Waited -ge 1 -and $d.Waited -lt 30 -and @($d.Leases).Count -eq 1) 'L5: with no clock given the wait uses the monotonic one and ends at its timeout (1 s)'
+Close-Lease $lease5
+
+# L6: a stop that does not end within the cap is ended with everything it started; a stop that ended is read with a bound (a grandchild that holds the pipe cannot hold the command)
+if ($env:OS -eq 'Windows_NT') {
+    $exeP = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    $tdir = New-TestRoot
+    $startTree = {
+        param([string]$PidFile, [bool]$ParentWaits)
+        $script6 = "`$c = Start-Process -FilePath '$exeP' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 120' -NoNewWindow -PassThru; Set-Content -LiteralPath '$PidFile' -Value `$c.Id; $(if ($ParentWaits) { 'Start-Sleep -Seconds 120' } else { 'exit 0' })"
+        $psi = New-Object Diagnostics.ProcessStartInfo $exeP, "-NoProfile -NonInteractive -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script6)))"
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
+        $p = New-Object Diagnostics.Process; $p.StartInfo = $psi; [void]$p.Start(); $p.StandardInput.Close()
+        $h = New-MqStopHandle $p
+        $wsw = [Diagnostics.Stopwatch]::StartNew()
+        $cp = 0
+        while ($wsw.Elapsed.TotalSeconds -lt 90) {
+            $txt = if (Test-Path -LiteralPath $PidFile) { "$(Get-Content -LiteralPath $PidFile -Raw -ErrorAction SilentlyContinue)".Trim() } else { '' }
+            if ($txt -match '^\d+$') { $cp = [int]$txt; break }
+            Start-Sleep -Milliseconds 100
+        }
+        @{ Handle = $h; Parent = $p.Id; Child = $cp }
+    }
+    $waitGone = { param([int]$ProcId) $sw = [Diagnostics.Stopwatch]::StartNew(); while ((Get-Process -Id $ProcId -ErrorAction SilentlyContinue) -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }; -not (Get-Process -Id $ProcId -ErrorAction SilentlyContinue) }
+    $script:MqRemoteStopCapSec = 1
+    $t6 = & $startTree (Join-Path $tdir 'child1.pid') $true
+    try {
+        $res6 = Wait-MqRemoteStop $t6.Handle
+        Assert-True ($t6.Child -gt 0 -and -not $res6.Ok -and $res6.Text -match 'did not end in 1 s') 'L6: a stop that outlives the cap says so (Ok = $false)'
+        Assert-True ((& $waitGone $t6.Parent) -and (& $waitGone $t6.Child)) 'L6: and the stop and the process it started are both ended (the whole tree, not the parent only)'
+    } finally { foreach ($x in $t6.Parent, $t6.Child) { if ($x -gt 0 -and (Get-Process -Id $x -ErrorAction SilentlyContinue)) { & taskkill.exe /PID $x /T /F 2>&1 | Out-Null } } }
+    $script:MqRemoteStopCapSec = 180
+    $t7 = & $startTree (Join-Path $tdir 'child2.pid') $false
+    try {
+        $sw7 = [Diagnostics.Stopwatch]::StartNew()
+        $res7 = Wait-MqRemoteStop $t7.Handle
+        Assert-True ($t7.Child -gt 0 -and $res7.Ok -and $sw7.Elapsed.TotalSeconds -lt 60) 'L6: a stop that exited 0 returns its result at once even while a process it started still holds its output pipe (the read is bounded)'
+    } finally { foreach ($x in $t7.Parent, $t7.Child) { if ($x -gt 0 -and (Get-Process -Id $x -ErrorAction SilentlyContinue)) { & taskkill.exe /PID $x /T /F 2>&1 | Out-Null } } }
+} else { Write-Host 'SKIP L6: the process tree test needs Windows' }
+
+# N3: a file with no `@{` cannot be rewritten: the error says what to do
+$nt3 = Join-Path $sw 'machines\notable3.psd1'; Write-TestFile $nt3 'just text'
+Assert-Throws { Set-MachineState $sw 'notable3' $true } 'delete machines\\notable3\.psd1 by hand' 'N3: a file with no hashtable: the message says to delete machines\<name>.psd1 by hand'
 
 foreach ($v in 'MQ_MACHINES', 'MQ_JOBS_DIR', 'MQ_PROJECT_CONFIG') { Remove-Item -Path "Env:$v" -ErrorAction SilentlyContinue }
 Complete-Tests

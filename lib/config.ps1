@@ -4,6 +4,17 @@
 
 $script:MqNamePattern = '^[a-z][a-z0-9-]{0,31}$'
 
+# The keys of a machine file (lib/machines.ps1 validates them). They live here because the project config's MachineDefaults is checked against them.
+$script:MachineKeys = @('Transport', 'Alias', 'Os', 'Root', 'MaxJobs', 'MemGb', 'Threads', 'KeepFreeGb', 'CargoBuildJobs', 'TestThreads', 'SyncLimit', 'Classes', 'Env',
+    'PathAppend', 'Heavy', 'BudgetGb', 'MinFreeGb', 'Maintenance', 'Enabled', 'DisabledUntil', 'DisabledReason', 'Project')
+# Keys that say which machine this is: a project's MachineDefaults never set them.
+$script:MachineIdentityKeys = @('Transport', 'Alias', 'Os', 'Root', 'Enabled', 'DisabledUntil', 'DisabledReason', 'Project')
+
+# The names of the runner's own variables (JOB_* in a macOS job file, MQ_* the runner's and the self test's): no variable of a job, a machine or the dispatcher may carry one, on either system.
+# Refused when `-Env` is parsed, when a machine file or the Dispatcher section is validated, and (a backstop) when the job file is made.
+function Test-ReservedEnvName([string]$Name) { "$Name" -cmatch '^(JOB_|MQ_)' }
+function Get-ReservedEnvMessage([string]$Name, [string]$Where) { "$Where '$Name' cannot be set for a command: names starting with JOB_ or MQ_ belong to the runner (rename it)" }
+
 # ---- small checks shared by the config loaders ----
 function Test-MqNumber($v) { $v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal] }
 function Test-MqInt($v) { $v -is [int] -or $v -is [long] }
@@ -101,7 +112,16 @@ function Test-DispatcherConfig($d, [string]$Where = 'Dispatcher') {
     }
     if ($d.ContainsKey('Wrapper') -and -not (Test-MqStringList $d.Wrapper)) { $err.Add("$Where.Wrapper must be a list of non-empty strings") }
     if ($d.ContainsKey('Node') -and $d.Node -isnot [string]) { $err.Add("$Where.Node must be a string") }
-    if ($d.ContainsKey('Env') -and $d.Env -isnot [hashtable]) { $err.Add("$Where.Env must be a hashtable") }
+    if ($d.ContainsKey('Env')) {
+        if ($d.Env -isnot [hashtable]) { $err.Add("$Where.Env must be a hashtable") }
+        else {
+            foreach ($k in $d.Env.Keys) {
+                if ("$k" -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $err.Add("$Where.Env: '$k' is not a variable name") }
+                elseif (Test-ReservedEnvName "$k") { $err.Add((Get-ReservedEnvMessage "$k" "$Where.Env:")) }
+                elseif ($d.Env[$k] -isnot [string] -and -not (Test-MqNumber $d.Env[$k]) -and $d.Env[$k] -isnot [bool]) { $err.Add("$Where.Env.$k must be a string or a number") }
+            }
+        }
+    }
     if ($d.ContainsKey('Required') -and $d.Required -isnot [bool]) { $err.Add("$Where.Required must be `$true or `$false") }
     @{ Errors = @($err); Warnings = @($warn) }
 }
@@ -179,6 +199,13 @@ function Test-ProjectConfig($Raw) {
     foreach ($k in 'CargoClasses', 'Cargo', 'MachineDefaults') {
         if ($Raw.ContainsKey($k) -and $Raw[$k] -isnot [hashtable]) { $err.Add("$k must be a hashtable") }
     }
+    # MachineDefaults fills the keys a machine file lacks (the values are checked with the machine rules when the machines load; a bad one names MachineDefaults there)
+    if ($Raw.ContainsKey('MachineDefaults') -and $Raw.MachineDefaults -is [hashtable]) {
+        foreach ($k in ($Raw.MachineDefaults.Keys | Sort-Object)) {
+            if ($script:MachineIdentityKeys -contains $k) { $warn.Add("MachineDefaults.$k is ignored: it says which machine this is (set it in the machine file)") }
+            elseif ($script:MachineKeys -notcontains $k) { $warn.Add("MachineDefaults.$k is not a known machine key (a typo?)") }
+        }
+    }
     if ($Raw.ContainsKey('SyncDenyPath') -and -not (Test-MqStringList $Raw.SyncDenyPath)) { $err.Add('SyncDenyPath must be a list of non-empty strings') }
     if ($Raw.ContainsKey('SyncMaxMb') -and (-not (Test-MqInt $Raw.SyncMaxMb) -or $Raw.SyncMaxMb -lt 1)) { $err.Add('SyncMaxMb must be a whole number, 1 or more') }
     # NeedKey: how the queue learns what a command needs (docs/needs.md): the scripts that only run the rest of their line, the samples kept per key
@@ -215,7 +242,8 @@ function Get-CargoToolchainDefault([string]$Top) {
 
 # The project config of the worktree holding $Dir (or of $Path), with defaults filled in:
 #   @{ Source; Top; Dir; Name; Ranking; Limits; Hooks; Presets; Classify; CargoClasses; Cargo; Toolchain; SyncDenyPath; SyncMaxMb; Prefix;
-#      Dispatcher; DispatcherSet (the Dispatcher keys the project or the user config set itself); MachineDefaults; NeedKey; Warnings }
+#      Dispatcher; DispatcherSet (the Dispatcher keys the project or the user config set itself); DispatcherProblem ('' or the text of a Wrapper or Node word that names an unset %VAR%);
+#      MachineDefaults; NeedKey; Warnings }
 # No config file is not an error (Source = ''): the defaults apply. A file that is unreadable or has a key of the wrong type throws.
 # Ranking, Limits and Hooks are paths, absolute or relative to the folder of the config file; they come back absolute ('' when unset).
 # $User is the Values table of Get-UserConfig: its Dispatcher.Wrapper and .Node override the project's.
@@ -251,6 +279,14 @@ function Get-ProjectConfig([string]$Path = '', [string]$Dir = '.', [hashtable]$U
     # A data file holds literals only, but a program's place differs per controller: `%NAME%` in a Wrapper word or in Node is replaced by the environment variable.
     $disp.Wrapper = @(@($disp.Wrapper) | ForEach-Object { [Environment]::ExpandEnvironmentVariables("$_") })
     if ("$($disp.Node)") { $disp.Node = [Environment]::ExpandEnvironmentVariables("$($disp.Node)") }
+    # A %NAME% whose variable is not set stays as written: a word that still holds one names a program that cannot run. It is refused (a job that could use the dispatcher, lib/job-main.ps1) and named here.
+    $unset = @()
+    foreach ($word in (@($disp.Wrapper) + @("$($disp.Node)"))) { foreach ($mm in [regex]::Matches("$word", '%([A-Za-z_][A-Za-z0-9_().-]*)%')) { $unset += "%$($mm.Groups[1].Value)%" } }
+    $dispProblem = ''
+    if ($unset.Count) {
+        $dispProblem = "Dispatcher.Wrapper or Node names $(@($unset | Select-Object -Unique) -join ', '), an environment variable that is not set on this controller"
+        $warn.Add($dispProblem)
+    }
     $presets = @(& $get 'Presets' @())
     $toolchain = & $get 'Toolchain' ''
     if (-not $toolchain -and $presets -contains 'cargo') { $toolchain = Get-CargoToolchainDefault $top }
@@ -262,6 +298,6 @@ function Get-ProjectConfig([string]$Path = '', [string]$Dir = '.', [hashtable]$U
         Presets = $presets; Classify = @(& $get 'Classify' @())
         CargoClasses = (& $get 'CargoClasses' @{}); Cargo = (& $get 'Cargo' @{}); Toolchain = $toolchain
         SyncDenyPath = @(& $get 'SyncDenyPath' @()); SyncMaxMb = (& $get 'SyncMaxMb' $null); Prefix = (& $get 'Prefix' 'mq')
-        Dispatcher = $disp; DispatcherSet = @($dispSet); MachineDefaults = (& $get 'MachineDefaults' @{}); NeedKey = (& $get 'NeedKey' @{}); Warnings = @($warn)
+        Dispatcher = $disp; DispatcherSet = @($dispSet); DispatcherProblem = $dispProblem; MachineDefaults = (& $get 'MachineDefaults' @{}); NeedKey = (& $get 'NeedKey' @{}); Warnings = @($warn)
     }
 }

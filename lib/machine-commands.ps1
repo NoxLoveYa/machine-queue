@@ -256,16 +256,39 @@ function Start-MqRemoteStop([string]$Machine, [string]$Run, [string]$Cwd) {
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
     try {
         $p = New-Object Diagnostics.Process; $p.StartInfo = $psi; [void]$p.Start(); $p.StandardInput.Close()
-        @{ Process = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync(); Started = [DateTime]::UtcNow; Fail = '' }
+        New-MqStopHandle $p
     } catch { @{ Process = $null; Fail = $_.Exception.Message } }
 }
+# The handle of a started stop: the process, its output read in the background, and a Stopwatch (the cap is counted on it, not on the wall clock).
+function New-MqStopHandle([Diagnostics.Process]$p) {
+    @{ Process = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync(); Started = [Diagnostics.Stopwatch]::StartNew(); Fail = '' }
+}
+# Ends $p and every process it started (the stop is an `mq` that calls ssh; a Kill of the parent alone would leave those running).
+function Stop-MqProcessTree([Diagnostics.Process]$p) {
+    if ($env:OS -eq 'Windows_NT') {
+        try {
+            $psi = New-Object Diagnostics.ProcessStartInfo 'taskkill.exe', "/PID $($p.Id) /T /F"
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $tk = [Diagnostics.Process]::Start($psi)
+            [void]$tk.StandardOutput.ReadToEndAsync(); [void]$tk.StandardError.ReadToEndAsync()
+            if (-not $tk.WaitForExit(20000)) { try { $tk.Kill() } catch { } }
+            $tk.Dispose()
+        } catch { }
+    } else { try { $p.Kill($true) } catch { } }
+    try { if (-not $p.HasExited) { $p.Kill() } } catch { }
+}
+# The text of a background read, or '' when it has not ended within $Ms (a grandchild that kept the pipe open must not hold the command).
+function Get-BoundedText($task, [int]$Ms = 2000) { try { if ($task.Wait($Ms)) { "$($task.Result)" } else { '' } } catch { '' } }
 function Wait-MqRemoteStop($h) {
     if (-not $h.Process) { return @{ Ok = $false; Text = "$($h.Fail)" } }
-    $left = [int][Math]::Max(1000, ($script:MqRemoteStopCapSec * 1000) - ([DateTime]::UtcNow - $h.Started).TotalMilliseconds)
+    $left = [int][Math]::Max(1000, ($script:MqRemoteStopCapSec * 1000) - $h.Started.ElapsedMilliseconds)
     try {
-        if (-not $h.Process.WaitForExit($left)) { try { $h.Process.Kill() } catch { }; return @{ Ok = $false; Text = "the stop did not end in $($script:MqRemoteStopCapSec) s" } }
-        $h.Process.WaitForExit()
-        @{ Ok = ($h.Process.ExitCode -eq 0); Text = ((("$($h.Out.Result) $($h.Err.Result)") -replace '\s+', ' ').Trim()) }
+        if (-not $h.Process.WaitForExit($left)) {
+            Stop-MqProcessTree $h.Process
+            [void]$h.Process.WaitForExit(5000)
+            return @{ Ok = $false; Text = "the stop did not end in $($script:MqRemoteStopCapSec) s (it and what it started were ended)" }
+        }
+        @{ Ok = ($h.Process.ExitCode -eq 0); Text = ((("$(Get-BoundedText $h.Out) $(Get-BoundedText $h.Err)") -replace '\s+', ' ').Trim()) }
     } finally { $h.Process.Dispose() }
 }
 # Test hook: replaces the stop of a run (machine run cwd -> @{ Ok; Text }).
@@ -338,7 +361,7 @@ function Invoke-MachineDisable($cfg, $o, [string]$Dir, [datetime]$Now, [bool]$Fo
     if ($o.Opt['now']) { Invoke-MachineStopNow $jobs $n $reason }
     $drained = $true
     if ($o.Opt['wait'] -or $ForRemove) {
-        $d = Wait-MachineDrained $jobs $n $timeout (Get-MachineDrainProbe $cfg) 5000 { param($ms) Start-Sleep -Milliseconds $ms } { [DateTime]::UtcNow } { param($t) Write-Host $t } $script:DrainSettleSec
+        $d = Wait-MachineDrained $jobs $n $timeout (Get-MachineDrainProbe $cfg) 5000 { param($ms) Start-Sleep -Milliseconds $ms } (New-MonotonicClock) { param($t) Write-Host $t } $script:DrainSettleSec
         Write-MachineDrainResult $d $n
         $drained = $d.Drained
     }
@@ -520,8 +543,12 @@ function Invoke-MachineImport($o, [string]$Dir, [datetime]$Now) {
 function New-ImportedMachineText([string]$Name, [hashtable]$M) {
     $o = [System.Text.StringBuilder]::new()
     [void]$o.Append("# Machine '$Name', imported from a legacy machines file (docs/machines.md). The file name is the machine name.`n@{`n")
-    $order = @('Transport', 'Alias', 'Os', 'Root', 'MaxJobs', 'MemGb', 'Threads', 'KeepFreeGb', 'BudgetGb', 'MinFreeGb', 'CargoBuildJobs', 'TestThreads', 'Classes', 'Env', 'PathAppend', 'Heavy', 'Maintenance', 'Project')
+    $order = @('Transport', 'Alias', 'Os', 'Root', 'MaxJobs', 'MemGb', 'Threads', 'KeepFreeGb', 'BudgetGb', 'MinFreeGb', 'CargoBuildJobs', 'TestThreads', 'SyncLimit', 'Classes', 'Env', 'PathAppend', 'Heavy', 'Maintenance', 'Project')
     foreach ($k in $order) { if ($M.ContainsKey($k)) { [void]$o.Append("    $($k.PadRight(14)) = $(ConvertTo-PsdValue $M[$k] 4)`n") } }
+    # every other key of the format the order list does not name (the three state keys have their own block below): none is dropped
+    foreach ($k in @($M.Keys | Where-Object { $script:MachineKeys -contains $_ -and $order -notcontains $_ -and $script:StateKeys -notcontains $_ } | Sort-Object)) {
+        [void]$o.Append("    $("$k".PadRight(14)) = $(ConvertTo-PsdValue $M[$k] 4)`n")
+    }
     [void]$o.Append("`n    # State: written by mq machine disable|enable, or by hand.`n    Enabled        = $(if ($M.ContainsKey('Enabled') -and -not $M.Enabled) { '$false' } else { '$true' })`n    DisabledUntil  = $(if ($M.DisabledUntil -is [string]) { ConvertTo-PsdString $M.DisabledUntil } else { "''" })`n    DisabledReason = $(ConvertTo-PsdString "$($M.DisabledReason)")`n}`n")
     $o.ToString()
 }

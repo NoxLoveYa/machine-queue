@@ -73,8 +73,8 @@ $rows = @(
     @{ S = @{ MaxJobs = 2.5 }; Err = 'MaxJobs must' }
     @{ S = @{ MaxJobs = 64 }; Ok = $true }
     @{ S = @{ MemGb = 0 }; Err = 'MemGb must be a number above 0' }
-    @{ S = @{ MemGb = '27' }; Err = 'MemGb must be a number above 0' }
-    @{ S = @{ MemGb = 27.5 }; Ok = $true }
+    @{ S = @{ MemGb = '24' }; Err = 'MemGb must be a number above 0' }
+    @{ S = @{ MemGb = 24.5 }; Ok = $true }
     @{ S = @{ Threads = 0 }; Err = 'Threads must' }
     @{ S = @{ Threads = 2.5 }; Err = 'Threads must' }
     @{ S = @{ BudgetGb = -1 }; Err = 'BudgetGb must' }
@@ -161,14 +161,21 @@ Assert-Equal $b.CargoBuildJobs $null 'an unset number is $null'
 Assert-Equal (@($b.Classes).Count) 0 'builder Classes are empty'
 Assert-Equal (@($b.Maintenance).Count) 0 'builder has no maintenance window'
 $mi = $cfg.Machines['mini']
+Assert-Equal $mi.State 'enabled' 'mini (the example) is enabled as shipped: a copy of it takes jobs at once'
+Assert-True (@($mi.Env.Keys).Count -eq 0 -and @($mi.PathAppend).Count -eq 0) 'mini sets no Env and no PathAppend as shipped (the lines are commented out)'
+Assert-Equal $mi.Root '~/mq' 'mini Root keeps ~/'
+# the commented lines work once uncommented, and the state keys rewrite as `mq machine disable` does
+$miOn = [IO.File]::ReadAllText((Join-Path $examples 'machines\mini.psd1')) -replace '(?m)^(\s*)# (Env = |PathAppend = )', '$1$2'
+$miOn = Set-MachineStateText $miOn $false '2030-01-31T14:00:00+01:00' 'moved to another desk'
+$rootMi = New-Folder @{ mini = $miOn }
+$mi = (Get-MachinesConfig -Path $rootMi -Now $now).Machines['mini']
 Assert-Equal $mi.State 'disabled' 'mini is disabled by its file'
 Assert-Equal $mi.Why 'moved to another desk' 'mini shows its reason'
 Assert-Equal $mi.Until ([DateTimeOffset]::Parse('2030-01-31T14:00:00+01:00')) 'mini shows its date'
 Assert-Equal $mi.Enabled $false 'mini Enabled is false'
 Assert-Equal $mi.Env.BUILD_MODE 'ci' 'mini Env'
 Assert-Equal @($mi.PathAppend) @('/opt/tools/bin') 'mini PathAppend'
-Assert-Equal $mi.Root '~/mq' 'mini Root keeps ~/'
-$later = Get-MachinesConfig -Path $root -Now ([datetime]'2031-01-01T00:00:00')
+$later = Get-MachinesConfig -Path $rootMi -Now ([datetime]'2031-01-01T00:00:00')
 Assert-Equal $later.Machines['mini'].State 'enabled' 'mini reads as enabled once its date has passed'
 Assert-Equal $later.Machines['mini'].Expired $true 'and says the disable expired'
 
@@ -212,6 +219,18 @@ Assert-Equal $cfg.Machines['a'].State 'enabled' 'a default never disables a mach
 $cfg = Get-MachinesConfig -Path $root -Now $now -Defaults @{ MaxJobs = 99 }
 Assert-Equal $cfg.Machines['b'].State 'enabled' 'a machine with its own values ignores a bad default'
 Assert-Equal $cfg.Machines['a'].State 'invalid' 'a default that breaks the rules makes the machine invalid'
+# L4: the defaults are checked with the machine rules, and an error that comes from one names MachineDefaults
+$cfg = Get-MachinesConfig -Path $root -Now $now -Defaults @{ MaxJobs = 'two'; Root = 'C:\other' }
+Assert-True ($cfg.Machines['a'].State -eq 'invalid' -and "$($cfg.Machines['a'].Errors)" -match 'MachineDefaults: MaxJobs must be') 'L4: an error that comes from a default names MachineDefaults'
+Assert-True ($cfg.Machines['b'].State -eq 'enabled' -and $cfg.Machines['b'].Root -eq 'C:\mq') 'L4: a machine with its own value is fine, and an identity default (Root) sets nothing'
+Assert-Equal @($cfg.Warnings | Where-Object { $_ -match '^MachineDefaults: MaxJobs must be' }).Count 1 'L4: the load warns once about the default, naming MachineDefaults'
+Assert-Equal @((Get-MachinesConfig -Path $root -Now $now -Defaults @{ KeepFreeGb = 3; Threads = 8; Alias = 'zzz'; Enabled = $false }).Warnings).Count 0 'L4: good defaults (and ignored identity keys) make no warning at load'
+$env:MQ_JOBS_DIR = New-TestRoot
+$pe = New-TestRoot
+Write-TestFile (Join-Path $pe 'machine-queue.psd1') "@{ MachineDefaults = @{ MaxJobs = 'two' } }"
+$se = Get-MqSetup -Dir $pe -Now $now -MachinesPath $root -NoSnapshot
+Assert-True (@($se.Machines.Warnings) -match '^MachineDefaults: MaxJobs must be') 'L4: Get-MqSetup carries the warning'
+Remove-Item Env:MQ_JOBS_DIR
 
 # ---- paths ----
 Assert-Throws { Get-MachinesConfig -Path (Join-Path (New-TestRoot) 'absent') } 'not found' 'an explicit path that does not exist throws'
@@ -230,28 +249,28 @@ Assert-True (@((Get-MachinesConfig -Path $root2).Warnings) -match "Default 'nope
 $legacy = Join-Path (New-TestRoot) 'machines.psd1'
 Write-TestFile $legacy @'
 @{
-    Default  = 'laptop'
+    Default  = 'builder'
     Machines = @{
-        laptop = @{ Alias = 'a1'; Os = 'windows'; Root = 'C:\mq\'; Slots = 4; TestThreads = 16; MemGb = 32; Threads = 32; Classes = @('x', 'y') }
-        mac    = @{ Alias = 'a2'; Os = 'macos'; Root = '~/mq'; Slots = 2; MaxJobs = 3; Tool = $true; ToolRoot = '~/g' }
+        builder = @{ Alias = 'a1'; Os = 'windows'; Root = 'C:\mq\'; Slots = 4; TestThreads = 6; MemGb = 20; Threads = 12; Classes = @('x', 'y') }
+        mini    = @{ Alias = 'a2'; Os = 'macos'; Root = '~/mq'; Slots = 2; MaxJobs = 3; Tool = $true; ToolRoot = '~/g' }
     }
 }
 '@
 $cfg = Get-MachinesConfig -Path $legacy -Now $now
 Assert-Equal $cfg.Source 'legacy' 'a file is a legacy source'
-Assert-Equal $cfg.Default 'laptop' 'a legacy file holds Default'
-Assert-Equal @($cfg.Machines.Keys) @('laptop', 'mac') 'legacy machines'
-$l = $cfg.Machines['laptop']
+Assert-Equal $cfg.Default 'builder' 'a legacy file holds Default'
+Assert-Equal @($cfg.Machines.Keys) @('builder', 'mini') 'legacy machines'
+$l = $cfg.Machines['builder']
 Assert-Equal $l.State 'enabled' 'a legacy machine is valid'
 Assert-Equal $l.MaxJobs 4 'Slots is read as MaxJobs'
 Assert-Equal $l.Root 'C:\mq' 'a trailing separator of Root is dropped'
-Assert-Equal $l.TestThreads 16 'TestThreads is kept'
+Assert-Equal $l.TestThreads 6 'TestThreads is kept'
 Assert-Equal (@($l.Classes).Count) 0 'the legacy Classes list is dropped'
 Assert-True (@($l.Warnings) -match 'legacy Classes list ignored') 'and says so'
 Assert-True (@($l.Warnings) -match 'legacy Slots read as MaxJobs') 'a Slots machine says so'
-Assert-Equal $cfg.Machines['mac'].MaxJobs 3 'MaxJobs wins over Slots'
-Assert-Equal (Get-MachineProjectKey $cfg.Machines['mac'] 'app' 'ToolRoot') '~/g' 'a legacy top-level key is found through Get-MachineProjectKey'
-Assert-Equal (Get-MachineProjectKey $cfg.Machines['mac'] 'app' 'Missing' 'dflt') 'dflt' 'a missing project key gives the default'
+Assert-Equal $cfg.Machines['mini'].MaxJobs 3 'MaxJobs wins over Slots'
+Assert-Equal (Get-MachineProjectKey $cfg.Machines['mini'] 'app' 'ToolRoot') '~/g' 'a legacy top-level key is found through Get-MachineProjectKey'
+Assert-Equal (Get-MachineProjectKey $cfg.Machines['mini'] 'app' 'Missing' 'dflt') 'dflt' 'a missing project key gives the default'
 Write-TestFile $legacy "@{ Default = 'a' }"
 Assert-Throws { Get-MachinesConfig -Path $legacy } 'no Machines table' 'a legacy file without Machines throws'
 Write-TestFile $legacy "@{ Default = 'a'; Machines = @{ a = 5 } }"
@@ -359,7 +378,7 @@ Assert-Match (ConvertTo-MachinesSnapshot $none $now) '"machines":\s*\[\s*\]' 'no
 
 # ---- mq machine list / probe, in this process ----
 $root = New-Folder @{
-    builder = "@{ Alias = 'builder'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 6; MemGb = 27; Threads = 32; Classes = @('win', 'gate') }"
+    builder = "@{ Alias = 'builder'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 5; MemGb = 20; Threads = 12; Classes = @('win', 'gate') }"
     mini = "@{ Alias = 'mini'; Os = 'macos'; Root = '~/mq'; Enabled = `$false; DisabledReason = 'moved'; DisabledUntil = '2026-12-16T09:00:00+00:00' }"
     'ci-box' = "@{ Alias = 'ci-box'; Os = 'windows'; Root = 'C:\mq'; $mon }"
     bad = "@{ Alias = 'bad'; Os = 'beos'; Root = 'C:\mq' }"
@@ -368,7 +387,7 @@ $cfg = Get-MachinesConfig -Path $root -Now ([datetime]'2026-12-14T05:30:00')
 $lines = @(Format-MachineList $cfg)
 Assert-Equal $lines.Count 4 'one line per machine'
 Assert-Match $lines[0] '^bad\s+ssh bad\s+\?\s+jobs \?, \? GB, \? thr\s+classes: all\s+probe: -\s+invalid: Os must be' 'an invalid machine: unknown values show ?'
-Assert-Match $lines[1] '^builder \*\s+ssh builder\s+windows\s+6 jobs, 27 GB, 32 thr\s+classes: win,gate\s+probe: -\s+enabled$' 'the default machine is starred, capacity and classes show'
+Assert-Match $lines[1] '^builder \*\s+ssh builder\s+windows\s+5 jobs, 20 GB, 12 thr\s+classes: win,gate\s+probe: -\s+enabled$' 'the default machine is starred, capacity and classes show'
 Assert-Match $lines[2] '^ci-box\s+ssh ci-box\s+windows\s+.*maintenance now \(until \w{3} 06:30\): weekly restart$' 'a machine in a maintenance window'
 Assert-Match $lines[3] '^mini\s+ssh mini\s+macos\s+.*disabled until \w{3} 09:00: moved$|^mini\s+ssh mini\s+macos\s+.*disabled until \w{3} \d\d:\d\d: moved$' 'a disabled machine shows its date and reason'
 Assert-Equal ((@(Format-MachineList (Get-MachinesConfig -Path (New-TestRoot))))[0]) 'no machines (add one with mq machine add)' 'no machines: a hint'
@@ -376,7 +395,7 @@ $jl = (ConvertTo-MachineListJson $cfg) | ConvertFrom-Json
 Assert-Equal $jl.default 'builder' 'list --json: default'
 Assert-Equal @($jl.machines | ForEach-Object { $_.name }) @('bad', 'builder', 'ci-box', 'mini') 'list --json: machines'
 $jb = @($jl.machines | Where-Object { $_.name -eq 'builder' })[0]
-Assert-True ($jb.alias -eq 'builder' -and $jb.root -eq 'C:\mq' -and $jb.maxJobs -eq 6 -and $jb.state -eq 'enabled' -and $jb.default) 'list --json: a machine'
+Assert-True ($jb.alias -eq 'builder' -and $jb.root -eq 'C:\mq' -and $jb.maxJobs -eq 5 -and $jb.state -eq 'enabled' -and $jb.default) 'list --json: a machine'
 Assert-Equal (@($jb.classes)) @('win', 'gate') 'list --json: classes'
 
 # ---- the setup: user config, project config, machines ----
@@ -400,6 +419,82 @@ Write-TestFile (Join-Path $jobs 'machines.json') 'x'
 $s2 = Get-MqSetup -Dir $proj -Now $now -MachinesPath $root
 Assert-True (@($s2.Machines.Warnings) -match 'snapshot not written') 'setup: a snapshot that cannot be written is a warning, not a failure'
 Remove-Item Env:MQ_JOBS_DIR
+
+# M1: the class names of the project's ranking reach the validation of each machine (a Classes typo was silent: no loader passed them)
+$pr1 = New-TestRoot
+Write-TestFile (Join-Path $pr1 'ranking.psd1') "@{ DefaultClass = 'test'; Classes = @{ test = @{ 'os:windows' = @{ Run = 1; Sync = 0 } }; gate = @{ 'os:windows' = @{ Run = 1; Sync = 0 } } } }"
+Write-TestFile (Join-Path $pr1 'machine-queue.psd1') "@{ Ranking = 'ranking.psd1' }"
+$rootC = New-Folder @{
+    typo = "@{ Alias = 'typo'; Os = 'windows'; Root = 'C:\mq'; Classes = @('tset') }"
+    fine = "@{ Alias = 'fine'; Os = 'windows'; Root = 'C:\mq'; Classes = @('test', 'gate') }"
+    open = "@{ Alias = 'open'; Os = 'windows'; Root = 'C:\mq' }"
+}
+$suC = Get-MqSetup -Dir $pr1 -Now $now -MachinesPath $rootC -NoSnapshot
+Assert-True (@($suC.Machines.Machines['typo'].Warnings) -match "Classes: the project's ranking has no class 'tset'") 'M1: Classes = @(tset) warns, naming the class (mq machine list and probe print it)'
+Assert-Equal (@($suC.Machines.Machines['fine'].Warnings).Count + @($suC.Machines.Machines['open'].Warnings).Count) 0 'M1: a machine whose classes the ranking has, or with no Classes, has no warning'
+Assert-Equal @($suC.Machines.Machines['typo'].Errors).Count 0 'M1: the warning does not make the machine invalid'
+Assert-Equal (@(Get-RankingClassNames $suC.Project) | Sort-Object) @('gate', 'test') 'M1: Get-RankingClassNames reads the class names of the ranking file'
+Assert-Equal @(Get-RankingClassNames (Get-ProjectConfig -Dir (New-TestRoot))).Count 0 'M1: a project with no ranking has no class names (nothing is warned)'
+$pr2 = New-TestRoot; Write-TestFile (Join-Path $pr2 'machine-queue.psd1') "@{ Ranking = 'broken.psd1' }"; Write-TestFile (Join-Path $pr2 'broken.psd1') '@{ Classes = '
+Assert-Equal @(Get-RankingClassNames (Get-ProjectConfig -Dir $pr2)).Count 0 'M1: a ranking file that does not parse gives no class names (and no crash)'
+Assert-Equal @(Get-MqSetup -Dir $pr2 -Now $now -MachinesPath $rootC -NoSnapshot).Count 1 'M1: setup still works then'
+
+# L4 (R4): the snapshot is written without the project's MachineDefaults (it is one file per jobs dir, shared by every project that uses it)
+$jobs4 = New-TestRoot; $env:MQ_JOBS_DIR = $jobs4
+$root4 = New-Folder @{ a = $okFile }
+$pA = New-TestRoot; Write-TestFile (Join-Path $pA 'machine-queue.psd1') "@{ Name = 'pa' }"
+$pB = New-TestRoot; Write-TestFile (Join-Path $pB 'machine-queue.psd1') "@{ Name = 'pb'; MachineDefaults = @{ MaxJobs = 'two' } }"
+[void](Get-MqSetup -Dir $pA -Now $now -MachinesPath $root4)
+$snapA = [IO.File]::ReadAllText((Join-Path $jobs4 'machines.json'))
+$setB = Get-MqSetup -Dir $pB -Now $now -MachinesPath $root4
+Assert-Equal $setB.Machines.Machines['a'].State 'invalid' 'L4 R4: the project with a bad default sees the machine invalid'
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $jobs4 'machines.json'))) $snapA 'L4 R4: and the snapshot is what the machine files say (the same as project A wrote)'
+Remove-Item Env:MQ_JOBS_DIR
+
+# L1 (R5): a snapshot whose swap fails leaves no temp file; the temp file of a killed writer is deleted once it is over an hour old
+$j5 = New-TestRoot
+$root5 = New-Folder @{ box = $okFile }
+$cfg5 = Get-MachinesConfig -Path $root5 -Now $now
+[void](Write-MachinesSnapshot $j5 $cfg5 $now)
+$hold5 = [IO.File]::Open((Join-Path $j5 'machines.json'), 'Open', 'Read', 'Read')
+$cfg5.Machines['box'].State = 'disabled'; $cfg5.Machines['box'].Why = 'changed'
+$err5 = ''
+try { [void](Write-MachinesSnapshot $j5 $cfg5 $now) } catch { $err5 = $_.Exception.Message } finally { $hold5.Dispose() }
+Assert-True ($err5 -and @(Get-ChildItem $j5 -Filter '*.tmp').Count -eq 0) "L1: a snapshot swap that fails (a reader holds the file) throws and leaves no temp file ($err5)"
+$oldTmp = Join-Path $j5 'machines.json.4242.tmp'; $newTmp = Join-Path $j5 'machines.json.4243.tmp'; $otherTmp = Join-Path $j5 'other.tmp'
+foreach ($t in $oldTmp, $newTmp, $otherTmp) { Write-TestFile $t 'x' }
+foreach ($t in $oldTmp, $otherTmp) { (Get-Item $t).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-2) }
+[void](Write-MachinesSnapshot $j5 $cfg5 $now)
+Assert-True (-not (Test-Path $oldTmp) -and (Test-Path $newTmp) -and (Test-Path $otherTmp)) 'L1: a snapshot write deletes an old machines.json.<pid>.tmp, and keeps a young one and a file of another name'
+$root5b = New-Folder @{ box = $okFile }
+$mOld = Join-Path $root5b 'machines\box.psd1.4242.tmp'; $mImp = Join-Path $root5b 'machines\box.psd1.import.tmp'; $mNew = Join-Path $root5b 'machines\box.psd1.4243.tmp'
+foreach ($t in $mOld, $mImp, $mNew) { Write-TestFile $t 'x' }
+foreach ($t in $mOld, $mImp) { (Get-Item $t).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-90) }
+$c5b = Get-MachinesConfig -Path $root5b -Now $now
+Assert-True (-not (Test-Path $mOld) -and -not (Test-Path $mImp) -and (Test-Path $mNew) -and @($c5b.Machines.Keys).Count -eq 1) 'L1: loading the machines deletes the temp files of a killed writer over an hour old, keeps a young one, and they are no machines'
+
+# L2 (R6): a machine file that is invalid while it is young may be half written: the machine is "settling" until the file is old or was read invalid 5 s ago
+$s6 = New-Folder @{}
+$f6 = Join-Path $s6 'machines\half.psd1'
+Write-TestFile $f6 ''
+$h1 = (Get-MachinesConfig -Path $s6 -Now $now).Machines['half']
+Assert-True ($h1.State -eq 'invalid' -and $h1.Settling) 'L2: an empty (just created) machine file reads invalid and settling'
+Write-TestFile $f6 $okFile
+$h2 = (Get-MachinesConfig -Path $s6 -Now $now).Machines['half']
+Assert-True ($h2.State -eq 'enabled' -and -not $h2.Settling) 'L2: the next reading finds it complete: enabled, no longer settling'
+Write-TestFile $f6 ''; (Get-Item $f6).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(-30)
+$h3 = (Get-MachinesConfig -Path $s6 -Now $now).Machines['half']
+Assert-True ($h3.State -eq 'invalid' -and -not $h3.Settling) 'L2: a file that is invalid and 30 s old is not settling (permanent)'
+Write-TestFile $f6 ''
+$h4 = (Get-MachinesConfig -Path $s6 -Now $now).Machines['half']
+$script:MachineSettleGapSec = 0
+try { $h5 = (Get-MachinesConfig -Path $s6 -Now $now).Machines['half'] } finally { $script:MachineSettleGapSec = 5 }
+Assert-True ($h4.Settling -and -not $h5.Settling) 'L2: the same young file read invalid again the gap later (5 s; 0 here) is not settling'
+$script:MachineSettleNow = { [DateTime]::UtcNow.AddSeconds(20) }
+try { $h6 = (Get-MachinesConfig -Path $s6 -Now $now).Machines['half'] } finally { $script:MachineSettleNow = { [DateTime]::UtcNow } }
+Assert-True (-not $h6.Settling) 'L2: and so is one that has become more than 10 s old'
+Write-TestFile $f6 "@{ Alias = 'half'; Os = 'beos'; Root = 'C:\mq' }"
+Assert-True ((Get-MachinesConfig -Path $s6 -Now $now).Machines['half'].Settling) 'L2: a young file with a validation error (not only a parse error) may be half written too'
 
 # ---- the bin/mq entry, in child processes ----
 $exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
@@ -485,6 +580,25 @@ $r = Invoke-Mq 'machine', 'probe', 'nosuch' 'cmd'
 Assert-Equal $r.Code 1 'mq.cmd passes the exit code through'
 $r = Invoke-Mq 'machine', 'probe', 'builder', '--config-only' 'cmd'
 Assert-True ($r.Code -eq 0 -and $r.Text -match 'builder: config ok') 'mq.cmd runs mq.ps1 with its arguments'
+
+# M3: bin\mq.ps1 called from a PowerShell session starts a process of its own, so the caller's folder and variables stay as they were. (`mq job -Fake <dir> -Status` set
+# MQ_MACHINES and MQ_JOBS_DIR in the caller's session and moved it to the top of the worktree.)
+$fakeDir = New-TestRoot
+$where = Join-Path $repo 'test'
+$keep = (Get-Location).Path
+$names = 'MQ_MACHINES', 'MQ_JOBS_DIR', 'MQ_PROJECT_CONFIG', 'MQ_SELFTEST_ONLY', 'MQ_LAUNCHED'
+$before = @{}; foreach ($n in $names) { $before[$n] = [Environment]::GetEnvironmentVariable($n) }
+Set-Location $where
+$old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+try { $out = @(& $mq job -Fake $fakeDir -Status 2>&1 | ForEach-Object { "$_" }); $code = $LASTEXITCODE } finally { $ErrorActionPreference = $old }
+$after = (Get-Location).Path
+Set-Location $keep
+$changed = @($names | Where-Object { [Environment]::GetEnvironmentVariable($_) -ne $before[$_] })
+Assert-True ($out.Count -gt 0 -and $code -is [int]) "M3: the command ran (exit $code, $($out.Count) lines)"
+Assert-Equal $after $where 'M3: mq.ps1 called from a session leaves the caller in its folder'
+Assert-Equal ($changed -join ',') '' 'M3: and leaves its environment variables as they were (MQ_MACHINES, MQ_JOBS_DIR, MQ_SELFTEST_ONLY, MQ_LAUNCHED)'
+$r = Invoke-Mq 'machine', 'help'
+Assert-True ($r.Code -eq 0 -and $r.Text -match 'usage: mq machine') 'M3: a process started with -File on mq.ps1 (what mq.cmd and the queue do) runs it as it is (no second process needed)'
 foreach ($v in 'MQ_MACHINES', 'MQ_JOBS_DIR', 'MQ_PROJECT_CONFIG') { Remove-Item -Path "Env:$v" -ErrorAction SilentlyContinue }
 
 Complete-Tests

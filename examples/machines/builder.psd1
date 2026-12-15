@@ -26,7 +26,7 @@
     # A weekly window in the controller's local time, when the machine is expected to be busy or restarting.
     # Maintenance = @(@{ Day = 'Mon'; Time = '05:00'; Minutes = 90; Reason = 'weekly restart' })
 
-    # State. `mq machine disable` and `enable` write these three keys (a later release); you can also edit them by hand.
+    # State. `mq machine disable` and `enable` write these three keys; you can also edit them by hand.
     # Enabled = $false needs a reason. DisabledUntil is ISO 8601 with an offset; '' means until enabled.
     Enabled        = $true
     DisabledUntil  = ''
