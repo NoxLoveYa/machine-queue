@@ -149,10 +149,6 @@ Check 'run refs: wip-run/<run id> and wipsub-run/<run id>/<key> are two folders 
     (Get-RunRef 'a') -notlike 'wip/*' -and (Get-SubRef 'a' 'x') -notlike 'wip-run*')
 Check 'job file: the commit (lower case) and the checkout mode reach the runner on both OS; the default and anything but per-run is shared' (
     $jk.commit -eq $sha -and $jk.ref -eq 'wip-run/20261214-120000-ab12' -and $jk.checkout -eq 'shared' -and $jkp.checkout -eq 'per-run' -and $jkm -match "(?m)^JOB_COMMIT='$sha'$" -and $jkm -match "(?m)^JOB_CHECKOUT='per-run'$" -and $jkd -match "(?m)^JOB_CHECKOUT='shared'$")
-$rkTable = @{ Classes = @{ scr = @{ a = @{ Run = 10; Checkout = 'per-run' }; b = @{ Run = 10; Checkout = 'Shared' }; c = @{ Run = 10 }; d = @{ Run = 10; Checkout = 'PER-RUN' } }; plain = @{ a = @{ Run = 10 } } } }
-Check 'Get-ClassCheckout: per-run only where the class entry of that machine says so (any case); no entry, no class, no ranking, another value: shared' (
-    (Get-ClassCheckout 'scr' 'a' $rkTable) -eq 'per-run' -and (Get-ClassCheckout 'scr' 'd' $rkTable) -eq 'per-run' -and (Get-ClassCheckout 'scr' 'b' $rkTable) -eq 'shared' -and (Get-ClassCheckout 'scr' 'c' $rkTable) -eq 'shared' -and
-    (Get-ClassCheckout 'scr' 'zz' $rkTable) -eq 'shared' -and (Get-ClassCheckout 'plain' 'a' $rkTable) -eq 'shared' -and (Get-ClassCheckout 'nope' 'a' $rkTable) -eq 'shared' -and (Get-ClassCheckout '' 'a' $rkTable) -eq 'shared' -and (Get-ClassCheckout 'scr' 'a' $null) -eq 'shared')
 if ($bash) {
     $jf = Join-Path $work 'job.sh'; [IO.File]::WriteAllText($jf, $ju, (New-Object Text.UTF8Encoding $false))
     $r = Invoke-Bash @('-c', ". '$($jf.Replace('\', '/'))'; HOME=/h; printf '%s|' `"`$JOB_RUN_ID`" `"`${JOB_CMD[@]}`"; printf '%s' `"`$JOB_AUTOCRLF`"")

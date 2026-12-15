@@ -18,10 +18,11 @@
     # The class of a command that no rule and no preset classifies. Empty (the default): such a command needs -Class. 'other' (see Needs) is a light class: 6 GB, 2 threads.
     DefaultClass = 'other'
 
-    # "Free" = a probe says the machine is reachable, has disk, is not flagged busy and is on AC power. There is no CPU rule (the old `CpuIdle` key is read and ignored): a load that is not ours
-    # comes off the thread room, and Jobs.Learn.CpuFullPct stops a saturated machine.
+    # "Free" = a probe says the machine is reachable, has disk, is not flagged busy and is on AC power. There is no CPU rule for jobs that share a machine (the old `CpuIdle` key is read and ignored):
+    # a load that is not ours comes off the thread room, and Jobs.Learn.CpuFullPct stops a saturated machine. ExclusiveCpuIdle (default 30; 101 = off): a job that needs the whole machine
+    # (an Exclusive class) does not start while the CPU is at or over this percent, because a foreign load would spoil what it measures.
     # KeepFreeGb = the memory left for the OS and the user, by the machine's Os; a machine file's KeepFreeGb wins. Whether one more job FITS is not part of "free".
-    Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; ProbeSeconds = 30 }
+    Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; ExclusiveCpuIdle = 30; ProbeSeconds = 30 }
 
     # HoldSeconds: a ticket that fits nowhere and has waited that long holds its first-choice machine: later tickets are not admitted there.
     # ThreadOvercommit: the threads the jobs of a machine may reserve together = floor(logical CPUs x this). RampSeconds: a job admitted less than this before a probe
@@ -33,8 +34,8 @@
     # Learn (optional; every key is shown with its default): what a command used before sets what it reserves next (docs/scheduler.md, "Learned reservations"). Needs below is then the
     # first-run guess. Enabled = $false: the Needs table only. Live = $false: a running job's reservation is not corrected from the probe. Window, MaxAgeDays: the runs an estimate
     # looks at. Memory = peak x (1 + MemMarginPct %) + MemPlusGb (the margin doubled below 3 runs), at least MemMinGb; threads = the p75 of the cores used x (1 + CoresMarginPct %).
-    # FirstRunFloor: a first run's reservation never drops below this share of the class value once its ramp is over. AdmitPerProbe: the most first-run jobs one probe admits (0 = no limit);
-    # a job whose size history knows does not count.
+    # FirstRunFloor: a first run's reservation never drops below this share of the class value once its ramp is over. AdmitPerProbe: the most jobs of unknown size one probe admits (0 = no limit);
+    # a job whose size history knows (3 runs or more) neither counts nor is held by it.
     # CpuFullPct: two probes in a row at or over this CPU % admit no job that shares the machine (0 = off). ProbeTerms = $false: the probe's commit headroom and memory pressure are not read.
     # The rollback to the decisions before learning: Learn = @{ Enabled = $false; Live = $false; ProbeTerms = $false; AdmitPerProbe = 0; CpuFullPct = 0 }
     #   Learn = @{ Enabled = $true; Live = $true; ProbeTerms = $true; Window = 10; MaxAgeDays = 30; MemMarginPct = 20; MemPlusGb = 0.25; MemMinGb = 0.5; CoresMarginPct = 25; FirstRunFloor = 0.5; AdmitPerProbe = 2; CpuFullPct = 95 }

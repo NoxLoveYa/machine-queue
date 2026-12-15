@@ -211,7 +211,8 @@ function Set-LeaseRun($lease, [string]$run, [string]$cwd) {
 # goes on, and the room counts it (Jobs above Cap: no free slot, its memory and threads reserved) until it ends. Throws a "cannot write the lease" error when the files cannot be
 # written: the caller prints it and goes on.
 # $worktreePath: the worktree's path, for the learning key (a command that names it is keyed as the queue keys it: Get-TicketNeedKeys).
-function Open-DirectLease([string]$dir, $m, [string]$runId, [string]$class, $Ranking, [string[]]$command, [string]$worktree, [string]$cwd, [string]$entryId = '', [string]$worktreePath = '', $Why = $null, [int]$lockWaitMs = 10000) {
+# $checkout: the folder mode the run uses (`mq remote -Checkout`): the lease records it (`checkout`), so the machine state's Worktrees counts the run's shared folder or not whatever its class says; '' = the class's.
+function Open-DirectLease([string]$dir, $m, [string]$runId, [string]$class, $Ranking, [string[]]$command, [string]$worktree, [string]$cwd, [string]$entryId = '', [string]$worktreePath = '', $Why = $null, [int]$lockWaitMs = 10000, [string]$checkout = '') {
     Initialize-JobsDir $dir
     $lock = Enter-AdmitLock $dir $m.Name $lockWaitMs
     try {
@@ -225,7 +226,8 @@ function Open-DirectLease([string]$dir, $m, [string]$runId, [string]$class, $Ran
         $need = Get-TicketNeed ([pscustomobject]@{ Class = $class; Command = @($command); Worktree = $worktree; NeedKey = $nk }) $m $Ranking $cap
         $info = [ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = $entryId; worktree = $worktree; class = $class; command = (@($command) -join ' '); since = (Get-Date).ToString('s'); slot = 0
             memGb = $need.MemGb; threads = $need.Threads; grant = (Get-NeedGrant $need); exclusive = [bool]$need.Exclusive; admitted = [DateTime]::UtcNow.Ticks
-            from = "$($need.From)"; runs = [int]$need.Runs; run = $runId; cwd = $cwd; direct = $true }
+            from = "$($need.From)"; runs = [int]$need.Runs; run = $runId; cwd = $cwd; direct = $true
+            checkout = $(if ($checkout -eq 'per-run' -or $checkout -eq 'shared') { $checkout } else { Get-ClassCheckout $class $m.Name $Ranking }) }
         $maxJobs = Get-MachineCap $m
         $lease = Open-Lease $dir $m.Name $maxJobs $info
         if ($lease) { $lease.Over = $false }
@@ -501,7 +503,7 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
             # (every transport but self and fake gets one, journal or not); `cwd` the folder the job was started from; `from` and `runs` say where the reservation came from (history, class or default; how many runs)
             $info = [ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = $ticket.Id; worktree = $c.Worktree; class = $ticket.Class; command = ($c.Command -join ' '); since = (Get-Date).ToString('s'); slot = 0
                 memGb = $need.MemGb; threads = $need.Threads; grant = (Get-NeedGrant $need); exclusive = [bool]$need.Exclusive; admitted = [DateTime]::UtcNow.Ticks
-                from = "$($need.From)"; runs = [int]$need.Runs }
+                from = "$($need.From)"; runs = [int]$need.Runs; checkout = (Get-ClassCheckout "$($ticket.Class)" $m.Name $c.Ranking) }
             # (the self test's fake machines have none, but MQ_FAKE_LEASE_RUN gives them one so that a scripted probe can name the run of a lease)
             $rid0 = ''; try { if ($m.Transport -notin 'self', 'fake' -or ($m.Transport -eq 'fake' -and $env:MQ_FAKE_LEASE_RUN)) { $rid0 = New-RunId } } catch { $rid0 = '' }
             if ($rid0) { $info['run'] = $rid0; $info['cwd'] = "$($c.Top)" }

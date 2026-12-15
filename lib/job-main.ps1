@@ -324,7 +324,7 @@ function Get-RemoteAttemptArgs($S, $m, [string[]]$cmd, $ticket, [string]$runId, 
     if ($need -and (Get-NeedGrant $need) -gt 0) { $a += '-Threads', "$(Get-NeedGrant $need)" }
     if (Get-AttemptInteractive $ticket.Class $m.Name $S.Ranking) { $a += '-Interactive' }
     # a class that builds nothing runs in a folder of its own per run (Checkout = 'per-run', docs/scheduler.md); the runner's default is the shared one, so only per-run is passed
-    if ((Get-AttemptCheckout $ticket.Class $m.Name $S.Ranking) -eq 'per-run') { $a += '-Checkout', 'per-run' }
+    if ((Get-ClassCheckout $ticket.Class $m.Name $S.Ranking) -eq 'per-run') { $a += '-Checkout', 'per-run' }
     $jobEnv = Get-AttemptEnv $ticket.Class $m.Name $m $S.Ranking
     foreach ($k in $jobEnv.Keys) { $a += '-Env', "$k=$($jobEnv[$k])" }
     $a += '--'; $a += $cmd

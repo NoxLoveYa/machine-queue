@@ -340,10 +340,10 @@ attempt: limit=300 lost=0 interactive=False fallback=False
 threads:  env: 
 == cpu-busy/gate ==
 capable: builder,desktop
-assign: builder
-placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class gate has one machine: builder","skipped":[],"need":{"memGb":32,"threads":32,"exclusive":true},"room":{"memGb":20,"threads":19,"jobs":0,"cap":4,"memFreeGb":26}}
-attempt: limit=1800 lost=600 interactive=True fallback=False
-threads: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16 env: 
+assign: desktop
+placement: {"kind":"split","machine":"desktop","preferred":"builder","reason":"builder wait ~999+ min > 60: desktop","skipped":[{"machine":"builder","why":"cpu 40 %"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
+attempt: limit=2820 lost=0 interactive=False fallback=True
+threads:  env: 
 == cpu-busy/portable ==
 capable: builder,mini,desktop
 assign: builder
@@ -388,20 +388,16 @@ attempt: limit=720 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
 == cpu-busy/timing ==
 capable: builder,desktop
-assign: builder
-placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class timing has one machine: builder","skipped":[],"need":{"memGb":32,"threads":32,"exclusive":true},"room":{"memGb":20,"threads":19,"jobs":0,"cap":4,"memFreeGb":26}}
-attempt: limit=2820 lost=600 interactive=True fallback=False
-threads: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16 env: 
+assign: none (waits)
+why: builder=cpu 40 %; desktop=slot taken
 == cpu-busy/unix-only ==
 capable: mini
 assign: none (waits)
 why: mini=full: 2 threads free, needs 6
 == cpu-busy/window ==
 capable: builder,desktop
-assign: builder
-placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class window has one machine: builder","skipped":[],"need":{"memGb":32,"threads":32,"exclusive":true},"room":{"memGb":20,"threads":19,"jobs":0,"cap":4,"memFreeGb":26}}
-attempt: limit=720 lost=300 interactive=True fallback=False
-threads: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16 env: 
+assign: none (waits)
+why: builder=cpu 40 %; desktop=slot taken
 == mini-heavy-run/machines ==
 builder: free=True reason=[] reachable=True worktrees= room: jobs=0/4 mem=20 threads=30/32 exclusive=False orphans=0 known=True memFree=26 emptyMem=20 emptyThreads=30
 mini: free=True reason=[] reachable=True worktrees= room: jobs=0/3 mem=6 threads=8/12 exclusive=False orphans=0 known=True memFree=20 emptyMem=6 emptyThreads=8

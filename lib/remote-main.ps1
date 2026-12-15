@@ -129,7 +129,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             if (-not $rank -and $Attach) { try { $rank = Expand-RankingForMachines (Import-Ranking $project.Ranking $project) @($cfg.Machines.Keys | ForEach-Object { $cfg.Machines[$_] }) } catch { $rank = $null } }
             if (-not $rank) { $rank = Import-Ranking '' }
             $why = $null
-            $st.Lease = Open-DirectLease (Get-JobsDir) $m $runId $class $rank $cmd $key $top $(if ($st.Entry) { "$($st.Entry['id'])" } else { '' }) $top -Why ([ref]$why)
+            $st.Lease = Open-DirectLease (Get-JobsDir) $m $runId $class $rank $cmd $key $top $(if ($st.Entry) { "$($st.Entry['id'])" } else { '' }) $top -Why ([ref]$why) -checkout $CheckoutArg
             if (-not $st.Lease) {
                 # (a live lease that names the run is no problem: the run is followed and counted already)
                 if ("$why" -notlike 'a live lease*') { Write-Host "remote: warning: no lease for run ${runId}: $why; it goes on without a lease" }
@@ -363,7 +363,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
 
         # The folder a machine's runner uses (docs/scheduler.md, "Checkout"): -Checkout says it; else a run of the queue (-Journal) is told by its caller, and a direct run reads its own class
         # entry of the machine (`Checkout = 'per-run'`). Anything the ranking cannot say is the shared folder.
-        $ckState = @{ Done = $false; Rank = $null; Class = '' }
+        $ckState = @{ Done = $false; Rank = $null; Class = ''; By = @{} }
         $checkoutOf = {
             param($mm)
             if ($CheckoutArg) { return $CheckoutArg }
@@ -372,9 +372,12 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 $ckState.Done = $true
                 # (-DryRun loads none of the queue's libraries: the class table needs job-lib.ps1; a checkout without it has no class table, hence the shared folder)
                 if (-not (Get-Command Import-Ranking -ErrorAction SilentlyContinue)) { try { $jlib = Join-Path $PSScriptRoot 'job-lib.ps1'; if (Test-Path -LiteralPath $jlib) { . $jlib } } catch { } }
-                try { $ckState.Rank = Expand-RankingForMachines (Import-Ranking $project.Ranking $project) @($cfg.Machines.Keys | ForEach-Object { $cfg.Machines[$_] }); $ckState.Class = (Get-JobClass $Command $ckState.Rank).Class } catch { $ckState.Rank = $null }
+                try { $ckState.Rank = Expand-RankingForMachines (Import-Ranking $project.Ranking $project) @($cfg.Machines.Keys | ForEach-Object { $cfg.Machines[$_] }); $ckState.Class = (Get-JobClass $Command $ckState.Rank).Class
+                    # (answered for every machine here: the dot-sourced job-lib.ps1 above lives in this call's scope only, so a later call could not run Get-ClassCheckout)
+                    foreach ($mo in @($cfg.Machines.Keys | ForEach-Object { $cfg.Machines[$_] })) { $ckState.By["$($mo.Name)"] = Get-ClassCheckout $ckState.Class "$($mo.Name)" $ckState.Rank }
+                } catch { $ckState.Rank = $null }
             }
-            if ($ckState.Rank) { Get-ClassCheckout $ckState.Class $mm.Name $ckState.Rank } else { 'shared' }
+            if ($ckState.Rank -and $ckState.By.ContainsKey("$($mm.Name)")) { $ckState.By["$($mm.Name)"] } else { 'shared' }
         }
 
         if ($DryRun) {
