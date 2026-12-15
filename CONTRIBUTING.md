@@ -45,7 +45,7 @@ mq job -- bash test/run.sh                             # class shell-test: a mac
 ```
 
 `mq job -Plan -- <command>` shows where a command would go. Either way the run copies your working tree (uncommitted
-files included) to the worker; see [docs/transport.md](docs/transport.md#mq-remote).
+files included) to the worker; see [docs/transport/mq-remote.md](docs/transport/mq-remote.md#mq-remote).
 
 ## Authorship
 
@@ -84,5 +84,5 @@ Exit code 1 on a hit. It also runs in `node --test` (`test/leakcheck.test.mjs`) 
   the rest link to it. Every relative link and heading anchor in the `.md` files must resolve.
 - [CHANGELOG.md](CHANGELOG.md) lists the change under Unreleased. A change to the agent/runner protocol (the run folder
   files, the poll line, the bootstrap text) is marked **PROTOCOL**, because old and new controllers share workers during
-  an update. The ssh bootstrap is frozen byte for byte ([docs/transport.md](docs/transport.md#one-call)).
+  an update. The ssh bootstrap is frozen byte for byte ([docs/transport/calls.md](docs/transport/calls.md#the-bootstrap)).
 - The `job-journal/1` schema only gains optional fields ([docs/journal.md](docs/journal.md)).

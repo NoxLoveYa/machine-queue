@@ -1,7 +1,7 @@
 # agent.ps1 -- the part of `mq remote` that runs ON a Windows build machine (PowerShell 5.1). It is not run from a file:
 # lib/remote-lib.ps1 sends a prelude (`$Action = '...'; $Root = '...'; ...`) plus this text over SSH stdin to a bootstrap that
 # Invoke-Expressions it. Actions: prepare, start, poll, stop, probe, prune. Every answer is one `RC...` line (probe: key=value lines).
-# The prelude's variables (docs/transport.md; the macOS agent takes the same keys as upper-case names):
+# The prelude's variables (docs/transport/calls.md; the macOS agent takes the same keys as upper-case names):
 #   $Action, $Root                  always. $Root is the worker's folder.
 #   $MQ_PREFIX                      the project's `Prefix` (default mq): the scheduled task `<prefix>-run-<id>`, the marker `.<prefix>-owner`, the `<prefix>-cleanup:` lines.
 #   $PathAppend                     `;`-separated folders appended to PATH (the machine's `PathAppend`); `%VAR%` and a leading `~/` are expanded per entry.
@@ -38,7 +38,7 @@ function Read-Small([string]$p) {
 }
 
 # A run id becomes a folder name: only the generated shape is accepted.
-if ($Action -in 'start', 'poll', 'stop' -and $RunId -cnotmatch '^\d{8}-\d{6}-[0-9a-f]{4}\z') { Out-Line 'RC-FAIL bad run id'; exit 3 }
+if ($Action -in 'start', 'poll', 'stop' -and $RunId -cnotmatch '^\d{8}-\d{6}-([0-9a-f]{4}|[0-9a-f]{8})\z') { Out-Line 'RC-FAIL bad run id'; exit 3 }
 
 # A process is named by `<pid> <start>` (start = FILETIME ticks, UTC): a pid alone is reused by Windows. The start comes from the process
 # object (no local-time conversion of our own), else from CIM (exact only to a microsecond: two starts are the same process when they
@@ -141,26 +141,67 @@ function Lock-Dir([string]$dir) {
     }
     $false
 }
-# Deletes the worktree folder $name under the worktree's lock: 'deleted', 'locked' (a run holds the lock), 'failed' (not renamed: something
-# inside is open, or this process cannot name itself). The folder is renamed to wt\.trash-* first and the trash deleted after the lock is
-# released, so a run that starts later finds a clean place, and a half-failed delete never leaves a marker-less folder behind.
+# The first 8 bytes (16 hex) of the SHA-1 of $text: the key of a worktree (of a submodule's path), as the controller and the runner compute it.
+function Get-SubKey([string]$text) { (([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($text)) | Select-Object -First 8 | ForEach-Object { '{0:x2}' -f $_ }) -join '') }
+# `git update-ref --stdin` with one `delete <ref>` line per name: ONE git call for all of them, ended after 30 s. The lines are written as bytes with LF (a PowerShell pipe to a native
+# program ends its lines with CR LF, and git would read the CR as part of the name). A failure never fails the caller.
+function Remove-Refs([string[]]$names) {
+    try {
+        if (-not $names.Count) { return }
+        $git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        $psi = New-Object Diagnostics.ProcessStartInfo
+        $psi.FileName = $git.Source; $psi.Arguments = "--git-dir `"$Root\repo.git`" update-ref --stdin"
+        $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+        $p = [Diagnostics.Process]::Start($psi)
+        $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+        $bytes = (New-Object Text.UTF8Encoding $false).GetBytes((($names | ForEach-Object { "delete $_" }) -join "`n") + "`n")
+        $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length); $p.StandardInput.Close()
+        if (-not $p.WaitForExit(30000)) { try { $p.Kill() } catch { } }
+    } catch { }
+}
+# The refs a run pushed to repo.git (wip-run/<run id>, wipsub-run/<run id>/<key>) when its runner was ended without its own cleanup (killed by pid: a `finally` does not run, or gone).
+function Remove-RunRefsOf([string]$id) {
+    try {
+        if (-not (Test-Path "$Root\repo.git\HEAD")) { return }
+        Remove-Refs @(& git --git-dir "$Root\repo.git" for-each-ref '--format=%(refname)' "refs/heads/wip-run/$id" "refs/heads/wipsub-run/$id" 2>$null | Where-Object { $_ })
+    } catch { }
+}
+# The refs a run pushed to repo.git (wip-run/<run id>, wipsub-run/<run id>/<key>) are deleted by its runner once it has checked out. The ones that stay are those of a run that died or
+# never started, and the single refs of the older layout (wip/<worktree key>, wipsub/<worktree key>/<key>: one per worktree, overwritten by every run). A ref goes when its commit
+# (made by the controller just before the push) is older than $maxAgeHours: a run waits at most 10 minutes (worktree) + its slot limit (600 s, capped at 12 h) + 10 minutes (per-run folder) between the push and its fetch, so a younger one may still be wanted.
+# Returns how many there are (deleted when $apply). A failure never fails the prune.
 function Remove-OldRunRefs([bool]$apply, [int]$maxAgeHours = 24) {
-    # The refs a run pushed to repo.git (wip-run/<run id>, wipsub-run/<run id>/<key>) are deleted by its runner once it has checked out. The ones that stay are those of a run that died or
-    # never started, and the single refs of the older layout (wip/<worktree key>, wipsub/<worktree key>/<key>: one per worktree, overwritten by every run). A ref goes when its commit
-    # (made by the controller just before the push) is older than $maxAgeHours: a run waits at most 10 + 10 minutes between the push and its fetch, so a younger one may still be wanted.
-    # Returns how many there are (deleted when $apply). A failure never fails the prune.
-    $gd = "$Root\repo.git"; $n = 0
+    $gd = "$Root\repo.git"; $old = @()
     try {
         if (-not (Test-Path "$gd\HEAD")) { return 0 }
         $cut = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $maxAgeHours * 3600
         foreach ($l in @(& git --git-dir $gd for-each-ref '--format=%(refname) %(committerdate:unix)' refs/heads/wip-run refs/heads/wipsub-run refs/heads/wip refs/heads/wipsub 2>$null)) {
             if ("$l" -notmatch '^(refs/heads/\S+) (\d+)$' -or [long]$Matches[2] -gt $cut) { continue }
-            $n++
-            if ($apply) { & git --git-dir $gd update-ref -d $Matches[1] 2>&1 | Out-Null }
+            $old += $Matches[1]
         }
+        if ($apply) { Remove-Refs $old }
     } catch { }
-    $n
+    $old.Count
 }
+# The negotiation refs (refs/mq-base/<key of the worktree>[-<key of a submodule>], docs/transport/sync.md) of worktrees that have no folder left under wt\ (a per-run folder
+# `<key>@<n>` counts for `<key>`). Called after the folders were pruned: a worktree the prune just removed loses its base at once. Returns how many there are (deleted when $apply).
+function Remove-OrphanBaseRefs([bool]$apply) {
+    $gd = "$Root\repo.git"; $orphans = @()
+    try {
+        if (-not (Test-Path "$gd\HEAD")) { return 0 }
+        $have = @{}
+        foreach ($d in Get-ChildItem "$Root\wt" -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.trash-*' }) { $have[(Get-SubKey $d.Name)] = 1; $have[(Get-SubKey ($d.Name -replace '@\d+$', ''))] = 1 }
+        foreach ($l in @(& git --git-dir $gd for-each-ref '--format=%(refname)' refs/mq-base 2>$null)) {
+            if ("$l" -notmatch '^refs/mq-base/([0-9a-f]{16})') { continue }
+            if (-not $have.ContainsKey($Matches[1])) { $orphans += "$l" }
+        }
+        if ($apply) { Remove-Refs $orphans }
+    } catch { }
+    $orphans.Count
+}
+# Deletes the worktree folder $name under the worktree's lock: 'deleted', 'locked' (a run holds the lock), 'failed' (not renamed: something
+# inside is open, or this process cannot name itself). The folder is renamed to wt\.trash-* first and the trash deleted after the lock is
+# released, so a run that starts later finds a clean place, and a half-failed delete never leaves a marker-less folder behind.
 function Remove-Worktree([string]$name) {
     if ((Get-PidInfo $me).Start -le 0) { return 'failed' }
     $lock = "$Root\lock\$name"
@@ -243,6 +284,7 @@ switch ($Action) {
                 $pt2 = Read-Small "$r2\pid"
                 if ((Get-RunnerState $pt2 $r2) -ne 'gone') { continue }
                 $rid2 = (Get-PidInfo $pt2).Id; if ($rid2) { Remove-RunLocks $r2 $rid2 }
+                Remove-RunRefsOf $dd.Name
                 Add-Content "$r2\log" 'remote: the runner is gone (machine restarted or runner killed); the run is closed by the next prepare'
                 Write-Exit $r2 3 'runner gone (machine restarted or runner killed)'
             } catch { }
@@ -279,8 +321,21 @@ switch ($Action) {
             }
             ''
         }
+        # $true when the job file in this run folder is the job this call carries (the retry of a start whose answer was lost sends the very same text), $false when it is another job's
+        # (two controllers drew one run id: this start must never answer the other run's pid, or its follower would take that run's result for its own). Unreadable: $true (as before).
+        function Test-JobIsOurs {
+            try {
+                $a = [IO.File]::ReadAllBytes("$rd\job.json"); $b = [Convert]::FromBase64String($JobB64)
+                if ($a.Length -ne $b.Length) { return $false }
+                for ($i = 0; $i -lt $a.Length; $i++) { if ($a[$i] -ne $b[$i]) { return $false } }
+                $true
+            } catch { $true }
+        }
         # asked again after a stalled call (`mq remote` tries `start` up to three times with one run id): a runner that has written its pid is the answer
-        if ((Test-Path "$rd\job.json") -and (Test-Path "$rd\pid")) { $w = Wait-RunnerPid 5; if ($w) { Out-Line "RC-STARTED $w"; exit 0 } }
+        if ((Test-Path "$rd\job.json") -and (Test-Path "$rd\pid")) {
+            if (-not (Test-JobIsOurs)) { Out-Line 'RC-FAIL run id taken by another job'; exit 3 }
+            $w = Wait-RunnerPid 5; if ($w) { Out-Line "RC-STARTED $w"; exit 0 }
+        }
         New-Item -ItemType Directory -Force $rd | Out-Null
         # The claim: only the call that creates this file starts a runner. A second call with the same run id (the first one's answer was lost and
         # it is still waiting for the runner's pid) must not start another one: it waits for the pid and answers with it.
@@ -294,6 +349,9 @@ switch ($Action) {
             Out-Line "RC-FAIL cannot write the run folder $rd`: $(($claimErr -replace '\s+', ' ').Trim())"; exit 3
         }
         if (-not $claimed) {
+            # the first start writes the job file within a moment of its claim: waited for up to 10 s, then compared whole
+            for ($i = 0; $i -lt 33 -and -not (Test-Path "$rd\job.json") -and -not (Test-Path "$rd\exit"); $i++) { Start-Sleep -Milliseconds 300 }
+            if ((Test-Path "$rd\job.json") -and -not (Test-JobIsOurs)) { Out-Line 'RC-FAIL run id taken by another job'; exit 3 }
             $w = Wait-RunnerPid 45
             if ($w) { Out-Line "RC-STARTED $w"; exit 0 }
             Out-Line 'RC-FAIL this run id was claimed by an earlier start that got no runner going (stopped, or no pid within 45 s)'; exit 3
@@ -383,7 +441,7 @@ switch ($Action) {
                 }
             } finally { $fs.Dispose() }
         }
-        # the usage's final tokens (the runner writes the line before `exit`), joined by `,`: what the command's tree really used (docs/transport.md, "Usage")
+        # the usage's final tokens (the runner writes the line before `exit`), joined by `,`: what the command's tree really used (docs/transport/limits-and-usage.md, "Usage")
         $usage = ''
         if ($exit) { $u = Read-Small "$rd\usage"; if ($u -match '(^|\s)final=1(\s|$)') { $usage = (($u -replace '[^A-Za-z0-9_.= ]', '') -split '\s+' | Where-Object { $_ }) -join ',' } }
         Out-Line "RC|$state|$exit|$age|$new|$chunk|$infra|$peak|$usage"
@@ -412,6 +470,7 @@ switch ($Action) {
             if (-not (Test-Path "$rd\exit")) {
                 if ((Get-RunnerState $pt $rd) -eq 'live') { Stop-Process -Id $rid -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }   # its job objects close with it and take the command's tree, or the sync's git calls, down
                 Remove-RunLocks $rd $rid
+                Remove-RunRefsOf $RunId
                 Add-Content "$rd\log" 'remote: the runner did not answer -Stop; ended by pid'
                 if ($hand) { Write-Exit $rd 130 'stopped by hand: -Stop (the runner was ended by pid)' } else { Write-Exit $rd 3 'stopped by -Stop (the runner was ended by pid)' }
             }
@@ -419,6 +478,7 @@ switch ($Action) {
         } else {
             # No such runner any more (it died, or its pid now belongs to a stranger): kill nothing, close the run as infrastructure.
             Remove-RunLocks $rd $rid
+            Remove-RunRefsOf $RunId
             Add-Content "$rd\log" 'remote: -Stop found no live runner for this run (it died); nothing was killed'
             Write-Exit $rd 3 'the runner is gone (died without writing an exit)'
             Out-Line "RC-STOPPED $rid not a live runner"
@@ -433,7 +493,7 @@ switch ($Action) {
         # disk budget, least recently used first; locked (a live runner holds its lock, or leased, or a run took it meanwhile) is never
         # touched. A delete takes the worktree's lock first, renames the folder to wt\.trash-* (it fails when anything inside is open: the
         # folder is skipped whole) and deletes the trash; every -Apply clears leftover trash. A per-run folder `<name>@<n>` has its own lock (`lock\<name>@<n>`)
-        # and is leased with its worktree `<name>`. `REFS|<n>|deleted` counts the refs of dead runs and of the older layout that -Apply deleted (Remove-OldRunRefs).
+        # and is leased with its worktree `<name>`. `REFS|<n>|deleted` counts the refs of dead runs and of the older layout that -Apply deleted (Remove-OldRunRefs), `BASES|<n>|deleted` the negotiation refs of worktrees with no folder left (Remove-OrphanBaseRefs).
         $keep = @([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($KeepB64)) -split "`n" | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
         if ($keep.Count -eq 0 -or -not $Repo -or -not $Clone) { Out-Line 'RC-FAIL no worktree list, repository id or clone: nothing is ours to judge'; exit 3 }
         $cloneNorm = "$Clone".Trim().ToLowerInvariant()
@@ -476,6 +536,8 @@ switch ($Action) {
             }
             Out-Line "WT|$($r.Name)|$($r.Mb)|$($r.Time)|$($r.Status)|$($r.Deleted)"
         }
+        $oldBases = Remove-OrphanBaseRefs ([int]$Apply -eq 1)      # after the folders: a worktree this prune just removed loses its negotiation refs now
+        Out-Line "BASES|$oldBases|$(if ([int]$Apply -eq 1) { 'deleted' } else { 'stale' })"
         Out-Line "REFS|$oldRefs|$(if ([int]$Apply -eq 1) { 'deleted' } else { 'stale' })"
         Out-Line 'RC-OK pruned'
     }
@@ -511,7 +573,7 @@ switch ($Action) {
         foreach ($rd in Get-ChildItem "$Root\run" -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path "$($_.FullName)\exit") }) {
             if ((Get-RunnerState (Read-Small "$($rd.FullName)\pid") $rd.FullName) -ne 'gone') {      # unreadable counts as alive
                 $runners++
-                # what that run's tree uses now (its `usage` file, docs/transport.md "Usage"): one `run=` line per live run that has one
+                # what that run's tree uses now (its `usage` file, docs/transport/limits-and-usage.md "Usage"): one `run=` line per live run that has one
                 $uk = @{}; foreach ($t in ((Read-Small "$($rd.FullName)\usage") -split '\s+')) { if ($t -match '^([a-z0-9_]+)=(\d+(\.\d+)?)$') { $uk[$Matches[1]] = $Matches[2] } }
                 if ($uk.ContainsKey('mem_mb')) { Out-Line ("run=$($rd.Name) " + ((@('mem_mb', 'mem_max60_mb', 'peak_mb', 'cores30', 'run_sec') | Where-Object { $uk.ContainsKey($_) } | ForEach-Object { "$_=$($uk[$_])" }) -join ' ')) }
             }

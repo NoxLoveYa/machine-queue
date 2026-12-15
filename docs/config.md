@@ -138,7 +138,7 @@ rename; a failure is a warning). The monitor reads it.
 | `mq machine probe [<name>...] [--json] [--config-only]` | checks the config of each machine, then calls it (works on disabled machines); exit 1 when one is invalid, a check fails or a name is unknown |
 | `mq machine add`, `disable`, `enable`, `remove`, `import` | change the machines folder without a code change: [machines.md](machines.md). A legacy single file is read only: they refuse it and name `mq machine import` |
 | `mq job [switches] -- <command>` | `Invoke-JobMain` in `lib/job-main.ps1`: run a command on a free machine; also `-Plan`, `-Status`, `-Prune`, `-History`, `-SelfTest` ([scheduler.md](scheduler.md)) |
-| `mq remote [switches] -- <command>` | `Invoke-RemoteMain` in `lib/remote-main.ps1`: run or follow a command on one machine ([transport.md](transport.md)) |
+| `mq remote [switches] -- <command>` | `Invoke-RemoteMain` in `lib/remote-main.ps1`: run or follow a command on one machine ([transport/mq-remote.md](transport/mq-remote.md)) |
 
 Exit codes: 0 done, 1 bad use or failed validation, or a failure message of `mq`. `mq job` and `mq remote` add 124 (the time limit ran out or the command was hung), 130 (stopped by hand), 3 (infrastructure)
 and pass the command's own exit code through.
@@ -169,7 +169,7 @@ goes to a disabled machine at all (it is absent for placement, [scheduler.md](sc
 | `MQ_JOURNAL_DIR`, `MQ_JOURNAL_SWEEP_SECONDS` | the job journal's folder and the age at which a dead dispatcher's entry is swept ([journal.md](journal.md)) |
 | `MQ_JOB_START_DELAY_MS`, `MQ_SELFTEST_THROW` | test hooks of `mq job`: hold a dispatcher run before its exit code is read; make the self test throw |
 | `MQ_LIMITS` | the limits file, when no project config names one |
-| `MQ_REMOTE_POLL_LIMIT`, `MQ_REMOTE_SLOT_LIMIT`, `MQ_REMOTE_STALE_SECONDS`, `MQ_REMOTE_SYNC_LIMIT`, `MQ_REMOTE_TEST_<NAME>` | transport waits and test hooks ([transport.md](transport.md)) |
+| `MQ_REMOTE_POLL_LIMIT`, `MQ_REMOTE_SLOT_LIMIT`, `MQ_REMOTE_STALE_SECONDS`, `MQ_REMOTE_SYNC_LIMIT`, `MQ_REMOTE_TEST_<NAME>` | transport waits and test hooks ([transport/mq-remote.md](transport/mq-remote.md#environment)) |
 | `MQ_TEST_ROOT` | base folder of the local-transport test's per-run folders |
 | `MQ_TEST_NET_DOWN_ACTIONS`, `MQ_TEST_THROW_AFTER_LEASE` | test hooks of `mq remote`, never set in production: the named agent actions (`start`, `stop`, or `start@<machine>`, comma apart) answer 255 without reaching the worker; a direct run throws right after it took its lease (what a Ctrl+C does) |
 | `MQ_PROJECT`, `MQ_DISPATCHER`, `MQ_JOURNALING_SCRIPTS` | read by `lib/hidden-run.js`: project name, the dispatcher's name, extra wrapper script names |

@@ -193,7 +193,7 @@ function Add-JournalAttempt($e, [string]$machine, [string]$runId = '', [string]$
 }
 # Ends the running attempt (the last one) with its outcome (Get-JournalOutcome), exit code and the reason of an infra end. $peakMb: the
 # command's peak memory in MB as the runner measured it (0 = not measured: no field). $usage: @{ PeakCores; AvgCores; CpuSec } of the same measurement
-# (docs/transport.md, "Usage"); each is a field of the attempt only when above 0, rounded to 2 decimals.
+# (docs/transport/limits-and-usage.md, "Usage"); each is a field of the attempt only when above 0, rounded to 2 decimals.
 function Close-JournalAttempt($e, [string]$outcome, $exit = $null, [string]$reason = '', [long]$peakMb = 0, $usage = $null) {
     if ($null -eq $e) { return }
     try {

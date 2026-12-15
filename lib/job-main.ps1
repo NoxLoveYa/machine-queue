@@ -473,6 +473,10 @@ function Invoke-JobPrune($S) {
             if ($l -match '^WT\|([^|]*)\|(\d+)\|(\d+)\|(\w+)\|(\d)') {
                 $used = [DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[3]).LocalDateTime.ToString('yyyy-MM-dd HH:mm')
                 Write-JobLine ("  {0,-24} {1,8:N1} GB  last used {2}  {3}{4}" -f $Matches[1], ([double]$Matches[2] / 1024), $used, $Matches[4], $(if ($Matches[5] -eq '1') { ' (deleted)' } else { '' }))
+            } elseif ($l -match '^REFS\|(\d+)\|(deleted|stale)') {
+                Write-JobLine "  refs of dead runs: $($Matches[1]) $($Matches[2])"
+            } elseif ($l -match '^BASES\|(\d+)\|(deleted|stale)') {
+                Write-JobLine "  push bases of worktrees with no folder left: $($Matches[1]) $($Matches[2])"
             }
         }
     }

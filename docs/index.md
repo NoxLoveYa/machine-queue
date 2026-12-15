@@ -8,7 +8,7 @@ Start with the [README](../README.md) (what it is, the quick start) and [setup.m
 | [config.md](config.md) | Config files, search order, machine keys and state, the snapshot, `mq machine`, environment variables |
 | [machines.md](machines.md) | Adding, probing, disabling, enabling, removing and importing workers (`mq machine`); what happens to their jobs |
 | [scheduler.md](scheduler.md) | Classes, the ranking, placement, the dispatcher (fallback, split), the hold, hooks, permanent and transient reasons, the `mq job` CLI and its self test |
-| [transport.md](transport.md) | How `mq remote` reaches a worker: calls, agent, runner, run folder, prefix, heavy, toolchain rule, hang rule, submodules |
+| [transport.md](transport.md) | How `mq remote` reaches a worker, split by topic in [transport/](transport/): [calls and the agent](transport/calls.md) (bootstrap, prefix, heavy, toolchain rule), [the job file, the runner and the run folder](transport/runner.md), [sync: refs, folders, submodules](transport/sync.md), [the hang rule and usage](transport/limits-and-usage.md), [`mq remote` and its environment](transport/mq-remote.md) |
 | [journal.md](journal.md) | The job journal: the `job-journal/1` entry, who writes it, the sweep, `mq job -History` and its counting rules |
 | [fault-injection.md](fault-injection.md) | The fault-injection suite (the release gate): one test per stall or crash item, how to run it (`-Fault`, `-Release`), and the KNOWN-FAIL work list |
 | [needs.md](needs.md) | Measured job use: the learning key (exact and family), the `job-needs/1` store, its limits and writers |

@@ -11,6 +11,7 @@
 RUNDIR="$1"
 [ -f "$RUNDIR/job.sh" ] || exit 3
 JOB_ENV=()
+JOB_SUBS=()      # `key=sha` of every submodule the controller pushed for this run (M2); an older controller lists none
 . "$RUNDIR/job.sh"
 exec >>"$RUNDIR/log" 2>&1
 # EVERY start time and process list is read through this: `ps -o lstart` follows TZ and LC_* (another zone is another text, a Japanese locale has 4 words), and a start
@@ -177,9 +178,28 @@ kill_sync() {
   rm -f "$RUNDIR/sync"
   return $rc
 }
+# The run's own refs in repo.git (the worktree's commit and each submodule's) are deleted once the checkout has read them, in `finish`, and by the watcher of a runner that was killed
+# (below): what a run that never got that far leaves, the agent's prune deletes. One `git update-ref --stdin` in a subshell that is ended after 20 s: a git that hangs on it must not hold
+# up `finish` (which frees the locks) or the watcher. Never fails the run. (The subshell and its gits are this process's children: only ours are ended.)
+remove_run_refs() {
+  local gd="$JOB_ROOT/repo.git" p i=0
+  [ -f "$gd/HEAD" ] || return 0
+  # (a process group of its own, so that what a hung git started - a hook - is ended with it)
+  set -m
+  ( git --git-dir "$gd" for-each-ref --format='delete %(refname)' "refs/heads/wip-run/$JOB_RUN_ID" "refs/heads/wipsub-run/$JOB_RUN_ID" 2>/dev/null | git --git-dir "$gd" update-ref --stdin 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+  p=$!
+  set +m
+  while [ "$i" -lt 100 ]; do
+    case "$(ps -o stat= -p "$p" 2>/dev/null)" in ''|Z*) break ;; esac      # gone, or a zombie not reaped yet
+    sleep 0.2; i=$((i + 1))
+  done
+  if [ "$i" -ge 100 ]; then kill -KILL -- "-$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; log "deleting the run's refs did not end in 20 s: ended (the agent's prune deletes them)"; fi
+  wait "$p" 2>/dev/null
+  return 0
+}
 finish() {
   local code=$1 d
-  type remove_run_refs >/dev/null 2>&1 && remove_run_refs      # (an early finish, before the sync code is read, has none)
+  remove_run_refs
   for d in "${HELD[@]}"; do [ "$(cat "$d/pid" 2>/dev/null)" = "$ME" ] && rm -rf "$d"; done
   state done
   put_file "$RUNDIR/exit" "$code"
@@ -267,7 +287,7 @@ sample_ps() { [ -n "$JOB_TEST_SAMPLE_PS_FAIL" ] && return 1; lps -axo pid=,ppid=
           END { printf "%d", d + 0 }')"
         mv -f "$RUNDIR/cpu.cur" "$RUNDIR/cpu.prev" 2>/dev/null || : > "$RUNDIR/cpu.prev"
         cum=$((cum + ${act:-0}))
-        # The usage (docs/transport.md, "Usage"): the resident size of that tree (the macOS figure), its CPU (a process that lived less than one loop is missed here:
+        # The usage (docs/transport/limits-and-usage.md, "Usage"): the resident size of that tree (the macOS figure), its CPU (a process that lived less than one loop is missed here:
         # the final cpu_sec comes from `times`), the last 30 samples (60 s) for mem_max60_mb, cores30 and peak_cores (the largest 10 s average so far, from a full 10 s window
         # only: a shorter one is a burst, not an average). One line of key=value tokens in <rundir>/usage, rewritten whole through a rename, and not once `child` is gone: the main
         # flow writes the final line after that, and <rundir>/ulock (a folder) makes a tick that began before it finish first. <rundir>/peak (the journal's figure) is the same
@@ -343,6 +363,7 @@ sample_ps() { [ -n "$JOB_TEST_SAMPLE_PS_FAIL" ] && return 1; lps -axo pid=,ppid=
     if kill_sync; then echo "remote: the runner died; its git sync was ended" >> "$RUNDIR/log"; ended="$ended; its git sync was ended"; fi
     while read -r d; do [ -n "$d" ] && [ "$(cat "$d/pid" 2>/dev/null)" = "$ME" ] && rm -rf "$d"; done < "$RUNDIR/held" 2>/dev/null
     rm -f "$RUNDIR/child"
+    remove_run_refs      # the refs this run pushed (a runner killed before its checkout, or in `finish`, never deleted them); before `exit`: whoever sees the exit finds them gone
     # a `stop` file says who killed it: -Stop (agent `stop` kills a runner that does not answer) ends as that stop does; otherwise the runner died on its own
     ec=3; why="runner died (killed or crashed)$ended"
     if [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then ec=130; why='stopped by hand: -Stop (the runner was killed by pid)'
@@ -398,7 +419,7 @@ now_ms() {
   [ -n "$JOB_TEST_NO_PERL" ] || t="$(/usr/bin/perl -MTime::HiRes=time -e 'printf "%d", time * 1000' 2>/dev/null)"      # the hook forces the `date` fallback
   [ -n "$t" ] && echo "$t" || echo $(( $(date +%s) * 1000 ))
 }
-# The usage file's final line (docs/transport.md, "Usage"), written once the command has ended and `child` is gone, before the exit file. $1 = the command's
+# The usage file's final line (docs/transport/limits-and-usage.md, "Usage"), written once the command has ended and `child` is gone, before the exit file. $1 = the command's
 # milliseconds. cpu_sec is exact: bash `times` (line 2 = the user + sys time of the children this shell has reaped, grandchildren that ended inside the tree
 # included) after the wait minus before the fork. The sampler's last figures come from the line it wrote last, if any tick saw the command.
 times_sec() { awk 'NR == 2 { for (i = 1; i <= 2; i++) { split($i, a, /[ms]/); s += a[1] * 60 + a[2] } } END { printf "%.3f", s + 0 }' "$1" 2>/dev/null; }
@@ -432,27 +453,45 @@ check_poller() {
     log "stopped: the busy flag says '$b'; the job moves to another machine"; infra "preempted: the busy flag says '$b'"; finish 3
   fi
 }
-# Submodules (docs/transport.md, "Submodules"): the controller pushed each initialised submodule's sync commit to repo.git as
+# Submodules (docs/transport/sync.md, "Submodules"): the controller pushed each initialised submodule's sync commit to repo.git as
 # refs/heads/wipsub-run/<run id>/<key of the submodule's path> (refs of this run alone), and the checked-out tree names that commit as the gitlink. Nothing here reads the
 # submodule's URL or the network: each one is a repository of its own in its folder whose origin is repo.git. A gitlink whose commit was not pushed
 # (a submodule the controller had not initialised) stays an empty folder; a pushed one that cannot be fetched or checked out fails the run (infrastructure).
 # The key is the first 8 bytes (16 hex) of the SHA-1 of the path from the worktree's top, with forward slashes (the controller computes the same).
 sub_key() { printf %s "$1" | shasum | cut -c1-16; }
+# The job file's JOB_SUBS (`key=sha`): the submodules the controller pushed for this run. $1 = a key: prints its sha, nothing when it is not listed.
+listed_sub() { local e; for e in "${JOB_SUBS[@]}"; do [ "${e%%=*}" = "$1" ] && { printf %s "${e#*=}"; return 0; }; done; return 1; }
+# The negotiation refs (docs/transport/sync.md, "The negotiation refs"): in repo.git `refs/mq-base/<key of the worktree>` (and `<key>-<key of the submodule>`), in each folder
+# `refs/mq/base`: the commit of the last verified checkout, never checked out by name. What the next push and fetch say they already have: a run sends the new objects, not the whole
+# history. A hint (the HEAD check is the guard); a failure never fails the run. $1 = the folder, $2 = the commit, $3 = the name under refs/mq-base/.
+set_base_refs() {
+  git -C "$1" update-ref refs/mq/base "$2" 2>/dev/null
+  git --git-dir "$JOB_ROOT/repo.git" update-ref "refs/mq-base/$3" "$2" 2>/dev/null
+}
+# A per-run folder is reused by the next run that takes its number: what the last run left untracked (or ignored) is not in the commit this run was given. The owner marker stays.
+clear_leftovers() { git -C "$1" clean -q -ffdx -e ".$PFX-owner" 2>/dev/null; }
 sync_subs() {
-  local dir="$1" pre="$2" listed line want path full ref have sd
+  local dir="$1" pre="$2" listed line want path full ref have sd key sent sub_head
   listed="$(git -c core.quotepath=false -C "$dir" ls-files -s 2>/dev/null | grep '^160000 ')"
   [ -n "$listed" ] || return 0
   while IFS= read -r line <&3; do
     want="${line:7:40}"; path="${line#*$'\t'}"
-    full="$pre$path"; ref="wipsub-run/$JOB_RUN_ID/$(sub_key "$full")"
+    full="$pre$path"; key="$(sub_key "$full")"; ref="wipsub-run/$JOB_RUN_ID/$key"
     have="$(git --git-dir "$JOB_ROOT/repo.git" rev-parse --verify -q "refs/heads/$ref" 2>/dev/null)"
-    if [ "$have" != "$want" ]; then log "submodule $full not synced (the controller sent no commit for it); its folder stays empty"; continue; fi
+    # a submodule the job lists (M2) must be there and be the commit it was sent: a ref is only a name, and it may have been overwritten
+    if sent="$(listed_sub "$key")"; then
+      [ "$have" = "$want" ] && [ "$sent" = "$want" ] || fail "submodule $full: its ref holds '$have', the job was given '$sent', the tree names '$want'; the run is not given what it was sent"
+    elif [ "$have" != "$want" ]; then log "submodule $full not synced (the controller sent no commit for it); its folder stays empty"; continue; fi
     sd="$dir/$path"
     if [ ! -d "$sd/.git" ]; then mkdir -p "$sd"; git init -q "$sd" && git -C "$sd" remote add origin "$JOB_ROOT/repo.git" || fail "git init of submodule $full failed"; fi
     git -C "$sd" config core.autocrlf "$JOB_AUTOCRLF"
     check_poller
     run_sync git -C "$sd" fetch -q --no-recurse-submodules origin "+refs/heads/$ref:refs/remotes/origin/$ref" || fail "git fetch of submodule $full failed"
     run_sync git -C "$sd" checkout -q -f --detach "refs/remotes/origin/$ref" || fail "git checkout of submodule $full failed"
+    sub_head="$(git -C "$sd" rev-parse HEAD 2>/dev/null)"
+    [ "$sub_head" = "$want" ] || fail "submodule $full: the checkout is at '$sub_head', not at the commit the tree names ('$want')"
+    [ "$JOB_CHECKOUT" = per-run ] && clear_leftovers "$sd"
+    set_base_refs "$sd" "$want" "$(sub_key "$JOB_WORKTREE")-$key"
     git -C "$sd" update-ref -d "refs/remotes/origin/$ref" 2>/dev/null
     log "submodule $full at ${want:0:10}"
     sync_subs "$sd" "$full/"
@@ -460,17 +499,6 @@ sync_subs() {
 $listed
 EOF
 }
-# The run's own refs in repo.git (the worktree's commit and each submodule's) are deleted once the checkout has read them: a run that dies leaves them to the agent's prune.
-# Never fails the run; a git that hangs on it is no worse than one in the sync (the stop ends the runner by pid).
-remove_run_refs() {
-  local r
-  [ -f "$JOB_ROOT/repo.git/HEAD" ] || return 0
-  git --git-dir "$JOB_ROOT/repo.git" for-each-ref --format='%(refname)' "refs/heads/wip-run/$JOB_RUN_ID" "refs/heads/wipsub-run/$JOB_RUN_ID" 2>/dev/null | while read -r r; do
-    [ -n "$r" ] && git --git-dir "$JOB_ROOT/repo.git" update-ref -d "$r" 2>/dev/null
-  done
-  return 0
-}
-
 log "run $JOB_RUN_ID on $(hostname -s), worktree $JOB_WORKTREE"
 mkdir -p "$JOB_ROOT/lock" "$JOB_ROOT/slot"
 if [ "$JOB_CHECKOUT" != per-run ]; then
@@ -529,7 +557,10 @@ run_sync git -C "$WT" checkout -q -f --detach "refs/remotes/origin/$JOB_REF" || 
 # ref is not this run's). Infrastructure, with the two shas: the job moves on.
 head_sha="$(git -C "$WT" rev-parse HEAD 2>/dev/null)"
 [ -n "$JOB_COMMIT" ] && [ "$head_sha" = "$JOB_COMMIT" ] || fail "the checkout is at '$head_sha', not at the commit this run was given ('$JOB_COMMIT'; ref $JOB_REF)"
-git -C "$WT" update-ref -d "refs/remotes/origin/$JOB_REF" 2>/dev/null      # the folder keeps no tracking ref per run (HEAD is detached at the commit)
+[ "$JOB_CHECKOUT" = per-run ] && clear_leftovers "$WT"
+# the checkout is verified: the commit becomes the negotiation base of the next push and fetch (kept in repo.git and in the folder), the run's own tracking ref goes
+set_base_refs "$WT" "$head_sha" "$(sub_key "$JOB_WORKTREE")"
+git -C "$WT" update-ref -d "refs/remotes/origin/$JOB_REF" 2>/dev/null
 sync_subs "$WT" ""
 remove_run_refs
 check_poller

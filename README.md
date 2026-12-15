@@ -55,7 +55,7 @@ With no worker the jobs run on the controller, under the dispatcher's rules
 | Command | Does |
 |---|---|
 | `mq job [switches] -- <command>` | run a command on a free machine of the queue; `-Plan`, `-Status`, `-Prune`, `-History`, `-SelfTest` ([docs/scheduler.md](docs/scheduler.md#the-cli-mq-job)) |
-| `mq remote [switches] -- <command>` | run or follow one command on one named machine; `-Probe`, `-Attach`, `-Stop`, `-DryRun` ([docs/transport.md](docs/transport.md#mq-remote)) |
+| `mq remote [switches] -- <command>` | run or follow one command on one named machine; `-Probe`, `-Attach`, `-Stop`, `-DryRun` ([docs/transport/mq-remote.md](docs/transport/mq-remote.md#mq-remote)) |
 | `mq machine list\|probe` and `add\|remove\|disable\|enable\|import` | the workers ([docs/machines.md](docs/machines.md)) |
 
 Exit codes: 0 done; the command's own code when it fails; 1 bad use or a refusal; 3 infrastructure (no machine can take
@@ -74,7 +74,7 @@ paths](docs/config.md), [classes and the dispatcher](docs/scheduler.md), [how a 
 - A job runs any command you give it as the worker's ssh user. Only add machines you trust with your source tree.
 - The sync sends the working tree, so it refuses untracked secrets: `*.exe *.dll *.node *.pdb *.run *.idx *.dmp *.etl
   .env*`, the project's `SyncDenyPath` and files over `SyncMaxMb`. Details and `-AllowUntracked`:
-  [docs/transport.md](docs/transport.md#mq-remote).
+  [docs/transport/mq-remote.md](docs/transport/mq-remote.md#mq-remote).
 - Addresses, user names and key files live in `~/.ssh/config` only, never in the machine files.
 - Calls use `BatchMode=yes`: key login is required, a password prompt never appears.
 

@@ -25,11 +25,12 @@ path_append() {
   export PATH
 }
 path_append "${PATH_APPEND:-}"
-# A run id becomes a folder name: only the generated shape (yyyymmdd-hhmmss-xxxx, x = hex) is accepted.
+# A run id becomes a folder name: only the generated shape (yyyymmdd-hhmmss-xxxxxxxx, x = hex; 4 hex digits of the older controllers are accepted too) is accepted.
 case "$ACTION" in
 start|poll|stop)
   case "$RUN_ID" in
   [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+  [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
   *) echo 'RC-FAIL bad run id'; exit 3 ;;
   esac ;;
 esac
@@ -153,6 +154,16 @@ remove_run_locks() {
     [ -n "$d" ] && [ -d "$d" ] && [ "$(small "$d/pid" | cut -d' ' -f1)" = "$1" ] && rm -rf "$d"
   done < "$RD/held"
 }
+# The first 8 bytes (16 hex) of the SHA-1 of $1: the key of a worktree (a submodule's path), as the controller and the runner compute it.
+sub_key() { printf %s "$1" | shasum | cut -c1-16; }
+# The refs a run pushed to repo.git (wip-run/<run id>, wipsub-run/<run id>/<key>) when its runner was ended without its own cleanup (killed by pid, or gone): one git call, bounded by this
+# call's own watchdog. $1 = the run id. Never fails.
+remove_run_refs_of() {
+  local gd="$ROOT/repo.git"
+  [ -f "$gd/HEAD" ] || return 0
+  git --git-dir "$gd" for-each-ref --format='delete %(refname)' "refs/heads/wip-run/$1" "refs/heads/wipsub-run/$1" 2>/dev/null | git --git-dir "$gd" update-ref --stdin 2>/dev/null
+  return 0
+}
 
 # A lock is a folder made atomically (mkdir) with its owner `<pid> <start>` inside (the same as the runner's). $1 = the folder, $PME = this
 # process's name. A stale lock (its owner is gone) is taken over by renaming it away. 0 = taken, 1 = held by a live owner.
@@ -251,6 +262,7 @@ prepare)
     kill_child "$rd0"
     kill_sync_of "$rd0"
     [ -n "${pt0%% *}" ] && remove_run_locks "${pt0%% *}"
+    remove_run_refs_of "$(basename "$rd0")"
     echo 'remote: the runner is gone (machine restarted or runner killed); prepare closed the run' >> "$rd0/log"
     write_exit 'runner gone (machine restarted or runner killed)' 3
   done
@@ -275,12 +287,24 @@ start)
     done
     return 1
   }
+  # 0 when the job file in this run folder is the job this call carries (the retry of a start whose answer was lost sends the very same text), 1 when it is another job's.
+  job_is_ours() {
+    local t rc=1
+    t="$(mktemp)" || return 0
+    printf %s "$JOB_B64" | base64 -D > "$t" 2>/dev/null && cmp -s "$t" "$RD/job.sh" && rc=0
+    rm -f "$t"
+    return $rc
+  }
   # The claim: only the call whose mkdir succeeds starts a runner. `mq remote` repeats `start` with the same run id when ssh ends with 255 (the
   # answer of the first call was lost while it still ran): that call finds the claim, waits for the runner's pid and answers with it.
   if ! mkdir "$RD/claim" 2>/dev/null; then
     # mkdir fails because the claim EXISTS (an earlier start made it), or for another reason (the run folder refuses new files: no room, no permission): the other reason
     # ends at once, there is nobody to wait for. An empty folder this call made is removed.
     if [ ! -d "$RD/claim" ]; then rmdir "$RD" 2>/dev/null; echo "RC-FAIL cannot write the run folder $RD (no room or no permission)"; exit 3; fi
+    # M1: the claim is another JOB's when its job file is not this one (two controllers drew one run id): this start must never answer that run's pid. The first start writes the
+    # job file within a moment of its claim: waited for up to 10 s; the job file is compared whole (the retry of a lost answer sends the very same one).
+    n=0; while [ ! -s "$RD/job.sh" ] && [ "$n" -lt 33 ] && [ ! -f "$RD/exit" ]; do sleep 0.3; n=$((n + 1)); done
+    if [ -s "$RD/job.sh" ] && ! job_is_ours; then echo 'RC-FAIL run id taken by another job'; exit 3; fi
     if w="$(wait_runner_pid 150)"; then echo "RC-STARTED $w"; exit 0; fi
     echo 'RC-FAIL this run id was claimed by an earlier start that got no runner going (stopped, or no pid within 45 s)'; exit 3
   fi
@@ -315,7 +339,7 @@ poll)
   if [ -n "$ex" ] && ! [[ $ex =~ ^-?[0-9]{1,9}$ ]]; then ex=3; infra='runner exit file unreadable'; fi
   peak=
   [ -n "$ex" ] && peak="$(small "$RD/peak" | tr -dc '0-9')"      # the command's peak memory in MB (the runner writes it before `exit`)
-  # the usage's final tokens (the runner writes the line before `exit`), joined by `,`: what the command's tree really used (docs/transport.md, "Usage")
+  # the usage's final tokens (the runner writes the line before `exit`), joined by `,`: what the command's tree really used (docs/transport/limits-and-usage.md, "Usage")
   usage=
   if [ -n "$ex" ]; then u="$(small "$RD/usage")"; case "$u" in *final=1*) usage="$(printf %s "$u" | tr -cd 'A-Za-z0-9_.= ' | tr -s ' ' ',')" ;; esac; fi
   chunk=''; new=$OFFSET
@@ -356,6 +380,7 @@ stop)
       fi
       kill_sync_of "$RD"
       remove_run_locks "$p"
+      remove_run_refs_of "$RUN_ID"
       echo 'remote: the runner did not answer -Stop; killed by pid' >> "$RD/log"
       if [ -n "$HAND" ]; then write_exit 'stopped by hand: -Stop (the runner was killed by pid)' 130; else write_exit 'stopped by -Stop (the runner was killed by pid)'; fi
     fi
@@ -366,6 +391,7 @@ stop)
     kill_child "$RD"
     kill_sync_of "$RD"
     remove_run_locks "$p"
+    remove_run_refs_of "$RUN_ID"
     echo 'remote: -Stop found no live runner for this run (it died); only its command, if it still lived, was ended' >> "$RD/log"
     write_exit 'the runner is gone (died without writing an exit)'
     echo "RC-STOPPED $p not a live runner"
@@ -382,18 +408,23 @@ prune)
   # (it fails when anything inside is open: the folder is skipped whole) and deletes the trash; every -Apply clears leftover trash.
   # A per-run folder `<name>@<n>` has its own lock (`lock/<name>@<n>`) and is leased with its worktree `<name>`. `REFS|<n>|deleted` counts the refs that -APPLY deleted: those of dead
   # runs (wip-run/<run id>, wipsub-run/<run id>/<key>: the runner deletes them after its checkout) and of the older layout (wip/<worktree key>, wipsub/<worktree key>/<key>: one per
-  # worktree, overwritten by every run), when the commit (made by the controller just before the push) is older than 24 h: a run waits at most 10 + 10 minutes between push and fetch.
-  OLD_REFS=0
+  # worktree, overwritten by every run), when the commit (made by the controller just before the push) is older than 24 h: a run waits at most 10 minutes (worktree) + its slot limit (600 s, capped at 12 h) + 10 minutes (per-run folder) between push and fetch.
+  # `BASES|<n>|deleted` counts the negotiation refs (refs/mq-base/<key of the worktree>[-<key of a submodule>], docs/transport/sync.md) of worktrees that have no folder left, deleted
+  # after the folders were (a worktree the pruned run just removed loses its base at once). All deletions of a kind are one `git update-ref --stdin`.
+  OLD_REFS=0; OLD_BASES=0
   if [ -f "$ROOT/repo.git/HEAD" ]; then
     REF_CUT=$(( $(date +%s) - 86400 ))
     REF_LIST="$(git --git-dir "$ROOT/repo.git" for-each-ref '--format=%(refname) %(committerdate:unix)' refs/heads/wip-run refs/heads/wipsub-run refs/heads/wip refs/heads/wipsub 2>/dev/null)"
+    DELFILE="$(mktemp)"
     while read -r rname rts; do
       [ -n "$rname" ] && [ "${rts:-0}" -le "$REF_CUT" ] 2>/dev/null || continue
       OLD_REFS=$((OLD_REFS + 1))
-      [ "${APPLY:-0}" = 1 ] && git --git-dir "$ROOT/repo.git" update-ref -d "$rname" 2>/dev/null
+      echo "delete $rname" >> "$DELFILE"
     done <<EOF
 $REF_LIST
 EOF
+    [ "${APPLY:-0}" = 1 ] && [ -s "$DELFILE" ] && git --git-dir "$ROOT/repo.git" update-ref --stdin < "$DELFILE" 2>/dev/null
+    rm -f "$DELFILE"
   fi
   KEEPFILE="$(mktemp)"
   printf %s "$KEEP_B64" | base64 -D | tr 'A-Z' 'a-z' | tr -d '\r' > "$KEEPFILE"
@@ -442,6 +473,27 @@ EOF
     echo "WT|$n|$mb|$t|$st|$del"
   done
   rm -f "$TMP" "$KEEPFILE"
+  if [ -f "$ROOT/repo.git/HEAD" ]; then
+    # the keys of the worktrees that still have a folder (a per-run folder `<key>@<n>` counts for `<key>`)
+    HAVE_KEYS=" "
+    for d in "$ROOT"/wt/*; do
+      [ -d "$d" ] || continue
+      n="$(basename "$d")"
+      HAVE_KEYS="$HAVE_KEYS$(sub_key "$n") $(sub_key "${n%@*}") "
+    done
+    DELFILE="$(mktemp)"
+    while read -r bname; do
+      [ -n "$bname" ] || continue
+      bk="${bname#refs/mq-base/}"; bk="${bk:0:16}"
+      case "$HAVE_KEYS" in *" $bk "*) continue ;; esac
+      OLD_BASES=$((OLD_BASES + 1)); echo "delete $bname" >> "$DELFILE"
+    done <<EOF
+$(git --git-dir "$ROOT/repo.git" for-each-ref '--format=%(refname)' refs/mq-base 2>/dev/null)
+EOF
+    [ "${APPLY:-0}" = 1 ] && [ -s "$DELFILE" ] && git --git-dir "$ROOT/repo.git" update-ref --stdin < "$DELFILE" 2>/dev/null
+    rm -f "$DELFILE"
+  fi
+  echo "BASES|$OLD_BASES|$([ "${APPLY:-0}" = 1 ] && echo deleted || echo stale)"
   echo "REFS|$OLD_REFS|$([ "${APPLY:-0}" = 1 ] && echo deleted || echo stale)"
   echo "RC-OK pruned"
   ;;
@@ -469,7 +521,7 @@ probe)
       runner_state "$(small "$r/pid")" "$r"
       if [ $? -ne 1 ]; then   # unreadable counts as alive
         runners=$((runners + 1))
-        # what that run's tree uses now (its `usage` file, docs/transport.md "Usage"): one `run=` line per live run that has one
+        # what that run's tree uses now (its `usage` file, docs/transport/limits-and-usage.md "Usage"): one `run=` line per live run that has one
         small "$r/usage" | tr ' ' '\n' | awk -F= -v id="$(basename "$r")" '
           $1 ~ /^(mem_mb|mem_max60_mb|peak_mb|cores30|run_sec)$/ && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { v[$1] = $2 }
           END { if ("mem_mb" in v) { s = "run=" id; n = split("mem_mb mem_max60_mb peak_mb cores30 run_sec", k, " "); for (i = 1; i <= n; i++) if (k[i] in v) s = s " " k[i] "=" v[k[i]]; print s } }'

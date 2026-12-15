@@ -1,5 +1,5 @@
 # runner.ps1 -- runs ONE job detached on a Windows build machine (PowerShell 5.1). agent.ps1 starts it with
-# Win32_Process.Create, so the end of the SSH session does not kill it. It reads <RunDir>\job.json (docs/transport.md) and writes
+# Win32_Process.Create, so the end of the SSH session does not kill it. It reads <RunDir>\job.json (docs/transport/runner.md) and writes
 # <RunDir>\{pid,state,heartbeat,polled,log,exit,infra,held,peak,usage}. The exit file holds the command's exit code, or 3 when the runner itself
 # ended the run (worktree locked, no slot, sync failed, stopped, busy flag, nobody polling, the job object helper or the runner's own start
 # time unusable): infrastructure, not a test result; then <RunDir>\infra holds the reason.
@@ -229,7 +229,7 @@ public static class MqJob {
         }
     }
     // The memory the job's processes hold now, in MB: the sum of PrivateUsage (committed, private bytes) over its pids. A process that cannot be opened
-    // (it ended, or another user's) counts 0. This is the Windows figure of the learning key (docs/transport.md, "Usage").
+    // (it ended, or another user's) counts 0. This is the Windows figure of the learning key (docs/transport/limits-and-usage.md, "Usage").
     [StructLayout(LayoutKind.Sequential)] struct PMC { public uint cb; public uint PageFaultCount; public UIntPtr PeakWorkingSetSize; public UIntPtr WorkingSetSize; public UIntPtr QuotaPeakPagedPoolUsage; public UIntPtr QuotaPagedPoolUsage; public UIntPtr QuotaPeakNonPagedPoolUsage; public UIntPtr QuotaNonPagedPoolUsage; public UIntPtr PagefileUsage; public UIntPtr PeakPagefileUsage; public UIntPtr PrivateUsage; }
     [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
     [DllImport("psapi.dll", SetLastError = true)] static extern bool GetProcessMemoryInfo(IntPtr process, ref PMC counters, uint size);
@@ -472,7 +472,7 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
     # Durations here are a Stopwatch's seconds (monotonic: the daylight-saving step or a clock set back moves none of them); the age of a FILE is UTC against UTC.
     $t0 = $null; $samples = New-Object Collections.ArrayList; $clk = [Diagnostics.Stopwatch]::StartNew()
     function Get-AgeSeconds([datetime]$nowUtc, [datetime]$fileUtc) { [Math]::Max(0.0, ($nowUtc.ToUniversalTime() - $fileUtc.ToUniversalTime()).TotalSeconds) }
-    # The usage sampler (docs/transport.md, "Usage"): every loop (2 s) while the state is `running`, whatever the hang rule says. It keeps the last 30 samples (60 s)
+    # The usage sampler (docs/transport/limits-and-usage.md, "Usage"): every loop (2 s) while the state is `running`, whatever the hang rule says. It keeps the last 30 samples (60 s)
     # of the command's tree: committed memory, the job's CPU time. `<RunDir>\usage` is one line of key=value tokens, rewritten whole through a rename. The numbers go to
     # $ux (shared) so the main thread can write the final line from them; $uxLock keeps a late tick from overwriting that final line.
     $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -687,7 +687,8 @@ function Invoke-Captured([string]$exe, [string[]]$a) {
 # (logged with its pid): the sync then fails as infrastructure and the job is retried. The same when the process list cannot be read. $dir is absolute.
 function Test-GitMayHoldLock([string]$dir, [string]$commandLine) {
     if (-not "$commandLine".Trim()) { return 'its command line cannot be read' }
-    if ($commandLine.IndexOf($dir, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return 'it names this folder' }
+    # (the folder's name ends there: `...\wt\k` is not named by a git working in the per-run folder `...\wt\k@1`)
+    if ([regex]::IsMatch($commandLine, [regex]::Escape($dir) + '(?=[\\/"''\s]|$)', [Text.RegularExpressions.RegexOptions]::IgnoreCase)) { return 'it names this folder' }
     $cs = @([regex]::Matches($commandLine, '(?:^|\s)-C\s+(?:"([^"]*)"|(\S+))'))
     if (-not $cs.Count) { return 'it has no -C (its working folder is not known)' }
     foreach ($c in $cs) { $p = if ($c.Groups[1].Success) { $c.Groups[1].Value } else { $c.Groups[2].Value }; if ($p -notmatch '^([A-Za-z]:[\\/]|\\\\)') { return "it has a relative -C ($p)" } }
@@ -704,27 +705,49 @@ function Remove-StaleIndexLock([string]$dir) {
         [IO.File]::Delete($lock); Log "removed a stale $lock (no live git holds it)"
     } catch { Log "index.lock in $dir not removed: $($_.Exception.Message)" }
 }
-# Submodules (docs/transport.md, "Submodules"): the controller pushed each initialised submodule's sync commit to this machine's repo.git as
+# Submodules (docs/transport/sync.md, "Submodules"): the controller pushed each initialised submodule's sync commit to this machine's repo.git as
 # refs/heads/wipsub-run/<run id>/<key of the submodule's path> (refs of this run alone), and the checked-out tree names that commit as the gitlink. Nothing here reads the
 # submodule's URL or the network: each one is a repository of its own in its folder whose origin is repo.git. A gitlink whose commit was not pushed
 # (a submodule the controller had not initialised) stays an empty folder; a pushed one that cannot be fetched or checked out fails the run (infrastructure).
 # The key is the first 8 bytes of the SHA-1 of the path from the worktree's top, with forward slashes (the controller computes the same).
 function Get-SubKey([string]$rel) { (([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($rel)) | Select-Object -First 8 | ForEach-Object { '{0:x2}' -f $_ }) -join '') }
+# The job file's `subs` (key -> sha) lists the submodules the controller pushed for this run: a listed one whose ref is missing or holds another commit, or whose checkout is not at the
+# gitlink, ends the run as infrastructure (a ref is only a name: it may have been overwritten). A gitlink the job does not list keeps "not synced" (an older controller lists none).
+$subsListed = @{}
+if ($job.subs) { foreach ($sp in $job.subs.PSObject.Properties) { $subsListed["$($sp.Name)"] = "$($sp.Value)".Trim().ToLowerInvariant() } }
+# The negotiation refs (docs/transport/sync.md, "The negotiation refs"): per worktree, in repo.git `refs/mq-base/<key of the worktree>` (and `<key>-<key of the submodule>`), in each folder
+# `refs/mq/base`: the commit of the last verified checkout. They are never checked out by name: only what the next push and fetch say they already have, so a run sends the new objects,
+# not the whole history. A hint: the HEAD check stays the guard. A failure here never fails the run.
+function Set-BaseRefs([string]$dir, [string]$sha, [string]$repoRefName) {
+    [void](Invoke-Logged git @('-C', $dir, 'update-ref', 'refs/mq/base', $sha))
+    [void](Invoke-Logged git @('--git-dir', $repo, 'update-ref', "refs/mq-base/$repoRefName", $sha))
+}
+# A per-run folder is reused by the next run that takes its number: what the last run left untracked (or ignored) is not in the commit this run was given. The owner marker stays.
+function Clear-Leftovers([string]$dir) {
+    [void](Invoke-Logged git @('-C', $dir, 'clean', '-q', '-ffdx', '-e', ".$prefix-owner"))
+}
 function Sync-Submodules([string]$dir, [string]$relPrefix) {
     $listed = Invoke-Captured git @('-c', 'core.quotepath=false', '-C', $dir, 'ls-files', '-s', '-z')
     foreach ($entry in ($listed -split "`0" | Where-Object { $_ })) {
         if (-not ($entry -cmatch '^160000 ([0-9a-f]{40}) \d\t(.+)$')) { continue }
         $want = $Matches[1]; $path = $Matches[2]
         $full = "$relPrefix$path"
-        $subRef = "wipsub-run/$($job.runId)/$(Get-SubKey $full)"
+        $key = Get-SubKey $full
+        $subRef = "wipsub-run/$($job.runId)/$key"
         $have = (Invoke-Captured git @('--git-dir', $repo, 'rev-parse', '--verify', '-q', "refs/heads/$subRef")).Trim()
-        if ($have -ne $want) { Log "submodule $full not synced (the controller sent no commit for it); its folder stays empty"; continue }
+        if ($subsListed.ContainsKey($key)) {
+            if ($have -ne $want -or $subsListed[$key] -ne $want) { throw "submodule ${full}: its ref holds '$have', the job was given '$($subsListed[$key])', the tree names '$want'; the run is not given what it was sent" }
+        } elseif ($have -ne $want) { Log "submodule $full not synced (the controller sent no commit for it); its folder stays empty"; continue }
         $sd = Join-Path $dir $path.Replace('/', '\')
         if (-not (Test-Path "$sd\.git")) { New-Item -ItemType Directory -Force $sd | Out-Null; [void](Invoke-Logged git @('-C', $sd, 'init', '-q')); [void](Invoke-Logged git @('-C', $sd, 'remote', 'add', 'origin', $repo)) }
         Remove-StaleIndexLock $sd
         [void](Invoke-Logged git @('-C', $sd, 'config', 'core.autocrlf', $job.autocrlf))
         if ((Invoke-Logged git @('-C', $sd, 'fetch', '-q', '--no-recurse-submodules', 'origin', "+refs/heads/${subRef}:refs/remotes/origin/$subRef")) -ne 0) { throw "git fetch of submodule $full failed" }
         if ((Invoke-Logged git @('-C', $sd, 'checkout', '-q', '-f', '--detach', "refs/remotes/origin/$subRef")) -ne 0) { throw "git checkout of submodule $full failed" }
+        $subHead = (Invoke-Captured git @('-C', $sd, 'rev-parse', 'HEAD')).Trim().ToLowerInvariant()
+        if ($subHead -ne $want) { throw "submodule ${full}: the checkout is at '$subHead', not at the commit the tree names ('$want')" }
+        if ($perRun) { Clear-Leftovers $sd }
+        Set-BaseRefs $sd $want "$(Get-SubKey $job.worktree)-$key"
         [void](Invoke-Logged git @('-C', $sd, 'update-ref', '-d', "refs/remotes/origin/$subRef"))
         Log "submodule $full at $($want.Substring(0, 10))"
         Sync-Submodules $sd "$full/"
@@ -814,7 +837,10 @@ try {
     # ref is not this run's). Infrastructure, with the two shas: the job moves on.
     $head = (Invoke-Captured git @('-C', $wt, 'rev-parse', 'HEAD')).Trim().ToLowerInvariant()
     if ($head -ne "$($job.commit)".Trim().ToLowerInvariant()) { throw "the checkout is at '$head', not at the commit this run was given ('$($job.commit)'; ref $ref)" }
-    [void](Invoke-Logged git @('-C', $wt, 'update-ref', '-d', "refs/remotes/origin/$ref"))      # the folder keeps no tracking ref per run (HEAD is detached at the commit)
+    if ($perRun) { Clear-Leftovers $wt }
+    # the checkout is verified: the commit becomes the negotiation base of the next push and fetch (kept in repo.git and in the folder), the run's own tracking ref goes
+    Set-BaseRefs $wt $head (Get-SubKey $job.worktree)
+    [void](Invoke-Logged git @('-C', $wt, 'update-ref', '-d', "refs/remotes/origin/$ref"))
     Sync-Submodules $wt ''
     Remove-RunRefs
     [MqJob]::EndSync()      # the sync is over: nothing of it stays in its job (a detached git gc, a child that left its parent)

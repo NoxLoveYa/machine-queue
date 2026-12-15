@@ -1,6 +1,6 @@
 # The transport without a command line: quoting, the machine object, command and job building, the calls to a machine (ssh, the bootstrap, the
 # watchdog), the plan, the parse of a poll line, the owner of a remote worktree folder (Get-RepoId and Get-DesktopWorktrees read git;
-# everything else is pure). The protocol, the run folder and the agent actions are in docs/transport.md.
+# everything else is pure). The protocol, the run folder and the agent actions are in docs/transport.md (the index of docs/transport/).
 # Dot-sourced by remote-main.ps1, the queue and the tests. Windows PowerShell 5.1 and pwsh 7.
 # Everything that travels to a remote machine is ASCII (the test checks it).
 
@@ -23,8 +23,9 @@ function Get-RemoteLogDir { Join-Path (Get-JobsDir) 'remote-logs' }
 function Q([string]$s) { "'" + [regex]::Replace($s.Replace("'", "''"), '[\u2018-\u201B]', '$0$0') + "'" }
 function QSh([string]$s) { "'" + $s.Replace("'", "'\''") + "'" }
 
-function New-RunId { (Get-Date).ToString('yyyyMMdd-HHmmss') + '-' + (-join ((1..4) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })) }
-function Test-RunId([string]$id) { $id -cmatch '^\d{8}-\d{6}-[0-9a-f]{4}\z' }
+# A run id is a date, a time and 8 random hex digits (4 before: two controllers could draw one in the same second, 1 time in 65,536). Both widths are accepted: a worker may still hold a run of an older controller.
+function New-RunId { (Get-Date).ToString('yyyyMMdd-HHmmss') + '-' + (-join ((1..8) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })) }
+function Test-RunId([string]$id) { $id -cmatch '^\d{8}-\d{6}-([0-9a-f]{4}|[0-9a-f]{8})\z' }
 
 # ---- who owns a remote worktree folder ----
 # Folder of a worktree on a machine: <leaf>-<8 hex of sha1 of the full path>, so two clones that share a leaf name never share a folder.
@@ -153,7 +154,7 @@ function Get-TestHook([string]$suffix) { [Environment]::GetEnvironmentVariable("
 function Get-AgentScript($m, [string]$action, [System.Collections.IDictionary]$vars) {
     $v = [ordered]@{ Action = $action; Root = $m.Root; MQ_PREFIX = (Get-RemotePrefix) }
     foreach ($k in $vars.Keys) { $v[$k] = $vars[$k] }
-    # The machine's own keys the agent reads (docs/transport.md): PathAppend (the folders joined by the OS's path separator), and for a probe the
+    # The machine's own keys the agent reads (docs/transport/calls.md): PathAppend (the folders joined by the OS's path separator), and for a probe the
     # machine's Heavy keys (Match and Ignore are regular expressions on a process's command line; StateGlob is a path glob of state files).
     $pa = @(@($m.PathAppend) | Where-Object { $_ })
     if ($pa.Count) { $v['PathAppend'] = $pa -join $(if ($m.Os -eq 'windows') { ';' } else { ':' }) }
@@ -194,15 +195,16 @@ function Get-ThreadCaps($m, [int]$grant) {
 # (`mq remote -Threads`): cargoBuildJobs and testThreads carry it, capped by the machine's own values (Get-ThreadCaps); `slots` is MaxJobs.
 # Every variable of the command travels as `env` (Windows JSON) or `JOB_ENV+=(NAME=value)` lines (macOS: applied to the command alone), later winning: the machine's `Env`, then the
 # thread grant (CARGO_BUILD_JOBS and RUST_TEST_THREADS, or the names of $j.ThreadEnv = @{ Build = '...'; Test = '...' }), then the job's own `-Env` pairs.
-# The machine's `PathAppend` goes into `pathAppend` / JOB_PATH_APPEND; the project's prefix into `prefix` / JOB_PREFIX (docs/transport.md).
+# The machine's `PathAppend` goes into `pathAppend` / JOB_PATH_APPEND; the project's prefix into `prefix` / JOB_PREFIX (docs/transport/runner.md).
 function New-JobFile($m, [System.Collections.IDictionary]$j) {
     # RepoId and OwnerPath go into the folder's `.<prefix>-owner` marker (prune deletes only folders that carry one). The limits are the
     # runner's: no poll for PollLimit s and the run stops (exit 3, infra); no free slot for SlotLimit s and it gives up (exit 3, infra).
     # The environment shortens them for the tests.
     $pollLimit = if ($env:MQ_REMOTE_POLL_LIMIT) { [int]$env:MQ_REMOTE_POLL_LIMIT } elseif ($j.PollLimit) { [int]$j.PollLimit } else { 300 }
-    $slotLimit = if ($env:MQ_REMOTE_SLOT_LIMIT) { [int]$env:MQ_REMOTE_SLOT_LIMIT } else { 600 }
+    # (capped at 12 h: the agent's prune deletes the refs of a run 24 h after its commit, and a run waits for a slot between its push and its fetch)
+    $slotLimit = [Math]::Min(43200, $(if ($env:MQ_REMOTE_SLOT_LIMIT) { [int]$env:MQ_REMOTE_SLOT_LIMIT } else { 600 }))
     $caps = Get-ThreadCaps $m $(if ($j.Contains('Threads') -and $j.Threads) { [int]$j.Threads } else { 0 })
-    # The runner's own watch of the running command (docs/transport.md "The hang rule"): Limit = seconds the command may run
+    # The runner's own watch of the running command (docs/transport/limits-and-usage.md "The hang rule"): Limit = seconds the command may run
     # (0 = none), IdleSeconds and IdleCpu = the hang rule (the command's tree used under IdleCpu CPU-seconds in IdleSeconds in a row; 0 = off).
     $limit = if ($j.Contains('Limit') -and $j.Limit) { [int]$j.Limit } else { 0 }
     $idleSec = if ($j.Contains('IdleSeconds') -and $j.IdleSeconds) { [int]$j.IdleSeconds } else { 0 }
@@ -213,6 +215,9 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     # wt/<worktree key>@<n>) or 'shared' (the worktree's one build folder).
     $commit = if ($j.Contains('Commit') -and $j.Commit) { "$($j.Commit)".Trim().ToLowerInvariant() } else { '' }
     $checkout = if ($j.Contains('Checkout') -and "$($j.Checkout)" -eq 'per-run') { 'per-run' } else { 'shared' }
+    # Subs = the submodules pushed for this run, key (Get-SubKey of the path) -> sha: the runner ends the run as infrastructure when a listed one is not there as sent (docs/transport/sync.md)
+    $subs = [ordered]@{}
+    if ($j.Contains('Subs') -and $j.Subs) { foreach ($k in $j.Subs.Keys) { $subs["$k"] = "$($j.Subs[$k])".Trim().ToLowerInvariant() } }
     $autocrlf = if ($m.PSObject.Properties['Autocrlf']) { "$($m.Autocrlf)" } elseif ($m.Os -eq 'windows') { 'true' } else { 'input' }
     # the command's environment: the machine's `Env`, then the thread grant, then the job's own pairs (they win)
     $envMap = [ordered]@{}
@@ -233,6 +238,7 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
         }
         # the command's own environment: the runner sets each variable before it starts the command
         if ($envMap.Count) { $o['env'] = $envMap }
+        if ($subs.Count) { $o['subs'] = $subs }
         if ($pathAppend.Count) { $o['pathAppend'] = $pathAppend }
         $o['prefix'] = Get-RemotePrefix
         foreach ($k in $script:RunnerHooks.Keys) { $h = Get-TestHook $script:RunnerHooks[$k]; if ($h) { $o[$k] = [int]$h } }
@@ -246,6 +252,7 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
         "JOB_POLL_LIMIT=$pollLimit", "JOB_SLOT_LIMIT=$slotLimit", "JOB_LIMIT=$limit", "JOB_IDLE_SECONDS=$idleSec", "JOB_IDLE_CPU=$idleCpuText", "JOB_PREFIX=$(QSh (Get-RemotePrefix))"
     )
     if ($pathAppend.Count) { $lines += "JOB_PATH_APPEND=$(QSh ($pathAppend -join ':'))" }
+    foreach ($k in $subs.Keys) { if ("$k" -cmatch '^[0-9a-f]{16}$' -and "$($subs[$k])" -cmatch '^[0-9a-f]{40}$') { $lines += "JOB_SUBS+=($k=$($subs[$k]))" } }
     foreach ($k in $script:RunnerHooks.Keys) { $h = Get-TestHook $script:RunnerHooks[$k]; if ($h) { $lines += ('JOB_' + ($k -creplace '([a-z])([A-Z])', '$1_$2').ToUpperInvariant() + '=' + [int]$h) } }
     # macOS: the variables are `JOB_ENV+=(NAME=value)` lines, which the runner hands to `env` for the command alone (an `export` line would also change the runner's own
     # `ps` start times, limits and folders: TZ, LC_ALL, JOB_LIMIT, RUNDIR ...). JOB_* and MQ_* (the runner's own names) were refused above, on both systems.
@@ -394,7 +401,7 @@ function Invoke-BoundedProcess([string]$file, [string[]]$arguments, [int]$timeou
 # infra (7th field, may be missing): the reason when the RUNNER set exit 3 itself (runner error, stopped, preempted, no poller);
 # empty = the exit code is the command's own. peak (8th, may be missing or empty): the command's peak memory in MB, once it has ended.
 # usage (9th, may be missing or empty): the final tokens of the runner's usage line joined by `,` (`final=1,run_sec=184,peak_mb=1251,peak_cores=1.4,cpu_sec=171.2,...`;
-# docs/transport.md, "Usage"), once the command has ended. A worker of before has no 9th field: nothing was measured.
+# docs/transport/limits-and-usage.md, "Usage"), once the command has ended. A worker of before has no 9th field: nothing was measured.
 # Usage: the tokens that are numbers, by name; the four figures the queue keeps are 0 when absent, garbled or negative (0 = not measured).
 function ConvertFrom-UsageText([string]$text) {
     $u = @{}
@@ -442,12 +449,12 @@ function Get-RunnerEnd($exit, [string]$infra) {
     $null
 }
 
-# ---- the sync commit, submodules included (docs/transport.md, "Submodules") ----
+# ---- the sync commit, submodules included (docs/transport/sync.md, "Submodules") ----
 # A submodule's files travel as a sync commit of its own (its HEAD + every change, in a temporary index), pushed to the machine's repo.git as
 # refs/heads/wipsub-run/<run id>/<key of its path>, and the parent's commit names it as the gitlink: the machine never reads the submodule's URL.
 # Key: the first 8 bytes (16 hex) of the SHA-1 of the path from the worktree's top, forward slashes; remote/runner.* compute the same.
 function Get-SubKey([string]$rel) { (([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($rel)) | Select-Object -First 8 | ForEach-Object { '{0:x2}' -f $_ }) -join '') }
-# The refs of ONE run (docs/transport.md, "Sync"): the worktree's commit goes to refs/heads/wip-run/<run id>, a submodule's to refs/heads/wipsub-run/<run id>/<key>. The run id
+# The refs of ONE run (docs/transport/sync.md, "Sync"): the worktree's commit goes to refs/heads/wip-run/<run id>, a submodule's to refs/heads/wipsub-run/<run id>/<key>. The run id
 # (never the worktree's name: it may hold `..`) is unique per run, so two runs of one worktree never share a ref; `wip-run/<id>` and `wipsub-run/<id>/<key>` are different
 # folders of the ref tree, so a file/folder clash is not possible. The runner deletes them after its checkout; the agent's prune deletes the leftovers of a run that died.
 function Get-RunRef([string]$runId) { "wip-run/$runId" }
@@ -565,7 +572,7 @@ function Format-Plan($m, [string]$worktree, [string]$commit, [string]$runId, [st
 }
 
 # ---- the probe and the toolchain rule ----
-# The probe's answer (`key=value` lines, docs/transport.md) as a hashtable of trimmed strings.
+# The probe's answer (`key=value` lines, docs/transport/calls.md) as a hashtable of trimmed strings.
 function Read-ProbeOutput([string]$out) {
     $kv = @{}
     foreach ($l in ($out -split "`r?`n")) { if ($l -match '^(\w+)=(.*)$') { $kv[$Matches[1]] = $Matches[2].Trim() } }

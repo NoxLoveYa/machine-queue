@@ -27,6 +27,10 @@ $cases = @(
     @{ N = 'no git runs: the lock goes'; P = @(); Keep = $false }
     @{ N = 'a git with -C of another absolute folder: the lock goes'; P = @("$git -C `"C:\other\repo`" status"); Keep = $false }
     @{ N = 'a git with -C naming this folder: the lock stays'; P = @("$git -C $wt status"); Keep = $true }
+    @{ N = 'a git in the per-run folder <folder>@1 (the folder''s name only starts with this one''s): the lock goes'; P = @("$git -C $wt@1 status"); Keep = $false }
+    @{ N = 'a git in a folder below the per-run folder <folder>@1: the lock goes'; P = @("$git -C `"$wt@1\sub`" status"); Keep = $false }
+    @{ N = 'a git in a folder below this one: the lock stays'; P = @("$git -C `"$wt\sub`" status"); Keep = $true }
+    @{ N = 'a git with this folder in quotes (and one more -C): the lock stays'; P = @("$git -C `"$wt`" -C `"C:\other`" status"); Keep = $true }
     @{ N = 'a git with no -C at all (case A: its working folder may be this one): the lock stays'; P = @("$git commit -a"); Keep = $true }
     @{ N = 'a git with a relative -C: the lock stays'; P = @("$git -C ..\wt status"); Keep = $true }
     @{ N = 'a git whose command line cannot be read: the lock stays'; P = @(''); Keep = $true }
@@ -40,6 +44,9 @@ foreach ($c in $cases) {
 New-Lock; Set-Processes @("$git commit -a"); Remove-StaleIndexLock $wt
 Assert-True (($script:logged -join ' ') -match 'stays: git pid 4242: it has no -C') 'a kept lock is logged with the pid and the reason'
 Remove-Item Function:\Get-CimInstance
+# the rule on its own: `wt\k` is not named by a git working in `wt\k@1` (L1 of the audit of M-B)
+Assert-True (-not (Test-GitMayHoldLock 'C:\r\wt\k' '"C:\Program Files\Git\cmd\git.exe" -C C:\r\wt\k@1 status')) 'Test-GitMayHoldLock: wt\k is not matched by -C C:\r\wt\k@1'
+Assert-True ([bool](Test-GitMayHoldLock 'C:\r\wt\k' 'git -C C:\r\wt\k status') -and [bool](Test-GitMayHoldLock 'C:\r\wt\k' 'git -C C:\r\wt\k') -and [bool](Test-GitMayHoldLock 'C:\r\wt\k' 'git -C "C:\r\WT\K\lib" status')) 'Test-GitMayHoldLock: wt\k is matched by -C C:\r\wt\k (followed by a space, the end, a quote or a backslash; any case)'
 
 # ---- case A for real: a live `git commit -a` in its editor, started in the folder with no -C ----
 $real = Join-Path $scratch 'real'
