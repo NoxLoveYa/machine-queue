@@ -237,20 +237,20 @@ Check 'probe: the machine''s Heavy.Match, Ignore and StateGlob are sent as Heavy
 
 # ---- dynamic jobs: MaxJobs and the capacity keys, the thread grant in the job file ----
 $c2 = @{ Default = 'both'; Machines = @{
-    both = @{ Alias = 'x'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; Slots = 1; KeepFreeGb = 6; MemGb = 32; Threads = 32; TestThreads = 16 }
+    both = @{ Alias = 'x'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; Slots = 1; KeepFreeGb = 6; MemGb = 32; Threads = 16; TestThreads = 8 }
     old = @{ Alias = 'x'; Os = 'windows'; Root = 'C:\mq'; Slots = 3 }
     none = @{ Alias = 'x'; Os = 'macos'; Root = '~/mq' }
-    t8 = @{ Alias = 'x'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 2; TestThreads = 8; CargoBuildJobs = 12 }
-    mac = @{ Alias = 'x'; Os = 'macos'; Root = '~/mq'; MaxJobs = 3; CargoBuildJobs = 4 } } }
-$mBoth = Resolve-Machine $c2 'both'; $mOld = Resolve-Machine $c2 'old'; $mNone = Resolve-Machine $c2 'none'; $mT8 = Resolve-Machine $c2 't8'; $mMac = Resolve-Machine $c2 'mac'
+    t4 = @{ Alias = 'x'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 2; TestThreads = 4; CargoBuildJobs = 6 }
+    mini = @{ Alias = 'x'; Os = 'macos'; Root = '~/mq'; MaxJobs = 3; CargoBuildJobs = 4 } } }
+$mBoth = Resolve-Machine $c2 'both'; $mOld = Resolve-Machine $c2 'old'; $mNone = Resolve-Machine $c2 'none'; $mT4 = Resolve-Machine $c2 't4'; $mMini = Resolve-Machine $c2 'mini'
 Check 'config: MaxJobs wins over Slots; Slots alone is the cap and is flagged as the old key; neither gives 1' ($mBoth.MaxJobs -eq 4 -and -not $mBoth.SlotsLegacy -and $mOld.MaxJobs -eq 3 -and $mOld.SlotsLegacy -and $mOld.Slots -eq 3 -and $mNone.MaxJobs -eq 1 -and -not $mNone.SlotsLegacy)
-Check 'config: KeepFreeGb, MemGb and Threads are read ("" when absent)' ($mBoth.KeepFreeGb -eq '6' -and $mBoth.MemGb -eq '32' -and $mBoth.Threads -eq '32' -and $mOld.KeepFreeGb -eq '' -and $mOld.MemGb -eq '' -and $mOld.Threads -eq '')
+Check 'config: KeepFreeGb, MemGb and Threads are read ("" when absent)' ($mBoth.KeepFreeGb -eq '6' -and $mBoth.MemGb -eq '32' -and $mBoth.Threads -eq '16' -and $mOld.KeepFreeGb -eq '' -and $mOld.MemGb -eq '' -and $mOld.Threads -eq '')
 $jbase = { param($g) $j = [ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') }; if ($g) { $j['Threads'] = $g }; $j }
-$jg16 = (New-JobFile $mBoth (& $jbase 16)) | ConvertFrom-Json; $jg32 = (New-JobFile $mBoth (& $jbase 32)) | ConvertFrom-Json; $jg0 = (New-JobFile $mBoth (& $jbase 0)) | ConvertFrom-Json
-$jt8 = (New-JobFile $mT8 (& $jbase 16)) | ConvertFrom-Json; $jt8n = (New-JobFile $mT8 (& $jbase 0)) | ConvertFrom-Json
-Check 'job file (Windows): the thread grant goes into env CARGO_BUILD_JOBS and RUST_TEST_THREADS, capped by the machine''s TestThreads 16 / 8 and CargoBuildJobs 12; slots = MaxJobs' ($jg16.env.CARGO_BUILD_JOBS -eq '16' -and $jg16.env.RUST_TEST_THREADS -eq '16' -and $jg16.slots -eq 4 -and $jg32.env.CARGO_BUILD_JOBS -eq '32' -and $jg32.env.RUST_TEST_THREADS -eq '16' -and $jt8.env.CARGO_BUILD_JOBS -eq '12' -and $jt8.env.RUST_TEST_THREADS -eq '8' -and $jt8.slots -eq 2)
-Check 'job file (Windows): without a grant (a direct run) the machine''s own caps stay, and no value is invented' ($null -eq $jg0.env.CARGO_BUILD_JOBS -and $jg0.env.RUST_TEST_THREADS -eq '16' -and $jt8n.env.CARGO_BUILD_JOBS -eq '12' -and $jt8n.env.RUST_TEST_THREADS -eq '8' -and $null -eq $jg0.cargoBuildJobs -and $null -eq $jg0.testThreads)
-$jsg = New-JobFile $mMac (& $jbase 6); $jsn = New-JobFile $mMac (& $jbase 0); $jsw = New-JobFile $mNone (& $jbase 0)
+$jg8 = (New-JobFile $mBoth (& $jbase 8)) | ConvertFrom-Json; $jg16 = (New-JobFile $mBoth (& $jbase 16)) | ConvertFrom-Json; $jg0 = (New-JobFile $mBoth (& $jbase 0)) | ConvertFrom-Json
+$jt4 = (New-JobFile $mT4 (& $jbase 8)) | ConvertFrom-Json; $jt4n = (New-JobFile $mT4 (& $jbase 0)) | ConvertFrom-Json
+Check 'job file (Windows): the thread grant goes into env CARGO_BUILD_JOBS and RUST_TEST_THREADS, capped by the machine''s TestThreads 8 / 4 and CargoBuildJobs 6; slots = MaxJobs' ($jg8.env.CARGO_BUILD_JOBS -eq '8' -and $jg8.env.RUST_TEST_THREADS -eq '8' -and $jg8.slots -eq 4 -and $jg16.env.CARGO_BUILD_JOBS -eq '16' -and $jg16.env.RUST_TEST_THREADS -eq '8' -and $jt4.env.CARGO_BUILD_JOBS -eq '6' -and $jt4.env.RUST_TEST_THREADS -eq '4' -and $jt4.slots -eq 2)
+Check 'job file (Windows): without a grant (a direct run) the machine''s own caps stay, and no value is invented' ($null -eq $jg0.env.CARGO_BUILD_JOBS -and $jg0.env.RUST_TEST_THREADS -eq '8' -and $jt4n.env.CARGO_BUILD_JOBS -eq '6' -and $jt4n.env.RUST_TEST_THREADS -eq '4' -and $null -eq $jg0.cargoBuildJobs -and $null -eq $jg0.testThreads)
+$jsg = New-JobFile $mMini (& $jbase 6); $jsn = New-JobFile $mMini (& $jbase 0); $jsw = New-JobFile $mNone (& $jbase 0)
 Check 'job file (macOS): JOB_ENV CARGO_BUILD_JOBS and RUST_TEST_THREADS carry the grant (6, CargoBuildJobs 4 caps the build threads), JOB_SLOTS = MaxJobs; without a grant the machine''s caps, no line when none; no JOB_CARGO_BUILD_JOBS any more' (
     $jsg -match "(?m)^JOB_SLOTS=3$" -and $jsg -match "(?m)^JOB_ENV\+=\(CARGO_BUILD_JOBS='4'\)$" -and $jsg -match "(?m)^JOB_ENV\+=\(RUST_TEST_THREADS='6'\)$" -and $jsn -match "(?m)^JOB_ENV\+=\(CARGO_BUILD_JOBS='4'\)$" -and $jsn -notmatch 'RUST_TEST_THREADS' -and $jsw -match "(?m)^JOB_SLOTS=1$" -and $jsw -notmatch 'CARGO_BUILD_JOBS' -and $jsg -notmatch 'JOB_CARGO_BUILD_JOBS|JOB_TEST_THREADS')
 $jte = (New-JobFile $mBoth ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x'); Threads = 8; ThreadEnv = @{ Build = 'BUILD_JOBS'; Test = 'TEST_THREADS' } })) | ConvertFrom-Json

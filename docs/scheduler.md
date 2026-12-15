@@ -411,7 +411,7 @@ command that exits 3 by itself is a result (its attempt ended with `infra = fals
 `mq job -SelfTest` builds a fake root (workers `builder` and `mini` with `Transport = 'fake'`, the dispatcher `desktop`, invented classes `build`, `test`, `gate`, `window`, `portable`,
 `desktop-only`), then runs real `mq job -Fake <root>` processes against it: placement, fairness, drops, busy flags, leases, the split and its admission, the dispatcher wrapper, disabled and
 invalid machines, the admission lock, exclusive drains, short-job jumps, thread caps, the journal entries. It starts real processes, so it is **refused on the dispatcher machine** (exit 2) unless
-`-Local` is given or a runner set `MQ_REMOTE_RUN` (the run id every runner exports): run it on a worker with `mq job -Machine <worker> -- powershell -NoProfile -File bin\mq.ps1 job -SelfTest`. It prints
+`-Local` is given or a runner set `MQ_REMOTE_RUN` (the run id every runner exports): run it on a worker with `mq job -Machine <worker> -- bin\mq.cmd job -SelfTest`. It prints
 `job self test: N checks, M failed` and exits with M. `-Fake <dir>` alone runs one job against such a root (the layout is in the header of `lib/job-selftest.ps1`).
 
 ## Hooks

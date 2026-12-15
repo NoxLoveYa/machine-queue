@@ -33,7 +33,7 @@ function Get-RemoteLocalLogPath([string]$machine, [string]$runId) { "logs\$machi
 function ConvertTo-EpochMs([long]$ticks) { [long]($ticks / 10000) }
 
 # ---- machines, ranking, the loop runner ----
-$mach = { param($name, $os, $extra = @{}) $r = @{ Transport = 'ssh'; Alias = $name; Os = $os; Root = $(if ($os -eq 'windows') { 'C:\mq' } else { '~/mq' }); MaxJobs = 4; MemGb = 32; Threads = 32 }; foreach ($k in $extra.Keys) { $r[$k] = $extra[$k] }; New-MachineObject $name $r (Test-MachineConfig $name $r) $false }
+$mach = { param($name, $os, $extra = @{}) $r = @{ Transport = 'ssh'; Alias = $name; Os = $os; Root = $(if ($os -eq 'windows') { 'C:\mq' } else { '~/mq' }); MaxJobs = 4; MemGb = 32; Threads = 16 }; foreach ($k in $extra.Keys) { $r[$k] = $extra[$k] }; New-MachineObject $name $r (Test-MachineConfig $name $r) $false }
 $mBuilder = & $mach 'builder' 'windows'
 $rk = Import-Ranking $rankingFile
 $mDesk = New-DispatcherMachine $rk 'C:\work\app'
@@ -77,7 +77,7 @@ CheckTry 'requeue: the lease of a given-back attempt is dropped without a record
     @(Get-HeldLeases $qd 'builder').Count -eq 0 -and @(Get-ClosedLeases $qd 'builder').Count -eq 1 -and @(Get-Tickets $qd).Count -eq 0
 }
 CheckTry 'requeue: every attempt gets the lease''s need (the thread grant) and the placement' {
-    @($script:seen | Where-Object { $_.Threads -eq 16 -and $_.Placement -eq 'only' }).Count -eq 4
+    @($script:seen | Where-Object { $_.Threads -eq 8 -and $_.Placement -eq 'only' }).Count -eq 4
 }
 $code = & $runLoop 'requeue2' 'prepared' @($mBuilder, $mDesk) $pUp (& $giveBack 1 $false)
 CheckTry "requeue: a result that has Requeue but not Abandoned is given back the same way (exit $code, calls $($script:calls -join ','))" {
@@ -91,8 +91,8 @@ $jl = @($script:jlog)
 CheckTry "journal: a job that is given back once and then runs writes the entry (project, worktree label, parent), the placement and the attempt for each try, 'abandoned' with no exit code and 'requeued: <why>' for the first, the outcome and peak memory of the second, and completes once (exit $code)" {
     $code -eq 0 -and $jl[0] -eq 'new class=prepared project=app worktree=wt-label parent=parent-1' -and
         ($jl[1..($jl.Count - 1)] -join "`n") -eq (@(
-            'placement kind=only machine=builder', 'attempt machine=builder threads=16 runId=True link=1', 'close outcome=abandoned exit=null reason=requeued: dispatcher slot taken peak=0',
-            'placement kind=only machine=builder', 'attempt machine=builder threads=16 runId=True link=1', 'close outcome=ok exit=0 reason= peak=412',
+            'placement kind=only machine=builder', 'attempt machine=builder threads=8 runId=True link=1', 'close outcome=abandoned exit=null reason=requeued: dispatcher slot taken peak=0',
+            'placement kind=only machine=builder', 'attempt machine=builder threads=8 runId=True link=1', 'close outcome=ok exit=0 reason= peak=412',
             'complete exit=0 outcome=ok reason=') -join "`n")
 }
 $code = & $runLoop 'jlabel' 'prepared' @($mBuilder, $mDesk) $pUp (& $giveBack 0) @{ Journal = $true }
@@ -430,7 +430,7 @@ CheckTry "lease run: with Journal = `$false and an ssh machine the lease names t
     $code -eq 0 -and $script:leaseSeen.Run -eq 'run-20261214-120000-ab' -and $script:leaseSeen.RunIdArg -eq 'run-20261214-120000-ab' -and $script:leaseSeen.Cwd -eq 'C:\work\app'
 }
 $code = & $runLoop 'leaserun2' 'prepared' @($mBuilder, $mDesk) $pUp $leaseAttempt (@{ Top = 'C:\work\app' } + $jx)
-CheckTry "lease run: the same with the journal on (the journal's attempt has the same run id) (exit $code)" { $code -eq 0 -and $script:leaseSeen.Run -eq 'run-20261214-120000-ab' -and @($script:jlog | Where-Object { $_ -eq 'attempt machine=builder threads=16 runId=True link=1' }).Count -eq 1 }
+CheckTry "lease run: the same with the journal on (the journal's attempt has the same run id) (exit $code)" { $code -eq 0 -and $script:leaseSeen.Run -eq 'run-20261214-120000-ab' -and @($script:jlog | Where-Object { $_ -eq 'attempt machine=builder threads=8 runId=True link=1' }).Count -eq 1 }
 $mBuilderFake = & $mach 'builder' 'windows' @{ Transport = 'fake' }
 $code = & $runLoop 'leaserun3' 'prepared' @($mBuilderFake, $mDesk) $pUp $leaseAttempt @{ Top = 'C:\work\app' }
 CheckTry "lease run: a fake machine has no run to stop: no run id, no run in the lease (exit $code)" { $code -eq 0 -and $script:leaseSeen.Run -eq '' -and $script:leaseSeen.RunIdArg -eq '' }

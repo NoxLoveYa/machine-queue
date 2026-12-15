@@ -59,8 +59,8 @@ CheckTry 'F2 tickets: a ticket with no Time, Turn or Start (an older version''s,
 CheckTry 'F2 order: Get-TicketOrder and Get-Assignments take a ticket whose Time or Turn is no number (from a caller that did not go through Get-Tickets) without throwing, and order it as time 0' {
     $mk = { param($id, $t, $turn) [pscustomobject]@{ Id = $id; Time = $t; Worktree = 'w'; Class = 'test'; Group = ''; Exclude = @(); Only = ''; Pinned = @(); Turn = $turn } }
     $ord = @(Get-TicketOrder @((& $mk 'a' 'abc' 'x'), (& $mk 'b' 5 0), (& $mk 'c' '99999999999999999999' 1)))
-    $h = @{ MemGb = 32; Threads = 32 }
-    $mb = New-MachineObject 'builder' @{ Transport = 'ssh'; Alias = 'b'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; MemGb = 32; Threads = 32 } (Test-MachineConfig 'builder' @{ Transport = 'ssh'; Alias = 'b'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; MemGb = 32; Threads = 32 }) $false
+    $h = @{ MemGb = 32; Threads = 16 }
+    $mb = New-MachineObject 'builder' @{ Transport = 'ssh'; Alias = 'b'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; MemGb = 32; Threads = 16 } (Test-MachineConfig 'builder' @{ Transport = 'ssh'; Alias = 'b'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; MemGb = 32; Threads = 16 }) $false
     $rk = Expand-RankingForMachines (Import-Ranking (Join-Path $PSScriptRoot 'fixtures\ranking.psd1')) @($mb)
     $a = Get-Assignments @((& $mk 'a' 'abc' 'x'), (& $mk 'b' 5 0)) @([pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @() }) $rk
     $ord.Count -eq 3 -and $a.Assign.Count -eq 1
