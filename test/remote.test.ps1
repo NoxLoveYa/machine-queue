@@ -164,10 +164,6 @@ $jnosub = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; 
 $jnosubm = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Commit = $sha; Command = @('x') })
 Check 'job file: the pushed submodules travel as subs (key -> sha, lower case; JOB_SUBS+=(key=sha) on macOS); none, none' (
     $jsub.subs.$subKey -eq $subSha -and $jsubm -match "(?m)^JOB_SUBS\+=\($subKey=$subSha\)$" -and $null -eq $jnosub.subs -and $jnosubm -notmatch 'JOB_SUBS')
-$rkTable = @{ Classes = @{ scr = @{ a = @{ Run = 10; Checkout = 'per-run' }; b = @{ Run = 10; Checkout = 'Shared' }; c = @{ Run = 10 }; d = @{ Run = 10; Checkout = 'PER-RUN' } }; plain = @{ a = @{ Run = 10 } } } }
-Check 'Get-ClassCheckout: per-run only where the class entry of that machine says so (any case); no entry, no class, no ranking, another value: shared' (
-    (Get-ClassCheckout 'scr' 'a' $rkTable) -eq 'per-run' -and (Get-ClassCheckout 'scr' 'd' $rkTable) -eq 'per-run' -and (Get-ClassCheckout 'scr' 'b' $rkTable) -eq 'shared' -and (Get-ClassCheckout 'scr' 'c' $rkTable) -eq 'shared' -and
-    (Get-ClassCheckout 'scr' 'zz' $rkTable) -eq 'shared' -and (Get-ClassCheckout 'plain' 'a' $rkTable) -eq 'shared' -and (Get-ClassCheckout 'nope' 'a' $rkTable) -eq 'shared' -and (Get-ClassCheckout '' 'a' $rkTable) -eq 'shared' -and (Get-ClassCheckout 'scr' 'a' $null) -eq 'shared')
 if ($bash) {
     $jf = Join-Path $work 'job.sh'; [IO.File]::WriteAllText($jf, $ju, (New-Object Text.UTF8Encoding $false))
     $r = Invoke-Bash @('-c', ". '$($jf.Replace('\', '/'))'; HOME=/h; printf '%s|' `"`$JOB_RUN_ID`" `"`${JOB_CMD[@]}`"; printf '%s' `"`$JOB_AUTOCRLF`"")

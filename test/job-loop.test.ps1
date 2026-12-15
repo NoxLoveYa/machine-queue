@@ -179,10 +179,10 @@ CheckTry "H1: a disk below MinFreeGb ends the wait after BlockedSeconds too (exi
 }
 $t = & $timed { & $runLoop 'h1-battery' 'prepared' @($mBuilder, $mDesk) ({ & $probeWith @{ Ac = 'no' } }.GetNewClosure()) $neverRuns ($jx + @{ BlockedSeconds = 1 }) }
 CheckTry "H1: on battery is the same (exit $($t.Code))" { $t.Code -eq 3 -and $script:jlog[$script:jlog.Count - 1] -match 'blocked for 1 s \(builder: on battery\)$' }
-$t = & $timed { & $runLoop 'h1-load' 'prepared' @($mBuilder, $mDesk) ({ & $probeWith @{ CpuPct = 95 } }.GetNewClosure()) $neverRuns ($jx + @{ BlockedSeconds = 1; MaxWaitSeconds = 3 }) }
-CheckTry "H1: a busy CPU is load, not a block: BlockedSeconds does not end it, the total cap MaxWaitSeconds does, with the machine's reason (exit $($t.Code) after $([int]$t.Sec) s)" {
+$t = & $timed { & $runLoop 'h1-load' 'prepared' @($mBuilder, $mDesk) ({ & $probeWith @{ CpuPct = 97; PrevCpuPct = 97 } }.GetNewClosure()) $neverRuns ($jx + @{ BlockedSeconds = 1; MaxWaitSeconds = 3 }) }
+CheckTry "H1: a CPU full in two probes in a row is load, not a block: BlockedSeconds does not end it, the total cap MaxWaitSeconds does, with the machine's reason (exit $($t.Code) after $([int]$t.Sec) s)" {
     $t.Code -eq 3 -and $t.Sec -ge 3 -and $t.Sec -lt 25 -and $script:calls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -match 'blocked for' }).Count -eq 0 -and
-        $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=waited \d+ s without a turn \(limit 3 s\): builder: cpu 95 %'
+        $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=waited \d+ s without a turn \(limit 3 s\): builder: full: '
 }
 # Q7F1: an attempt that is given back every time (the admission hook says yes, then no just before the run) used to skip the cap: the round ended in `continue` before the check
 $script:calls = @()
@@ -204,7 +204,7 @@ CheckTry "Q7F1F: a given-back attempt's seconds count as waiting: 2 s rounds und
 }
 # Q7F1F: MaxWaitSeconds 0 is "not set" (the default, 21600 s), in the loop's two checks alike: a machine busy for two rounds is waited for, a job given back twice then runs
 $script:calls = @(); $script:flap = 0
-$loadThenFree = { $script:flap++; if ($script:flap -ge 3) { & $probeWith @{} } else { & $probeWith @{ CpuPct = 95 } } }
+$loadThenFree = { $script:flap++; if ($script:flap -ge 3) { & $probeWith @{} } else { & $probeWith @{ CpuPct = 97; PrevCpuPct = 97 } } }
 $t = & $timed { & $runLoop 'q7f1f-max0-wait' 'prepared' @($mBuilder, $mDesk) $loadThenFree $neverRuns ($jx + @{ BlockedSeconds = 600; MaxWaitSeconds = 0 }) }
 CheckTry "Q7F1F: MaxWaitSeconds 0 is the default, not an end at once: a machine busy for two rounds is waited for and the job runs (exit $($t.Code), calls $($script:calls -join ','))" { $t.Code -eq 0 -and ($script:calls -join ',') -eq 'builder' }
 $script:calls = @()

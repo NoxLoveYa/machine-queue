@@ -144,8 +144,8 @@ function Invoke-JobSelfTest {
     Check 'busy: now = not free' (-not (Get-MachineFree (& $probe 'now') 'R' 0 $ranking $now).Free)
     Check 'busy: an expired until= is ignored' ((Get-MachineFree (& $probe ('drain until=' + $now.AddMinutes(-5).ToString('s'))) 'R' 0 $ranking $now).Free)
     Check 'busy: a future until= still counts' (-not (Get-MachineFree (& $probe ('drain until=' + $now.AddMinutes(5).ToString('s'))) 'R' 0 $ranking $now).Free)
-    Check 'free: CPU 40 % with no job of ours: not free (limit 30)' (-not (Get-MachineFree (& $probe 'none' 40) 'R' 0 $ranking $now).Free)
-    Check 'free: CPU 40 % with a job of ours: free (limit 70)' ((Get-MachineFree (& $probe 'none' 40) 'R' 1 $ranking $now).Free)
+    Check 'free: CPU 40 % with no job of ours: free (no idle rule; the thread room takes the foreign load off)' ((Get-MachineFree (& $probe 'none' 40) 'R' 0 $ranking $now).Free)
+    Check 'free: CPU 40 % with a job of ours: free' ((Get-MachineFree (& $probe 'none' 40) 'R' 1 $ranking $now).Free)
     Check 'free: another toolchain: not free' (-not (Get-MachineFree (& $probe) 'OTHER' 0 $ranking $now).Free)
     Check 'free: unreachable: not free' (-not (Get-MachineFree ([pscustomobject]@{ Ok = $false }) 'R' 0 $ranking $now).Free)
 

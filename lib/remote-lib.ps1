@@ -459,13 +459,7 @@ function Get-SubKey([string]$rel) { (([Security.Cryptography.SHA1]::Create().Com
 # folders of the ref tree, so a file/folder clash is not possible. The runner deletes them after its checkout; the agent's prune deletes the leftovers of a run that died.
 function Get-RunRef([string]$runId) { "wip-run/$runId" }
 function Get-SubRef([string]$runId, [string]$rel) { "wipsub-run/$runId/$(Get-SubKey $rel)" }
-# Whether the class runs in a folder of its own per run (`Checkout = 'per-run'` in the class entry of the machine, docs/scheduler.md), else the one shared build folder
-# of the worktree. $Ranking is the class table (Import-Ranking). Anything but `per-run` is 'shared'.
-function Get-ClassCheckout([string]$class, [string]$machine, $Ranking) {
-    $table = if ($Ranking -and $class -and $Ranking.Classes) { $Ranking.Classes[$class] } else { $null }
-    if ($table -and $table.ContainsKey($machine) -and $table[$machine] -is [System.Collections.IDictionary] -and $table[$machine].ContainsKey('Checkout') -and "$($table[$machine].Checkout)".Trim().ToLowerInvariant() -eq 'per-run') { return 'per-run' }
-    'shared'
-}
+# (Get-ClassCheckout, the folder mode of a class on a machine, is in lib/job-lib.ps1: the queue's decisions use it without this library.)
 
 # The repositories one sync covers: the worktree's top and, below it, every initialised submodule (nested ones too). @{ Dir; Rel; Subs; Skipped }:
 # Rel is the path from the top ('' for the top), each sub is @{ Path (from its parent); Repo }, Skipped the gitlinks of this repository with no

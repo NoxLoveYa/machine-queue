@@ -211,7 +211,8 @@ function Set-LeaseRun($lease, [string]$run, [string]$cwd) {
 # goes on, and the room counts it (Jobs above Cap: no free slot, its memory and threads reserved) until it ends. Throws a "cannot write the lease" error when the files cannot be
 # written: the caller prints it and goes on.
 # $worktreePath: the worktree's path, for the learning key (a command that names it is keyed as the queue keys it: Get-TicketNeedKeys).
-function Open-DirectLease([string]$dir, $m, [string]$runId, [string]$class, $Ranking, [string[]]$command, [string]$worktree, [string]$cwd, [string]$entryId = '', [string]$worktreePath = '', $Why = $null, [int]$lockWaitMs = 10000) {
+# $checkout: the folder mode the run uses (`mq remote -Checkout`): the lease records it (`checkout`), so the machine state's Worktrees counts the run's shared folder or not whatever its class says; '' = the class's.
+function Open-DirectLease([string]$dir, $m, [string]$runId, [string]$class, $Ranking, [string[]]$command, [string]$worktree, [string]$cwd, [string]$entryId = '', [string]$worktreePath = '', $Why = $null, [int]$lockWaitMs = 10000, [string]$checkout = '') {
     Initialize-JobsDir $dir
     $lock = Enter-AdmitLock $dir $m.Name $lockWaitMs
     try {
@@ -225,7 +226,8 @@ function Open-DirectLease([string]$dir, $m, [string]$runId, [string]$class, $Ran
         $need = Get-TicketNeed ([pscustomobject]@{ Class = $class; Command = @($command); Worktree = $worktree; NeedKey = $nk }) $m $Ranking $cap
         $info = [ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = $entryId; worktree = $worktree; class = $class; command = (@($command) -join ' '); since = (Get-Date).ToString('s'); slot = 0
             memGb = $need.MemGb; threads = $need.Threads; grant = (Get-NeedGrant $need); exclusive = [bool]$need.Exclusive; admitted = [DateTime]::UtcNow.Ticks
-            from = "$($need.From)"; runs = [int]$need.Runs; run = $runId; cwd = $cwd; direct = $true }
+            from = "$($need.From)"; runs = [int]$need.Runs; run = $runId; cwd = $cwd; direct = $true
+            checkout = $(if ($checkout -eq 'per-run' -or $checkout -eq 'shared') { $checkout } else { Get-ClassCheckout $class $m.Name $Ranking }) }
         $maxJobs = Get-MachineCap $m
         $lease = Open-Lease $dir $m.Name $maxJobs $info
         if ($lease) { $lease.Over = $false }
@@ -487,7 +489,7 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
         if ($env:MQ_ADMIT_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:MQ_ADMIT_DELAY_MS) }      # test hook: widens the window between the read and the write
         if ($afterRead) { & $afterRead }
         $tickets2 = @(Get-Tickets $dir | Where-Object { -not $_.Running })
-        $states2 = @($states | ForEach-Object { if ($_.Name -eq $m.Name) { $s2 = [pscustomobject]@{ Name = $_.Name; Free = $_.Free; FreeSlots = [Math]::Max(0, [int]$room2.Cap - [int]$room2.Jobs); Reachable = $_.Reachable; Worktrees = @($held2 | ForEach-Object { $_.worktree }); Machine = $m; Room = $room2; DispatcherHold = $(if ($null -ne $hb) { $hb } elseif ($_.PSObject.Properties['DispatcherHold']) { "$($_.DispatcherHold)" } else { '' }); Leases = @($held2); Jumps = (Read-Jumps $dir $m.Name) }
+        $states2 = @($states | ForEach-Object { if ($_.Name -eq $m.Name) { $s2 = [pscustomobject]@{ Name = $_.Name; Free = $_.Free; FreeSlots = [Math]::Max(0, [int]$room2.Cap - [int]$room2.Jobs); Reachable = $_.Reachable; Worktrees = @(Get-SharedWorktrees $held2 $m.Name $c.Ranking); Machine = $m; Room = $room2; DispatcherHold = $(if ($null -ne $hb) { $hb } elseif ($_.PSObject.Properties['DispatcherHold']) { "$($_.DispatcherHold)" } else { '' }); Leases = @($held2); Jumps = (Read-Jumps $dir $m.Name) }
                 if ($_.PSObject.Properties['Rustc']) { $s2 | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($_.Rustc)" }
                 if ($_.PSObject.Properties['Toolchains']) { $s2 | Add-Member -NotePropertyName Toolchains -NotePropertyValue $_.Toolchains }
                 $s2 } else { $_ } })
@@ -501,7 +503,7 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
             # (every transport but self and fake gets one, journal or not); `cwd` the folder the job was started from; `from` and `runs` say where the reservation came from (history, class or default; how many runs)
             $info = [ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = $ticket.Id; worktree = $c.Worktree; class = $ticket.Class; command = ($c.Command -join ' '); since = (Get-Date).ToString('s'); slot = 0
                 memGb = $need.MemGb; threads = $need.Threads; grant = (Get-NeedGrant $need); exclusive = [bool]$need.Exclusive; admitted = [DateTime]::UtcNow.Ticks
-                from = "$($need.From)"; runs = [int]$need.Runs }
+                from = "$($need.From)"; runs = [int]$need.Runs; checkout = (Get-ClassCheckout "$($ticket.Class)" $m.Name $c.Ranking) }
             # (the self test's fake machines have none, but MQ_FAKE_LEASE_RUN gives them one so that a scripted probe can name the run of a lease)
             $rid0 = ''; try { if ($m.Transport -notin 'self', 'fake' -or ($m.Transport -eq 'fake' -and $env:MQ_FAKE_LEASE_RUN)) { $rid0 = New-RunId } } catch { $rid0 = '' }
             if ($rid0) { $info['run'] = $rid0; $info['cwd'] = "$($c.Top)" }
@@ -673,7 +675,7 @@ function Invoke-JobQueue([hashtable]$c) {
                     if ($dt -gt 0) { $downTicks[$m.Name] = $dt }
                 }
                 $reach = if ($inMaint) { $true } else { Test-MachineReachable $probe $nowT $fb ([long]$downAt[$m.Name]) }
-                $mstate = [pscustomobject]@{ Name = $m.Name; Free = $fs.Free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $reach; Worktrees = @($held | ForEach-Object { $_.worktree }); Machine = $m; Room = $room; DispatcherHold = ''; Leases = @($held); Jumps = (Read-Jumps $dir $m.Name) }
+                $mstate = [pscustomobject]@{ Name = $m.Name; Free = $fs.Free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $reach; Worktrees = @(Get-SharedWorktrees $held $m.Name $c.Ranking); Machine = $m; Room = $room; DispatcherHold = ''; Leases = @($held); Jumps = (Read-Jumps $dir $m.Name) }
                 # (the dispatcher is this controller, whatever the probe says; an unreachable machine has no toolchain to compare)
                 if ($probe.Ok -and -not (Test-NoResourceModel $m)) {
                     $mstate | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($probe.Rustc)"

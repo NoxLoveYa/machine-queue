@@ -75,20 +75,22 @@ Check 'learned 1: the journal keeps the reservation in placement.need (1 GB, 2 t
 New-Item "$rL1\g1" -ItemType File | Out-Null
 [void](& $finish $b1)
 
-# 2. six tickets of a learned small command start within a few probes (two per probe); with learning off they run at most two at a time
+# 2. six tickets of a command known from three runs start at once (the per-probe limit does not hold a job of known size); with learning off the class value (6 GB of 10 GB) lets one job run
 $rL2 = & $newLearn 'l2'
 $rL2off = & $newLearn 'l2off' 'Learn = @{ Enabled = $false }'
-foreach ($rr in $rL2, $rL2off) { [void](& $learnOnce $rr 'S2' 'g2' 'test' 200) }
+foreach ($tag in 'S2a', 'S2b', 'S2c') { [void](& $learnOnce $rL2 $tag 'g2' 'test' 200) }
+[void](& $learnOnce $rL2off 'S2a' 'g2' 'test' 200)
 foreach ($rr in $rL2, $rL2off) { New-Item "$rr\busy\builder" -ItemType File -Force | Out-Null }
 $s2 = @(1..6 | ForEach-Object { & $session "L2$_" "L2$_" 'test' (& $gateOf $rL2 'g2') @() @{} $rL2 })
 [void](& $until { @(Get-Tickets "$rL2\state").Count -ge 6 })
 Remove-Item "$rL2\busy\builder"
 $all6 = & $until { @(& $heldOf $rL2).Count -eq 6 } 60
 $l2 = @(& $heldOf $rL2)
-# a fake probe period is one second of the leases' own `admitted` clock (ProbeEvery = 1: the probe's start is the start of the second): the leases are counted per period from their
-# admitted times, no wall clock is read. Six leases at most two per period take at least three periods; how long that took is not asserted.
-$perProbe = @($l2 | Group-Object { [long][Math]::Floor([long]$_.admitted / 10000000.0) } | ForEach-Object { $_.Count })
-Check "learned 2: six tickets of a learned 0.6 GB, 2-thread command all run at once, at most two admitted per probe, in $($perProbe.Count) probes ($($perProbe -join ','))" ($all6 -and @($l2 | Where-Object { $_.from -eq 'history' -and $_.memGb -le 1 }).Count -eq 6 -and ($perProbe | Measure-Object -Maximum).Maximum -le 2 -and $perProbe.Count -ge 3)
+# AdmitPerProbe does not count a job of known size (history of 3 runs or more, docs/scheduler.md "Admission gates"): six such leases are not held to two per probe, so all six are held at once.
+# A fake probe period is one second of the leases' own `admitted` clock (ProbeEvery = 1), so the admission times say whether the limit held them: at two per probe six leases would
+# take three periods at least. (At most two periods here, not one: the six may straddle a second's edge; the pairs of unknown jobs are tested in test/job.test.ps1, "admit (MA 3)".)
+$perProbe = @($l2 | Group-Object { [long]$_.admitted - ([long]$_.admitted % 10000000) })
+Check "learned 2: six tickets of a command known from 3 runs (0.6 GB, 2 threads) all run at once, within at most two probe periods ($($perProbe.Count))" ($all6 -and $perProbe.Count -le 2 -and @($l2 | Where-Object { $_.from -eq 'history' -and $_.runs -ge 3 -and $_.memGb -le 1 }).Count -eq 6)
 New-Item "$rL2\g2" -ItemType File | Out-Null
 $c2 = @($s2 | ForEach-Object { & $finish $_ })
 Check 'learned 2: all six end with exit 0' (($c2 | Where-Object { $_ -ne 0 }).Count -eq 0)

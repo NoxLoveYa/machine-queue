@@ -323,6 +323,8 @@ function Get-RemoteAttemptArgs($S, $m, [string[]]$cmd, $ticket, [string]$runId, 
     # the GRANT (what CARGO_BUILD_JOBS and RUST_TEST_THREADS become), not the reservation: learned history may reserve fewer threads than the class grants
     if ($need -and (Get-NeedGrant $need) -gt 0) { $a += '-Threads', "$(Get-NeedGrant $need)" }
     if (Get-AttemptInteractive $ticket.Class $m.Name $S.Ranking) { $a += '-Interactive' }
+    # a class that builds nothing runs in a folder of its own per run (Checkout = 'per-run', docs/scheduler.md); the runner's default is the shared one, so only per-run is passed
+    if ((Get-ClassCheckout $ticket.Class $m.Name $S.Ranking) -eq 'per-run') { $a += '-Checkout', 'per-run' }
     $jobEnv = Get-AttemptEnv $ticket.Class $m.Name $m $S.Ranking
     foreach ($k in $jobEnv.Keys) { $a += '-Env', "$k=$($jobEnv[$k])" }
     $a += '--'; $a += $cmd
@@ -422,7 +424,7 @@ function Show-JobStatus($S) {
     }
     $live = @($rows | Where-Object { -not $_.Absent })
     # which machine a waiting ticket holds (it fits nowhere and has waited HoldSeconds)
-    $stStates = @($live | ForEach-Object { [pscustomobject]@{ Name = $_.M.Name; Free = $_.F.Free; FreeSlots = [Math]::Max(0, [int]$_.Room.Cap - [int]$_.Room.Jobs); Reachable = $true; Worktrees = @($_.Held | ForEach-Object { $_.worktree }); Machine = $_.M; Room = $_.Room } })
+    $stStates = @($live | ForEach-Object { [pscustomobject]@{ Name = $_.M.Name; Free = $_.F.Free; FreeSlots = [Math]::Max(0, [int]$_.Room.Cap - [int]$_.Room.Jobs); Reachable = $true; Worktrees = @(Get-SharedWorktrees $_.Held $_.M.Name $S.Ranking); Machine = $_.M; Room = $_.Room } })
     $holds = (Get-Assignments @($tickets | Where-Object { -not $_.Running }) $stStates $S.Ranking @($live | ForEach-Object { $_.M.Name }) $now).Hold
     Write-JobLine 'machines:'
     foreach ($r in $rows) {

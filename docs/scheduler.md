@@ -80,7 +80,12 @@ no entry for any enabled machine fails at once with exit 3 ([Jobs that can never
 ## Is a machine free, and does the job fit
 
 - `Get-MachineFree`: reachable, a busy flag file (`drain` or `now`, optional `until=`; a flag with no `until=` has no end and is permanent, like a disable with no end), the toolchain (when the project sets `Toolchain`, the probe's must equal the controller's), disk, AC power,
-  and, with none of our jobs there, the CPU under `Free.CpuIdle`. "Free" is binary.
+  "Free" is binary. There is **no CPU rule for jobs that share a machine**: `Free.CpuIdle` (a machine over it with none of our jobs was not free) is gone, because what the CPU does beyond our jobs is already taken off the thread
+  room (`foreign` below) and a saturated machine is stopped by the CPU-full gate (`CpuFullPct`, two probes in a row). A `CpuIdle` key in an old ranking file is read without error, ignored, and `mq job -Status` warns.
+  A job that needs the **whole machine** (an `Exclusive` class, or a clamped need) keeps one CPU rule: `Free.ExclusiveCpuIdle` (default 30; 101 or more = off). It does not start while the probe's CPU is at or
+  over it (`cpu 40 % (exclusive needs under 30)`), because it measures the machine (a timing run's limits are 10-15 ms) and a foreign load makes that wrong. It is a `Test-JobFits` gate, so it applies when the
+  machine is empty of our jobs: the load is then not ours. Like the CPU-full gate it never holds the machine (a hold would only idle it) and its wait estimate is unbounded while no job of ours is there,
+  so a dispatcher may take the job (`Test-NeedHeldByForeignLoad`).
 - `Get-MachineRoom` + `Test-JobFits`: memory and threads. A job's **need** (`Get-JobNeed`) is `Needs[class]` (or `Jobs.Default`), the class entry of the machine overriding `MemGb`, `Share` or `Threads`;
   `Exclusive` takes the whole machine. The threads are `Threads` (an absolute count, at most the machine's CPUs) or `Share` (`max(1, floor(Share x CPUs))`); `Threads` wins when both are given, and a later layer
   (Default, `Needs`, the machine's entry) replaces an earlier one. A `Threads` or `Share` that is no number is ignored (the layer below it stands) and `mq job -Status` names it. The built-in `Jobs.Default` is `MemGb = 6; Threads = 2`: a class with no `Needs` entry, and an orphan with no usage sample, reserve 6 GB and 2 threads
@@ -145,7 +150,10 @@ line reserves `U.peak x 1.15` memory and `max(1, ceil(U.cores30 x 1.15))` thread
 none yet, or one of an old agent that lists no runs, reserves `Jobs.Default`. A direct run is not an orphan: it holds a lease ([Direct runs](#direct-runs-hold-a-lease)).
 
 **Admission gates** (`Test-JobFits`, none for a job that needs the whole machine except the first): `memory pressure` (macOS `mem_pressure` 2 or more: the machine is not free),
-`full: N jobs since the last probe` (at most `AdmitPerProbe` leases admitted after the probe started: a wrong estimate shows only when a probe sees the job; `AdmitPerProbe = 0` = no limit),
+`full: N jobs since the last probe` (at most `AdmitPerProbe` leases admitted after the probe started: a wrong estimate shows only when a probe sees the job; `AdmitPerProbe = 0` = no limit.
+**Only jobs of unknown size count, and only they are held:** a job is *known* when its need came from history (`from = 'history'`) **and** from at least 3 runs (the lease stores `runs`, the need has `Runs`;
+`Test-NeedKnown`). A known job neither counts toward the limit (so a burst of them is admitted in one round) nor is refused by it (after two first runs a known job is admitted). A figure from one or two
+samples can be far off, so such a job still counts and is still held, like an unseen one: a burst of them goes in pairs),
 `full: CPU 97 %` (the CPU at or over `CpuFullPct` in **two probes in a row**: one probe samples 2 s, and the probe file keeps the CPU of the probe before as `PrevCpuPct`; the first probe after a
 silence blocks nothing; `CpuFullPct = 0` = off).
 
@@ -204,6 +212,9 @@ there is under `Jobs.ShortJobSeconds` (120; `MQ_SHORT_SECONDS`) still goes first
 `Jobs.JumpBudgetSeconds` (300) of expected run time (their p90) to the holder's wait (`lease/<machine>.jumps`, under the admission lock). A hold is made only when the ticket would fit
 an emptied machine. Tickets of the `First` classes go first; those that have waited the hold time go before younger ones.
 
+**A holder that shares the machine** (a class that is not exclusive: a gate or launcher that runs beside other jobs) keeps no strict hold: any job, short or not, passes it when it still fits the room with
+the holder's need (and one more job) taken off it (`Test-JobBesideHolder`). The holder's room stays free, so it loses nothing; a job that would eat that room waits (`held for <class>`).
+
 ## Machines as the queue sees them
 
 | State | Placement |
@@ -234,7 +245,7 @@ for ever. `Get-JobBlockers` decides, each round, before and after the probes.
 | a busy flag with no `until=` (it has no end) | `busy flag (drain, no end)` |
 | the probe says the toolchain is missing or differs from the controller's (when the project sets `Toolchain`) | `toolchain missing`, `toolchain differs from the controller` |
 
-**Transient reasons** (the job waits, within the bounds below): unreachable or offline, a busy flag with an end, CPU busy, on battery, disk low, full or held (room, cap, an exclusive
+**Transient reasons** (the job waits, within the bounds below): unreachable or offline, a busy flag with an end, a CPU full in two probes (`full: CPU 97 %`), on battery, disk low, full or held (room, cap, an exclusive
 job, a hold), a maintenance window, a disable that ends within the give-up window.
 
 A machine blocked for good by its config or probe is also removed from the machines placement may use (`Get-PlacementNames`), so a class's `Fallback` or `Split` dispatcher entry takes
@@ -318,11 +329,15 @@ Queue state that cannot be written (the disk is full) ends the job with `cannot 
 
 - `Get-AttemptLimit` (`max(Factor x Run + PlusSeconds, ColdFactor x Cold)`, 0 = none), `Get-AttemptNoProgress`, `Get-AttemptLost`, `Get-AttemptInteractive`, `Get-AttemptEnv` read the class entry. The limit
   lookup is one function so a limits file can replace it later.
-- <a id="checkout"></a>**Checkout.** A class entry of a machine may say `Checkout = 'per-run'` (default `'shared'`; read by `Get-ClassCheckout` in `lib/remote-lib.ps1`, anything but `per-run` is shared). A **shared** class
+- <a id="checkout"></a>**Checkout.** A class entry of a machine may say `Checkout = 'per-run'` (default `'shared'`; read by `Get-ClassCheckout` in `lib/job-lib.ps1`, anything but `per-run` is shared). A **shared** class
   builds in the worktree's one folder `wt/<key>` on the machine, so two runs of one worktree there run one after the other (the second waits on the worktree's lock). A **per-run** class
   builds nothing that has to survive (scripts, text tests): each run gets a folder of its own, `wt/<key>@<n>` (the lowest free `n`, reused), so two runs of one worktree run side by side on one machine
   ([transport.md](transport.md#folders-shared-and-per-run)). A direct `mq remote` run reads the key from its class entry; `mq remote -Checkout per-run|shared` says it by hand (the queue passes its
   class's value that way). Admission: a machine that is running a job of the same worktree is skipped for a **shared** class only (the machine's one folder is taken); for a per-run class it is not.
+  The queue's own runs get the class's value too: `Get-ClassCheckout` (`lib/job-lib.ps1`) says it and `Get-RemoteAttemptArgs` passes `-Checkout per-run` (a shared class passes nothing).
+  **A per-run run and a shared run of one worktree never wait for each other**: the shared run takes `lock/<key>` and `wt/<key>`, the per-run one `lock/<key>@<n>` and `wt/<key>@<n>`, and each run pushes refs of its own,
+  so nothing is common to them. The machine state's `Worktrees` therefore lists only the worktrees of runs that hold their shared folder (`Get-SharedWorktrees`: a lease whose `checkout` is shared; the lease records the run's folder mode, so `mq remote -Checkout shared` on a per-run class counts and `-Checkout per-run` on a shared class does not; a lease without one is judged by its class), and a ticket
+  of a per-run class never looks at it (`Test-WorktreeTaken`). The machine's `MaxJobs`, memory and threads still bound how many run side by side.
 - An abandoned attempt: `Get-RetryAfterAbandon` says `same` (the machine again, up to 6 times when only a Fallback machine is left, else 2), `move` (the next capable machine) or `giveup` (exit 3).
 - Files in the jobs dir: `queue/<id>.json`, `lease/<machine>-<n>.lease`, `lease/<machine>.admit` (lock), `lease/<machine>.jumps`, `probe-<machine>.json` (+ `.lock`; shared by all sessions, 30 s).
 - Environment: `MQ_BLOCKED_SECONDS` (`MQ_UNREACHABLE_SECONDS`, its older name), `MQ_MAX_WAIT_SECONDS`, `MQ_PUSH_LIMIT_SECONDS`, `MQ_FALLBACK_SECONDS`, `MQ_HOLD_SECONDS`, `MQ_SHORT_SECONDS`, `MQ_SPLIT_WAIT_MINUTES`, `MQ_ADMIT_DELAY_MS` (a test hook), `MQ_REMOTE_RUN` (set by the runners; the self test reads it), `MQ_JOB_START_DELAY_MS` (a test hook: holds a dispatcher run before its exit code is read), `MQ_SELFTEST_THROW` (a test hook: the self test throws, to show an error ends it as a failure).

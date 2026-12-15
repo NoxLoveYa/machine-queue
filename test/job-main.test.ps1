@@ -126,6 +126,11 @@ $txt = @($ra.All) -join ' '
 Assert-True ($txt -notmatch '-RunId' -and $txt -notmatch '-Limit' -and $txt -match '-IdleLimit 0 -IdleCpu 2' -and $txt -match '-NoProgress 900' -and $txt -notmatch '-Threads') 'remote args: with no run id, limit or threads none is passed; with the hang rule off the class''s NoProgress is'
 $ra = Get-RemoteAttemptArgs $S $mb @('make') ([pscustomobject]@{ Id = 'id3'; Class = 'prepared' }) '' $null 0 @{ Seconds = 600; CpuSeconds = 0.5 } 'rf.json'
 Assert-True ((@($ra.All) -join ' ') -match '-IdleCpu 0\.5 ' -and (@($ra.All) -join ' ') -match '-Env APP_DATA=C:\\mq\\data -Env APP_DATA_REQUIRED=1') 'remote args: a class entry''s Env goes as -Env NAME=VALUE with {root} replaced by the machine''s root; the idle CPU keeps its decimals'
+$rankPR = Import-Ranking $rankingFile; $rankPR.Classes['prepared'].builder.Checkout = 'per-run'
+$S2 = @{} + $S; $S2.Ranking = $rankPR
+$raPR = Get-RemoteAttemptArgs $S2 $mb @('make') ([pscustomobject]@{ Id = 'id4'; Class = 'prepared' }) '20261214-120000-ab12' $null 0 @{ Seconds = 600; CpuSeconds = 2 } 'rf.json'
+$raSh = Get-RemoteAttemptArgs $S $mb @('make') ([pscustomobject]@{ Id = 'id5'; Class = 'prepared' }) '20261214-120000-ab12' $null 0 @{ Seconds = 600; CpuSeconds = 2 } 'rf.json'
+Assert-True ((@($raPR.All) -join ' ') -match ' -Checkout per-run -Env ' -and (@($raPR.All) -join ' ') -notmatch '-Checkout shared' -and (@($raSh.All) -join ' ') -notmatch '-Checkout') 'remote args: a class entry with Checkout = per-run passes -Checkout per-run (the folder per run); a shared class passes nothing (the runner''s default)'
 
 # ---- a remote attempt against a stub of `mq remote` ----
 $realRemoteScript = ${function:Invoke-RemoteScript}
@@ -268,7 +273,7 @@ try {
     $sw.Restart()
     $res3 = Invoke-JobAttempt $S3 $mb @('make') ([pscustomobject]@{ Id = 'id-m2'; Class = 'test' }) '' $null $null
     $left = @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object { $_.CommandLine -like '*-l 31337*' })
-    Assert-True ($res3.Abandoned -and $res3.Code -eq 3 -and $res3.Reason -match '^mq remote did not end within 3 s \(ended; run \d{8}-\d{6}-[0-9a-f]{4}: (stopped|the stop did not end within 3 s either)\)$' -and $sw.Elapsed.TotalSeconds -lt 60) "remote attempt: a `mq remote` that never ends is ended at the bound and the attempt is abandoned with the reason ($($res3.Reason); $([int]$sw.Elapsed.TotalSeconds) s)"
+    Assert-True ($res3.Abandoned -and $res3.Code -eq 3 -and $res3.Reason -match '^mq remote did not end within 3 s \(ended; run \d{8}-\d{6}-[0-9a-f]{8}: (stopped|the stop did not end within 3 s either)\)$' -and $sw.Elapsed.TotalSeconds -lt 60) "remote attempt: a `mq remote` that never ends is ended at the bound and the attempt is abandoned with the reason ($($res3.Reason); $([int]$sw.Elapsed.TotalSeconds) s)"
     Assert-True ($left.Count -eq 0) 'remote attempt: the processes of the ended `mq remote` (and of the stop that followed) are gone, not left running'
     $b0 = Get-RemoteAttemptBound @{} 100 60
     Assert-True ($b0 -eq 100 + 1800 + 60 + 120 -and (Get-RemoteAttemptBound @{} 0 0) -eq 21600 + 1800 + 60 + 120 -and (Get-RemoteAttemptBound @{ RemoteBound = 9 } 100 60) -eq 9) 'remote attempt: the bound is the limit (6 h when there is none) + 1800 s of waits and sync + the poll it may lose + 120 s'
