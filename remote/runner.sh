@@ -182,8 +182,11 @@ kill_sync() {
 # (below): what a run that never got that far leaves, the agent's prune deletes. One `git update-ref --stdin` in a subshell that is ended after 20 s: a git that hangs on it must not hold
 # up `finish` (which frees the locks) or the watcher. Never fails the run. (The subshell and its gits are this process's children: only ours are ended.)
 remove_run_refs() {
-  local gd="$JOB_ROOT/repo.git"
+  local gd="$JOB_ROOT/repo.git" r
   [ -f "$gd/HEAD" ] || return 0
+  # a lock file an hour old or more (a killed `update-ref` or `pack-refs` left it: no live git holds one that long) stops every delete for ever: the repository's `packed-refs.lock` and the ones under the run refs go first (as the agent's delete_refs does)
+  [ -f "$gd/packed-refs.lock" ] && [ -n "$(find "$gd/packed-refs.lock" -maxdepth 0 -mmin +60 2>/dev/null)" ] && rm -f "$gd/packed-refs.lock" && log "removed a stale packed-refs.lock (older than 1 h)"
+  for r in refs/heads/wip-run refs/heads/wipsub-run; do [ -d "$gd/$r" ] && find "$gd/$r" -type f -name '*.lock' -mmin +60 -delete 2>/dev/null; done
   capped 20 bash -c 'git --git-dir "$1" for-each-ref --format="delete %(refname)" "refs/heads/wip-run/$2" "refs/heads/wipsub-run/$2" | git --git-dir "$1" update-ref --stdin' _ "$gd" "$JOB_RUN_ID"
   [ $? -eq 124 ] && log "deleting the run's refs did not end in 20 s: ended (the agent's prune deletes them)"
   return 0
@@ -241,8 +244,23 @@ busy_now() {
   [ -z "$s" ] && return 0
   [ "$(date +%s)" -lt "$s" ]
 }
-# Seconds since somebody polled this run (agent `poll` touches <rundir>/polled).
-poll_age() { echo $(( $(date +%s) - $(stat -f %m "$RUNDIR/polled" 2>/dev/null || date +%s) )); }
+# Seconds on a clock that only goes forward (perl's CLOCK_MONOTONIC; the wall clock when perl cannot answer: then a step of the clock is not told from time that passed).
+mono_s() {
+  local t
+  [ -n "$JOB_TEST_NO_PERL" ] || t="$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%d", clock_gettime(CLOCK_MONOTONIC)' 2>/dev/null)"
+  [ -n "$t" ] && echo "$t" || date +%s
+}
+# Sets POLL_AGE: seconds since somebody polled this run. The agent's `poll` rewrites <rundir>/polled; what counts is that its stamp CHANGED, and the time since it did is read on
+# this runner's own clock that only goes forward: a step of the machine's clock (an hour forward by a time sync, say) leaves the stamp's age unchanged and made every live run read
+# "nobody polls". Each process that asks (the main flow, the heartbeat loop) keeps its own POLL_STAMP / POLL_AT; not in a `$( )`, which would lose them.
+POLL_STAMP=; POLL_AT="$(mono_s)"; POLL_AGE=0
+poll_tick() {
+  local s m
+  s="$(stat -f %m "$RUNDIR/polled" 2>/dev/null)"; m="$(mono_s)"
+  if [ -z "$s" ] || [ "$s" != "$POLL_STAMP" ]; then POLL_STAMP="$s"; POLL_AT="$m"; fi
+  POLL_AGE=$((m - POLL_AT)); [ "$POLL_AGE" -ge 0 ] || POLL_AGE=0
+}
+poll_tick      # the first reading is the runner's start (the stamp it wrote itself): the age counts from here, not from the first time somebody asks
 # Heartbeat: its own loop, so a silent compile still beats; the poller reads the file's age (the machine's own clock).
 # The same loop is the watchdog: while the command runs it stops the command's whole process tree within 2 s when the flag says `now`
 # (leaves `preempted`) or when nobody has polled for POLL_LIMIT s (leaves `nopoller`); the runner then writes exit 3 and the reason
@@ -337,7 +355,7 @@ sample_ps() { [ -n "$JOB_TEST_SAMPLE_PS_FAIL" ] && return 1; lps -axo pid=,ppid=
       # once a reason stands (preempted, nopoller, hung, limit, blind, a `stop` file) it keeps firing every loop: a child forked while the first kill ran is ended too
       if [ -f "$RUNDIR/preempted" ] || [ -f "$RUNDIR/nopoller" ] || [ -f "$RUNDIR/stop" ] || [ -f "$RUNDIR/hung" ] || [ -f "$RUNDIR/limit" ] || [ -f "$RUNDIR/blind" ]; then why=again
       elif busy_now; then tr -d '\r\n' < "$JOB_ROOT/busy" > "$RUNDIR/preempted"; why=busy
-      elif [ "$(poll_age)" -gt "$POLL_LIMIT" ]; then poll_age > "$RUNDIR/nopoller"; why=nopoller
+      elif poll_tick; [ "$POLL_AGE" -gt "$POLL_LIMIT" ]; then echo "$POLL_AGE" > "$RUNDIR/nopoller"; why=nopoller
       elif [ "${JOB_LIMIT:-0}" -gt 0 ] && [ $((now - t0)) -ge "${JOB_LIMIT:-0}" ]; then printf 'time limit %s s' "$JOB_LIMIT" > "$RUNDIR/limit"; why=limit
       elif [ -n "$blind0" ] && [ $((now - blind0)) -ge "$BLIND_MAX" ]; then printf 'watchdog: the process list cannot be read for %s s' "$((now - blind0))" > "$RUNDIR/blind"; why=blind
       elif [ -n "$have" ] && [ "${JOB_IDLE_SECONDS:-0}" -gt 0 ]; then
@@ -351,6 +369,14 @@ sample_ps() { [ -n "$JOB_TEST_SAMPLE_PS_FAIL" ] && return 1; lps -axo pid=,ppid=
         fi
       fi
       [ -n "$why" ] && killtree "$pg" "$cs"
+    elif [ -f "$RUNDIR/sync" ]; then
+      # A sync's git call is running (a fetch or checkout that hangs, a hook that never ends): a stop, the busy flag or nobody polling ends it, as the command is ended above, so the
+      # run does not hold its lock and slot for a call nobody waits for (the main flow reads the reason in check_poller / sync_fail after the call ends). Same guard as kill_sync.
+      why=
+      if [ -f "$RUNDIR/stop" ]; then why=stop
+      elif busy_now; then tr -d '\r\n' < "$JOB_ROOT/busy" > "$RUNDIR/preempted"; why=busy
+      elif poll_tick; [ "$POLL_AGE" -gt "$POLL_LIMIT" ]; then echo "$POLL_AGE" > "$RUNDIR/nopoller"; why=nopoller; fi
+      [ -n "$why" ] && kill_sync
     fi
     sleep 2
   done
@@ -394,13 +420,15 @@ owner_alive() {
   [ -z "$now" ] || [ "$now" = "$rec" ]
 }
 lock_dir() {
-  local dir=$1 text try tomb seen
+  local dir=$1 text try tomb seen age
   for try in 1 2 3; do
     if mkdir "$dir" 2>/dev/null; then echo "$ME" > "$dir/pid"; echo "$dir" >> "$RUNDIR/held"; HELD+=("$dir"); return 0; fi
     text="$(cat "$dir/pid" 2>/dev/null)"
     if [ -z "$text" ]; then
       # the owner made the folder and has not written its pid yet
-      [ $(( $(date +%s) - $(stat -f %m "$dir" 2>/dev/null || echo 0) )) -lt 10 ] && return 1
+      # (a negative age, the clock stepped back, is old: a grace that grew with the step would hold the folder for ever)
+      age=$(( $(date +%s) - $(stat -f %m "$dir" 2>/dev/null || echo 0) ))
+      [ "$age" -ge 0 ] && [ "$age" -lt 10 ] && return 1
     elif owner_alive "$text"; then
       return 1
     fi
@@ -454,13 +482,18 @@ end_command() {
 }
 check_poller() {
   local b
-  [ "$(poll_age)" -gt "$POLL_LIMIT" ] && fail "no poller for $(poll_age) s (nobody follows this run)"
+  # a `stop` (the agent writes it before it sends TERM): the run ends as a stop does, wherever it waits or has just had its sync call ended
+  [ -f "$RUNDIR/stop" ] && on_stop
+  poll_tick
+  [ "$POLL_AGE" -gt "$POLL_LIMIT" ] && fail "no poller for $POLL_AGE s (nobody follows this run)"
   # the busy flag says `now` while this run waits or syncs: nothing has started, the job moves on at once
   if busy_now; then
     b="$(tr -d '\r\n' < "$JOB_ROOT/busy")"
     log "stopped: the busy flag says '$b'; the job moves to another machine"; infra "preempted: the busy flag says '$b'"; finish 3
   fi
 }
+# A sync call that failed: when it was ended because nobody polls, the busy flag says now or a stop came (the heartbeat loop ends a call that hangs), the run says so, not "git fetch failed". $* = the text otherwise.
+sync_fail() { check_poller; fail "$*"; }
 # Submodules (docs/transport/sync.md, "Submodules"): the controller pushed each initialised submodule's sync commit to repo.git as
 # refs/heads/wipsub-run/<run id>/<key of the submodule's path> (refs of this run alone), and the checked-out tree names that commit as the gitlink. Nothing here reads the
 # submodule's URL or the network: each one is a repository of its own in its folder whose origin is repo.git. A gitlink whose commit was not pushed
@@ -504,8 +537,8 @@ sync_subs() {
     if [ ! -d "$sd/.git" ]; then mkdir -p "$sd"; git init -q "$sd" && git -C "$sd" remote add origin "$JOB_ROOT/repo.git" || fail "git init of submodule $full failed"; fi
     git -C "$sd" config core.autocrlf "$JOB_AUTOCRLF"
     check_poller
-    run_sync git -C "$sd" fetch -q --no-recurse-submodules origin "+refs/heads/$ref:refs/remotes/origin/$ref" || fail "git fetch of submodule $full failed"
-    run_sync git -C "$sd" checkout -q -f --detach "refs/remotes/origin/$ref" || fail "git checkout of submodule $full failed"
+    run_sync git -C "$sd" fetch -q --no-recurse-submodules origin "+refs/heads/$ref:refs/remotes/origin/$ref" || sync_fail "git fetch of submodule $full failed"
+    run_sync git -C "$sd" checkout -q -f --detach "refs/remotes/origin/$ref" || sync_fail "git checkout of submodule $full failed"
     sub_head="$(git -C "$sd" rev-parse HEAD 2>/dev/null)"
     [ "$sub_head" = "$want" ] || fail "submodule $full: the checkout is at '$sub_head', not at the commit the tree names ('$want')"
     [ "$JOB_CHECKOUT" = per-run ] && clear_leftovers "$sd"
@@ -569,8 +602,8 @@ if [ ! -d "$WT/.git" ]; then mkdir -p "$WT"; git init -q "$WT" && git -C "$WT" r
 printf 'repo=%s\npath=%s\nclone=%s\nname=%s\n' "$JOB_REPO_ID" "$JOB_OWNER_PATH" "$JOB_CLONE_PATH" "$(basename "$WT")" > "$WT/.$PFX-owner"
 git -C "$WT" config core.autocrlf "$JOB_AUTOCRLF"
 check_poller
-run_sync git -C "$WT" fetch -q --no-recurse-submodules origin "+refs/heads/$JOB_REF:refs/remotes/origin/$JOB_REF" || fail "git fetch failed"
-run_sync git -C "$WT" checkout -q -f --detach "refs/remotes/origin/$JOB_REF" || fail "git checkout failed"
+run_sync git -C "$WT" fetch -q --no-recurse-submodules origin "+refs/heads/$JOB_REF:refs/remotes/origin/$JOB_REF" || sync_fail "git fetch failed"
+run_sync git -C "$WT" checkout -q -f --detach "refs/remotes/origin/$JOB_REF" || sync_fail "git checkout failed"
 # The run tests exactly the commit it was given: what the ref held at the fetch must be it (a ref is only a name; the controller's push may have been overwritten or the
 # ref is not this run's). Infrastructure, with the two shas: the job moves on.
 head_sha="$(git -C "$WT" rev-parse HEAD 2>/dev/null)"

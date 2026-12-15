@@ -139,7 +139,7 @@ function New-Prelude([string]$os, [System.Collections.IDictionary]$vars) {
 # field of the job file). Never set outside the tests.
 $script:AgentHooks = [ordered]@{
     TestCimUnreadable = 'CIM_UNREADABLE'; TestPruneWaitFile = 'PRUNE_WAIT_FILE'; TestStaleShortSec = 'STALE_SHORT_SEC'; TestStaleLongSec = 'STALE_LONG_SEC'; TestBootCmd = 'BOOT_CMD'
-    TestHeavyUnreadable = 'HEAVY_UNREADABLE'; TestUsageHold = 'USAGE_HOLD'
+    TestHeavyUnreadable = 'HEAVY_UNREADABLE'; TestUsageHold = 'USAGE_HOLD'; TestDieBeforeJobRename = 'DIE_BEFORE_JOB_RENAME'
 }
 $script:RunnerHooks = [ordered]@{
     testDelayBeforeRunMs = 'DELAY_BEFORE_RUN_MS'; testDelayAfterStartMs = 'DELAY_AFTER_START_MS'; testStartUnreadable = 'START_UNREADABLE'
@@ -147,7 +147,7 @@ $script:RunnerHooks = [ordered]@{
     testDelayBeforePidMs = 'DELAY_BEFORE_PID_MS'; testDiskFull = 'DISK_FULL'
     testDelayInSyncMs = 'DELAY_IN_SYNC_MS'; testStopHeartbeat = 'STOP_HEARTBEAT'; testWatchdogThrow = 'WATCHDOG_THROW'; testWatchdogExit = 'WATCHDOG_EXIT'
     testHoldTick = 'HOLD_TICK'; testHoldFinalUsage = 'HOLD_FINAL_USAGE'; testUsageReplaceFails = 'USAGE_REPLACE_FAILS'
-    testSyncChild = 'SYNC_CHILD'; testSyncCaptureChild = 'SYNC_CAPTURE_CHILD'
+    testSyncChild = 'SYNC_CHILD'; testSyncCaptureChild = 'SYNC_CAPTURE_CHILD'; testCimHang = 'CIM_HANG'
     testHoldSync = 'HOLD_SYNC'; testDelayInTickMs = 'DELAY_IN_TICK_MS'; testDelayInSpawnMs = 'DELAY_IN_SPAWN_MS'; testSamplePsFail = 'SAMPLE_PS_FAIL'; testNoPerl = 'NO_PERL'
 }
 function Get-TestHook([string]$suffix) { [Environment]::GetEnvironmentVariable("MQ_REMOTE_TEST_$suffix") }

@@ -41,6 +41,14 @@ busy_text() { if [ -f "$ROOT/busy" ]; then b="$(small "$ROOT/busy")"; echo "${b:
 # LC_*, and a start that reads differently in the runner and here would make a live run look like a stranger's.
 lps() { /usr/bin/env -u TZ LC_ALL=C ps "$@"; }
 pstart() { lps -o lstart= -p "$1" 2>/dev/null | sed -E 's/^ +//; s/ +$//; s/ +/ /g'; }
+# This call is on record while it runs: `$ROOT/calls/<pid>` holds `<pid> <start>` of this `bash -s`, removed when the call ends (the EXIT trap; the watchdog's own kill of the call
+# is in the same trap). The cleanup of older calls (stop_stale_agent_calls) ends only a call that is on record with the start it still has: a user's own `ssh host bash -s` is never ours.
+CALLREG=
+if [ -n "$ROOT" ] && mkdir -p "$ROOT/calls" 2>/dev/null; then
+  CALL_START="$(pstart $$)"
+  [ -n "$CALL_START" ] && echo "$$ $CALL_START" > "$ROOT/calls/$$" 2>/dev/null && CALLREG="$ROOT/calls/$$"
+  [ -n "$CALLREG" ] && trap 'rm -f "$CALLREG"; kill "$MQ_DOG" 2>/dev/null' EXIT
+fi
 # $1 = a pid file's text. A lock owner: the pid lives and (when a start is recorded) has that start.
 owner_alive() {
   local p="${1%% *}" rec="${1#* }" now
@@ -146,12 +154,15 @@ kill_sync_of() {
   fi
   rm -f "$1/sync"
 }
-# Locks a dead or killed runner left (its `held` file): removed only while they still carry that runner's pid ($1).
+# Locks a dead or killed runner left (its `held` file): removed only while they still carry that runner's whole name, `<pid> <start>` as its `pid` file holds it ($1; a lock a stranger
+# took over with the same pid but another start is the stranger's). A `pid` file with no start names the pid alone.
 remove_run_locks() {
-  local d
-  [ -f "$RD/held" ] || return 0
+  local d own="$1" ownp="${1%% *}"
+  [ -n "$ownp" ] && [ -f "$RD/held" ] || return 0
   while read -r d; do
-    [ -n "$d" ] && [ -d "$d" ] && [ "$(small "$d/pid" | cut -d' ' -f1)" = "$1" ] && rm -rf "$d"
+    [ -n "$d" ] && [ -d "$d" ] || continue
+    if [ "$own" = "$ownp" ]; then [ "$(small "$d/pid" | cut -d' ' -f1)" = "$ownp" ] && rm -rf "$d"
+    else [ "$(small "$d/pid")" = "$own" ] && rm -rf "$d"; fi
   done < "$RD/held"
 }
 # The first 8 bytes (16 hex) of the SHA-1 of $1: the key of a worktree (a submodule's path), as the controller and the runner compute it.
@@ -159,9 +170,12 @@ sub_key() { printf %s "$1" | shasum | cut -c1-16; }
 # The refs a run pushed to repo.git (wip-run/<run id>, wipsub-run/<run id>/<key>) when its runner was ended without its own cleanup (killed by pid, or gone): one git call, bounded by this
 # call's own watchdog. $1 = the run id. Never fails.
 remove_run_refs_of() {
-  local gd="$ROOT/repo.git"
+  local gd="$ROOT/repo.git" f
   [ -f "$gd/HEAD" ] || return 0
-  git --git-dir "$gd" for-each-ref --format='delete %(refname)' "refs/heads/wip-run/$1" "refs/heads/wipsub-run/$1" 2>/dev/null | git --git-dir "$gd" update-ref --stdin 2>/dev/null
+  f="$(mktemp)" || return 0
+  git --git-dir "$gd" for-each-ref --format='delete %(refname)' "refs/heads/wip-run/$1" "refs/heads/wipsub-run/$1" > "$f" 2>/dev/null
+  [ -s "$f" ] && delete_refs "$f" refs/heads/wip-run refs/heads/wipsub-run > /dev/null
+  rm -f "$f"
   return 0
 }
 
@@ -183,17 +197,21 @@ run_bounded() {
   wait "$p"
 }
 # Deletes the refs named in the file $1 (one `delete <ref>` line each) from repo.git, and prints how many are gone. $2... = the ref prefixes they are under.
-# One `update-ref --stdin` is all or nothing: one ref that cannot be locked keeps every other one. So (1) a `.lock` file older than an hour under those prefixes (and refs/mq-base) goes
-# first (no live git holds a ref lock that long: the one a killed `update-ref` left, which would stop every later prune), (2) when the batch fails each ref is deleted alone, (3) the
-# count is what a new listing no longer shows. Each call is ended after 30 s / 20 s (a hook that never ends); the first one that is ended stops the rest.
+# One `update-ref --stdin` is all or nothing: one ref that cannot be locked keeps every other one. So (1) a `.lock` file older than an hour under those prefixes (and refs/mq-base), and
+# the repository's `packed-refs.lock`, go first (no live git holds a ref lock that long: the one a killed `update-ref` left, which would stop every later delete), (2) when the batch
+# fails each ref is deleted alone, (3) the count is what a new listing no longer shows. Each call is ended after 30 s / 20 s (a hook that never ends); the first one that is ended
+# stops the rest, also of later calls in this run of the agent (REFS_HUNG: `prepare` closing several dead runs waits for one hook, not for each).
 delete_refs() {
   local gd="$ROOT/repo.git" f="$1" r listed still; shift
+  [ -n "$REFS_HUNG" ] && { echo 0; return 0; }      # a deletion of this call was ended already (a hook that never ends): the next ones would wait as long again, and the prune deletes later
+  # (`packed-refs.lock` is in the repository's top folder: every delete of a packed ref needs it, and a killed `update-ref` leaves it)
+  [ -f "$gd/packed-refs.lock" ] && [ -n "$(find "$gd/packed-refs.lock" -maxdepth 0 -mmin +60 2>/dev/null)" ] && rm -f "$gd/packed-refs.lock"
   for r in "$@" refs/mq-base; do [ -d "$gd/$r" ] && find "$gd/$r" -type f -name '*.lock' -mmin +60 -delete 2>/dev/null; done
   listed="$(wc -l < "$f" | tr -d ' ')"
   if ! run_bounded 30 "$f" git --git-dir "$gd" update-ref --stdin; then
     while read -r _ r; do
       run_bounded 20 /dev/null git --git-dir "$gd" update-ref -d "$r"
-      [ $? -eq 124 ] && break
+      [ $? -eq 124 ] && { REFS_HUNG=1; break; }
     done < "$f"
   fi
   still="$(git --git-dir "$gd" for-each-ref --format='delete %(refname)' "$@" refs/mq-base 2>/dev/null | grep -cxFf "$f")"
@@ -203,12 +221,14 @@ delete_refs() {
 # A lock is a folder made atomically (mkdir) with its owner `<pid> <start>` inside (the same as the runner's). $1 = the folder, $PME = this
 # process's name. A stale lock (its owner is gone) is taken over by renaming it away. 0 = taken, 1 = held by a live owner.
 take_lock() {
-  local dir=$1 text try tomb seen
+  local dir=$1 text try tomb seen age
   for try in 1 2 3; do
     if mkdir "$dir" 2>/dev/null; then echo "$PME" > "$dir/pid"; return 0; fi
     text="$(cat "$dir/pid" 2>/dev/null)"
     if [ -z "$text" ]; then
-      [ $(( $(date +%s) - $(stat -f %m "$dir" 2>/dev/null || echo 0) )) -lt 10 ] && return 1
+      # (a negative age, the clock stepped back, is old: a grace that grew with the step would hold the folder for ever)
+      age=$(( $(date +%s) - $(stat -f %m "$dir" 2>/dev/null || echo 0) ))
+      [ "$age" -ge 0 ] && [ "$age" -lt 10 ] && return 1
     elif owner_alive "$text"; then
       return 1
     fi
@@ -245,30 +265,38 @@ EOF
 # The descendants of $1 that are not a runner (a runner's command line names bin/runner.sh: it is left alone with all it started), deepest first.
 call_tree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do ps -o command= -p "$c" 2>/dev/null | grep -q 'bin/runner\.sh' || { call_tree "$c"; echo "$c"; }; done; }
 # Leftovers of older agent calls (a call whose client died while the script blocks).
-# Ours only: a process whose command line is EXACTLY `$BOOT_CMD` (bash -s) and that is older than $STALE_LONG_SEC (every call here is judged by the
-# long limit: a call is `bash -s` whatever its timeout), with its descendants. Never this call or an ancestor of it, never a runner, never sshd. The
+# Ours only: a call that is ON RECORD (`$ROOT/calls/<pid>` = `<pid> <start>`, written by every call at its start) with the start it still has, whose command line is EXACTLY
+# `$BOOT_CMD` (bash -s) and that is older than $STALE_LONG_SEC (every call here is judged by the long limit: a call is `bash -s` whatever its timeout), with its descendants. A
+# `bash -s` nobody here registered (a user's own `ssh host bash -s`) is never touched. Never this call or an ancestor of it, never a runner, never sshd. The
 # age is wall-clock (etime): a step of the clock forward by more than the limit could make a live call look stale (the call cannot outlive its limit
 # otherwise; remote-lib.ps1 refuses a timeout that does). At most 100 per run. One `<prefix>-cleanup:` line per call, also in $ROOT/agent-cleanup.log.
 stop_stale_agent_calls() {
-  local limit="${TEST_STALE_LONG_SEC:-$STALE_LONG_SEC}" cmd="${TEST_BOOT_CMD:-$BOOT_CMD}" safe=" " x pid et cl age ids n calls=0 line
+  local limit="${TEST_STALE_LONG_SEC:-$STALE_LONG_SEC}" cmd="${TEST_BOOT_CMD:-$BOOT_CMD}" safe=" " x f rec pid st et cl age ids n calls=0 line
   [ -n "$limit" ] && [ -n "$cmd" ] || return 0
   x=$$
   while [ -n "$x" ] && [ "$x" -gt 1 ]; do safe="$safe$x "; x="$(ps -o ppid= -p "$x" 2>/dev/null | tr -d ' ')"; done
-  while read -r pid et cl; do
+  for f in "$ROOT"/calls/*; do
+    [ -f "$f" ] || continue
     [ "$calls" -lt 100 ] || break
-    [ "$cl" = "$cmd" ] || continue
+    rec="$(small "$f")"; pid="${rec%% *}"; st="${rec#* }"
+    # an entry whose process is gone, or is another process now (a reused pid), is a dead call's: dropped, nothing signalled
+    if [ -z "$pid" ] || [ "$rec" = "$pid" ] || ! kill -0 "$pid" 2>/dev/null || [ "$(pstart "$pid")" != "$st" ]; then rm -f "$f"; continue; fi
     case "$safe" in *" $pid "*) continue ;; esac
+    cl="$(ps -o command= -p "$pid" 2>/dev/null | sed -E 's/^ +//; s/ +$//')"
+    [ "$cl" = "$cmd" ] || continue
+    et="$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ')"; [ -n "$et" ] || continue
     age="$(etime_sec "$et")"
     [ "$age" -gt "$limit" ] || continue
     ids="$(call_tree "$pid" | tr '\n' ' ')"
     kill -TERM $ids "$pid" 2>/dev/null
     sleep 1
     kill -KILL $ids "$pid" 2>/dev/null
+    rm -f "$f"
     n=$(echo "$ids" | wc -w | tr -d ' '); n=$((n + 1)); calls=$((calls + 1))
     line="$PFX-cleanup: stopped leftover agent call pid $pid (age $((age / 60)) min, $n processes)"
     echo "$line"
     echo "$(date '+%Y-%m-%dT%H:%M:%S') $line" >> "$ROOT/agent-cleanup.log" 2>/dev/null
-  done < <(ps -axo pid=,etime=,command= 2>/dev/null)
+  done
   return 0
 }
 
@@ -296,16 +324,16 @@ prepare)
     RD="$rd0"
     kill_child "$rd0"
     kill_sync_of "$rd0"
-    [ -n "${pt0%% *}" ] && remove_run_locks "${pt0%% *}"
-    remove_run_refs_of "$(basename "$rd0")"
+    remove_run_locks "$pt0"
     echo 'remote: the runner is gone (machine restarted or runner killed); prepare closed the run' >> "$rd0/log"
     write_exit 'runner gone (machine restarted or runner killed)' 3
+    remove_run_refs_of "$(basename "$rd0")"      # after the exit: the run is closed whatever the repository's hooks do (one that never ends is waited for once, REFS_HUNG)
   done
   RD="$ROOT/run/$RUN_ID"
   # Old finished runs go; a run without an exit file may still be running.
   for d in $(ls -t "$ROOT/run" | tail -n +31); do [ -f "$ROOT/run/$d/exit" ] && rm -rf "$ROOT/run/$d"; done
   # Temp copies of the runner that a start left behind (it died between the write and the rename): the shared one older agents write, and the per-run ones.
-  find "$ROOT/bin" "$ROOT/run" -name 'runner.sh.*' -type f -mmin +10 -delete 2>/dev/null
+  find "$ROOT/bin" "$ROOT/run" \( -name 'runner.sh.*' -o -name 'job.sh.tmp' \) -type f -mmin +10 -delete 2>/dev/null
   echo "RC-OK busy=$(busy_text)"
   ;;
 start)
@@ -330,6 +358,12 @@ start)
     rm -f "$t"
     return $rc
   }
+  # A claim an earlier start left and died after (killed, the machine went down before its job file was whole): no job file, no pid, no exit, and the claim older than 30 s (a live start
+  # writes the job within a moment of its claim). It goes with the half-written temp files, and this start takes the claim.
+  if [ -d "$RD/claim" ] && [ ! -e "$RD/job.sh" ] && [ ! -e "$RD/pid" ] && [ ! -e "$RD/exit" ]; then
+    cm="$(stat -f %m "$RD/claim" 2>/dev/null)"
+    if [ -n "$cm" ] && [ $(( $(date +%s) - cm )) -gt 30 ]; then rm -f "$RD/job.sh.tmp" "$RD"/bin/runner.sh.* 2>/dev/null; rmdir "$RD/claim" 2>/dev/null; fi
+  fi
   # The claim: only the call whose mkdir succeeds starts a runner. `mq remote` repeats `start` with the same run id when ssh ends with 255 (the
   # answer of the first call was lost while it still ran): that call finds the claim, waits for the runner's pid and answers with it.
   if ! mkdir "$RD/claim" 2>/dev/null; then
@@ -353,7 +387,8 @@ start)
   mkdir -p "$RD/bin"
   { printf %s "$RUNNER_B64" | base64 -D > "$RT"; } 2>/dev/null && [ -s "$RT" ] && bash -n "$RT" 2>/dev/null || fail_start 'cannot write the runner'
   mv -f "$RT" "$RD/bin/runner.sh" || fail_start 'cannot write the runner'
-  { printf %s "$JOB_B64" | base64 -D > "$RD/job.sh"; } 2>/dev/null && [ -s "$RD/job.sh" ] || fail_start 'cannot write the job'
+  # the job file appears whole (a temp file, then a rename): a start killed in the middle of the write leaves no torn `job.sh` that the retried start would compare with and the runner read
+  { printf %s "$JOB_B64" | base64 -D > "$RD/job.sh.tmp"; } 2>/dev/null && [ -s "$RD/job.sh.tmp" ] && { [ -z "$TEST_DIE_BEFORE_JOB_RENAME" ] || kill -KILL $$; } && mv -f "$RD/job.sh.tmp" "$RD/job.sh" 2>/dev/null || { rm -f "$RD/job.sh.tmp"; fail_start 'cannot write the job'; }
   # nohup + caffeinate -i: survives the SSH session, and the machine does not idle-sleep while the run goes.
   nohup caffeinate -i bash "$RD/bin/runner.sh" "$RD" </dev/null >"$RD/runner.out" 2>&1 &
   started=$!
@@ -403,9 +438,10 @@ stop)
   if [ "$rs" -eq 0 ]; then
     # A live runner (same pid and start, its command line names this run): TERM, its trap ends the command's tree (TERM, KILL after
     # 5 s) and writes exit 3 itself. Only when it does not answer is it killed by pid.
-    # The runner's own worst case after TERM: the command's tree 5 s (TERM, then KILL) + the usage lock 2 s + the git sync's tree 5 s + the exit file; 20 s covers it with room.
+    # The runner's own worst case after TERM: the command's tree 5 s (TERM, then KILL) + the usage lock 2 s + the git sync's tree 5 s + the run's refs 20 s (remove_run_refs, a hook
+    # that never ends) + the exit file = 32 s; 40 s covers it with room (the call's own timeout is 60 s).
     kill -TERM "$p" 2>/dev/null
-    i=0; while [ "$i" -lt 40 ] && [ ! -f "$RD/exit" ]; do sleep 0.5; i=$((i + 1)); done
+    i=0; while [ "$i" -lt 80 ] && [ ! -f "$RD/exit" ]; do sleep 0.5; i=$((i + 1)); done
     if [ ! -f "$RD/exit" ]; then
       if is_runner "$pt" "$RD"; then
         cf="$(small "$RD/child")"; c="${cf%% *}"; cs=; [ "$cf" != "$c" ] && cs="${cf#* }"      # `child` is `<pid> <start>`
@@ -414,10 +450,10 @@ stop)
         sleep 1
       fi
       kill_sync_of "$RD"
-      remove_run_locks "$p"
-      remove_run_refs_of "$RUN_ID"
+      remove_run_locks "$pt"
       echo 'remote: the runner did not answer -Stop; killed by pid' >> "$RD/log"
       if [ -n "$HAND" ]; then write_exit 'stopped by hand: -Stop (the runner was killed by pid)' 130; else write_exit 'stopped by -Stop (the runner was killed by pid)'; fi
+      remove_run_refs_of "$RUN_ID"      # after the exit: a hook that never ends (up to 50 s) holds up nothing the run's end waits for
     fi
     echo "RC-STOPPED $p"
   else
@@ -425,10 +461,10 @@ stop)
     # (kill_child: the same pid and start `child` names), and the run is closed as infrastructure.
     kill_child "$RD"
     kill_sync_of "$RD"
-    remove_run_locks "$p"
-    remove_run_refs_of "$RUN_ID"
+    remove_run_locks "$pt"
     echo 'remote: -Stop found no live runner for this run (it died); only its command, if it still lived, was ended' >> "$RD/log"
     write_exit 'the runner is gone (died without writing an exit)'
+    remove_run_refs_of "$RUN_ID"      # after the exit (see above)
     echo "RC-STOPPED $p not a live runner"
   fi
   ;;

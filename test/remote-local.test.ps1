@@ -262,7 +262,9 @@ try {
 
     # 10. nobody polls: the runner stops its own run (limit shortened to 6 s through the job file); the probe sees the runner and the memory
     $watch = New-RunDirWatcher
-    $poller = Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"Start-Sleep -Seconds 120"') $repo @{ MQ_REMOTE_POLL_LIMIT = 6 }
+    # (the command waits on a flag file this test never makes, 600 s at most: a fixed sleep of 120 s could end by itself under load, before the runner stopped it, and the case then read an exit that was the command's)
+    function Get-FlagWaitCommand([string]$flag) { '"$i = 0; while (-not (Test-Path ''' + $flag + ''') -and $i -lt 6000) { Start-Sleep -Milliseconds 100; $i++ }"' }
+    $poller = Start-Remote @('--', 'powershell', '-NoProfile', '-Command', (Get-FlagWaitCommand (Join-Path $work 'go-nopoller'))) $repo @{ MQ_REMOTE_POLL_LIMIT = 6 }
     Check 'no poller: the run is running' (Wait-Until { $d = & $watch; $d -and ((Get-Content "$($d.FullName)\state" -ErrorAction SilentlyContinue) -eq 'running') })
     $dir = (& $watch).FullName
     $runner = [int]((Get-Content "$dir\pid") -split ' ')[0]
@@ -1643,6 +1645,97 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     [void](Wait-Remote (Start-Ps $agentStart "`"$nocFile`"" $repo @{ MQ_TEST_REPO = $repo }) 90)
     [void](Wait-Until { Test-Path "$nocRd\exit" } 60)
     Check "job.json without commit: the run ends as infrastructure and runs nothing (exit $((Read-File "$nocRd\exit")), $((Read-File "$nocRd\infra")))" ((Read-File "$nocRd\exit") -eq '3' -and (Read-File "$nocRd\infra") -match 'incomplete \(no commit\)' -and (Read-File "$nocRd\log") -notmatch 'SHOULD-NOT-RUN')
+
+    # ---- Q7T: the final release audit of the transport (area 1): no stall, no crash path ----
+    $old2h = [DateTime]::UtcNow.AddHours(-2)
+    function New-DeadRun([string]$rootDir, [string]$id) {      # a run folder whose runner is gone: a pid no process has (Windows pids are multiples of 4), no exit
+        $d = "$rootDir\run\$id"; New-Item -ItemType Directory -Force $d | Out-Null
+        [IO.File]::WriteAllText("$d\pid", '999999 123456789'); [IO.File]::WriteAllText("$d\claim", ''); [IO.File]::WriteAllText("$d\log", '')
+        $d
+    }
+    # 2. a `packed-refs.lock` that a killed git left (an hour old or more) stopped every delete of a ref for ever: the prune and the stop clear it; a fresh one stays
+    & $plSeed @($plD1, $plD2)
+    $pkL = "$zg\packed-refs.lock"; [IO.File]::WriteAllText($pkL, ''); [IO.File]::SetLastWriteTimeUtc($pkL, $old2h)
+    $q1 = (Invoke-Agent $mz 'prune' (Get-PruneVars 1) 120).Out; $q1Left = & $plLeft
+    Check "packed-refs.lock (Q7T 2): two refs older than 24 h and a 2 h old lock: prune deletes both (REFS|2|deleted) and the lock is gone (left: $($q1Left -join ' '))" ($q1 -match '(?m)^REFS\|2\|deleted' -and -not (Test-Path $pkL) -and $q1Left.Count -eq 0)
+    & $plSeed @($plD1, $plD2)
+    [IO.File]::WriteAllText($pkL, '')
+    $q2 = (Invoke-Agent $mz 'prune' (Get-PruneVars 1) 120).Out; $q2Left = & $plLeft
+    Check "packed-refs.lock (Q7T 2): a fresh lock stays (a live git may hold it): nothing is deleted (REFS|0|deleted), the refs are still there (left: $($q2Left -join ' '))" ($q2 -match '(?m)^REFS\|0\|deleted' -and (Test-Path $pkL) -and $q2Left.Count -eq 2)
+    [IO.File]::SetLastWriteTimeUtc($pkL, $old2h)
+    $kz = '20261215-120002-ee03'; $dkz = New-DeadRun $zr $kz
+    & $plSeed @("refs/heads/wip-run/$kz")
+    [void](Invoke-Agent $mz 'stop' @{ RunId = $kz } 120)
+    Check "packed-refs.lock (Q7T 2): stop of a dead run with a 2 h old lock: closed (exit 3), its ref deleted, the lock gone" ((Read-File "$dkz\exit") -eq '3' -and -not (& git --git-dir $zg rev-parse -q --verify "refs/heads/wip-run/$kz" 2>$null) -and -not (Test-Path $pkL))
+    [void](Invoke-Agent $mz 'prune' (Get-PruneVars 1) 120)      # (the two refs of the fresh-lock case go now)
+
+    # 3. a `reference-transaction` hook that never ends for the delete of a run ref: the stop of a dead run, and the prepare that closes an old dead one, end within the bound and write the exit
+    $hz = 700 + (Get-Random -Maximum 200)
+    $hr = Join-Path $root 'zhook'; $hrg = "$hr\repo.git"; New-Item -ItemType Directory -Force "$hr\run" | Out-Null
+    Write-TestFile (Join-Path $mhome 'machines\zh.psd1') "@{ Alias = 'zh'; Os = 'windows'; Root = '$hr'; MaxJobs = 1; Transport = 'local' }"
+    $mh = Resolve-Machine (Import-Machines $mhome) 'zh'
+    & { $ErrorActionPreference = 'Continue'; git init --bare -q $hrg *> $null; git -C $wH push -q --force $hrg 'HEAD:refs/heads/seed' *> $null }
+    $seedH = (& git --git-dir $hrg rev-parse refs/heads/seed 2>$null)
+    New-Item -ItemType Directory -Force "$hrg\hooks" | Out-Null
+    [IO.File]::WriteAllText("$hrg\hooks\reference-transaction", "#!/bin/sh`n[ `"`$1`" = prepared ] || exit 0`nif grep -q ' 0000000000000000000000000000000000000000 refs/heads/wip-run/'; then exec sleep $hz; fi`nexit 0`n")
+    $hs = '20261215-120003-ee04'; $hp = '20261215-120004-ee05'
+    & { $ErrorActionPreference = 'Continue'; foreach ($r in $hs, $hp) { git --git-dir $hrg update-ref "refs/heads/wip-run/$r" $seedH *> $null } }
+    $dhs = New-DeadRun $hr $hs; $dhp = New-DeadRun $hr $hp
+    [IO.File]::WriteAllText("$dhp\heartbeat", '1'); [IO.File]::SetLastWriteTimeUtc("$dhp\heartbeat", $old2h)
+    $swS = [Diagnostics.Stopwatch]::StartNew()
+    $hsOut = (Invoke-Agent $mh 'stop' @{ RunId = $hs } 150).Out
+    $hsSec = [int]$swS.Elapsed.TotalSeconds
+    Check "hung ref hook (Q7T 3): the stop of a dead run answers RC-STOPPED within the bound ($hsSec s) and has written its exit (3)" ($hsOut -match 'RC-STOPPED' -and (Read-File "$dhs\exit") -eq '3' -and $hsSec -lt 75)
+    $swP = [Diagnostics.Stopwatch]::StartNew()
+    $hpOut = (Invoke-Agent $mh 'prepare' @{ Interactive = 0 } 150).Out
+    $hpSec = [int]$swP.Elapsed.TotalSeconds
+    Check "hung ref hook (Q7T 3): the prepare closes the old dead run within the bound ($hpSec s): exit 3, RC-OK" ($hpOut -match 'RC-OK' -and (Read-File "$dhp\exit") -eq '3' -and $hpSec -lt 75)
+    Check "hung ref hook (Q7T 3): no hook process (sleep $hz) is left" (Wait-Until { @(Get-CimInstance Win32_Process -Filter "Name='sleep.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match "sleep(\.exe)?""?\s+$hz" }).Count -eq 0 } 30)
+    Remove-Item "$hrg\hooks\reference-transaction" -Force -ErrorAction SilentlyContinue
+
+    # 4. a process list (CIM) that never answers: the runner asks it in a runspace of its own and waits 25 s at most; the run ends with the command's own exit code, and says so
+    $watchC = New-RunDirWatcher
+    $swC = [Diagnostics.Stopwatch]::StartNew()
+    $rC = Wait-Remote (Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"exit 5"') $repo @{ MQ_REMOTE_TEST_CIM_HANG = 300 }) 170
+    $dC = & $watchC; $cSec = [int]$swC.Elapsed.TotalSeconds
+    Check "CIM hang (Q7T 4): the run ends with the command's exit code 5 within the bound ($cSec s) and its log says the process list did not answer" ($rC.Code -eq 5 -and $cSec -lt 150 -and $dC -and (Read-File "$($dC.FullName)\log") -match 'did not answer in 25 s' -and (Read-File "$($dC.FullName)\exit") -eq '5')
+
+    # 6. a dead run's locks go only while they carry the runner's whole name (pid AND start): the same pid with another start is another process's lock
+    $kl = '20261215-120005-ee06'; $dkl = New-DeadRun $zr $kl
+    New-Item -ItemType Directory -Force "$zr\lock\zk-a", "$zr\lock\zk-b" | Out-Null
+    [IO.File]::WriteAllText("$zr\lock\zk-a\pid", '999999 123456789'); [IO.File]::WriteAllText("$zr\lock\zk-b\pid", '999999 987654321')
+    [IO.File]::WriteAllLines("$dkl\held", @("$zr\lock\zk-a", "$zr\lock\zk-b"))
+    [void](Invoke-Agent $mz 'stop' @{ RunId = $kl } 120)
+    Check 'locks of a dead run (Q7T 6): the lock with the runner''s pid and start is freed, the one with the same pid and another start is kept (exit 3)' ((Read-File "$dkl\exit") -eq '3' -and -not (Test-Path "$zr\lock\zk-a") -and (Test-Path "$zr\lock\zk-b"))
+    Remove-Item -Recurse -Force "$zr\lock\zk-b" -ErrorAction SilentlyContinue
+
+    # 9. a step of the machine's clock is not "nobody polls": the runner reads the age of the poll stamp on its own clock, from the moment the stamp changed. The poller is ended, the stamp is set 2 hours
+    # back (what a clock that stepped forward looks like to the file): that is a change, so the run lives on until the limit (8 s) has passed without another one (the old age, 2 h, ended it within a loop)
+    $watch9 = New-RunDirWatcher
+    $p9 = Start-Remote @('--', 'powershell', '-NoProfile', '-Command', (Get-FlagWaitCommand (Join-Path $work 'go-clockstep'))) $repo @{ MQ_REMOTE_POLL_LIMIT = 8 }
+    Check 'clock step (Q7T 9): the run is running' (Wait-Until { $d = & $watch9; $d -and ((Read-File "$($d.FullName)\state") -eq 'running') } 90)
+    $d9 = (& $watch9).FullName
+    $p9.P.Kill(); [void]$p9.P.WaitForExit(5000)
+    [IO.File]::SetLastWriteTimeUtc("$d9\polled", [DateTime]::UtcNow.AddHours(-2)); $sw9 = [Diagnostics.Stopwatch]::StartNew()
+    $ended9 = Wait-Until { Test-Path "$d9\exit" } 90; $e9 = $sw9.Elapsed.TotalSeconds
+    Check "clock step (Q7T 9): a poll stamp that jumped 2 h back is a poll: the run is ended for no poller only after the limit, not within one loop ($([int]$e9) s)" ($ended9 -and (Read-File "$d9\exit") -eq '3' -and (Read-File "$d9\infra") -match 'no poller' -and $e9 -ge 5)
+
+    # 10. a `start` killed in the middle of the write of the job file leaves no torn job.json (a temp file and a rename), and the retried start, once the dead start's claim is older than 30 s, starts the run
+    $tornId = New-RunId; $tornRd = "$root\run\$tornId"
+    $tornVars = New-StartVars $tornId $false 'wip/two-starts' $seedSha
+    $tornOut = (Wait-Remote (Start-Ps $agentStart "`"$tornVars`"" $repo @{ MQ_TEST_REPO = $repo; MQ_REMOTE_TEST_DIE_BEFORE_JOB_RENAME = '1' }) 90).Out
+    Check "torn job file (Q7T 10): the killed start left no job.json, only the temp file, and its claim ($($tornOut.Trim()))" (-not (Test-Path "$tornRd\job.json") -and (Test-Path "$tornRd\job.json.tmp") -and (Test-Path "$tornRd\claim"))
+    (Get-Item "$tornRd\claim").CreationTimeUtc = [DateTime]::UtcNow.AddMinutes(-2)
+    $tornOut2 = (Wait-Remote (Start-Ps $agentStart "`"$tornVars`"" $repo @{ MQ_TEST_REPO = $repo }) 90).Out
+    $tornEnded = Wait-Until { Test-Path "$tornRd\exit" } 90
+    Check "torn job file (Q7T 10): the retried start answers RC-STARTED, writes the whole job file (no temp left) and the run ends with exit 0 ($($tornOut2.Trim()))" ($tornOut2 -match 'RC-STARTED \d+' -and (Test-Path "$tornRd\job.json") -and -not (Test-Path "$tornRd\job.json.tmp") -and $tornEnded -and (Read-File "$tornRd\exit") -eq '0')
+
+    # 12. a lock folder with no pid file dated in the future (the clock stepped back) is old: the grace of 10 s does not grow with the step, prune takes it over and deletes the stale folder
+    New-Item -ItemType Directory -Force "$zr\wt\lg-stale", "$zr\lock\lg-stale" | Out-Null
+    [IO.File]::WriteAllText("$zr\wt\lg-stale\.mq-owner", "repo=$repoId`npath=c:\no\such\lgstale`nclone=$cloneDir`nname=lg-stale`n")
+    (Get-Item "$zr\lock\lg-stale").CreationTimeUtc = [DateTime]::UtcNow.AddHours(3)
+    $lg = (Invoke-Agent $mz 'prune' (Get-PruneVars 1) 120).Out
+    Check 'clock step back (Q7T 12): a pid-less lock folder dated 3 h ahead does not hold the stale worktree: it is deleted' ((Get-WtLine $lg 'lg-stale') -match '\|stale\|1$' -and -not (Test-Path "$zr\wt\lg-stale"))
 } finally {
     foreach ($p in $started) { try { if (-not $p.HasExited) { $p.Kill() } } catch { } }     # only Process objects this test started
     foreach ($c in $cimStarted) { try { if ((Get-Process -Id $c.Id -ErrorAction SilentlyContinue) -and (Get-StartTicks $c.Id) -eq $c.Created) { Stop-Process -Id $c.Id -Force } } catch { } }

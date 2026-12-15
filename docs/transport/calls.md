@@ -14,7 +14,9 @@ controller sends the agent (or the runner) text with every call.
 - **The watchdog** (`remote/watchdog.*`, `@@SEC@@` is the call's timeout plus 20 s) goes in front of every script and ends the call's own process tree
   when the call outlives it (Windows: exit 124, nothing written; macOS: a background subshell named `mq-watchdog`). A runner is never part of it.
 - **Leftovers:** `prepare` and `probe` stop calls of an older controller that outlived their limit (10 min, 40 min for a long call), recognised by their
-  exact bootstrap command line. One `<prefix>-cleanup:` line per call stopped is printed and appended to `<root>/agent-cleanup.log`.
+  exact bootstrap command line. One `<prefix>-cleanup:` line per call stopped is printed and appended to `<root>/agent-cleanup.log`. On macOS a call is stopped only when it is
+  on record (`<root>/calls/<pid>` = `<pid> <start>`, written at its start, removed when it ends): a user's own `ssh host bash -s` is never ours.
+- **A `start` is whole or absent.** The job file is written to a temp file and renamed; a retried `start` whose earlier call died after its claim (no job file, no pid, the claim older than 30 s) takes the claim over.
 
 ### The bootstrap
 
