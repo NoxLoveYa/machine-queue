@@ -1,5 +1,8 @@
 # Example of a project's hooks file (project config key Hooks). It defines any of three functions; a function it does not define is not called. The file is
 # dot-sourced once per command; only these three names are taken from it, any other function in it is yours. docs/scheduler.md "Hooks" has the rules.
+# Each call runs in a runspace of its own that has only lib/config.ps1 and the cargo preset loaded (not the queue's other functions: a hook that calls a function of
+# lib/job-lib.ps1 or lib/machines.ps1 fails there), under a 10-second limit (a call that takes longer is an error, or a refusal for the admission hook). A helper function of
+# this file must not be named like a function the core defines (any of lib/*.ps1): the file is then refused, naming it.
 
 # The class of a command that the Classify rules cannot say (what needs code, not a pattern). $Command is the command's words.
 # Return $null to pass to the rules. Return @{ Class; Reason; Force } to decide: Force = $true keeps the class when the caller says -Class. Return @{ Warning = '...' } to add

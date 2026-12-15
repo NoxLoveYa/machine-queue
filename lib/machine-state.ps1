@@ -146,9 +146,15 @@ function Set-MachineState([string]$Path, [string]$Name, [bool]$Enabled, [string]
     $old = Read-MachineFileText $file
     $parsed = $true; try { [void](Import-MqDataFile $file) } catch { $parsed = $false }
     try { $new = Set-MachineStateText $old $Enabled $Until $(if ($Enabled) { '' } else { $Reason }) }
-    catch { throw "could not rewrite $Name.psd1 (it is unchanged): $($_.Exception.Message)" }
+    catch {
+        $why = $_.Exception.Message
+        # a file with no `@{` cannot be rewritten (and is no machine): the person has to remove or restore it
+        if ($why -like '*no hashtable*') { $why += "; delete machines\$Name.psd1 by hand (or write the machine again with mq machine add)" }
+        throw "could not rewrite $Name.psd1 (it is unchanged): $why"
+    }
     if ($new -ceq $old) { return $false }
     $tmp = "$file.$PID.tmp"
+    $swapped = $false
     try {
         Write-MachineFile $tmp $new
         if ($parsed) {
@@ -161,7 +167,9 @@ function Set-MachineState([string]$Path, [string]$Name, [bool]$Enabled, [string]
             try { [void](Import-MqDataFile $tmp) } catch { Write-Warning "$Name.psd1 does not parse, before or after the rewrite ($($_.Exception.Message)): the machine reads as invalid until the file is corrected" }
         }
         Switch-MachineFile $tmp $file "$file.bak"
-    } catch { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue; throw "could not rewrite $Name.psd1 (it is unchanged): $($_.Exception.Message)" }
+        $swapped = $true
+    } catch { throw "could not rewrite $Name.psd1 (it is unchanged): $($_.Exception.Message)" }
+    finally { if (-not $swapped) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
     $true
 }
 
@@ -209,15 +217,23 @@ function ConvertTo-DisableEnd([string]$For = '', [string]$Until = '', [datetime]
 }
 
 # ---- waiting for a drain ----
+# A clock for a wait that must end: its readings are a start time plus a Stopwatch's elapsed time, so a change of the wall clock (a manual change, a sync, a sleep)
+# neither shortens nor lengthens the wait. $Elapsed (a test hook) returns the TimeSpan since the start; the default is a running Stopwatch's.
+function New-MonotonicClock([scriptblock]$Elapsed = $null) {
+    $base = [DateTime]::UtcNow
+    if (-not $Elapsed) { $sw = [Diagnostics.Stopwatch]::StartNew(); $Elapsed = { $sw.Elapsed }.GetNewClosure() }
+    { $base + (& $Elapsed) }.GetNewClosure()
+}
 # Returns when the machine has no live lease (a job of any session on this jobs dir) and the probe's `runners` is 0 (a run nobody holds a lease for), or after
 # $TimeoutSec. The probe is optional: $Probe = scriptblock name -> @{ Ok; Runners }; none, or one that cannot reach the machine, counts as no runners (a dead
 # machine must be removable). The probe (an ssh call) is made only when no lease is held: a held lease already says "not drained". $Sleep and $Clock are for the
-# tests (a fake clock; the default is UtcNow, which a change of the local clock does not move). Needs Get-HeldLeases (lib/job-queue.ps1).
+# tests (a fake clock; the default is New-MonotonicClock: a Stopwatch, which a change of the wall clock does not move). Needs Get-HeldLeases (lib/job-queue.ps1).
 # $SettleSec: a queue process that read the machines up to 5 s ago may still admit a job (the admission rechecks the machine under its lock, but the answer "drained"
 # must not depend on that alone), so "drained" is said only after that long (the TimeoutSec still ends the wait first).
 # @{ Drained; Leases (the live ones, the last look); Runners ($null = unknown); Waited (seconds) }
 function Wait-MachineDrained([string]$JobsDir, [string]$Name, [int]$TimeoutSec = 7200, [scriptblock]$Probe = $null, [int]$PollMs = 2000,
-    [scriptblock]$Sleep = { param($ms) Start-Sleep -Milliseconds $ms }, [scriptblock]$Clock = { [DateTime]::UtcNow }, [scriptblock]$Say = $null, [int]$SettleSec = 5) {
+    [scriptblock]$Sleep = { param($ms) Start-Sleep -Milliseconds $ms }, [scriptblock]$Clock = $null, [scriptblock]$Say = $null, [int]$SettleSec = 5) {
+    if (-not $Clock) { $Clock = New-MonotonicClock }
     $t0 = & $Clock; $lastSaid = ''
     while ($true) {
         $held = @(Get-HeldLeases $JobsDir $Name)

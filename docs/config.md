@@ -48,7 +48,7 @@ machine's file or loses your comments.
 | `Enabled`, `DisabledUntil`, `DisabledReason` | the state, below |
 | `Project` | `@{ <project name> = @{ ... } }`: keys only one project reads. The core never reads inside it |
 
-Numbers are numbers (`MemGb = 27`, not `'27'`). An unknown key is a warning, not an error (a guard against typos).
+Numbers are numbers (`MemGb = 24`, not `'24'`). An unknown key is a warning, not an error (a guard against typos).
 `Get-MachineProjectKey $m 'app' 'Key'` returns `Project.app.Key`.
 
 ### State
@@ -58,7 +58,7 @@ Numbers are numbers (`MemGb = 27`, not `'27'`). An unknown key is a warning, not
 | `enabled` | the default |
 | `disabled` | `Enabled = $false` (needs a `DisabledReason`), until `DisabledUntil` (ISO 8601 with an offset, `'2030-01-31T14:00:00+01:00'` or `...Z`; `''` means until enabled) |
 | `maintenance` | enabled, and the controller's clock is inside a `Maintenance` window. Not a disable: it only says the machine is expected to be busy |
-| `invalid` | the file fails validation. The machine reads as disabled with `DisabledReason = 'invalid config: <why>'`; every other machine keeps working |
+| `invalid` | the file fails validation. The machine reads as disabled with `DisabledReason = 'invalid config: <why>'`; every other machine keeps working. A file written in the last 10 s that was not yet read invalid 5 s ago is *settling* (a writer may be half way through it): a job that only that machine can take waits for the next reading, it is not failed as "no machine can ever take it" |
 
 A `DisabledUntil` in the past reads as enabled (`list` shows `enabled (disable expired)`); no daemon is needed. Disabled wins
 over maintenance. Clock values are read once per command, so a test or a monitor can pass its own clock.
@@ -74,8 +74,10 @@ Every load checks every machine file. A file that cannot be read or fails a rule
 - `Maintenance` entries have a valid `Day`, `Time` (`HH:mm`) and `Minutes`;
 - `Enabled = $false` needs a `DisabledReason`; `DisabledUntil` parses with an offset.
 
-Warnings (shown by `list`, never fatal): an unknown key; `Transport = 'local'`; with a project ranking, a `Classes` entry the
-ranking lacks.
+Warnings (shown by `list` and `probe`, never fatal): an unknown key; `Transport = 'local'`; with a project ranking, a `Classes`
+entry the ranking lacks (a typo like `Classes = @('tset')` would take the machine out of every class; `mq job -Status` and
+`-Plan` name it too). The temp files a killed writer leaves (`*.psd1.<pid>.tmp`, `machines.json.<pid>.tmp`) are deleted once
+they are over an hour old.
 
 ### A legacy single file
 
@@ -103,8 +105,8 @@ Every key is optional; paths are absolute or relative to the config file. The re
 | `CargoClasses`, `Cargo` | settings of the `cargo` preset |
 | `Toolchain` | the toolchain a worker must match. Unset: with the `cargo` preset the channel of `<top>/rust-toolchain.toml` (`channel = "..."` or `'...'`; `stable` when the file names none; a project with no such file compares nothing); without the preset not compared |
 | `SyncDenyPath`, `SyncMaxMb` | paths never synced to a worker, and the size limit of a sync |
-| `Dispatcher` | the controller as a machine: `Name` (default `desktop`), `Penalty` (60), `SplitWaitMinutes` (60), `Wrapper` (a program and its leading arguments that hold the controller's one slot; `{label}` in a word is replaced by `<prefix> job <class> <worktree>`), `Node` (the program that runs `lib/hidden-run.js`, default `node`), `Env` (variables set for a run on the dispatcher; an empty value removes the variable from that run), `Required` (no wrapper = a job that could run there is refused, exit 1). A data file holds literals only, so `%NAME%` in a `Wrapper` word or in `Node` is replaced by the environment variable (a variable that is not set stays as written). The ranking file's old keys `DesktopPenalty` and `DesktopWaitMinutes` are still read for `Penalty` and `SplitWaitMinutes` when this section does not set them |
-| `MachineDefaults` | keys every machine file gets when it does not set them. Never `Transport`, `Alias`, `Os`, `Root` or the state keys |
+| `Dispatcher` | the controller as a machine: `Name` (default `desktop`), `Penalty` (60), `SplitWaitMinutes` (60), `Wrapper` (a program and its leading arguments that hold the controller's one slot; `{label}` in a word is replaced by `<prefix> job <class> <worktree>`), `Node` (the program that runs `lib/hidden-run.js`, default `node`), `Env` (variables set for a run on the dispatcher; an empty value removes the variable from that run), `Required` (no wrapper = a job that could run there is refused, exit 1). A data file holds literals only, so `%NAME%` in a `Wrapper` word or in `Node` is replaced by the environment variable (a variable that is not set stays as written: it is named in a warning, and a job the dispatcher could take is refused, exit 1, until it is set). `Env` names follow the machine rule (letters, digits, `_`; not `JOB_` or `MQ_`). The ranking file's old keys `DesktopPenalty` and `DesktopWaitMinutes` are still read for `Penalty` and `SplitWaitMinutes` when this section does not set them |
+| `MachineDefaults` | keys every machine file gets when it does not set them, checked with the machine rules (a bad value is a warning naming `MachineDefaults`, and makes the machines that take it invalid with that name in the error). Never `Transport`, `Alias`, `Os`, `Root` or the state keys: a warning says they are ignored. The snapshot below is written without them |
 | `NeedKey` | how the queue keys what it measures ([needs.md](needs.md)): `Wrappers` (file names of scripts that only run the rest of their line, such as `run-in-session.ps1`), and the samples kept: `Window` (10 per entry), `MaxAgeDays` (30), `MaxEntries` (1000) |
 
 A key of the wrong type stops the command with a message that names it. An unknown key is a warning. Which of these keys a

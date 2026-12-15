@@ -11,6 +11,19 @@
 # Import-Ranking returns the file's table with every missing key filled, plus what the project config adds (kept in the same table, so every function takes
 # one $Ranking): Dispatcher (Name, Penalty, SplitWaitMinutes, Required, Wrapper, Env), Classify, Presets, CargoClasses, Cargo, Toolchain, Hooks, ProjectName, NeedKey.
 $script:RankingTableKeys = @('Free', 'Jobs', 'Limit')
+# What a ranking file may hold (Get-RankingWarnings names every other key: a typo is never silently ignored). A project's own keys go under `Project`, which the queue never reads.
+$script:RankingFileKeys = @('Free', 'Jobs', 'Limit', 'Needs', 'Classes', 'First', 'Unforced', 'DefaultClass', 'FallbackSeconds', 'Kinds', 'Project', 'DesktopPenalty', 'DesktopWaitMinutes', 'Dispatcher')
+# The keys Import-Ranking adds to the table from the project config (a ranking made by hand has them too).
+$script:RankingAddedKeys = @('Classify', 'Presets', 'CargoClasses', 'Cargo', 'Toolchain', 'Hooks', 'ProjectName', 'NeedKey', 'NeedStore', 'FileKeys')
+$script:RankingSubKeys = @{
+    'Free' = @('MinFreeGb', 'MinFreeMemGb', 'KeepFreeGb', 'ExclusiveCpuIdle', 'IdleCpuTrustSeconds', 'ProbeSeconds', 'CpuIdle')
+    'Jobs' = @('BlockedSeconds', 'MaxWaitSeconds', 'HoldSeconds', 'ThreadOvercommit', 'RampSeconds', 'Default', 'ShortJobSeconds', 'JumpBudgetSeconds', 'Heavy', 'Learn')
+    'Limit' = @('Factor', 'PlusSeconds', 'ColdFactor')
+    'Jobs.Default' = @('MemGb', 'Threads', 'Share')
+    'Jobs.Heavy' = @('MemGb', 'Threads')
+    'Needs' = @('MemGb', 'Share', 'Threads', 'Exclusive', 'MaxWaitSeconds')
+    'Classes' = @('Run', 'Sync', 'Cold', 'MemGb', 'Share', 'Threads', 'NoProgress', 'Lost', 'Interactive', 'Env', 'Checkout', 'Split', 'Fallback')
+}
 function Get-RankingDefaults {
     @{
         Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; ExclusiveCpuIdle = 30; ProbeSeconds = 30 }
@@ -26,6 +39,7 @@ function Import-Ranking([string]$Path = '', $Config = $null) {
         if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "ranking file $Path not found" }
         $r = Import-MqDataFile $Path
     }
+    $fileKeys = @($r.Keys | ForEach-Object { "$_" })      # what the file itself holds (Get-RankingWarnings names the unknown ones)
     $def = Get-RankingDefaults
     foreach ($k in $def.Keys) {
         if (-not $r.ContainsKey($k)) { $r[$k] = $def[$k] }
@@ -54,6 +68,7 @@ function Import-Ranking([string]$Path = '', $Config = $null) {
         $r.Toolchain = "$($Config.Toolchain)"; $r.ProjectName = "$($Config.Name)"
         if ($Config.Hooks) { $r.Hooks = Import-ProjectHooks $Config.Hooks }
     }
+    $r.FileKeys = $fileKeys
     $r
 }
 # The ranking with its `os:<os>` entries turned into one entry per machine, so every function below finds an entry by the machine's name: a class entry named
@@ -87,9 +102,65 @@ function Expand-RankingForMachines($Ranking, [object[]]$Machines) {
 function Get-MachineClassList($m) { @(Get-MachineProp $m 'Classes' | Where-Object { $_ } | ForEach-Object { "$_" }) }
 # Warnings about the ranking against the machines that exist (shown by -Status): a class entry that names a machine that is not configured (it is ignored), a Jobs.Learn value that
 # is no valid number or boolean (the default applies).
+# A key of the ranking that nothing reads is a typo: named, once per place (the entries of an `os:` class entry are copied per machine, so a class names a misspelled entry key once).
+# The top level is checked against the keys of the file (Import-Ranking records them in FileKeys), then the keys of Free, Jobs (Default, Heavy, Learn), Limit, each Needs entry and each class entry.
+# `Project` is the section for a project's own keys: nothing in it is checked.
+function Get-RankingKeyWarnings($Ranking) {
+    $w = @()
+    if ($Ranking -isnot [hashtable]) { return $w }
+    $unknown = { param($keys, $known) @($keys | Where-Object { $known -notcontains "$_" } | Sort-Object { "$_" }) }
+    $top = if ($Ranking.ContainsKey('FileKeys')) { @($Ranking.FileKeys) } else { @($Ranking.Keys | Where-Object { $script:RankingAddedKeys -notcontains "$_" }) }
+    foreach ($k in (& $unknown $top $script:RankingFileKeys)) { $w += "ranking: $k is not a known key (a typo? a project's own keys go under Project)" }
+    foreach ($s in 'Free', 'Jobs', 'Limit') {
+        if ($Ranking[$s] -is [hashtable]) { foreach ($k in (& $unknown $Ranking[$s].Keys $script:RankingSubKeys[$s])) { $w += "ranking: $s.$k is not a known key (a typo?)" } }
+    }
+    if ($Ranking.Jobs -is [hashtable]) {
+        foreach ($s in 'Default', 'Heavy') {
+            if ($Ranking.Jobs[$s] -is [hashtable]) { foreach ($k in (& $unknown $Ranking.Jobs[$s].Keys $script:RankingSubKeys["Jobs.$s"])) { $w += "ranking: Jobs.$s.$k is not a known key (a typo?)" } }
+        }
+        if ($Ranking.Jobs.Learn -is [hashtable]) { foreach ($k in (& $unknown $Ranking.Jobs.Learn.Keys @((Read-LearnConfig $null).Config.Keys))) { $w += "ranking: Jobs.Learn.$k is not a known key (a typo?)" } }
+    }
+    if ($Ranking.Needs -is [hashtable]) {
+        foreach ($cn in ($Ranking.Needs.Keys | Sort-Object)) {
+            if ($Ranking.Needs[$cn] -is [hashtable]) { foreach ($k in (& $unknown $Ranking.Needs[$cn].Keys $script:RankingSubKeys['Needs'])) { $w += "ranking: Needs.$cn.$k is not a known key (a typo?)" } }
+        }
+    }
+    if ($Ranking.Classes -is [hashtable]) {
+        foreach ($cn in ($Ranking.Classes.Keys | Sort-Object)) {
+            $tbl = $Ranking.Classes[$cn]
+            if ($tbl -isnot [hashtable]) { continue }
+            $seen = @{}
+            foreach ($mk in ($tbl.Keys | Sort-Object)) {
+                if ($tbl[$mk] -isnot [hashtable]) { continue }
+                foreach ($k in (& $unknown $tbl[$mk].Keys $script:RankingSubKeys['Classes'])) { if (-not $seen.ContainsKey("$k")) { $seen["$k"] = $true; $w += "ranking: class $cn has an entry key $k that is not known (a typo? an entry takes $($script:RankingSubKeys['Classes'] -join ', '))" } }
+            }
+        }
+    }
+    $w
+}
+# Jobs.Learn.Window and MaxAgeDays: past a sane size they are capped (Read-LearnConfig), and the needs store keeps only NeedKey.Window runs and NeedKey.MaxAgeDays days of each key, so an
+# estimate that asks for more than the store keeps never gets it. Named here; the values are read from the ranking itself (the cap is not applied to them).
+function Get-LearnKnobWarnings($Ranking) {
+    $w = @()
+    if ($Ranking -isnot [hashtable] -or $Ranking.Jobs -isnot [hashtable] -or $Ranking.Jobs.Learn -isnot [hashtable]) { return $w }
+    $l = $Ranking.Jobs.Learn
+    $nk = if ($Ranking.NeedKey -is [hashtable]) { $Ranking.NeedKey } else { @{} }
+    foreach ($spec in @(@('Window', 1000, 10), @('MaxAgeDays', 3650, 30))) {
+        $k = $spec[0]; $v = ConvertTo-OptionalNumber $l[$k]
+        if ($null -eq $v) { continue }
+        if ($v -gt $spec[1]) { $w += "ranking: Jobs.Learn.$k = $($l[$k]) is over $($spec[1]): the queue reads no more than $($spec[1])" }
+        $kept = ConvertTo-OptionalNumber $nk[$k]; if ($null -eq $kept) { $kept = $spec[2] }
+        if ($v -le $spec[1] -and $v -gt $kept) { $w += "ranking: Jobs.Learn.$k = $($l[$k]) asks for more than the needs store keeps (NeedKey.$k = $kept in the project config): raise NeedKey.$k or lower this" }
+    }
+    $w
+}
 function Get-RankingWarnings($Ranking, [object[]]$Machines) {
     $known = @($Machines | Where-Object { $_ } | ForEach-Object { "$($_.Name)" }) + @(Get-DispatcherName $Ranking)
     $w = @((Read-LearnConfig $Ranking).Problems)
+    $w += @(Get-LearnKnobWarnings $Ranking)
+    $w += @(Get-RankingKeyWarnings $Ranking)
+    # a machine's Classes list names a class the ranking lacks (a typo takes the machine out of every class)
+    if ($Ranking.Classes -is [hashtable] -and $Ranking.Classes.Count) { $w += @(Get-MachineClassWarnings $Machines @($Ranking.Classes.Keys | ForEach-Object { "$_" })) }
     # Free.CpuIdle was a gate that refused a machine whose CPU was over it while none of our jobs ran there; it is gone for jobs that share a machine (the thread room subtracts foreign load, CpuFullPct stops a saturated machine); a job that needs the whole machine has Free.ExclusiveCpuIdle
     if ($Ranking.Free -is [hashtable] -and $Ranking.Free.ContainsKey('CpuIdle')) { $w += "ranking: Free.CpuIdle is ignored (a machine's foreign load is taken off its thread room, and Jobs.Learn.CpuFullPct stops a saturated one; an exclusive job has Free.ExclusiveCpuIdle): remove it" }
     foreach ($cn in ($Ranking.Classes.Keys | Sort-Object)) {
@@ -376,7 +447,8 @@ function Get-PlacementState($m, [datetime]$Now = (Get-Date)) {
 # ends later than $GiveUpSeconds from now (the queue's give-up for an unreachable machine); else the job may wait for it.
 function Get-MachineAbsence($m, [datetime]$Now = (Get-Date), [int]$GiveUpSeconds = 600) {
     $st = Get-PlacementState $m $Now
-    if ($st.State -eq 'invalid') { return @{ Reason = "$($st.Why)"; Permanent = $true } }
+    # (an invalid file that is still young may be half written by its writer: Settling, set by Get-MachinesConfig, keeps the job waiting for the next reading)
+    if ($st.State -eq 'invalid') { return @{ Reason = "$($st.Why)"; Permanent = -not [bool](Get-MachineProp $m 'Settling') } }
     if ($st.State -ne 'disabled') { return $null }
     $permanent = $true
     if ($st.Until) { $permanent = (($st.Until - [DateTimeOffset]$Now).TotalSeconds -gt $GiveUpSeconds) }

@@ -1626,6 +1626,7 @@ Write-TestFile (Join-Path $cfgDir 'machines\ci-box.psd1') "@{ Transport = 'ssh';
 Write-TestFile (Join-Path $cfgDir 'machines\soon.psd1') "@{ Transport = 'ssh'; Alias = 'soon'; Os = 'windows'; Root = 'C:\mq'; Enabled = `$false; DisabledReason = 'rebooting'; DisabledUntil = '$(& $iso 120)' }"
 Write-TestFile (Join-Path $cfgDir 'machines\later.psd1') "@{ Transport = 'ssh'; Alias = 'later'; Os = 'windows'; Root = 'C:\mq'; Enabled = `$false; DisabledReason = 'on holiday'; DisabledUntil = '$(& $iso 86400)' }"
 Write-TestFile (Join-Path $cfgDir 'machines\over.psd1') "@{ Transport = 'ssh'; Alias = 'over'; Os = 'windows'; Root = 'C:\mq'; Enabled = `$false; DisabledReason = 'was away'; DisabledUntil = '$(& $iso -60)' }"
+(Get-Item (Join-Path $cfgDir 'machines\ci-box.psd1')).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-1)      # (an invalid file that is not young is gone for good; a young one is "settling": test/machine-commands.test.ps1)
 $mc = Get-MachinesConfig -Path $cfgDir -Now $nowD
 $byName = $mc.Machines
 CheckTry 'state: the config gives enabled, disabled with and without an end, an expired disable (enabled), and an invalid file (absent, with its reason)' {

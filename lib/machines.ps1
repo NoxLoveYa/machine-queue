@@ -5,20 +5,12 @@
 
 . (Join-Path $PSScriptRoot 'config.ps1')
 
-$script:MachineKeys = @('Transport', 'Alias', 'Os', 'Root', 'MaxJobs', 'MemGb', 'Threads', 'KeepFreeGb', 'CargoBuildJobs', 'TestThreads', 'SyncLimit', 'Classes', 'Env',
-    'PathAppend', 'Heavy', 'BudgetGb', 'MinFreeGb', 'Maintenance', 'Enabled', 'DisabledUntil', 'DisabledReason', 'Project')
-# Keys that say which machine this is: a project's MachineDefaults never set them.
-$script:MachineIdentityKeys = @('Transport', 'Alias', 'Os', 'Root', 'Enabled', 'DisabledUntil', 'DisabledReason', 'Project')
+# ($script:MachineKeys, $script:MachineIdentityKeys, Test-ReservedEnvName and Get-ReservedEnvMessage are in lib/config.ps1.)
 $script:HeavyKeys = @('Match', 'Ignore', 'MemGb', 'Threads', 'StateGlob')
 $script:MaintenanceKeys = @('Day', 'Time', 'Minutes', 'Reason')
 $script:Days = @('Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat')
 $script:IsoOffset = '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$'
 $script:Invariant = [Globalization.CultureInfo]::InvariantCulture
-
-# The names of the runner's own variables (JOB_* in a macOS job file, MQ_* the runner's and the self test's): no variable of a job or a machine may carry one, on either system.
-# Refused when `-Env` is parsed, when a machine file is validated, and (a backstop) when the job file is made.
-function Test-ReservedEnvName([string]$Name) { "$Name" -cmatch '^(JOB_|MQ_)' }
-function Get-ReservedEnvMessage([string]$Name, [string]$Where) { "$Where '$Name' cannot be set for a command: names starting with JOB_ or MQ_ belong to the runner (rename it)" }
 
 function ConvertTo-IsoOffset([string]$s) {
     if ($s -cnotmatch $script:IsoOffset) { return $null }
@@ -166,7 +158,7 @@ function New-MachineObject([string]$Name, $Raw, $Check, [bool]$Legacy) {
         Enabled = $enabled; DisabledUntil = (Get-RawString $Raw 'DisabledUntil'); DisabledReason = (Get-RawString $Raw 'DisabledReason')
         Legacy = $Legacy; Extra = $extra
         Errors = @($Check.Errors); Warnings = @($Check.Warnings)
-        State = 'enabled'; Why = ''; Until = $null; Expired = $false
+        State = 'enabled'; Why = ''; Until = $null; Expired = $false; Settling = $false
     }
 }
 
@@ -222,12 +214,43 @@ function Get-MachineState($m, [datetime]$Now = (Get-Date)) {
 # that machine reads as disabled, State 'invalid', DisabledReason 'invalid config: <why>'.
 #   @{ Source = 'folder'|'legacy'; Path; Default; User (config.psd1 values); Machines (ordered by name); Warnings }
 # $Defaults (the project's MachineDefaults) fills keys a machine file lacks, except the identity keys. $Now is the clock of the state.
+# A machine whose file is invalid is "settling" while the file is young: a writer (an editor, a copy, mq machine) may be half way through it, and a job that only that
+# machine can take must wait for the next reading, not fail at once as if the machine were gone for good. Settling ends when the file is older than $script:MachineSettleAgeSec
+# or when it was already read invalid $script:MachineSettleGapSec ago (the queue reads the machines every 5 s). $script:MachineSettleNow: test hook, the clock of the file's age.
+$script:MachineSettleAgeSec = 10
+$script:MachineSettleGapSec = 5
+$script:MachineSettleNow = { [DateTime]::UtcNow }
+$script:MachineInvalidSeen = @{}      # full path of an invalid file -> @{ Mtime (ticks); Sw (since the first invalid reading) }
+function Test-MachineSettling([string]$FilePath, [datetime]$MtimeUtc) {
+    $seen = $script:MachineInvalidSeen[$FilePath]
+    $first = $false
+    if (-not $seen -or $seen.Mtime -ne $MtimeUtc.Ticks) { $first = $true; $seen = @{ Mtime = $MtimeUtc.Ticks; Sw = [Diagnostics.Stopwatch]::StartNew() }; $script:MachineInvalidSeen[$FilePath] = $seen }
+    $age = ((& $script:MachineSettleNow) - $MtimeUtc).TotalSeconds
+    $age -le $script:MachineSettleAgeSec -and ($first -or $seen.Sw.Elapsed.TotalSeconds -lt $script:MachineSettleGapSec)
+}
+
+# Deletes the *.tmp files of $Files (FileInfo objects) that match $Pattern and are older than $MaxAgeMinutes: what a killed writer left behind (a writer's own tmp lives for milliseconds).
+function Remove-StaleTmpFiles([object[]]$Files, [string]$Pattern, [int]$MaxAgeMinutes = 60, [datetime]$NowUtc = [DateTime]::UtcNow) {
+    foreach ($f in @($Files | Where-Object { $_ })) {
+        if ($f.Name -like $Pattern -and ($NowUtc - $f.LastWriteTimeUtc).TotalMinutes -gt $MaxAgeMinutes) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# Validates the project's MachineDefaults with the machine rules, on a machine that has nothing else: the problems, each as a warning text that names MachineDefaults.
+function Get-MachineDefaultsProblems([hashtable]$Defaults, [string[]]$KnownClasses = @()) {
+    if (-not $Defaults -or -not $Defaults.Count) { return @() }
+    $probe = @{ Transport = 'fake'; Os = 'windows' }
+    foreach ($k in $Defaults.Keys) { if ($script:MachineIdentityKeys -notcontains $k) { $probe[$k] = $Defaults[$k] } }
+    @((Test-MachineConfig 'defaults' $probe '' $KnownClasses).Errors | ForEach-Object { "MachineDefaults: $_ (every machine that does not set it itself is invalid)" })
+}
+
 function Get-MachinesConfig([string]$Path = '', [datetime]$Now = (Get-Date), [string]$DispatcherName = 'desktop', [hashtable]$Defaults = @{}, [string[]]$KnownClasses = @()) {
     $explicit = [bool]$Path -or [bool]$env:MQ_MACHINES
     if (-not $Path) { $Path = Get-MachinesPath }
     $warn = New-Object System.Collections.Generic.List[string]
     $cfg = @{ Source = 'folder'; Path = $Path; Default = ''; User = @{}; Machines = [ordered]@{}; Warnings = @() }
     $raws = [ordered]@{}   # name -> raw hashtable, or an error string when the file is unreadable
+    $files = @{}           # name -> the FileInfo of its file (a folder source only)
     $legacy = $false
 
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
@@ -247,9 +270,12 @@ function Get-MachinesConfig([string]$Path = '', [datetime]$Now = (Get-Date), [st
         if ($user.Values.ContainsKey('Default')) { $cfg.Default = $user.Values.Default }
         $dir = Join-Path $Path 'machines'
         if (Test-Path -LiteralPath $dir -PathType Container) {
-            foreach ($f in (Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Extension -eq '.psd1' } | Sort-Object Name)) {
+            $all = @(Get-ChildItem -LiteralPath $dir -File)
+            foreach ($f in ($all | Where-Object { $_.Extension -eq '.psd1' } | Sort-Object Name)) {
+                $files[$f.BaseName] = $f
                 try { $raws[$f.BaseName] = Import-MqDataFile $f.FullName } catch { $raws[$f.BaseName] = $_.Exception.Message }
             }
+            Remove-StaleTmpFiles $all '*.psd1.*.tmp'
         }
     } elseif ($explicit) {
         throw "machines path $Path not found (MQ_MACHINES or -Path names a missing file or folder)"
@@ -262,10 +288,11 @@ function Get-MachinesConfig([string]$Path = '', [datetime]$Now = (Get-Date), [st
         $extraWarn = @()
         if ($raw -is [string]) { $check = @{ Errors = @($raw); Warnings = @(); Ok = $false }; $raw = $null }
         else {
+            $applied = @()      # the keys this machine takes from the project's MachineDefaults (an error about one names MachineDefaults)
             if ($raw -is [hashtable]) {
                 foreach ($k in $Defaults.Keys) {
                     if ($script:MachineIdentityKeys -contains $k) { continue }
-                    if (-not $raw.ContainsKey($k)) { $raw[$k] = $Defaults[$k] }
+                    if (-not $raw.ContainsKey($k)) { $raw[$k] = $Defaults[$k]; $applied += "$k" }
                 }
                 if ($legacy) {
                     if ($raw.ContainsKey('Classes')) { $raw.Remove('Classes'); $extraWarn += "legacy Classes list ignored (it named atoms the queue never read; use Classes only for class names)" }
@@ -274,6 +301,10 @@ function Get-MachinesConfig([string]$Path = '', [datetime]$Now = (Get-Date), [st
                 }
             }
             $check = Test-MachineConfig $name $raw $DispatcherName $KnownClasses
+            if ($applied.Count) {
+                $re = '^(' + (($applied | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\b'
+                $check.Errors = @($check.Errors | ForEach-Object { if ($_ -match $re) { "MachineDefaults: $_" } else { $_ } })
+            }
         }
         $m = New-MachineObject $name $raw $check $legacy
         $m.Warnings = @($m.Warnings) + $extraWarn
@@ -293,7 +324,11 @@ function Get-MachinesConfig([string]$Path = '', [datetime]$Now = (Get-Date), [st
         $s = Get-MachineState $m $Now
         $m.State = $s.State; $m.Why = $s.Why; $m.Until = $s.Until; $m.Expired = $s.Expired
         if ($s.State -eq 'invalid') { $m.Enabled = $false; $m.DisabledUntil = ''; $m.DisabledReason = $s.Why }
+        # a young invalid file may be half written: Get-MachineAbsence does not call its machine gone for good yet (Settling)
+        if ($s.State -eq 'invalid' -and $files.ContainsKey($name)) { $m.Settling = [bool](Test-MachineSettling $files[$name].FullName $files[$name].LastWriteTimeUtc) }
+        elseif ($files.ContainsKey($name)) { [void]$script:MachineInvalidSeen.Remove($files[$name].FullName) }
     }
+    foreach ($p in (Get-MachineDefaultsProblems $Defaults $KnownClasses)) { $warn.Add($p) }
     if ($cfg.Default -and -not $cfg.Machines.Contains($cfg.Default)) { $warn.Add("Default '$($cfg.Default)' names no machine") }
     $cfg.Warnings = @($warn)
     $cfg
@@ -326,15 +361,40 @@ function Write-MachinesSnapshot([string]$JobsDir, $cfg, [datetime]$Now = (Get-Da
     $file = Join-Path $JobsDir 'machines.json'
     $text = ConvertTo-MachinesSnapshot $cfg $Now
     $strip = { param($t) [regex]::Replace($t, '"at":\s*\d+', '"at": 0') }
+    # a snapshot writer that was killed leaves its tmp file: the ones over an hour old go
+    if (Test-Path -LiteralPath $JobsDir -PathType Container) { Remove-StaleTmpFiles @(Get-ChildItem -LiteralPath $JobsDir -File -Filter 'machines.json.*.tmp' -ErrorAction SilentlyContinue) 'machines.json.*.tmp' }
     if (Test-Path -LiteralPath $file -PathType Leaf) {
         $old = [IO.File]::ReadAllText($file)
         if ((& $strip $old) -eq (& $strip $text)) { return $false }
     }
     if (-not (Test-Path -LiteralPath $JobsDir -PathType Container)) { [void](New-Item -ItemType Directory -Path $JobsDir -Force) }
     $tmp = "$file.$PID.tmp"
-    [IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
-    if (Test-Path -LiteralPath $file) { [IO.File]::Replace($tmp, $file, [NullString]::Value) } else { [IO.File]::Move($tmp, $file) }
+    $swapped = $false
+    try {
+        [IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path -LiteralPath $file) { [IO.File]::Replace($tmp, $file, [NullString]::Value) } else { [IO.File]::Move($tmp, $file) }
+        $swapped = $true
+    } finally {
+        # (a swap that fails, a reader holding the old file, leaves nothing behind)
+        if (-not $swapped) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
     $true
+}
+
+# The class names of the project's ranking file: what a machine's `Classes` list is checked against. @() when the project has no ranking or it cannot be read (nothing is warned then).
+function Get-RankingClassNames($Project) {
+    if (-not $Project -or -not "$($Project.Ranking)") { return @() }
+    try { $r = Import-MqDataFile "$($Project.Ranking)"; if ($r.Classes -is [hashtable]) { return @($r.Classes.Keys | ForEach-Object { "$_" }) } } catch { }
+    @()
+}
+# Warnings for the `Classes` entries of $Machines that $KnownClasses (the ranking's class names) lacks: a typo there takes the machine out of every class. Nothing when no class is known.
+function Get-MachineClassWarnings([object[]]$Machines, [string[]]$KnownClasses) {
+    if (-not $KnownClasses -or -not $KnownClasses.Count) { return @() }
+    foreach ($m in @($Machines | Where-Object { $_ })) {
+        foreach ($c in @(Get-MachineProp $m 'Classes' | Where-Object { $_ } | ForEach-Object { "$_" })) {
+            if ($KnownClasses -notcontains $c) { "machine $($m.Name): Classes names '$c', which the project's ranking has no class of (a typo? the machine takes no class by that name)" }
+        }
+    }
 }
 
 # Everything a command needs of the configuration, in the order the keys depend on each other: the user's config.psd1, then the project
@@ -343,10 +403,15 @@ function Get-MqSetup([string]$Dir = '.', [datetime]$Now = (Get-Date), [string]$M
     $mp = if ($MachinesPath) { $MachinesPath } else { Get-MachinesPath }
     $user = Get-UserConfig $mp
     $project = Get-ProjectConfig -Dir $Dir -User $user.Values
-    $machines = Get-MachinesConfig -Path $mp -Now $Now -DispatcherName $project.Dispatcher.Name -Defaults $project.MachineDefaults
+    $known = @(Get-RankingClassNames $project)
+    $machines = Get-MachinesConfig -Path $mp -Now $Now -DispatcherName $project.Dispatcher.Name -Defaults $project.MachineDefaults -KnownClasses $known
     $machines.Warnings = @($project.Warnings) + @($machines.Warnings)
     if (-not $NoSnapshot) {
-        try { [void](Write-MachinesSnapshot (Get-JobsDir) $machines $Now) } catch { $machines.Warnings += "snapshot not written: $($_.Exception.Message)" }
+        # the snapshot is one file per jobs dir, shared by every project that uses it: it shows the machines as their files say, not as one project's MachineDefaults turn them
+        try {
+            $snap = if ($project.MachineDefaults.Count) { Get-MachinesConfig -Path $mp -Now $Now -DispatcherName $project.Dispatcher.Name } else { $machines }
+            [void](Write-MachinesSnapshot (Get-JobsDir) $snap $Now)
+        } catch { $machines.Warnings += "snapshot not written: $($_.Exception.Message)" }
     }
     @{ Project = $project; Machines = $machines }
 }

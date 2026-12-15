@@ -81,7 +81,7 @@ the exact key with 1 usable sample, then the family with 2, then the class table
   age itself.**
 - **Cost.** One write reads and writes at most 256 KB (JSON through `System.Web.Extensions`' serializer on Windows PowerShell 5.1, `ConvertFrom-Json` elsewhere), trims
   only the entries of its sample, and checks the age of every other entry once an hour (the `swept` stamp, epoch ms, in the file; a file without it is swept at its next
-  write). **Measured in a fresh process per write, as a job's end runs it** (laptop, PS 5.1; `test/needs.test.ps1` prints them), 256 KB store, no sweep due: **87-108 ms
+  write). **Measured in a fresh process per write, as a job's end runs it** (a Windows worker like `builder`, PS 5.1; `test/needs.test.ps1` prints them), 256 KB store, no sweep due: **87-108 ms
   under the lock** (200 KB: 87-90 ms; 256 KB, which also cuts the store to 80%: 98-108 ms), and 340-390 ms from the call to its return, because the first run of every
   step (loading the serializer's assembly, compiling the functions) is paid once per process, **before** the lock (`Initialize-NeedWriter`). Eight such processes released
   together on a 256 KB store all store their sample (the last one returns after 1.2 s, the lock wait 2 s is not reached). Before this fix every write threw in the fast

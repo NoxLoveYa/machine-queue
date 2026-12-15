@@ -47,7 +47,7 @@ them, `mq job` (`lib/job-main.ps1`), starts a job. The functions and their argum
 
 ## The ranking file
 
-`examples/ranking.example.psd1` has every key. In short: `Classes` (class -> machine -> entry), `Needs`, `Jobs`, `Free`, `Limit`, `First`, `Unforced`, `DefaultClass`, `FallbackSeconds`, and `Kinds` (class -> `test`, `build` or `run`: the journal's job kind for a class whose name does not say it, [journal.md](journal.md)).
+`examples/ranking.example.psd1` has every key. In short: `Classes` (class -> machine -> entry), `Needs`, `Jobs`, `Free`, `Limit`, `First`, `Unforced`, `DefaultClass`, `FallbackSeconds`, and `Kinds` (class -> `test`, `build` or `run`: the journal's job kind for a class whose name does not say it, [journal.md](journal.md)), and `Project` (`@{ ... }`: a project's own keys; the queue never reads inside it). `mq job -Status` names every other key it does not know (`Jobs.HoldSecnds`, a class entry's `Fallbak`: a typo is never silently ignored), a machine's `Classes` entry the ranking lacks, and a `Jobs.Learn.Window` or `MaxAgeDays` over its cap (1000, 3650) or over what `NeedKey` keeps.
 `Import-Ranking $path $projectConfig` fills the keys a file lacks and adds the project config's `Dispatcher`, `Classify`, `Presets`, `CargoClasses`, `Cargo`, `Toolchain`, `Hooks`.
 The old keys `DesktopPenalty` and `DesktopWaitMinutes` are read when no project config is given.
 
