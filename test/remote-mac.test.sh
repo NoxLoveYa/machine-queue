@@ -1709,6 +1709,23 @@ env ACTION=stop ROOT="$W/root" RUN_ID="$RSK" bash "$REMOTE_DIR/agent.sh" > "$W/s
 wait_for "$RDSK/exit" '^[0-9]+$' 300
 check "command ended then stop (Q4T L1): a stop that is not by hand after the command ended on its own with 0: exit 0 (no infra), not 3" bash -c "grep -qx 0 '$RDSK/exit' && [ ! -s '$RDSK/infra' ]"
 
+# 15m (Q6T L1). A stop that is not by hand lands after the command ended on its own but before the classification (the file is written, no TERM yet): the classification records `stopped by -Stop`, then
+# on_stop restores the command's 0: the run ends exit 0 with no infra and a result whose reason is empty (not a retry, not a 124 by a poller bound).
+RSM=20261215-130090-f190; RDSM="$W/root/run/$RSM"
+start_with "$RSM" sm1 "bash -c 'exit 0'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_POLL_LIMIT=300\nJOB_TEST_DELAY_AFTER_RUN_MS=3000')"
+wait_for "$RDSM/log" 'command took' 400
+printf stop > "$RDSM/stop"
+wait_for "$RDSM/exit" '^[0-9]+$' 300
+check "stop in the window (Q6T L1): a stop that is not by hand after the command's own exit 0: exit 0, no infra, result '0' with an empty reason (exit [$(cat "$RDSM/exit" 2>/dev/null)] infra [$(cat "$RDSM/infra" 2>/dev/null)] result [$(tr '\n' '|' < "$RDSM/result" 2>/dev/null)])" bash -c "grep -qx 0 '$RDSM/exit' && [ ! -s '$RDSM/infra' ] && [ \"\$(sed -n 1p '$RDSM/result')\" = 0 ] && [ -z \"\$(sed -n 2p '$RDSM/result')\" ]"
+
+# 15n (Q6T nice). A hand stop after the command ended on its own is 130, as on Windows (not the command's 0).
+RSN=20261215-130091-f191; RDSN="$W/root/run/$RSN"
+start_with "$RSN" sn1 "bash -c 'exit 0'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_POLL_LIMIT=300\nJOB_TEST_DELAY_AFTER_RUN_MS=30000')"
+wait_for "$RDSN/log" 'command took' 400
+env ACTION=stop WHY=hand ROOT="$W/root" RUN_ID="$RSN" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RSN.out" 2>&1
+wait_for "$RDSN/exit" '^[0-9]+$' 300
+check "hand stop after a natural exit (Q6T): exit 130 'stopped by hand', not the command's 0" bash -c "grep -qx 130 '$RDSN/exit' && grep -q 'stopped by hand' '$RDSN/infra'"
+
 # 15i (Q4T N1). time_left counts the caller's clock, which starts before the ssh handshake (up to 8 s): MQ_CALL_SEC less the shell's seconds less 10, at most its own bound, never below 0.
 eval "$(sed -n '/^time_left() {/,/^}/p' "$REMOTE_DIR/agent.sh")"
 check "time_left (Q4T N1): no caller timeout: the step's own bound" bash -c "$(declare -f time_left); unset MQ_CALL_SEC; [ \"\$(time_left 40)\" = 40 ]"

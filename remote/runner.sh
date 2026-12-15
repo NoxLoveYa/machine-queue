@@ -253,7 +253,9 @@ on_stop() {
     why="$(cat "$RUNDIR/hung" "$RUNDIR/limit" 2>/dev/null | head -1)"
     log "stopped: $why"; infra "$why"; code=124
   else
-    if [ -n "$CMD_CODE" ]; then log "stopped after the command ended (exit $CMD_CODE)"; code=$CMD_CODE
+    if [ -n "$CMD_CODE" ]; then
+      # the main classification may have recorded `stopped by -Stop` already: the command passed on its own, no reason stays
+      log "stopped after the command ended (exit $CMD_CODE)"; code=$CMD_CODE; INFRA_TEXT=; rm -f "$RUNDIR/infra" 2>/dev/null
     else log "stopped"; infra "stopped by -Stop"; fi
   fi
   write_result "$code"

@@ -48,8 +48,8 @@ controllers of different releases share workers. A new field is optional and a r
 never retried.
 
 **After the command, both runners classify in one order:** a hand stop (130), the watchdog's `hung` / `limit` (124), a stop that is not by hand (3), `preempted`, `nopoller`, `blind` (3). A job that hit its
-limit is never run again, whatever stop lands after the watchdog wrote its file. A command that ended on its own keeps its exit code when a stop comes later, in the post-command phase (Windows:
-`KilledWhileRunning` is false; macOS: `on_stop` finishes with the code the runner recorded after `wait`, `CMD_CODE`, set only when no `stop`, `preempted`, `hung`, `limit`, `nopoller` or `blind` file stood then); a `limit` / `hung`
+limit is never run again, whatever stop lands after the watchdog wrote its file. A hand stop always gives 130, even when the command had ended on its own (both runners, and the closers). A command that ended on its own keeps its exit code, and no `infra`, when a stop that is not by hand comes later, in the post-command phase (Windows:
+`KilledWhileRunning` is false; macOS: `on_stop` finishes with the code the runner recorded after `wait`, `CMD_CODE`, set only when no `stop`, `preempted`, `hung`, `limit`, `nopoller` or `blind` file stood then, and clears the `infra` the main classification may have written for that stop); a `limit` / `hung`
 that stands still gives 124 in `on_stop`. Test hook `JOB_TEST_DELAY_AFTER_RUN_MS` (macOS; Windows: `testDelayAfterRunMs`) holds the runner after the command.
 
 **`result`** (**PROTOCOL**; an older agent ignores it). The runner writes `<code>\n<infra>` (the second line may be empty), whole through a rename (`result.tmp`), as soon as it has classified, before the work

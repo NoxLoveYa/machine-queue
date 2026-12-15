@@ -1017,17 +1017,17 @@ try {
     # command never started has no peak: no file.
     try { $pk = [MqJob]::PeakMb(); if ($pk -gt 0) { [IO.File]::WriteAllText("$RunDir\peak", "$pk") } } catch { }
     if ($job.testDelayAfterRunMs) { Start-Sleep -Milliseconds ([int]$job.testDelayAfterRunMs) }      # test hook
-    # A stop that comes after the command ended on its own does not turn its result into 3: only one in force before the end counts
-    # (MqJob.Run records it); when the start itself failed the files decide, as before.
-    if (-not ($threw -or [MqJob]::KilledWhileRunning)) {
+    # A hand stop always gives 130 (as macOS' on_stop), even after the command ended on its own. A stop that is not by hand and comes after the
+    # command ended on its own does not turn its result into 3: only one in force before the end counts (MqJob.Run records it); when the start
+    # itself failed the files decide, as before.
+    if ((Test-Path "$RunDir\stop") -and (Test-StopByHand)) {
+        # a hand stop comes first (as in Test-Abort): a `-Stop` that came with the busy flag is a hand stop (130, never run again), not a preemption (3, retried)
+        Log 'stopped by hand (-Stop)'; Set-Infra 'stopped by hand: -Stop'; $code = 130      # not infrastructure: never retried
+    } elseif (-not ($threw -or [MqJob]::KilledWhileRunning)) {
         # the command ended on its own, but not necessarily watched: a watchdog thread that ended meanwhile means no limit, hang rule or stop was in force for some of the run.
         # The result is not trusted: infrastructure (exit 3), loudly, the job runs again where something watches it.
         $gone = Get-WatchdogDeath
         if ($gone) { Log "the watchdog thread stopped while the command ran ($gone): its result is not trusted"; Set-Infra "the watchdog thread stopped: $gone"; $code = 3 }
-    }
-    elseif ((Test-Path "$RunDir\stop") -and (Test-StopByHand)) {
-        # a hand stop comes first (as in Test-Abort): a `-Stop` that came with the busy flag is a hand stop (130, never run again), not a preemption (3, retried)
-        Log 'stopped by hand (-Stop)'; Set-Infra 'stopped by hand: -Stop'; $code = 130      # not infrastructure: never retried
     } elseif ((Test-Path "$RunDir\hung") -or (Test-Path "$RunDir\limit")) {
         # the run's own watchdog ended it: a failed job (exit 124, never retried), not infrastructure; the reason is the one the journal and the poller print.
         # It comes before a stop that is not by hand: a job that hit its limit never runs again, whatever stop landed after the watchdog wrote its file.
