@@ -66,13 +66,16 @@ the exact key with 1 usable sample, then the family with 2, then the class table
 - **Which samples count.** A measured peak, `sec` (the command's own seconds from the runner: a result with none, from an older worker, leaves no sample, because the
   attempt's stopwatch includes the sync and the wait for a slot) of 2 or more, and an outcome that counts: `ok` always;
   `failed` and `limit` only when their peak is above every one the entry holds (a test that fails in 6 s must not drag the figures of the 2-minute run down);
-  `infra` and `stopped` never. A peak above **2 x the machine's `MemGb`** (when the machines file or the attempt knows it) is a measuring error and is dropped with one warning
+  `infra` and `stopped` never. A peak above **2 x the machine's memory** (the machines file's `MemGb`, else the probe's `MemTotalGb`: the queue and `mq remote` pass `Get-MachineCapacity`'s) is a measuring error and is dropped with one warning
   line, so a junk 64 GB cannot make a command wait for an empty machine. A stored sample whose fields are not numbers (`"peakMemMb":"abc"`) or that has no time or no peak is dropped when its entry is written or
   swept; it never stops a write.
 - **Limits.** An entry keeps at most `Window` (10) samples, none older than `MaxAgeDays` (30); an entry with none left goes. The store keeps at most `MaxEntries` (1000)
   entries, the least recently used first out (`used` is the last sample written to the entry), and **at most `MaxBytes` (256 KB)**: a write that would pass it measures each
   entry once and keeps the most recently used ones down to 80% of the limit (so the next writes do not measure again). An entry over 16 KB (a command line of that size) is
   never stored. About 150 entries of 10 samples fill it; a store of short jobs holds the full 1000.
+  The age rules and the sweep run on the **writer's clock**, not the sample's time (`Clock` of the sample; the seed, whose attempts are old, passes the real one): an old seeded attempt cannot age
+  out newer samples. A writer whose clock is more than a day behind the store (the `swept` stamp, or a sample of an entry it writes, is further ahead) writes nothing and warns once.
+  A lock that cannot be opened (no access) and any other failure of a write are warned once too: the sample is lost, the queue goes on.
   **The age limit is not a promise to readers.** The age of samples is checked for the entries a write touches, and over the whole store only once an hour (the sweep
   runs on a write, never on a read), so the file may hold samples older than `MaxAgeDays` (an entry nobody ran for weeks, until the next sweep): **a reader filters by
   age itself.**

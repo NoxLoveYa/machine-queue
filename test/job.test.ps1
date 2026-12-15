@@ -2286,6 +2286,13 @@ CheckTry 'exclusive CPU: a timing job (whole machine) is refused at 40 % and at 
     $r40 = Get-MachineRoom (& $lp @{ CpuPct = 40 }) @() $lapM $ranking; $r97 = Get-MachineRoom (& $lp @{ CpuPct = 97; PrevCpuPct = 97 }) @() $lapM $ranking; $r20 = Get-MachineRoom (& $lp @{ CpuPct = 20 }) @() $lapM $ranking
     $f40 = Test-JobFits $nTim $r40; $f97 = Test-JobFits $nTim $r97
     $nTim.Exclusive -and $r40.ExclusiveCpuIdle -eq 30 -and -not $f40.Fits -and $f40.Why -eq 'cpu 40 % (exclusive needs under 30)' -and -not $f97.Fits -and $f97.Why -eq 'cpu 97 % (exclusive needs under 30)' -and (Test-JobFits $nTim $r20).Fits -and (Test-JobFits $needS $r40).Fits -and (Get-ShortWhy $f40.Why).Length -le 60 }
+CheckTry 'exclusive CPU (A4-6): a learned need clamped to the whole machine by its memory takes all the memory but has no CPU gate: admitted at 40 % foreign CPU on a machine free of ours, still refused while a job of ours is there; a timing job stays refused; its wait is not unbounded' {
+    $nBigL = Get-JobNeed 'unit' $lapM $ranking $null @{ From = 'history'; Match = 'exact'; Runs = 5; OkRuns = 5; MemGb = 500.0; Cores = 4 }
+    $r40 = Get-MachineRoom (& $lp @{ CpuPct = 40 }) @() $lapM $ranking
+    $fBig = Test-JobFits $nBigL $r40; $fTim = Test-JobFits $nTim $r40
+    $held = Test-NeedHeldByForeignLoad $nBigL $r40 0; $heldTim = Test-NeedHeldByForeignLoad $nTim $r40 0
+    $rLease = Get-MachineRoom (& $lp @{ CpuPct = 40; Runners = 1 }) @(& $ll 6 16 $old200 'r1') $lapM $ranking; $fLease = Test-JobFits $nBigL $rLease
+    $nBigL.Whole -and -not $nBigL.Exclusive -and $nBigL.From -eq 'history' -and $fBig.Fits -and -not $fLease.Fits -and $fLease.Why -eq 'waits for the machine to empty' -and -not $fTim.Fits -and $fTim.Why -eq 'cpu 40 % (exclusive needs under 30)' -and -not $held -and $heldTim }
 CheckTry 'exclusive CPU: Free.ExclusiveCpuIdle moves the limit (50 lets 40 % in; 101 is off; a junk value is the default 30); the limit is the CPU at or over it' {
     $rk50 = @{} + $ranking; $rk50.Free = @{} + $ranking.Free; $rk50.Free.ExclusiveCpuIdle = 50
     $rkOff = @{} + $ranking; $rkOff.Free = @{} + $ranking.Free; $rkOff.Free.ExclusiveCpuIdle = 101
