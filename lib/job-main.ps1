@@ -445,7 +445,7 @@ function Show-JobStatus($S) {
     $n = 0
     foreach ($o in (Get-TicketOrder $tickets)) {
         $n++; $t = $o.Ticket
-        Write-JobLine ("  {0}. turn {1}  {2}  class {3}  {4} {5:N0} s  {6}" -f $n, $o.Turn, $t.Worktree, $t.Class, $(if ($t.Running) { 'running' } else { 'waiting' }), (([DateTime]::UtcNow.Ticks - [long]$t.Time) / 1e7), $t.Command)
+        Write-JobLine ("  {0}. turn {1}  {2}  class {3}  {4} {5:N0} s  {6}" -f $n, $o.Turn, $t.Worktree, $t.Class, $(if ($t.Running) { 'running' } else { 'waiting' }), (([DateTime]::UtcNow.Ticks - (ConvertTo-TicketTime $t.Time)) / 1e7), $t.Command)
     }
 }
 

@@ -254,6 +254,12 @@ try {
         $why = @{}; foreach ($r in $rows) { $why[$r.Name] = $r.FreeReason }
         $down = @{}; foreach ($r in $rows) { if ($r.Down -gt 0) { $down[$r.Name] = $r.Down } }
         $res = Get-Assignments $tickets $states $ranking $names $script:MqNow
+        # F4: the same round worked out only as far as this ticket (-StopAfter) answers the same for it: its machine, its reasons, and the holds that are its own or an earlier ticket's
+        $stop = Get-Assignments $tickets $states $ranking $names $script:MqNow $null $null '' 'ticket-under-test'
+        $sameStop = ("$($stop.Assign['ticket-under-test'])" -eq "$($res.Assign['ticket-under-test'])") -and ((ConvertTo-MqJson $stop.Why['ticket-under-test']) -eq (ConvertTo-MqJson $res.Why['ticket-under-test']))
+        foreach ($k in @($stop.Hold.Keys)) { if (-not $res.Hold.ContainsKey($k) -or "$($res.Hold[$k].Id)" -ne "$($stop.Hold[$k].Id)") { $sameStop = $false } }
+        foreach ($k in @($res.Hold.Keys)) { if ("$($res.Hold[$k].Id)" -eq 'ticket-under-test' -and (-not $stop.Hold.ContainsKey($k) -or "$($stop.Hold[$k].Id)" -ne 'ticket-under-test')) { $sameStop = $false } }
+        $script:StopRounds++; if (-not $sameStop) { $script:StopDiff += "$($scene.Name)/$class" }
         $mine = $res.Assign['ticket-under-test']
         $why2 = @{}; foreach ($k in $why.Keys) { $why2[$k] = $why[$k] }
         $mw = $res.Why['ticket-under-test']; if ($mw) { foreach ($k in $mw.Keys) { if (-not "$($why2[$k])") { $why2[$k] = $mw[$k] } } }
@@ -283,6 +289,7 @@ $lines += "attempt: limit=$lim lost=$(Get-AttemptLost $class $mine $ranking) int
     }
 
     $classNames = if ($needLibs) { @($ranking.Classes.Keys | Sort-Object) } else { @() }
+    $script:StopRounds = 0; $script:StopDiff = @()
     # ---- scenes: every class in every scene ----
     if ($sections -contains 'scenes') {
         foreach ($s in $scenes) {
@@ -318,6 +325,8 @@ $lines += "attempt: limit=$lim lost=$(Get-AttemptLost $class $mine $ranking) int
             Add-MqSection $files.decisions $c.Id (@("args: $((@($flags) + @('--') + @($cmd)) -join ' ')") + $lines)
         }
     }
+    # F4: every round above was also worked out with -StopAfter the ticket under test: the same answer for that ticket
+    if ($script:StopRounds -gt 0) { Check "stop-after: Get-Assignments -StopAfter gives the ticket the same machine, reasons and holds as the full round in all $($script:StopRounds) scene and decision rounds$(if ($script:StopDiff.Count) { ' (differs: ' + (($script:StopDiff | Select-Object -First 5) -join ', ') + ')' })" ($script:StopDiff.Count -eq 0) }
 
     # ---- formats: the files the queue writes: ticket, lease (held and closed), probe cache, journal entry ----
     # (looked up by the lower-cased key name: a hashtable's keys are not case-sensitive, a ticket says `Id` and a journal entry `id`)

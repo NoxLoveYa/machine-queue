@@ -474,7 +474,13 @@ function ConvertTo-OptionalNumber($v) {
     if ([double]::TryParse($s, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { return $d }
     $null
 }
-function ConvertTo-OptionalTicks($v) { if ($null -ne $v -and "$v" -match '^\d{1,19}$') { [long]"$v" } else { [long]0 } }
+function ConvertTo-OptionalTicks($v) { if ($null -ne $v -and "$v" -match '^\d{1,18}$') { [long]"$v" } else { [long]0 } }      # (18 digits: a 19-digit number may be over a long's range)
+# A ticket's `Time` (UTC ticks): a number (a double from arithmetic with 1e7 as well as a long), or text of up to 18 digits; anything else reads as 0, so no order or age ever throws on it.
+function ConvertTo-TicketTime($v) {
+    if ($v -is [long] -or $v -is [int]) { return [long]$v }
+    if ($v -is [double] -or $v -is [decimal]) { if ($v -gt -9.2e18 -and $v -lt 9.2e18) { return [long]$v }; return [long]0 }
+    ConvertTo-OptionalTicks $v
+}
 function Format-Gb([double]$v) { ([Math]::Round($v, 1)).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture) }
 # The most jobs a machine runs at once (the machines file's MaxJobs; its older name Slots counts as MaxJobs; else 1).
 function Get-MachineCap($m) {
@@ -564,6 +570,13 @@ function Get-IdleCpuTrustSeconds($Ranking) {
     $v = $null; if ($Ranking -is [hashtable] -and $Ranking.Free -is [hashtable] -and $Ranking.Free.ContainsKey('IdleCpuTrustSeconds')) { $v = ConvertTo-OptionalNumber $Ranking.Free.IdleCpuTrustSeconds }
     if ($null -eq $v -or [double]::IsNaN($v) -or $v -le 0) { return 600.0 }
     [double]$v
+}
+# Free.SettleSeconds (default 120, at most 3600): after one of our leases closed, the probe's CPU may still be the tail of that job for this long (Get-ProbeCached stores no clean reading
+# inside the window). A value that is no number or not positive is the default.
+function Get-SettleSeconds($Ranking) {
+    $v = $null; if ($Ranking -is [hashtable] -and $Ranking.Free -is [hashtable] -and $Ranking.Free.ContainsKey('SettleSeconds')) { $v = ConvertTo-OptionalNumber $Ranking.Free.SettleSeconds }
+    if ($null -eq $v -or [double]::IsNaN($v) -or [double]::IsInfinity($v) -or $v -le 0) { return 120.0 }
+    [Math]::Min([double]$v, 3600.0)
 }
 # The capacity of a machine: @{ MemGb; Cpus; KeepFreeGb } (MemGb, Cpus: $null = unknown). The machines file's MemGb / Threads win over what the
 # probe reports (MemTotalGb, Cpus); KeepFreeGb = the file's, else the default of the machine's OS (Free.KeepFreeGb: macos 2,
@@ -763,6 +776,8 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
         $thrN = if ($null -eq $thr) { $def.Threads } elseif ([int]$thr -le 0 -and $cap.Cpus -and -not (Test-NoResourceModel $m)) { [int]$cap.Cpus } else { [int]$thr }
         $memN = $(if ($null -ne $mem) { [double]$mem } else { $def.MemGb })
         $excl = $(if ($old) { [bool]$old.Exclusive } else { [bool](Get-MachineProp $l 'exclusive') })
+        # the threads the job may be told to use (`grant`: a learned reservation can be below it); a lease without one, an older queue version's, grants its threads
+        $gr = ConvertTo-OptionalNumber (Get-MachineProp $l 'grant'); $grantN = if ($null -ne $gr -and $gr -gt 0) { [Math]::Max([int]$gr, $thrN) } else { $thrN }
         $adm = ConvertTo-OptionalTicks (Get-MachineProp $l 'admitted'); $rid = "$(Get-MachineProp $l 'run')"
         $u = $null; if ($learn.Live -and -not $excl -and $rid -and $adm -le $probeStart -and $runById.ContainsKey($rid)) { $u = $runById[$rid] }
         # a first run shrinks only after max(RampSeconds, 0.8 x its class's median run on this machine): the class is the lease's, none = the ramp alone
@@ -770,7 +785,7 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
         if ($u -and -not $learnedL -and $cls) { $after = 0.8 * [double](Get-RunStats $cls "$(Get-MachineProp $m 'Name')" $Ranking $Durations).Median }
         $eff = Get-EffectiveReservation $memN $thrN $u $learnedL $Ranking $after
         [pscustomobject]@{
-            Mem = $memN; Thr = $thrN; EffMem = $eff.Mem; EffThr = $eff.Thr; U = $u; RunId = $rid; Learned = $learnedL; Known = (Test-NeedKnown (Get-MachineProp $l 'from') (Get-MachineProp $l 'runs'))
+            Mem = $memN; Thr = $thrN; Grant = $grantN; EffMem = $eff.Mem; EffThr = $eff.Thr; U = $u; RunId = $rid; Learned = $learnedL; Known = (Test-NeedKnown (Get-MachineProp $l 'from') (Get-MachineProp $l 'runs'))
             Excl = $excl; Adm = $adm; Closed = (ConvertTo-OptionalTicks (Get-MachineProp $l 'closed'))
         } }
     $rows = @($leases | ForEach-Object { & $row $_ })
@@ -822,8 +837,10 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
         if ([double]$ln.RunSec -lt $ramp) { $lm = [Math]::Max($lm, $def.MemGb); $lt = [Math]::Max($lt, $def.Threads); $le = $lt }
         $orphMem += $lm; $orphThr += $lt; $orphExplained += $le
     }
-    # what each seen job may still claim beyond what the probe saw of it
-    $headroom = 0.0; foreach ($r in $seen) { $headroom += $(if ($r.U) { [Math]::Max(0.0, $r.EffMem - [double]$r.U.MemMb / 1024.0) } elseif ($r.Adm -gt $rampFrom) { $r.Mem } else { 0.0 }) }
+    # what each seen job may still claim beyond what the probe saw of it. A lease with no line yet counts its whole reservation while it is young (RampSeconds), and for as long as its run has
+    # not started: a run id is in the lease from the admission, the probe's `run=` line comes only once the run is going (a run that syncs, waits for its folder or for a slot, up to 600 s each,
+    # uses nothing yet but is going to). Only a lease with no run id (an older queue version's) is counted at 0 after the ramp.
+    $headroom = 0.0; foreach ($r in $seen) { $headroom += $(if ($r.U) { [Math]::Max(0.0, $r.EffMem - [double]$r.U.MemMb / 1024.0) } elseif ($r.Adm -gt $rampFrom -or ($learn.Live -and $r.RunId)) { $r.Mem } else { 0.0 }) }
     $unseenMem = (& $sum $unseen 'Mem')
     $terms = @()
     if ($null -ne $cap.MemGb) { $terms += ([double]$cap.MemGb - $cap.KeepFreeGb - (& $sum $rows 'EffMem') - $orphMem - $gh.MemGb) }
@@ -847,9 +864,11 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
             $foreign = [Math]::Max(0.0, $busy - $explained)
             # the CPU percent that is not ours (what Test-RoomExclusiveCpu gates on): the probe's CPU less what our seen leases, the leases just closed, the orphans and the heavy runs explain;
             # unrounded, so a machine with nothing explained keeps exactly the probe's CPU. The probe is a 2-s sample and a run line's Cores30 a 30-s mean, so a seen lease is explained by the
-            # larger of the mean and its reservation (the grant caps what the job can use): our own burst never reads as foreign. (The thread room above keeps the mean.)
-            $explainedF = 0.0; foreach ($r in $seen) { $explainedF += $(if ($r.U) { [Math]::Max([double]$r.U.Cores30, [double]$r.Thr) } else { [double]$r.Thr }) }
-            $explainedF += (& $sum $closedSeen 'Thr') + $orphExplained + $gh.Threads
+            # larger of the mean and its grant (the most the job can use): our own burst never reads as foreign. (The thread room above keeps the mean.)
+            # (the reservation of a learned lease is below its grant, the threads the job is told to use: a 2-s burst to the grant is the job's, so the grant is the bound)
+            $mostOf = { param($r) if ($r.U) { [Math]::Max([double]$r.U.Cores30, [double]$r.Grant) } else { [double]$r.Grant } }
+            $explainedF = 0.0; foreach ($r in @($seen) + @($closedSeen)) { $explainedF += (& $mostOf $r) }
+            $explainedF += $orphExplained + $gh.Threads
             $room.ForeignCpuPct = 100.0 * [Math]::Max(0.0, $room.CpuPct / 100.0 * $cap.Cpus - $explainedF) / $cap.Cpus
             # the high bound: the least our leases can have used. A seen lease, or one closed after the probe started, at its run line's 30-s mean when the probe has a line for it, at 0 when it
             # has none (it may have used nothing: a reservation is the most it could use, no figure of what it did); a lease that holds the whole machine keeps its reservation (it has no line here)
@@ -968,7 +987,7 @@ function Get-ProbeGapSeconds { 300 }
 # A probe older than Get-ProbeTrustSeconds, or one marked `Stale`, is not trusted: the machine counts as reachable and the job waits.
 function Test-MachineReachable($probe, [long]$nowT, [int]$fb, [long]$downAt = 0) {
     if ($probe -and $probe.Ok) { return $true }
-    $num = { param($n) if ($probe -and $probe.PSObject.Properties[$n] -and "$($probe.$n)" -match '^\d+$') { [long]"$($probe.$n)" } else { [long]0 } }
+    $num = { param($n) if ($probe -and $probe.PSObject.Properties[$n] -and "$($probe.$n)" -match '^\d{1,18}$') { [long]"$($probe.$n)" } else { [long]0 } }
     if ($probe -and $probe.PSObject.Properties['Stale'] -and $probe.Stale) { return $true }
     $time = & $num 'Time'; $since = & $num 'DownSince'
     if ($time -gt 0 -and (($nowT - $time) / 1e7) -gt (Get-ProbeTrustSeconds)) { return $true }
@@ -1440,21 +1459,23 @@ function Get-TicketPinned($t) { if ($t -and $t.PSObject.Properties['Pinned'] -an
 # (round robin). A ticket without Turn (tests) gets it from the older tickets that are in the list. Order = (turn, time, id).
 function Get-NewTicketTurn([object[]]$live, [string]$worktree, [string]$group) {
     $mine = @($live | Where-Object { "$($_.Worktree)" -eq $worktree })
-    if ($group) { $g = $mine | Where-Object { "$($_.Group)" -eq $group } | Select-Object -First 1; if ($g -and $null -ne $g.Turn) { return [int]$g.Turn } }
+    if ($group) { $g = $mine | Where-Object { "$($_.Group)" -eq $group } | Select-Object -First 1; $gt = if ($g) { ConvertTo-OptionalNumber $g.Turn } else { $null }; if ($null -ne $gt -and -not [double]::IsNaN($gt) -and [Math]::Abs($gt) -lt 1e9) { return [int]$gt } }
     @($mine | ForEach-Object { if ($_.Group) { "g:$($_.Group)" } else { "t:$($_.Id)" } } | Select-Object -Unique).Count
 }
 function Get-TicketOrder([object[]]$tickets) {
-    $sorted = @($tickets | Sort-Object { [long]$_.Time }, { "$($_.Id)" })
+    # (a Time or Turn that is no number, from a state file with a wrong type in it, reads as 0 / unset: the order never throws on it)
+    $sorted = @($tickets | Sort-Object { ConvertTo-TicketTime $_.Time }, { "$($_.Id)" })
     $seen = @{}; $out = @()
     foreach ($t in $sorted) {
         $key = if ($t.Group) { "g:$($t.Group)" } else { "t:$($t.Id)" }
         $wt = "$($t.Worktree)"
         if (-not $seen.ContainsKey($wt)) { $seen[$wt] = New-Object Collections.ArrayList }
         if ($seen[$wt] -notcontains $key) { [void]$seen[$wt].Add($key) }
-        $turn = if ($null -ne $t.PSObject.Properties['Turn'] -and $null -ne $t.Turn) { [int]$t.Turn } else { $seen[$wt].IndexOf($key) }
+        $tn = if ($null -ne $t.PSObject.Properties['Turn']) { ConvertTo-OptionalNumber $t.Turn } else { $null }
+        $turn = if ($null -ne $tn -and -not [double]::IsNaN($tn)) { [int][Math]::Max(-1e9, [Math]::Min(1e9, [Math]::Truncate($tn))) } else { $seen[$wt].IndexOf($key) }
         $out += [pscustomobject]@{ Ticket = $t; Turn = $turn }
     }
-    @($out | Sort-Object { $_.Turn }, { [long]$_.Ticket.Time }, { "$($_.Ticket.Id)" })
+    @($out | Sort-Object { $_.Turn }, { ConvertTo-TicketTime $_.Ticket.Time }, { "$($_.Ticket.Id)" })
 }
 # Who gets which machine now: the tickets in fairness order take their best free machine from a copy of the states, the classes of Ranking.First
 # tickets first (something else waits on them: a class that only the dispatcher can run). Every waiting process computes the same answer: the states come
@@ -1470,7 +1491,11 @@ function Get-TicketOrder([object[]]$tickets) {
 # Cost: the wait estimate of the split is the one expensive step. Per round, each waiting ticket's first choice is worked out once and the needs and run statistics once
 # per class and machine ($round). $EstCache (optional hashtable ticket id|machines -> the estimate, filled here) and $FreshFor (a ticket id): the admission under the
 # machine's lock passes the estimates of the round outside the lock and the id of the ticket it admits, so under the lock only that ticket's estimate is computed again.
-function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names = $null, [datetime]$now = [datetime]::MinValue, $Durations = $null, $EstCache = $null, [string]$FreshFor = '') {
+#
+# $StopAfter (a ticket id): the loop ends once that ticket is decided. A ticket's answer depends on the tickets before it in the order only (they take machines and rooms from the working
+# copy, and set holds, first), never on those after it, so a waiting process that wants its own answer stops there: the result then has no entry for the later tickets (their Assign, Why, Hold).
+# Every waiting process asks every second, so the later half of the queue's work is not done N times.
+function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names = $null, [datetime]$now = [datetime]::MinValue, $Durations = $null, $EstCache = $null, [string]$FreshFor = '', [string]$StopAfter = '') {
     if ($now -eq [datetime]::MinValue) { $now = Get-Date }
     $round = @{}; $fcOf = @{}
     $copy = @($states | ForEach-Object {
@@ -1486,7 +1511,7 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
         $cs })
     $ordered = @(Get-TicketOrder $tickets)
     $nowT = $now.ToUniversalTime().Ticks; $holdSec = Get-HoldSeconds $Ranking
-    $isOld = { param($o) (($nowT - [long]$o.Ticket.Time) / 1e7) -ge $holdSec }
+    $isOld = { param($o) (($nowT - (ConvertTo-TicketTime $o.Ticket.Time)) / 1e7) -ge $holdSec }
     # the classes of Ranking.First first; then the tickets that have waited the hold time (they may hold a machine, so every younger ticket must come after them: an
     # exclusive job's turn is usually 1, behind the first jobs of other worktrees, and would never hold a machine against them); each group in fairness order
     $first = @($ordered | Where-Object { @($Ranking.First) -contains "$($_.Ticket.Class)" }); $rest = @($ordered | Where-Object { @($Ranking.First) -notcontains "$($_.Ticket.Class)" })
@@ -1497,18 +1522,24 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
     # (seen 2026-12-13 with old and new dispatchers side by side). While such a ticket waits, the fairness order is the only order.
     $legacy = @($tickets | Where-Object { $null -eq $_.PSObject.Properties['Pinned'] }).Count -gt 0
     if (-not $legacy) {
-        $old = @($rest | Where-Object { & $isOld $_ } | Sort-Object { [long]$_.Ticket.Time }, { "$($_.Ticket.Id)" })
+        $old = @($rest | Where-Object { & $isOld $_ } | Sort-Object { ConvertTo-TicketTime $_.Ticket.Time }, { "$($_.Ticket.Id)" })
         $rest = @($old + @($rest | Where-Object { -not (& $isOld $_) }))
     }
     $out = @{}; $holds = @{}; $whys = @{}; $jumped = @{}
     $waitingAhead = @()      # the tickets before this one that got no machine: the queue the wait estimate counts
+    $stopNext = $false
     foreach ($o in ($first + $rest)) {
+        if ($stopNext) { break }      # (the ticket the caller asked for was decided in the last turn)
         $t = $o.Ticket
+        if ($StopAfter -and "$($t.Id)" -eq $StopAfter) { $stopNext = $true }
         $w = @{}
         # the machines this ticket may not use for its toolchain are not free for it (a copy of their state: the round's own is shared by the other tickets)
         $skip = @{}; foreach ($ss in $copy) { $why0 = Get-TicketToolchainRefusal $t $ss; if ($why0) { $skip[$ss.Name] = $why0 } }
         $view = $copy
-        if ($skip.Count) { $view = @($copy | ForEach-Object { if ($skip.ContainsKey($_.Name)) { $v = $_.PSObject.Copy(); $v.Free = $false; $v.FreeSlots = 0; $v } else { $_ } }) }
+        # A machine the ticket's toolchain refuses for good (missing, or differs: the id does not change by itself) is gone for this ticket as the placement names have it (Get-PlacementNames drops
+        # a machine blocked for good by the probe), so the class's Fallback and Split dispatcher entries take over at once: not unreachable for the machine's other tickets, only for this one.
+        # Not so a machine whose toolchain is not probed yet (the next probe says).
+        if ($skip.Count) { $view = @($copy | ForEach-Object { if ($skip.ContainsKey($_.Name)) { $v = $_.PSObject.Copy(); $v.Free = $false; $v.FreeSlots = 0; if ("$($skip[$_.Name])" -match '^toolchain (missing|differs)') { $v.Reachable = $false }; $v } else { $_ } }) }
         # the wait for the machines that are full, for a Split entry (the dispatcher): Get-MachineWaitSeconds on each of them, the shortest counts. The queue before the
         # ticket is the waiting tickets ahead that lean on the machine (Test-TicketLeansOn), the leases are the running jobs plus the ones placed in this round.
         $est = { param($machines)
@@ -1555,7 +1586,7 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
             $out["$($t.Id)"] = $name
             continue
         }
-        if ((($nowT - [long]$t.Time) / 1e7) -ge $holdSec) {
+        if ((($nowT - (ConvertTo-TicketTime $t.Time)) / 1e7) -ge $holdSec) {
             $fc = $fcOf["$($t.Id)"]
             if ($fc -and -not $holds.ContainsKey($fc)) {
                 # a hold keeps the machine free for the ticket: only worth it when the ticket would fit with none of our jobs there; when what stops it is
