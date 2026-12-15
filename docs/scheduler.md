@@ -135,11 +135,12 @@ The class table is the **first-run guess**. After a command has run on a machine
   would reserve for the cached one and let the cold one run out of memory.
   `MemGb = round_up_0.1(est x (1 + MemMarginPct) + MemPlusGb)`, the margin doubled below 3 samples, at least `MemMinGb`. A heavier run raises it at once; it falls only as the heavy run leaves
   the window (10 runs, 30 days). A failed or limit run counts only when it raised the peak (the store keeps it only then). A sample dated more than a day ahead of now (a clock that stepped
-  forward) and one with a field that is no number are skipped by readers. **No entry and no sample is ever deleted because of its age or its date** (a wrong clock, ahead or behind, would delete real
-  data): the store is bounded by `MaxEntries`, `MaxBytes` and the window of an entry (the least recently used entry first out, the entries of the write kept first, a `used` past the writer's
-  day counting as now); samples older than `MaxAgeDays` stay in the file until the window or that cut pushes them out, and readers ignore them by the real age. A writer keeps a sample dated
-  past its own day as stored (the window counts those apart), so a clock that was wrong and is corrected loses nothing. [needs.md](needs.md#the-store) has the details.
-  `Window` is at most 1000 and `MaxAgeDays` between 1 and 3650: a larger value is cut to that and learning stays on; `0` or below is not valid (the default applies, `mq job -Status` says so).
+  forward), one older than `MaxAgeDays` and one with a field that is no number are skipped by readers: **the readers' clock is the only clock that decides anything**, and only what they skip.
+  **The store's own write counter decides what it keeps, no clock:** every stored sample takes the next number of the store's counter (`seq`, under the lock) as its `n` and its entry as `usedN`;
+  the window of an entry keeps the samples with the highest `n`, and the cut to `MaxEntries` / `MaxBytes` keeps the entries of the write first, then those with the highest `usedN`. So a writer
+  whose clock is ahead, behind, steady or alternating can neither push the real samples out of a window nor keep its own entries in the store for ever, and **no entry and no sample is ever deleted
+  because of its age or its date**; samples older than `MaxAgeDays` stay in the file until the counter pushes them out, and readers ignore them by the real age. [needs.md](needs.md#the-store) has the details.
+  `Learn.Window` is at most 1000 (the store keeps at most 100 per entry, `NeedKey.Window`) and `MaxAgeDays` between 1 and 3650: a larger value is cut to that and learning stays on; `0` or below is not valid (the default applies, `mq job -Status` says so).
 - Threads: `ceil(p75(avgCores) x (1 + CoresMarginPct))`, at least 1, over the samples that measured cores. The **grant** (what `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` are set to) is not learned: it
   stays the class's own setting (`Share` or `Threads`; a class with no `Needs` entry has `Jobs.Default`'s: **2 threads unless the ranking says otherwise, and that count is the grant as well as the
   reservation**). With the cargo preset `mq job -Status` warns for such a class: `class X has no Needs entry: it reserves and is granted Jobs.Default (2 threads)`; a class that lists only the dispatcher (no resource model, Grant 0) does not warn; give the class a `Needs` entry to

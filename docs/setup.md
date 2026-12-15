@@ -13,8 +13,12 @@ What to install on the controller and on each worker, and how to check it. Names
   `PATH` and call `mq.cmd` (type `mq` in `cmd.exe`). In PowerShell `mq` alone resolves to `mq.ps1`, which Windows PowerShell 5.1's
   default policy (Restricted) refuses to run. `mq.ps1` called from a PowerShell session starts its own process too, so a
   `Set-Location` or an environment variable of a command never stays in your shell. From a session it also keeps the
-   arguments as typed (`-Machine a,b` stays `a,b`, a bare `--` stays); a call where PowerShell cannot say where the `--` was
-   (a splatted call) is refused with a hint to use `mq.cmd`.
+   arguments as typed (`-Machine a,b` stays `a,b`, a bare `--` stays; PowerShell drops only the first bare `--` of a call, a later one
+   (`mq job -- cargo test -- --nocapture`) reaches mq as it is). A call is refused, on stderr and with exit 1, with a hint to use
+   `mq.cmd` when it has a `--` and a splatted variable (`mq job @args -- cargo test`: any number of arguments stands in front of the
+   `--`), when an argument is an expression that is more than one argument, or when it cannot be told from another call on the same
+   line. A call through a variable or an alias is found by its column on the line, so another call of `mq.ps1` with a `--` there
+   does not matter.
 - Nothing is installed or run in the background. Per-user config goes in `~/.machine-queue/`, the queue's state in the temp
   folder ([config.md](config.md#where-the-files-live)).
 

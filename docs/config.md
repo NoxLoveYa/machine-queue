@@ -107,15 +107,17 @@ Every key is optional; paths are absolute or relative to the config file. The re
 | `SyncDenyPath`, `SyncMaxMb` | paths never synced to a worker, and the size limit of a sync |
 | `Dispatcher` | the controller as a machine: `Name` (default `desktop`), `Penalty` (60), `SplitWaitMinutes` (60), `Wrapper` (a program and its leading arguments that hold the controller's one slot; `{label}` in a word is replaced by `<prefix> job <class> <worktree>`), `Node` (the program that runs `lib/hidden-run.js`, default `node`), `Env` (variables set for a run on the dispatcher; an empty value removes the variable from that run), `Required` (no wrapper = a job that could run there is refused, exit 1). A data file holds literals only, so `%NAME%` in a `Wrapper` word or in `Node` is replaced by the environment variable (a variable that is not set stays as written: it is named in a warning, and a job the dispatcher could take is refused, exit 1, until it is set). `Env` names follow the machine rule (letters, digits, `_`; not `JOB_` or `MQ_`). The ranking file's old keys `DesktopPenalty` and `DesktopWaitMinutes` are still read for `Penalty` and `SplitWaitMinutes` when this section does not set them |
 | `MachineDefaults` | keys every machine file gets when it does not set them, checked with the machine rules (a bad value is a warning naming `MachineDefaults`, and makes the machines that take it invalid with that name in the error). Never `Transport`, `Alias`, `Os`, `Root` or the state keys: a warning says they are ignored. The snapshot below is written without them |
-| `NeedKey` | how the queue keys what it measures ([needs.md](needs.md)): `Wrappers` (file names of scripts that only run the rest of their line, such as `run-in-session.ps1`), and the samples kept: `Window` (10 per entry, at most 1000), `MaxAgeDays` (30, at most 3650), `MaxEntries` (1000, at most 100000) |
+| `NeedKey` | how the queue keys what it measures ([needs.md](needs.md)): `Wrappers` (file names of scripts that only run the rest of their line, such as `run-in-session.ps1`), and the samples kept: `Window` (10 per entry, at most 100: an entry is at most 16 KB, and 100 samples leave room for a key of about 3 KB), `MaxAgeDays` (30, at most 3650), `MaxEntries` (1000, at most 100000) |
 
 A key of the wrong type stops the command with a message that names it. An unknown key is a warning. Which of these keys a
 command acts on grows with each release: this release reads and validates all of them.
 
 **The ranking file is read leniently** (the project config above is strict). A number written as text that parses (`'30'`) is that number; other text (`'2m'`, `'6GB'`) gives the key's
-default, and `mq job -Status` warns, naming the key, the value and the default. A boolean accepts only `$true` and `$false`: any other value (`'false'`, `'no'`, `0`) is a warning and counts as
-false; this holds for every flag, `Jobs.Learn.Enabled`, `Live` and `ProbeTerms` included. A `Needs` entry, a class or a class's machine entry
-that is no table (`Needs = @{ unit = 6 }`) is a warning and is ignored. An unknown key is a warning. None of these stops a command.
+default, and `mq job -Status` warns, naming the key, the value and the default. A boolean is `$true` or `$false`. The text `'true'` or `'false'` (any case) is understood as that boolean, with a warning that names the key and says to write
+`$true` / `$false` without quotes; any other value (`'no'`, `'yes'`, `0`, `1`) is a warning and counts as false. This holds for every flag, `Jobs.Learn.Enabled`, `Live` and `ProbeTerms` included.
+A section that is no table (`Free = 8`, `Jobs = 5`, `Limit = 3`), a `Free.KeepFreeGb` that is a number (it is a table by OS: `@{ macos = 2; windows = 6 }`), a `Jobs.Default` or `Jobs.Heavy` that is a number,
+a `Jobs.Learn` that is not a table, and a `Needs` entry, a class or a class's machine entry that is no table (`Needs = @{ unit = 6 }`), are each a warning and are ignored (the defaults apply).
+`Jobs = @{ Learn = $false }` does not turn the learning off (the warning says so): write `Learn = @{ Enabled = $false }`. An unknown key is a warning. None of these stops a command.
 
 ## The snapshot
 

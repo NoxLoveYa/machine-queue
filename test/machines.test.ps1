@@ -696,7 +696,22 @@ Assert-Equal (Get-ArgsLine $ss3) '["-Machine","mini,builder","cargo"]' 'session 
 $ss4 = Invoke-Session "`$mq = '$stubMq'; & `$mq job -Machine mini,builder -- cargo; exit `$LASTEXITCODE"
 Assert-Equal (Get-ArgsLine $ss4) '["-Machine","mini,builder","--","cargo"]' 'session args: ... and a call through a variable'
 $ss5 = Invoke-Session "`$extra = @('x', 'y'); & '$stubMq' job @extra -- cargo; exit `$LASTEXITCODE"
-Assert-True ($ss5.Code -eq 1 -and $ss5.Out -notmatch 'ARGS:' -and $ss5.Out -match 'mq\.cmd') 'session args: a -- whose place cannot be told (a splat on the line) is refused with a hint to use mq.cmd, nothing is run'
+Assert-True ($ss5.Code -eq 1 -and $ss5.Out -notmatch 'ARGS:' -and $ss5.Err -match 'mq\.cmd' -and $ss5.Out -notmatch 'mq\.cmd' -and $ss5.Err -notmatch 'CLIXML') 'session args: a -- whose place cannot be told (a splat on the line) is refused with a hint to use mq.cmd on stderr (plain text, no CLIXML), nothing is run'
+function Get-ArgsLines($r) { @([regex]::Matches($r.Out, '(?m)^ARGS:(.*)$') | ForEach-Object { $_.Groups[1].Value.Trim() }) }
+# round 5 (L1): the call is the one at the column PowerShell reports; another call or another command with a -- on the line must not decide it
+$a1 = Invoke-Session "function other { }; `$mq = '$stubMq'; other -- x; & `$mq job -Status; exit `$LASTEXITCODE"
+Assert-True ($a1.Code -eq 0 -and (Get-ArgsLines $a1) -join '|' -eq '["-Status"]') 'session args (A1): a call through a variable on a line where ANOTHER command has a -- runs (it was refused)'
+$a2 = Invoke-Session "`$mq = '$stubMq'; & `$mq job -Status; & '$stubMq' job -- a; exit `$LASTEXITCODE"
+Assert-True ((Get-ArgsLines $a2) -join '|' -eq '["-Status"]|["--","a"]') 'session args (A2): a call through a variable, then a named call with a -- on the same line: each gets its own arguments (the first ran as `["--","-Status"]`)'
+$a3 = Invoke-Session "Set-Alias mqa '$stubMq'; mqa job -Status; & '$stubMq' job -- a; exit `$LASTEXITCODE"
+Assert-True ((Get-ArgsLines $a3) -join '|' -eq '["-Status"]|["--","a"]') 'session args (A3): the same through an alias'
+$a10 = Invoke-Session "`$two = @('a', 'b'); `$none = @(); & '$stubMq' job @two -- @none x; exit `$LASTEXITCODE"
+Assert-True ($a10.Code -eq 1 -and $a10.Out -notmatch 'ARGS:' -and $a10.Err -match 'mq\.cmd') 'session args (A10): a call with splatted variables and a -- is refused (it ran as ["a","--","b","x"]: the -- in the wrong place)'
+# L2: PowerShell removes only the first bare --; a second one is an argument already
+$a4 = Invoke-Session "& '$stubMq' job -- cargo test -- --nocapture; exit `$LASTEXITCODE"
+Assert-Equal ((Get-ArgsLines $a4) -join '|') '["--","cargo","test","--","--nocapture"]' 'session args (A4): only the first -- is put back (cargo test -- --nocapture keeps both)'
+$a4b = Invoke-Session "& '$stubMq' job -x a,b -- cargo test -- --nocapture; exit `$LASTEXITCODE"
+Assert-Equal ((Get-ArgsLines $a4b) -join '|') '["-x","a,b","--","cargo","test","--","--nocapture"]' 'session args (A4): ... with an array argument before them too'
 $ss6 = Invoke-Session "& '$stubMq' job echo '--' 'a,b'; exit `$LASTEXITCODE"
 Assert-Equal (Get-ArgsLine $ss6) '["echo","--","a,b"]' 'session args: a quoted "--" is an ordinary argument, nothing is lost and no hint'
 

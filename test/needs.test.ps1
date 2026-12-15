@@ -413,15 +413,16 @@ Assert-True (@((Get-Store $dW3).entries).Count -eq 1 -and @((Get-Store $dW3).ent
 
 # H1: the cost of a write. A store of about 1 MB (700 entries of 10 samples) is cut to the size limit by one write, in well under a second; at the limit a write costs
 # about the same. The figures are printed. Two processes writing at the same time both store their sample.
-function New-BigFixture([string]$d, $swept, [int]$bytes) {
+function New-BigFixture([string]$d, $swept, [int]$bytes, [switch]$OldFormat) {
+    # the file of a store a write has made (the counter on every sample and entry); -OldFormat: one an older version wrote (no counter: the first write upgrades it)
     $sb = New-Object Text.StringBuilder; [void]$sb.Append('{"schema":"job-needs/1"'); if ($null -ne $swept) { [void]$sb.Append(',"swept":' + $swept) }; [void]$sb.Append(',"entries":[')
     $i = 0
     while ($sb.Length -lt $bytes) {
         $i++; if ($i -gt 1) { [void]$sb.Append(',') }
-        $ss = (1..10 | ForEach-Object { '{"t":' + ($t0 + $i * 1000 + $_) + ',"outcome":"ok","sec":120,"peakMemMb":1500,"avgCores":1.25,"peakCores":3.5,"cpuSec":150.5}' }) -join ','
-        [void]$sb.Append('{"machine":"builder","kind":"exact","key":"cargo test -p crate' + $i + ' --lib probe::filters","class":"unit","used":' + ($t0 + $i * 1000) + ',"samples":[' + $ss + ']}')
+        $ss = (1..10 | ForEach-Object { '{"t":' + ($t0 + $i * 1000 + $_) + ',"outcome":"ok","sec":120,"peakMemMb":1500,"avgCores":1.25,"peakCores":3.5,"cpuSec":150.5' + $(if (-not $OldFormat) { ',"n":' + ($i * 10 + $_) }) + '}' }) -join ','
+        [void]$sb.Append('{"machine":"builder","kind":"exact","key":"cargo test -p crate' + $i + ' --lib probe::filters","class":"unit","used":' + ($t0 + $i * 1000) + $(if (-not $OldFormat) { ',"usedN":' + ($i * 10 + 10) }) + ',"samples":[' + $ss + ']}')
     }
-    [void]$sb.Append(']}'); [IO.File]::WriteAllText((Join-Path $d 'needs.json'), $sb.ToString())
+    [void]$sb.Append(']'); if (-not $OldFormat) { [void]$sb.Append(',"seq":' + ($i * 10 + 10)) }; [void]$sb.Append('}'); [IO.File]::WriteAllText((Join-Path $d 'needs.json'), $sb.ToString())
     $i
 }
 $costs = @()
@@ -445,10 +446,10 @@ $dB = New-TestRoot; [void](New-BigFixture $dB ($t0 + 700000) 262000)
 $costs2 = @(1..3 | ForEach-Object { $sw = [Diagnostics.Stopwatch]::StartNew(); [void](Add-NeedSample $dB (New-S @{ Now = ($t0 + 800000 + $_ * 1000) })); $sw.ElapsedMilliseconds })
 Write-Host "info - Add-NeedSample on a store at its limit: $($costs2 -join ', ') ms"
 Assert-True (($costs2 | Measure-Object -Minimum).Minimum -lt 300 -and (Get-Item (Join-Path $dB 'needs.json')).Length -le 262144) "cost: a write to a store at its size limit takes under 300 ms (best of 3: $(($costs2 | Measure-Object -Minimum).Minimum) ms) and keeps it under 256 KB"
-$dB = New-TestRoot; [void](New-BigFixture $dB $null 1048576)
+$dB = New-TestRoot; [void](New-BigFixture $dB $null 1048576 -OldFormat)
 $sw = [Diagnostics.Stopwatch]::StartNew(); $okOld = Add-NeedSample $dB (New-S @{ Now = ($t0 + 800000) }); $msOld = $sw.ElapsedMilliseconds
-Write-Host "info - Add-NeedSample on a 1 MB store with no sweep stamp (the first write after an older version): $msOld ms"
-Assert-True ($okOld -and $msOld -lt 1500 -and (Get-Item (Join-Path $dB 'needs.json')).Length -le 262144) "cost: the first write of an older, stamp-less 1 MB store (it checks every sample once) takes under 1.5 s ($msOld ms)"
+Write-Host "info - Add-NeedSample on a 1 MB store of the old format (the first write after an older version: it numbers every sample once): $msOld ms"
+Assert-True ($okOld -and $msOld -lt 3000 -and (Get-Item (Join-Path $dB 'needs.json')).Length -le 262144) "cost: the first write of an older 1 MB store (it numbers every sample once) takes under 3 s ($msOld ms)"
 
 # two writer processes at once: both store their sample. Each holds the lock until the other is waiting for it, so the lock is contended for sure (no sleeps to guess the timing)
 $dC = New-TestRoot
@@ -755,10 +756,16 @@ Assert-True ($tnG.Exclusive -and $tnG.From -eq 'class' -and $tnG.MemGb -eq 32) '
 $rkSOff = @{} + $rkS; $rkSOff.Jobs = @{} + $rk.Jobs; $rkSOff.Jobs.Learn = @{ Enabled = $false }
 Assert-True ((Get-TicketNeed $tkN $mBuilder $rkSOff).From -eq 'class') 'ticket need: Learn.Enabled = $false ignores the store'
 # round 4 (low 4): Exclusive is a flag like everywhere else (ConvertTo-RankingFlag): only the boolean $true is exclusive. Text and numbers are not, so the learned estimate is not dropped for them
-foreach ($ex in @('false', 'true', 1, $false, 0)) {
+foreach ($ex in @('false', 'no', 1, $false, 0)) {
     $rkX = @{} + $rkS; $rkX.Needs = @{} + $rk.Needs; $rkX.Needs.test = @{} + $rk.Needs.test; $rkX.Needs.test.Exclusive = $ex
     $tnX = Get-TicketNeed $tkN $mBuilder $rkX
     Assert-True ($tnX.From -eq 'history' -and -not $tnX.Exclusive) "ticket need (Exclusive = $ex, $($ex.GetType().Name)): not exclusive, so the learned estimate stays (From history)"
+}
+# round 5: the text 'true' (any case) is understood as $true (the warning says to write the boolean)
+foreach ($ex in @('true', 'TRUE')) {
+    $rkX = @{} + $rkS; $rkX.Needs = @{} + $rk.Needs; $rkX.Needs.test = @{} + $rk.Needs.test; $rkX.Needs.test.Exclusive = $ex
+    $tnX = Get-TicketNeed $tkN $mBuilder $rkX
+    Assert-True ($tnX.Exclusive -and $tnX.From -eq 'class') "ticket need (Exclusive = '$ex'): the text 'true' is exclusive, no learned estimate"
 }
 $rkX = @{} + $rkS; $rkX.Needs = @{} + $rk.Needs; $rkX.Needs.test = @{} + $rk.Needs.test; $rkX.Needs.test.Exclusive = $true
 $tnX = Get-TicketNeed $tkN $mBuilder $rkX
@@ -901,13 +908,14 @@ $script:NeedWarned = $false
 $wB3 = @(Add-NeedSample $dB3 (New-S @{ Now = $t0; PeakMb = 800 }) 3>&1)
 $eB3 = @((Get-Store $dB3).entries)
 Assert-True (@($wB3 | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wB3).Count -eq 0 -and $eB3.Count -eq 2 -and @($eB3 | Where-Object { @($_.samples).Count -eq 2 }).Count -eq 2) 'clock: a touched entry that holds a sample past the writer''s day keeps it, with no warning, and stores the new sample beside it'
-# the window counts the samples from the future apart: after 12 writes a year ahead (the window of 10 holds the newest 10), a corrected clock writing 15 times neither drops them nor is pushed out by them
+# round 5: the window is the write counter's, not the date's: after 12 writes a year ahead (the window of 10 holds the newest 10 of them), a corrected clock writing 15 times pushes them out
+# (the 15 are the newest by n), whatever the dates say
 $dBw = New-TestRoot
 foreach ($i in 1..12) { [void](Add-NeedSample $dBw (New-S @{ Now = ($t0 + 365 * $day + $i * $hr); PeakMb = 2000 + $i })) }
 foreach ($i in 1..15) { [void](Add-NeedSample $dBw (New-S @{ Now = ($t0 + $i * $hr); PeakMb = 1000 + $i })) }
 $sBw = @(@((Get-Store $dBw).entries | Where-Object kind -eq 'exact')[0].samples)
-Assert-True ($sBw.Count -eq 20 -and @($sBw | Where-Object { $_.peakMemMb -lt 2000 }).Count -eq 10 -and @($sBw | Where-Object { $_.peakMemMb -ge 2000 }).Count -eq 10) 'clock: the window counts the samples from the future apart (10 of the corrected clock and the 10 of the wrong one, none dropped for its date)'
-Assert-Equal (Get-NeedEstimate (Read-NeedStore $dBw) 'builder' $kA1 $null ($t0 + 15 * $hr)).Runs 10 'clock: ... and the estimate counts the real ones only (10 runs)'
+Assert-True ($sBw.Count -eq 10 -and @($sBw | Where-Object { $_.peakMemMb -lt 2000 }).Count -eq 10) 'clock: the window holds the newest 10 writes (by the counter): the corrected clock pushed the ones from the wrong clock out'
+Assert-Equal (Get-NeedEstimate (Read-NeedStore $dBw) 'builder' $kA1 $null ($t0 + 15 * $hr)).Runs 10 'clock: ... and the estimate counts the 10 real ones (10 runs)'
 
 # 2: a seed writes with the real clock: an old attempt cannot age out newer live samples or lower an estimate
 $seedClock = $t0 + 12 * $hr
@@ -1100,10 +1108,13 @@ Assert-True ($rl0.Config.MaxAgeDays -eq 30 -and @($rl0.Problems).Count -eq 1 -an
 Assert-True ((Get-LearnConfig @{ Jobs = @{ Learn = @{ MaxAgeDays = 1 } } }).MaxAgeDays -eq 1) 'learn config: MaxAgeDays 1 is fine'
 
 # round 4 (low 7): the flags of Jobs.Learn follow the rule of every ranking flag (docs/config.md): only $true is true; any other value counts as false, with a warning
-foreach ($case in @(@('$true', $true, 0), @('$false', $false, 0), @("'true'", $false, 1), @("'false'", $false, 1), @("'no'", $false, 1), @('1', $false, 1), @('0', $false, 1))) {
+# (round 5: the text 'true' / 'false', any case, is understood, with a warning that says to write the boolean)
+foreach ($case in @(@('$true', $true, 0), @('$false', $false, 0), @("'true'", $true, 1), @("'TRUE'", $true, 1), @("'false'", $false, 1), @("'no'", $false, 1), @('1', $false, 1), @('0', $false, 1))) {
     $rlF = Read-LearnConfig @{ Jobs = @{ Learn = @{ Live = (Invoke-Expression $case[0]) } } }
-    Assert-True ($rlF.Config.Live -eq $case[1] -and @($rlF.Problems).Count -eq $case[2] -and ($case[2] -eq 0 -or "$($rlF.Problems)" -match 'Jobs\.Learn\.Live = .* is not \$true or \$false: it counts as false')) "learn config: Live = $($case[0]) is $($case[1])$(if ($case[2]) { ', with one warning' })"
+    Assert-True ($rlF.Config.Live -eq $case[1] -and @($rlF.Problems).Count -eq $case[2] -and ($case[2] -eq 0 -or "$($rlF.Problems)" -match "Jobs\.Learn\.Live = .* is not \`$true or \`$false: it counts as $(if ($case[1]) { 'true' } else { 'false' })")) "learn config: Live = $($case[0]) is $($case[1])$(if ($case[2]) { ', with one warning' })"
 }
+$rlT = Read-LearnConfig @{ Jobs = @{ Learn = @{ Live = 'true' } } }
+Assert-True ("$($rlT.Problems)" -match 'write \$true, without quotes') 'learn config: the warning for the text true says to write $true'
 $rlE = Read-LearnConfig @{ Jobs = @{ Learn = @{ Enabled = 'false'; ProbeTerms = 'yes' } } }
 Assert-True (-not $rlE.Config.Enabled -and -not $rlE.Config.ProbeTerms -and @($rlE.Problems).Count -eq 2) 'learn config: Enabled and ProbeTerms follow the same rule (text counts as false, one warning each)'
 
@@ -1120,5 +1131,143 @@ $dLk = New-TestRoot
 $held = New-Object IO.FileStream (Join-Path $dLk 'needs.lock'), 'OpenOrCreate', 'ReadWrite', 'None'
 try { $got = Enter-NeedLock $dLk 0.2 } finally { $held.Dispose() }
 Assert-True ($null -eq $got) 'lock: a held needs.lock is given up on after the wait'
+
+# ---- round 5 ----
+function Add-Clk($d, [string]$key, [long]$now, [long]$mb, $cfg = @{}) {
+    Add-NeedSample $d @{ Machine = 'builder'; Class = 'unit'; Key = @{ Exact = $key; Family = '' }; Config = $cfg; Outcome = 'ok'; Sec = 100; PeakMb = $mb; AvgCores = 1; PeakCores = 1; CpuSec = 100; Now = $now }
+}
+function Get-Est5($d, [string]$key, [long]$realNow) { Get-NeedEstimate (Read-NeedStore $d) 'builder' @{ Exact = $key; Family = '' } $null $realNow }
+function Get-Samples5($d, [string]$key) { @(@((Get-Store $d).entries | Where-Object { $_.key -ceq $key })[0].samples) }
+$yr = 365 * $day
+
+# M3: no clock decides what the store keeps (the write counter does). R3: a clock a year ahead for ten writes, then corrected: ten real samples, the reader of the right clock gets them
+$d3a = New-TestRoot
+foreach ($i in 0..19) { [void](Add-Clk $d3a 'k' ($t0 + $i * $hr) (1000 + $i)) }
+foreach ($i in 0..9) { [void](Add-Clk $d3a 'k' ($t0 + $yr + $i * $hr) (5000 + $i)) }
+Assert-True ($null -eq (Get-Est5 $d3a 'k' ($t0 + 21 * $hr))) 'counter (R3): while the ten newest writes are from a clock a year ahead, the reader of the right clock has no sample of them (class table), no stale one either'
+foreach ($i in 20..29) { [void](Add-Clk $d3a 'k' ($t0 + $i * $hr) (2000 + $i)) }
+$s3a = Get-Samples5 $d3a 'k'; $e3a = Get-Est5 $d3a 'k' ($t0 + 30 * $hr)
+Assert-True ($s3a.Count -eq 10 -and @($s3a | Where-Object { $_.t -gt $t0 + $day * 30 }).Count -eq 0 -and $e3a.Runs -eq 10 -and $e3a.PeakMb -eq 2029) 'counter (R3): ten writes of the corrected clock push the ones a year ahead out: ten real samples stored, the right-clock reader gets all ten'
+# alternating clocks, then ten right ones; and in between the reader still gets the real ones (5 of the newest 10)
+$d3b = New-TestRoot
+foreach ($i in 0..29) { [void](Add-Clk $d3b 'k' $(if ($i % 2) { $t0 + $yr + $i * $hr } else { $t0 + $i * $hr }) (1000 + $i)) }
+Assert-Equal (Get-Est5 $d3b 'k' ($t0 + 30 * $hr)).Runs 5 'counter (R3): clocks alternating a year ahead and right: the newest 10 writes are kept, the reader of the right clock gets its 5 (the store was "blocked" with 0 before)'
+foreach ($i in 30..39) { [void](Add-Clk $d3b 'k' ($t0 + $i * $hr) (2000 + $i)) }
+$s3b = Get-Samples5 $d3b 'k'
+Assert-True ($s3b.Count -eq 10 -and @($s3b | Where-Object { $_.t -gt $t0 + $day * 30 }).Count -eq 0 -and (Get-Est5 $d3b 'k' ($t0 + 40 * $hr)).Runs -eq 10) 'counter (R3): ... then ten right writes: ten real samples, the reader gets ten'
+# a 300-day stay ahead leaves no stale low samples that under-reserve
+$d3c = New-TestRoot
+foreach ($i in 0..9) { [void](Add-Clk $d3c 'k' ($t0 + 300 * $day + $i * $hr) 500) }
+foreach ($i in 0..9) { [void](Add-Clk $d3c 'k' ($t0 + $i * $hr) 4000) }
+$s3c = Get-Samples5 $d3c 'k'; $e3c = Get-Est5 $d3c 'k' ($t0 + 10 * $hr)
+Assert-True ($s3c.Count -eq 10 -and @($s3c | Where-Object { $_.peakMemMb -ne 4000 }).Count -eq 0 -and $e3c.Runs -eq 10 -and $e3c.PeakMb -eq 4000) 'counter (R3): after a stay 300 days ahead the 500 MB samples of that clock are gone and the estimate is the real 4000 MB (it was under-reserved)'
+Assert-True ($null -eq (Get-Est5 $d3c 'k' ($t0 + 300 * $day + $hr))) 'counter (R3): ... and 300 days later nothing stale answers (the real samples are too old, the wrong ones are gone): the class table'
+# R4: entries written a year ahead do not outlive newer real ones
+$d4 = New-TestRoot; $cfg4 = @{ MaxBytes = 4194304 }
+$ahead = @(1..400 | ForEach-Object { @{ Machine = 'builder'; Class = 'unit'; Key = @{ Exact = "ahead$_"; Family = '' }; Config = $cfg4; Outcome = 'ok'; Sec = 50; PeakMb = 800; Now = $t0 + $yr + $_ } })
+[void](Add-NeedSamples $d4 $ahead)
+foreach ($j in 0..2) { [void](Add-NeedSamples $d4 @(1..400 | ForEach-Object { @{ Machine = 'builder'; Class = 'unit'; Key = @{ Exact = "right$j-$_"; Family = '' }; Config = $cfg4; Outcome = 'ok'; Sec = 50; PeakMb = 800; Now = $t0 + $j * $hr + $_ } })) }
+$k4 = @((Get-Store $d4).entries | ForEach-Object { $_.key })
+Assert-True ($k4.Count -eq 1000 -and @($k4 | Where-Object { $_ -like 'ahead*' }).Count -eq 0 -and $k4 -contains 'right2-400' -and $k4 -contains 'right0-201' -and $k4 -notcontains 'right0-200') 'counter (R4): 400 entries written a year ahead are gone after 1,200 newer real ones (the 1,000 newest by usedN stay)'
+# the counter: monotonic, under the lock; each sample's n is strictly increasing in stored order whatever the clock says
+$d5 = New-TestRoot
+foreach ($i in 0..19) { [void](Add-Clk $d5 'k' ($t0 + [long](($i * 7919) % 13) * $day - 6 * $day) (900 + $i)) }
+$st5 = Get-Store $d5; $n5 = @(Get-Samples5 $d5 'k' | ForEach-Object { [long]$_.n })
+Assert-True ($st5.seq -eq 20 -and $n5.Count -eq 10 -and (@(1..($n5.Count - 1) | Where-Object { $n5[$_] -le $n5[$_ - 1] }).Count -eq 0) -and $n5[-1] -eq 20 -and @($st5.entries)[0].usedN -eq 20) 'counter: seq counts the stored samples (20), the samples of an entry carry rising n whatever the clock, the entry carries the last n as usedN'
+# an old-format file (no seq, n or usedN): upgraded by the next write, no loss, the order kept
+$d6 = New-TestRoot
+Write-Fixture $d6 @((New-FixEntry 'old-a' @((New-FixSample ($t0 - 3000) 300), (New-FixSample ($t0 - 2000) 301), (New-FixSample ($t0 - 1000) 302)) ($t0 - 1000)), (New-FixEntry 'old-b' @((New-FixSample ($t0 - 5000) 400)) ($t0 - 5000)), (New-FixEntry 'old-c' @((New-FixSample ($t0 - 4000) 500)) ($t0 - 4000)))
+$est6 = Get-NeedEstimate (Read-NeedStore $d6) 'builder' @{ Exact = 'old-a'; Family = '' } $null ($t0 + 1000)
+Assert-True ($est6.Runs -eq 3 -and $est6.PeakMb -eq 302) 'counter (upgrade): a reader reads an old-format file as it is (no n: by t)'
+Assert-True ((Add-Clk $d6 'old-a' ($t0 + 5000) 303)) 'counter (upgrade): the next write goes through'
+$st6 = Get-Store $d6; $ea = @($st6.entries | Where-Object key -ceq 'old-a')[0]; $eb = @($st6.entries | Where-Object key -ceq 'old-b')[0]; $ec = @($st6.entries | Where-Object key -ceq 'old-c')[0]
+Assert-True (@($st6.entries).Count -eq 3 -and @($ea.samples).Count -eq 4 -and @($eb.samples).Count -eq 1 -and @($ec.samples).Count -eq 1) 'counter (upgrade): no entry and no sample is lost'
+$peaksA = (@($ea.samples | ForEach-Object { $_.peakMemMb }) -join ','); $nsA = @($ea.samples | ForEach-Object { [long]$_.n })
+Assert-True ($peaksA -eq '300,301,302,303' -and (@(1..3 | Where-Object { $nsA[$_] -le $nsA[$_ - 1] }).Count -eq 0)) 'counter (upgrade): the samples get n in their stored order (distinct, rising), the new one last'
+Assert-True ($ea.usedN -gt $ec.usedN -and $ec.usedN -gt $eb.usedN -and $st6.seq -ge $ea.usedN -and $st6.seq -eq $ea.usedN) 'counter (upgrade): the entries get usedN in the order of their `used` (b before c before a, a just written is the newest), seq is the last number'
+# a counter that was edited down never goes back (seq below the largest n)
+$d6b = New-TestRoot
+[IO.File]::WriteAllText((Join-Path $d6b 'needs.json'), '{"schema":"job-needs/1","seq":1,"entries":[{"machine":"builder","kind":"exact","key":"z","class":"unit","used":5,"usedN":50,"samples":[{"t":' + $t0 + ',"outcome":"ok","sec":10,"peakMemMb":500,"avgCores":1,"peakCores":1,"cpuSec":10,"n":70}]}]}')
+[void](Add-Clk $d6b 'z' ($t0 + 1000) 600)
+$nsZ = (@(Get-Samples5 $d6b 'z' | ForEach-Object { [long]$_.n }) -join ',')
+Assert-True ((Get-Store $d6b).seq -eq 71 -and $nsZ -eq '70,71') 'counter: a seq lower than the numbers in the file is raised to the largest one (the next n is 71)'
+# two writer processes (the test above): the counter stays monotonic under the lock
+$nsC = (@($stC.entries | ForEach-Object { @($_.samples) | ForEach-Object { [long]$_.n } } | Sort-Object -Unique) -join ',')
+Assert-True ($stC.seq -eq 2 -and $nsC -eq '1,2') 'counter: two processes writing at once take the numbers 1 and 2 (seq 2), never the same one'
+
+# M1: the writer and the reader parse one way: a store with keys that differ only in case, or an empty key, is read, and a write keeps only the known keys
+foreach ($case in @(@('entry-case', '"class":"c","Class":"C",'), @('sample-case', ''), @('empty-key', '"":1,'))) {
+    $dm = New-TestRoot
+    $extra = if ($case[0] -eq 'sample-case') { '"T":5,' } else { '' }
+    $txt = '{"schema":"job-needs/1","entries":[{"machine":"builder","kind":"exact","key":"good","class":"c","used":' + $t0 + ',"samples":[{"t":' + $t0 + ',"outcome":"ok","sec":100,"peakMemMb":2000,"avgCores":1,"peakCores":1,"cpuSec":100}]},' +
+        '{"machine":"builder","kind":"exact","key":"odd",' + $(if ($case[0] -ne 'sample-case') { $case[1] } else { '"class":"c",' }) + '"used":' + $t0 + ',"samples":[{"t":' + $t0 + ',' + $extra + '"outcome":"ok","sec":100,"peakMemMb":3000,"avgCores":1,"peakCores":1,"cpuSec":100}]}]}'
+    [IO.File]::WriteAllText((Join-Path $dm 'needs.json'), $txt)
+    $script:NeedWarned = $false; $script:NeedStoreCache = @{}
+    $rm = @(Read-NeedStore $dm 3>&1); $stm = $rm | Where-Object { $_ -isnot [Management.Automation.WarningRecord] } | Select-Object -First 1
+    Assert-True ($null -ne $stm -and @($rm | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 0) "parse ($($case[0])): the reader returns the store, no warning"
+    [void](Add-Clk $dm 'good' ($t0 + 60000) 2500)
+    $after = [IO.File]::ReadAllText((Join-Path $dm 'needs.json'))
+    $script:NeedStoreCache = @{}; $script:NeedWarned = $false
+    $rm2 = @(Read-NeedStore $dm 3>&1)
+    $e2 = Get-NeedEstimate ($rm2 | Where-Object { $_ -isnot [Management.Automation.WarningRecord] } | Select-Object -First 1) 'builder' @{ Exact = 'good'; Family = '' } $null ($t0 + 120000)
+    Assert-True (-not (Test-Path (Join-Path $dm 'needs.json.bad')) -and $e2.Runs -eq 2 -and $after -cnotmatch '"Class"|"T":|"":') "parse ($($case[0])): after a write the reader returns the store again, no .bad, the foreign key is not written back, the good entry has 2 runs"
+}
+# the other way round: a file the reader refuses (not a store) is moved by the writer, as the warning says
+$dm3 = New-TestRoot; [IO.File]::WriteAllText((Join-Path $dm3 'needs.json'), '{"schema":"job-needs/1","entries":{"a":1}}')
+[void](Add-Clk $dm3 'good' $t0 2500)
+Assert-True ((Test-Path (Join-Path $dm3 'needs.json.bad')) -and $null -ne (Read-NeedStore $dm3)) 'parse: a file that is not a store is moved to .bad by the next write and the reader then returns the new store'
+
+# M4: an entry over 16 KB is trimmed, never deleted whole; the window is capped where the size rule supports it
+Assert-Equal $script:NeedWindowMax $script:NeedKeyCaps.Window 'size: the store caps an entry at the same Window as NeedKey.Window (100)'
+$sm = { param($t, $mb, $n) [ordered]@{ t = [long]$t; outcome = 'ok'; sec = 100; peakMemMb = [long]$mb; avgCores = 1.0; peakCores = 1.0; cpuSec = 100.0; n = [long]$n } }
+function New-HotEntry5([string]$key, [int]$count, [long]$usedN) { [ordered]@{ machine = 'builder'; kind = 'exact'; key = $key; class = 'c'; used = $t0; usedN = $usedN; samples = @(1..$count | ForEach-Object { & $sm ($t0 + $_ * 60000) (1000 + $_) $_ }) } }
+function Write-Store5([string]$d, [object[]]$entries, [long]$seq) { [IO.File]::WriteAllText((Join-Path $d 'needs.json'), (ConvertTo-Json -InputObject ([ordered]@{ schema = 'job-needs/1'; seq = $seq; entries = @($entries) }) -Depth 8 -Compress)) }
+# a: the cut to MaxEntries keeps the hot key (200 samples in the file: more than 16 KB), trimmed to the newest that fit
+$dh = New-TestRoot
+Write-Store5 $dh (@(New-HotEntry5 'hot' 200 9000) + @(1..3 | ForEach-Object { [ordered]@{ machine = 'builder'; kind = 'exact'; key = "small$_"; class = 'c'; used = $t0; usedN = $_; samples = @(& $sm $t0 500 1) } })) 9000
+[void](Add-Clk $dh 'new' ($t0 + 1000) 700 @{ MaxEntries = 4; Window = 200 })
+$hotH = @((Get-Store $dh).entries | Where-Object key -ceq 'hot'); $hn = if ($hotH) { @($hotH[0].samples) } else { @() }
+Assert-True ($hotH.Count -eq 1 -and $hn.Count -ge 100 -and $hn.Count -le 125 -and $hn[-1].n -eq 200 -and @((Get-Store $dh).entries).Count -eq 4) 'size (R1a): the cut to MaxEntries keeps the most used key, trimmed to its newest samples that fit 16 KB (it was deleted whole)'
+# b: the size cut, a write to the hot key itself
+$dh2 = New-TestRoot
+Write-Store5 $dh2 (@(New-HotEntry5 'hot' 200 9000) + @(1..640 | ForEach-Object { [ordered]@{ machine = 'builder'; kind = 'exact'; key = ("filler-{0:d4}-" -f $_) + ('x' * 150); class = 'c'; used = $t0; usedN = $_; samples = @(& $sm $t0 500 1) } })) 9000
+$rb = Add-Clk $dh2 'hot' ($t0 + 1000) 1500 @{ Window = 200 }
+$hotB = @((Get-Store $dh2).entries | Where-Object key -ceq 'hot'); $estB = Get-NeedEstimate (Read-NeedStore $dh2) 'builder' @{ Exact = 'hot'; Family = '' } (Get-LearnConfig @{ Jobs = @{ Learn = @{ Window = 100 } } }) ($t0 + 2000)
+Assert-True ($rb -and $hotB.Count -eq 1 -and @($hotB[0].samples).Count -eq 100 -and (Get-Item (Join-Path $dh2 'needs.json')).Length -le 262144 -and $estB.Runs -eq 100) 'size (R1b): a write to a hot key of a store over its size keeps the key (the window is capped at 100) and the estimate has its 100 runs (the key was deleted whole)'
+# c: one key written 150 times with Window 150 and MaxEntries 2
+$dh3 = New-TestRoot
+foreach ($i in 0..149) { [void](Add-Clk $dh3 'grow' ($t0 + $i * 60000) (1000 + $i) @{ Window = 150; MaxEntries = 2 }) }
+Assert-Equal @(Get-Samples5 $dh3 'grow').Count 100 'size (R1c): a key written 150 times with Window 150 keeps 100 samples (the cap)'
+[void](Add-Clk $dh3 'other' ($t0 + 200 * 60000) 700 @{ Window = 150; MaxEntries = 2 })
+Assert-True (@((Get-Store $dh3).entries | Where-Object key -ceq 'grow').Count -eq 1) 'size (R1c): ... and a write of another key does not take it out (two entries, MaxEntries 2)'
+# a key whose text alone is over 16 KB is not learned: one warning, the rest of the store untouched
+$dh4 = New-TestRoot; [void](Add-Clk $dh4 'fine' $t0 600); $script:NeedWarned = $false
+$huge = @(Add-NeedSample $dh4 @{ Machine = 'builder'; Class = 'unit'; Key = @{ Exact = ('x' * 17000); Family = '' }; Outcome = 'ok'; Sec = 100; PeakMb = 700; Now = ($t0 + 1000) } 3>&1)
+Assert-True (@($huge | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $huge).Count -eq 1 -and "$(Get-Warnings $huge)" -match '16 KB' -and @((Get-Store $dh4).entries).Count -eq 1) 'size: a command line over 16 KB is not learned (one warning naming the limit), the store stays as it was'
+
+# L4: a seed that leaves every attempt out says why
+$dL4 = New-TestRoot
+$ancient5 = [pscustomobject]@{ machine = 'builder'; started = ($seedClock - 40 * $day - 60000); ended = ($seedClock - 40 * $day); outcome = 'ok'; peakMemMb = 900 }
+$measured5 = [pscustomobject]@{ machine = 'builder'; started = ($seedClock - 3 * $day - 60000); ended = ($seedClock - 3 * $day); outcome = 'ok'; peakMemMb = 900; cpuSec = 5; avgCores = 1 }
+$nomach5 = [pscustomobject]@{ machine = 'nowhere'; started = ($seedClock - 3 * $day - 60000); ended = ($seedClock - 3 * $day); outcome = 'ok'; peakMemMb = 900 }
+$outL4 = @(Import-NeedSeed $dL4 @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @($ancient5, $measured5, $nomach5) }) $seedMachines $seedCfg $seedClock *>&1)
+$textL4 = ($outL4 | ForEach-Object { "$_" }) -join "`n"; $numL4 = @($outL4 | Where-Object { $_ -is [int] -or $_ -is [long] })[-1]
+Assert-True ($numL4 -eq 0 -and $textL4 -match 'needs: skipped 3 attempt\(s\)' -and $textL4 -match '1 older than MaxAgeDays' -and $textL4 -match '1 measured by the runner' -and $textL4 -match '1 a machine that is not measured') 'seed (L4): a seed with every attempt left out returns 0 and prints how many and why (too old, measured by the runner, a machine that is not measured)'
+$dL4b = New-TestRoot; $attOk5 = [pscustomobject]@{ machine = 'builder'; started = ($seedClock - 3 * $day - 60000); ended = ($seedClock - 3 * $day); outcome = 'ok'; peakMemMb = 900 }
+$jOk5 = @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @($attOk5) })
+[void](Import-NeedSeed $dL4b $jOk5 $seedMachines $seedCfg $seedClock)
+$outL4b = @(Import-NeedSeed $dL4b $jOk5 $seedMachines $seedCfg $seedClock *>&1)
+Assert-True ((($outL4b | ForEach-Object { "$_" }) -join "`n") -match '1 already in the store') 'seed (L4): the second import says the attempt is already in the store'
+
+# L5: a move to needs.json.bad that fails is said, not silent
+$dL5 = New-TestRoot; [IO.File]::WriteAllText((Join-Path $dL5 'needs.json'), '{ not json')
+$holdBad = New-Object IO.FileStream (Join-Path $dL5 'needs.json.bad'), 'OpenOrCreate', 'ReadWrite', 'None'
+$script:NeedWarned = $false
+try { $outL5 = @(Add-NeedSample $dL5 (New-S) 3>&1) } finally { $holdBad.Dispose() }
+Assert-True (@($outL5 | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $outL5).Count -eq 1 -and "$(Get-Warnings $outL5)" -match 'cannot be moved to needs\.json\.bad' -and [IO.File]::ReadAllText((Join-Path $dL5 'needs.json')) -ceq '{ not json') 'bad (L5): a move to needs.json.bad that fails drops the sample with a warning that names it, and the file stays as it was'
+Assert-True ((Add-NeedSample $dL5 (New-S)) -and (Test-Path (Join-Path $dL5 'needs.json.bad'))) 'bad (L5): ... and the next write, with the .bad free, moves it and stores'
+
+# N1: the seed reads the probe file with Read-JsonFile
+Assert-True ((Get-Content -LiteralPath (Join-Path $root 'lib\job-needs.ps1') -Raw) -match 'Read-JsonFile \(Join-Path \$Dir "probe-\$Name\.json"\)') 'N1: Get-SeedMemGb reads the probe with Read-JsonFile'
 
 Complete-Tests

@@ -33,7 +33,8 @@ if (-not $own) {
     # (a call from a session binds `a,b` as an array and loses `--`: Get-MqSessionArgv gives the arguments as they were typed, as a -File run would see them)
     $sess = Get-MqSessionArgv $args $MyInvocation.Line $MyInvocation.OffsetInLine $PSCommandPath
     if ($sess.Lost) {
-        Write-Host 'mq: PowerShell took the `--` out of this command line and it cannot be put back here. Run it through bin\mq.cmd (or: powershell -NoProfile -File bin\mq.ps1 ...), which keeps every argument as typed.'
+        # (stderr, as a plain line: Write-Host here would join the command's stdout, and a redirected error stream would get an error record instead of the text)
+        [Console]::Error.WriteLine('mq: PowerShell took the `--` out of this command line and it cannot be put back here. Run it through bin\mq.cmd (or: powershell -NoProfile -File bin\mq.ps1 ...), which keeps every argument as typed.')
         exit 1
     }
     $argv = $sess.Args

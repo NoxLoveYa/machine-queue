@@ -162,7 +162,9 @@ function Get-UserConfig([string]$MachinesPath = '') {
 # ---- the project config ----
 $script:ProjectKeys = @('Name', 'Ranking', 'Limits', 'Hooks', 'Presets', 'Classify', 'CargoClasses', 'Cargo', 'Toolchain', 'SyncDenyPath', 'SyncMaxMb', 'Prefix', 'Dispatcher', 'MachineDefaults', 'NeedKey')
 $script:NeedKeyKeys = @('Wrappers', 'Window', 'MaxAgeDays', 'MaxEntries')
-$script:NeedKeyCaps = @{ Window = 1000; MaxAgeDays = 3650; MaxEntries = 100000 }      # (a value past these would only make the store too big to keep; past Int32 it threw)
+# (a value past these would only make the store too big to keep; past Int32 it threw. Window 100: an entry (its key, 170 bytes and about 130 per sample) must fit the 16 KB the store allows one,
+# and 100 samples leave room for a key of about 3 KB; a longer key keeps fewer samples)
+$script:NeedKeyCaps = @{ Window = 100; MaxAgeDays = 3650; MaxEntries = 100000 }
 $script:CargoClassKinds = @('build', 'release', 'test', 'portable', 'other')
 $script:ClassifyKeys = @('Match', 'Part', 'Position', 'Env', 'Class', 'Reason')
 

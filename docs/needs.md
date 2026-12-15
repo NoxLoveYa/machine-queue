@@ -57,9 +57,12 @@ the exact key with 1 usable sample, then the family with 2, then the class table
 `<jobs dir>/needs.json`, schema `job-needs/1`:
 
 ```json
-{ "schema": "job-needs/1", "entries": [ { "machine": "builder", "kind": "exact", "key": "cargo test -p core --lib", "class": "unit",
-  "used": 1797202655758, "samples": [ { "t": 1797202655758, "outcome": "ok", "sec": 113, "peakMemMb": 1251, "avgCores": 1.0, "peakCores": 1.4, "cpuSec": 113.0 } ] } ] }
+{ "schema": "job-needs/1", "seq": 42, "entries": [ { "machine": "builder", "kind": "exact", "key": "cargo test -p core --lib", "class": "unit",
+  "used": 1797202655758, "usedN": 42, "samples": [ { "t": 1797202655758, "outcome": "ok", "sec": 113, "peakMemMb": 1251, "avgCores": 1.0, "peakCores": 1.4, "cpuSec": 113.0, "n": 42 } ] } ] }
 ```
+
+`seq` is the store's **write counter**: every stored sample takes the next number under the lock, as its `n`, and the entry it goes to takes it as `usedN`. `t` and `used` are
+clock times (epoch ms) kept for people and for readers; **the store decides nothing by them** (see Limits).
 
 - **Who writes it.** `Add-NeedSample`, at the end of each attempt: in the queue loop (`Invoke-JobQueue`), and in `mq remote` for a direct run that has a class. One sample goes to
   the exact entry and one to the family entry of the machine the attempt ran on. A run on the controller itself is not measured.
@@ -68,20 +71,23 @@ the exact key with 1 usable sample, then the family with 2, then the class table
   `failed` and `limit` only when their peak is above every one the entry holds (a test that fails in 6 s must not drag the figures of the 2-minute run down);
   `infra` and `stopped` never. A peak above **2 x the machine's memory** (the machines file's `MemGb`, else the probe's `MemTotalGb`: the queue, `mq remote` and the seed (`-Seed`, from the cached `probe-<name>.json`) pass `Get-MachineCapacity`'s) is a measuring error and is dropped with one warning
   line, so a junk 64 GB cannot make a command wait for an empty machine. A stored sample whose fields are not numbers (`"peakMemMb":"abc"`) or that has no time or no peak is dropped when its entry is written; it never stops a write.
-- **Limits.** An entry keeps at most `Window` (10) samples. The store keeps at most `MaxEntries` (1000)
-  entries, the least recently used first out (`used` is the last sample written to the entry), and **at most `MaxBytes` (256 KB)**: a write that would pass it measures each
-  entry once and keeps the most recently used ones down to 80% of the limit (so the next writes do not measure again). An entry over 16 KB (a command line of that size) is
-  never stored. About 150 entries of 10 samples fill it; a store of short jobs holds the full 1000.
-  **No entry and no sample is ever deleted because of its age or its date.** A writer's clock can be wrong (a step forward or back, a machine with a bad date), and anything that deletes by
-  age from that clock deletes real data, so nothing does: the store is bounded by the count of entries, its size and the window of an entry, and by nothing else. Samples older than
-  `MaxAgeDays` stay in the file until the window or the cut pushes them out; **readers ignore them** (and any sample dated more than a day ahead of their own clock), so the estimate only
-  ever counts samples of the last `MaxAgeDays` by the real age, whatever the file holds. A sample older than `MaxAgeDays` at the writer's own clock is not added (the seed skips such journal
-  attempts); nothing already stored is touched.
-  A sample dated more than a day ahead of the writer's clock (written under a clock that stepped forward) stays as stored. The window of an entry counts those apart (the newest `Window` of the
-  samples up to the writer's day, plus the newest `Window` of the later ones), so a wrong clock can neither push the real samples out of an entry nor be dropped for its date. When the entries are cut to
-  `MaxEntries` or to the size, the entries of the write come first (a writer whose clock is a little behind does not lose its own new key to a full store), then the least recently used; a `used`
-  stamp past the writer's day counts as now there, so entries written under a wrong clock pin nothing for ever. The cut does not look at the age of an entry (a wrong clock would evict the
-  right entries); an entry nobody ran for months is simply the least recently used one. A file an older version wrote may hold `swept` and `sweptAt` fields: they are ignored and the next write leaves them out.
+- **Limits.** An entry keeps at most `Window` (10; at most 100, `NeedKey.Window`) samples. The store keeps at most `MaxEntries` (1000)
+  entries, the least recently used first out (the lowest `usedN`: the entry whose last write is the oldest), and **at most `MaxBytes` (256 KB)**: a write that would pass it measures each
+  entry once and keeps the most recently used ones down to 80% of the limit (so the next writes do not measure again). About 150 entries of 10 samples fill it; a store of short jobs holds
+  the full 1000. **An entry is at most 16 KB:** that limit is for its text (the key, which is the command line, with the machine and class names): a key of about 16 KB or more cannot be learned
+  (the sample is dropped with one warning). An entry whose samples make it longer (a store written with a larger `Window` by an older version) keeps its newest samples that fit, never nothing;
+  `Window` 100 fits with a key up to about 3 KB, a longer key keeps fewer samples.
+  **The write counter, not a clock, decides what the store keeps.** The window of an entry keeps the `Window` samples with the highest `n`; the cut to `MaxEntries` or to the size keeps
+  the entries of the write first (a writer does not lose its own new key to a full store), then those with the highest `usedN`. A writer's clock can be wrong (a step forward or back, steady
+  or alternating, a machine with a bad date); it changes the `t` of its samples and nothing else, so it can neither push real samples out of the window (ten writes a year ahead are the ten
+  newest by `n`, and the ten after the correction push them out in turn) nor pin entries in the store (400 entries written a year ahead are older by `usedN` than any newer write). Nothing is
+  deleted because of its age or its date. **Readers use the clock, and only to skip:** a sample older than `MaxAgeDays` (30) by the reader's own clock, or dated more than a day ahead of it,
+  is not counted, so the estimate only ever counts samples of the last `MaxAgeDays` by the real age, whatever the file holds; such samples stay in the file until the counter pushes them out.
+  The one age rule left is the seed's: an attempt older than `MaxAgeDays` by the writer's own clock is not imported (no reader would count it), and `-Seed` says how many attempts it left out and why.
+  The seed's samples are written as the newest ones (they take the next numbers like any write), so run it on a store with no history of the command; an attempt already sampled live is skipped.
+  **The counter of an old file.** A file with no `seq` (an older version wrote it) is upgraded by the next write, once and with no loss: its samples get `n` in the order they are stored (oldest
+  first), its entries get `usedN` in the order of their `used`, above every counter the file holds, and `seq` is at least the largest counter present (a counter edited down never goes back).
+  A file an older version wrote may hold `swept` and `sweptAt` fields: they are ignored and the next write leaves them out.
   A lock that cannot be opened (no access) and any other failure of a write are warned once too: the sample is lost, the queue goes on. So is a `needs.lock` that stays held for the whole wait
   (`needs.lock busy for 2 s`: a process that hangs holds it): the sample is dropped, and learning waits until the lock is free.
 - **Cost.** One write reads and writes at most 256 KB (JSON through `System.Web.Extensions`' serializer on Windows PowerShell 5.1, `ConvertFrom-Json` elsewhere) and trims
@@ -97,8 +103,11 @@ the exact key with 1 usable sample, then the family with 2, then the class table
   writer is used on Windows PowerShell 5.1 only (`PSEdition` Desktop); `$script:NeedLastWriter` says which one made the last text (`fast` or `fallback`), and the tests assert
   `fast` there. No lock in time: the sample is dropped, never a failed job. Nothing in it throws. **A store that exists but cannot be read (held open, no access)
   is never written**: the sample is dropped and the file stays as it is. Only a file that is not a store at all (not JSON, no `schema`, `entries` not a list) is moved to
-  `needs.json.bad` (an older `.bad` is replaced), by the holder of the lock, and the store starts afresh.
-- **Reading.** `Read-NeedStore <dir>`, cached by the file's write time and size, so a poll costs a stat. A reader takes no lock and **never changes a file**. It opens the
+  `needs.json.bad` (an older `.bad` is replaced), by the holder of the lock, and the store starts afresh; when the move itself fails (the `.bad` is held open, no access) the sample is
+  dropped with a warning that names the error, and the next write tries again. **The writer and the reader parse the file the same way** (on Windows PowerShell 5.1 the
+  `System.Web.Extensions` serializer, elsewhere `ConvertFrom-Json`), so a file one accepts the other accepts: a key that differs only in case (`"class"` and `"Class"`) is read, and the
+  write keeps only the known keys of every entry and sample it rebuilds.
+- **Reading.** `Read-NeedStore <dir>`, cached by the file's write time and size, so a poll costs a stat. The newest `Window` samples of a reader are by `n` when every sample has one, else by `t`. A reader takes no lock and **never changes a file**. It opens the
   file with every share (Read, Write, Delete), so it never makes a writer's rename fail. A file that is busy or missing at the instant of a rename (4 tries, 20 ms apart; a
   store this process read before is looked for 3 times before it counts as gone) answers with **the last store this process read**; a store it never read is `$null`.
   It answers `$null` (the class table applies), with one warning per process, for a file that is not JSON or of a schema it does not know. **A schema `job-needs/<n>` other
