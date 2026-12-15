@@ -1037,10 +1037,14 @@ function Test-JobFits($need, $room) {
         # gate (the memory, the machine's emptiness and a heavy run still apply). While the duty cycle backs off (the CPU has not read quiet for Free.ExclusiveQuietSeconds on the empty machine:
         # Update-ExclusiveDuty) the back-off only lets the hold go (Test-NeedHeldByForeignLoad): the same gates apply, so an empty machine whose probe reads quiet still takes the job; the reasons name the back-off.
         $off = $need.Exclusive -and (Test-RoomExclusiveBackoff $room $need)
-        if ([int]$room.Jobs -gt 0) { return (& $no $(if ($off) { Get-ExclusiveBackoffWhy $room $need } else { 'waits for the machine to empty' })) }
+        # a run no lease explains (an orphan: another session's, a dead controller's) is no job of ours that ends by itself, so for an exclusive class it is not "the machine is not empty yet" (the drain):
+        # the duty cycle counts the machine as empty and its quiet time runs (Step-ExclusiveDuty), but the job still does not start beside it
+        $orph = $(if ($need.Exclusive) { [int](Get-Field $room 'Orphans') } else { 0 })
+        if ([int]$room.Jobs - $orph -gt 0) { return (& $no $(if ($off) { Get-ExclusiveBackoffWhy $room $need } else { 'waits for the machine to empty' })) }
         if ($room.Heavy) { return (& $no 'a heavy run is there') }      # only a job that needs the whole machine waits for the heavy run
         # a lease of ours closed after this probe started: the CPU it shows may be its: wait for a probe that started after (at most ProbeSeconds), the hold stays
         if ([int](Get-Field $room 'ClosedAfterProbe') -gt 0) { return (& $no 'waits for a fresh probe') }
+        if ($orph -gt 0) { return (& $no 'a run no lease explains is there') }
         if ($need.Exclusive -and (Test-RoomExclusiveCpu $room)) {
             if ($off) { return (& $no (Get-ExclusiveBackoffWhy $room $need)) }
             return (& $no ("cpu {0} % (exclusive needs under {1})" -f [int][Math]::Round([double](Get-Field $room 'CpuPct'), [MidpointRounding]::AwayFromZero), [int][Math]::Round([double](Get-Field $room 'ExclusiveCpuIdle'), [MidpointRounding]::AwayFromZero)))
@@ -1090,10 +1094,19 @@ function Get-RoomExclusiveDuty($room, $need) {
     if (-not $cls -or $d -isnot [hashtable] -or -not $d.ContainsKey($cls)) { return $null }
     $d[$cls]
 }
-function Test-RoomExclusiveBackoff($room, $need) { $d = Get-RoomExclusiveDuty $room $need; [bool]($d -and [long]$d.Until -gt 0) }
-function Get-ExclusiveBackoffWhy($room, $need) {
+# MachineBackoff: the machine's back-off as the file has it (@{ Until; Cpu; Quiet; Backoff; Orphan }, none = no key), whatever classes this process's ranking has waiting: a ticket of another project carries its
+# hold in its own fields (Get-TicketHoldMachine) and is released by it. The cycle is the machine's, so an exclusive need of any class is in back-off while it stands.
+function Test-RoomMachineBackoff($room) { $b = Get-Field $room 'MachineBackoff'; [bool]($b -and [long]$b.Until -gt 0) }
+function Test-RoomExclusiveBackoff($room, $need) {
     $d = Get-RoomExclusiveDuty $room $need
-    "cpu {0} % on the empty machine for {1} min: other jobs run for {2} min, then it holds again" -f [int][Math]::Round([double]$d.Cpu, [MidpointRounding]::AwayFromZero), [int][Math]::Round([double]$d.Quiet / 60.0, [MidpointRounding]::AwayFromZero), [int][Math]::Round([double]$d.Backoff / 60.0, [MidpointRounding]::AwayFromZero)
+    if ($d) { return [bool]([long]$d.Until -gt 0) }
+    [bool]($need -and $need.Exclusive -and (Test-RoomMachineBackoff $room))
+}
+function Get-ExclusiveBackoffWhy($room, $need) {
+    $d = Get-RoomExclusiveDuty $room $need; if (-not $d) { $d = Get-Field $room 'MachineBackoff' }
+    $min = [int][Math]::Round([double]$d.Quiet / 60.0, [MidpointRounding]::AwayFromZero); $back = [int][Math]::Round([double]$d.Backoff / 60.0, [MidpointRounding]::AwayFromZero)
+    if ($d.Orphan) { return ("a run no lease explains on the empty machine for {0} min: other jobs run for {1} min, then it holds again" -f $min, $back) }
+    "cpu {0} % on the empty machine for {1} min: other jobs run for {2} min, then it holds again" -f [int][Math]::Round([double]$d.Cpu, [MidpointRounding]::AwayFromZero), $min, $back
 }
 # Is the start of $need held by a load that is not ours? $ours = how many of our leases are on the machine. A gate of the machine's own load (Test-RoomForeignGate: CPU full, memory
 # pressure) may be ours while a lease of ours runs, so it counts only with none there. An exclusive class is held while its duty cycle backs off (Test-RoomExclusiveBackoff: the back-off only
@@ -1377,6 +1390,7 @@ function Get-Placement([string]$class, [object[]]$states, $Ranking, [string[]]$e
 # must fit the room with the holder's need, and one more job, taken off it (Test-JobFits). A holder that needs the whole machine is not passed this way (Test-ShortJobMayJump).
 function Test-JobBesideHolder($need, $room, $holder, $m, $Ranking) {
     if (-not $room -or -not $holder) { return $false }
+    if ((Get-Field $holder 'Exclusive') -eq $true) { return $false }      # (a hold carried in its ticket is an exclusive class's, whatever this ranking says of the class)
     $ht = Get-Field $holder 'Ticket'
     $hn = if ($ht) { Get-TicketNeed $ht $m $Ranking $room.Capacity } else { Get-JobNeed "$(Get-Field $holder 'Class')" $m $Ranking $room.Capacity }
     if ($hn.Exclusive -or $hn.Whole) { return $false }
@@ -1399,7 +1413,8 @@ function Test-ShortJobMayJump([string]$class, $s, $holder, $Ranking, $Durations 
     if ($Ranking.Needs -and $Ranking.Needs.ContainsKey($class) -and $Ranking.Needs[$class].ContainsKey('Exclusive') -and (ConvertTo-RankingFlag $Ranking.Needs[$class].Exclusive)) { return $no }
     # only a held EXCLUSIVE job is jumped: a holder that is a plain job (one that fits nowhere for its memory) keeps its strict hold
     $hc = if ($holder) { "$($holder.Class)" } else { '' }
-    if (-not ($hc -and $Ranking.Needs -and $Ranking.Needs.ContainsKey($hc) -and $Ranking.Needs[$hc].ContainsKey('Exclusive') -and (ConvertTo-RankingFlag $Ranking.Needs[$hc].Exclusive))) { return $no }
+    # (a holder that carries its hold in its ticket, Get-TicketHoldMachine, is exclusive whatever this ranking says of its class)
+    if ((Get-Field $holder 'Exclusive') -ne $true -and -not ($hc -and $Ranking.Needs -and $Ranking.Needs.ContainsKey($hc) -and $Ranking.Needs[$hc].ContainsKey('Exclusive') -and (ConvertTo-RankingFlag $Ranking.Needs[$hc].Exclusive))) { return $no }
     $room = if ($s.PSObject.Properties['Room']) { $s.Room } else { $null }
     $m = if ($s.PSObject.Properties['Machine']) { $s.Machine } else { $null }
     $cap1 = $(if ($room) { $room.Capacity } else { $null })
@@ -1408,7 +1423,8 @@ function Test-ShortJobMayJump([string]$class, $s, $holder, $Ranking, $Durations 
     # the machine is already empty (nothing of ours there; the holder waits for a fresh probe, for the CPU to read quiet, or for the back-off): jumps fill the DRAIN, not the quiet time. A jump now would
     # put a job there that ends the empty time (the quiet window of the duty cycle starts over, and the holder never reaches its back-off) or that a fresh probe has to see leave again, and the
     # budget does not count that: the holder goes first once it fits, and a back-off lets every job run
-    if ($room -and $null -ne (Get-Field $room 'Jobs') -and [int](Get-Field $room 'Jobs') -eq 0) { return $no }
+    # (a run no lease explains is no job of ours that a jump would wait behind: it does not make the machine "not empty")
+    if ($room -and $null -ne (Get-Field $room 'Jobs') -and [int](Get-Field $room 'Jobs') - [int](Get-Field $room 'Orphans') -le 0) { return $no }
     $short = 120.0; $budget = 300.0
     if ($Ranking.Jobs) { $short = ConvertTo-NumberOrDefault $Ranking.Jobs.ShortJobSeconds 120.0 }
     if ("$env:MQ_SHORT_SECONDS" -match '^\d+(\.\d+)?$') { $short = [double]$env:MQ_SHORT_SECONDS }      # (the self test's knob: 0 = no job is short, the strict hold)
@@ -1534,7 +1550,9 @@ function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durati
     if ($room -and $tn.Exclusive) {
         $dty = Get-RoomExclusiveDuty $room $tn
         if ($dty -and [long]$dty.Until -gt 0) { return [double]::PositiveInfinity }
-        if ($leases.Count -eq 0 -and [int]$room.Jobs -eq 0 -and -not $room.Heavy -and [int](Get-Field $room 'ClosedAfterProbe') -eq 0 -and (Test-RoomExclusiveCpu $room)) {
+        # (a run no lease explains counts as the loud CPU does: it ends the quiet time with a back-off, never an estimate of "half a run" that a Split entry would wait out)
+        $orph = [int](Get-Field $room 'Orphans')
+        if ($leases.Count -eq 0 -and [int]$room.Jobs - $orph -eq 0 -and -not $room.Heavy -and [int](Get-Field $room 'ClosedAfterProbe') -eq 0 -and ((Test-RoomExclusiveCpu $room) -or $orph -gt 0)) {
             if ($dty -and [long]$dty.WindowEnd -gt 0) { return [Math]::Max(0.0, ([long]$dty.WindowEnd - $nowT) / 1e7) }
             return (Get-ExclusiveQuietSeconds $Ranking)      # (no duty record: the whole quiet time)
         }
@@ -1746,15 +1764,19 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
                 # a hold keeps the machine free for the ticket: only worth it when the ticket would fit with none of our jobs there; when what stops it is
                 # foreign use (a load on the machine that is not ours) a hold would only idle the machine
                 $could = $true
+                $carried = [bool](Get-TicketHoldMachine $t)      # an exclusive ticket carries its hold (Get-TicketHoldMachine): another project's ranking has no such class, and the hold must stand all the same
                 $fs = $copy | Where-Object { $_.Name -eq $fc } | Select-Object -First 1
                 if ($fs -and $fs.Room) {
-                    $need = Get-TicketNeed $t $fs.Machine $Ranking $fs.Room.Capacity
+                    # (a class or a machine this ranking has no entry for: the need is the ticket's own, the whole machine, whatever this ranking says of the class: a Default-sized need would let a hold stand against a heavy run)
+                    $tbl = $Ranking.Classes["$($t.Class)"]
+                    $need = $(if ($carried -and -not ($tbl -and $tbl.ContainsKey($fc))) { @{ MemGb = 0.0; MinMemGb = 0.0; Threads = 0; Grant = 0; Exclusive = $true; Whole = $true; From = 'class'; Runs = 0; Match = ''; Class = "$($t.Class)" } } else { Get-TicketNeed $t $fs.Machine $Ranking $fs.Room.Capacity })
                     $could = (Test-JobFits $need @{ Jobs = 0; Cap = $fs.Room.Cap; Exclusive = $false; Heavy = $fs.Room.Heavy; MemGb = $fs.Room.EmptyMemGb; Threads = $fs.Room.EmptyThreads }).Fits
                     # a gate of the machine's own load (CPU over CpuFullPct in two probes, memory pressure) with none of our leases there, or the back-off of an exclusive class's duty cycle: a hold would
                     # only idle the machine
                     if ($could -and (Test-NeedHeldByForeignLoad $need $fs.Room @($fs.Leases).Count)) { $could = $false }
+                    if ($could -and $carried -and (Test-RoomMachineBackoff $fs.Room)) { $could = $false }
                 }
-                if ($could) { $holds[$fc] = @{ Id = "$($t.Id)"; Class = "$($t.Class)"; Ticket = $t } }
+                if ($could) { $holds[$fc] = @{ Id = "$($t.Id)"; Class = "$($t.Class)"; Ticket = $t; Exclusive = $carried } }
             }
         }
     }
@@ -1765,9 +1787,17 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
 function Get-FirstChoice($t, [object[]]$states, $Ranking) {
     if ("$($t.Only)") { return $null }
     $table = $Ranking.Classes["$($t.Class)"]
+    $pinned = @(Get-TicketPinned $t)
+    # An exclusive ticket carries its hold (Get-TicketHoldMachine): a process whose ranking has no entry for it (another project's: its class, or its machine, is not in that ranking) holds
+    # the machine the ticket names, as long as the machine is there for the ticket (free, reachable, not dropped by it); a ranking that has the entry works the machine out as it always did.
+    $carried = Get-TicketHoldMachine $t
+    if ($carried -and -not ($table -and $table.ContainsKey($carried))) {
+        $cs = @($states | Where-Object { $_.Name -eq $carried }) | Select-Object -First 1
+        if ($cs -and $cs.Free -and $cs.Reachable -and @($t.Exclude) -notcontains $carried -and (-not $pinned.Count -or $pinned -contains $carried)) { return $carried }
+        return $null
+    }
     if (-not $table) { return $null }
     $best = $null; $bestScore = [double]::MaxValue
-    $pinned = @(Get-TicketPinned $t)
     foreach ($s in $states) {
         if (-not $s.Free -or -not $s.Reachable -or -not $table.ContainsKey($s.Name)) { continue }
         if ($pinned.Count -and $pinned -notcontains $s.Name) { continue }
@@ -1775,6 +1805,28 @@ function Get-FirstChoice($t, [object[]]$states, $Ranking) {
         if (Test-WorktreeTaken "$($t.Class)" $s.Name "$($t.Worktree)" $s.Worktrees $Ranking) { continue }
         $score = Get-ClassRunScore $table[$s.Name]
         if ($score -lt $bestScore -or ($score -eq $bestScore -and $best -and $s.Name -lt $best)) { $best = $s.Name; $bestScore = $score }
+    }
+    $best
+}
+# The machine an exclusive ticket carries as its hold: its `Exclusive` ($true) and `FirstChoice` fields (New-Ticket writes both from the ranking of the process that queued it, Get-ClassFirstChoice).
+# '' = none: a ticket of an older queue version, a class that is not exclusive, or a -Local ticket. The hold is read from the ticket, not from the ranking of whoever reads it: another project's
+# ranking may have no such class, and its jobs must still leave the machine to drain (Get-FirstChoice, Get-Assignments).
+function Get-TicketHoldMachine($t) {
+    if ($t -and $t.PSObject.Properties['Exclusive'] -and $t.Exclusive -eq $true -and $t.PSObject.Properties['FirstChoice'] -and "$($t.FirstChoice)") { return "$($t.FirstChoice)" }
+    ''
+}
+# The class's first-choice machine from the ranking alone (no states): the lowest Run + Sync among its entries that are not Fallback or Split, within the machines in $pinned when there are any.
+# '' = none. What a ticket writes as its `FirstChoice`.
+function Get-ClassFirstChoice([string]$class, $Ranking, [string[]]$pinned = @()) {
+    $table = $Ranking.Classes[$class]
+    if (-not $table) { return '' }
+    $pinned = @($pinned | Where-Object { $_ })
+    $best = ''; $bestScore = [double]::MaxValue
+    foreach ($n in @($table.Keys | Sort-Object { "$_" })) {
+        if ($pinned.Count -and $pinned -notcontains $n) { continue }
+        if (Test-FallbackEntry $class "$n" $Ranking) { continue }
+        $score = Get-ClassRunScore $table[$n]
+        if ($score -lt $bestScore) { $best = "$n"; $bestScore = $score }
     }
     $best
 }
