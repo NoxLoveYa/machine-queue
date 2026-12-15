@@ -48,7 +48,7 @@ function Get-StartTicks([int]$id) {
     if (-not $p) { return [long]0 }
     if ($TestCimUnreadable) { return [long]-1 }     # test hook: the process list cannot be read
     try { return [long]$p.StartTime.ToFileTimeUtc() } catch { }
-    try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction Stop; if ($c) { return [long]$c.CreationDate.ToUniversalTime().ToFileTimeUtc() } else { return [long]0 } } catch { return [long]-1 }
+    try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -OperationTimeoutSec 20 -ErrorAction Stop; if ($c) { return [long]$c.CreationDate.ToUniversalTime().ToFileTimeUtc() } else { return [long]0 } } catch { return [long]-1 }
 }
 function Test-SameStart([long]$a, [long]$b) { [Math]::Abs($a - $b) -le 50 }
 # The age in seconds of something stamped $fileUtc (a file, a process's creation), at $nowUtc: UTC against UTC, so the daylight-saving step never moves it (local time minus local
@@ -80,7 +80,7 @@ function Get-RunnerState([string]$text, [string]$rd) {
     if ($now -lt 0) { return 'unknown' }
     if ($now -eq 0 -or -not (Test-SameStart $now $i.Start)) { return 'gone' }
     $c = $null
-    try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$($i.Id)" -ErrorAction Stop } catch { return 'unknown' }
+    try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$($i.Id)" -OperationTimeoutSec 20 -ErrorAction Stop } catch { return 'unknown' }
     if (-not $c) { return 'gone' }
     if ("$($c.CommandLine)".IndexOf($rd, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'live' } else { 'gone' }
 }
@@ -90,10 +90,15 @@ function Write-Exit([string]$rd, [int]$code, [string]$infra) {
     if ($infra) { [IO.File]::WriteAllText("$rd\infra", $infra) }
     [IO.File]::WriteAllText("$rd\exit.tmp", "$code"); Move-Item -Force "$rd\exit.tmp" "$rd\exit"
 }
-# Locks a dead or killed runner left (its `held` file): removed only while they still carry that runner's pid.
-function Remove-RunLocks([string]$rd, [int]$runnerId) {
+# Locks a dead or killed runner left (its `held` file): removed only while they still carry that runner's whole name, `<pid> <start>` as the run's `pid` file ($pidText) holds it (a
+# lock a stranger took over with the same pid but another start is the stranger's; the starts are the same process when they differ by under 50 ticks). A `pid` file with no start names the pid alone.
+function Remove-RunLocks([string]$rd, [string]$pidText) {
+    $own = Get-PidInfo $pidText
+    if (-not $own.Id) { return }
     foreach ($d in @(try { [IO.File]::ReadAllLines("$rd\held") } catch { @() })) {
-        if ($d -and (Test-Path $d) -and (Get-PidInfo (Read-Small "$d\pid")).Id -eq $runnerId) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }
+        if (-not $d -or -not (Test-Path $d)) { continue }
+        $l = Get-PidInfo (Read-Small "$d\pid")
+        if ($l.Id -eq $own.Id -and ($own.Start -le 0 -or ($l.Start -gt 0 -and (Test-SameStart $l.Start $own.Start)))) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }
     }
 }
 # Bytes under a folder, never following a junction or symlink (Get-ChildItem -Recurse in PowerShell 5.1 may). Compiled once, on first use.
@@ -132,7 +137,8 @@ function Lock-Dir([string]$dir) {
         $text = Read-Small "$dir\pid"
         if (-not $text) {
             $made = (Get-Item $dir -ErrorAction SilentlyContinue)
-            if ($made -and (Get-AgeSeconds ([DateTime]::UtcNow) $made.CreationTimeUtc) -lt 10) { return $false }
+            # (a negative age, the clock stepped back, is old: a grace that grew with the step would hold the folder for ever)
+            if ($made) { $age = ([DateTime]::UtcNow - $made.CreationTimeUtc).TotalSeconds; if ($age -ge 0 -and $age -lt 10) { return $false } }
         } elseif (Test-Alive $text) { return $false }
         $tomb = "$dir.stale.$PID." + [Guid]::NewGuid().ToString('N').Substring(0, 6)
         try { [IO.Directory]::Move($dir, $tomb) } catch { return $false }
@@ -159,6 +165,10 @@ function Invoke-GitBounded([string[]]$a, [string]$text, [int]$ms) {
     try { $p.Kill() } catch { }
     -1
 }
+# The time the ref deletions of this call may take in all (`prepare` closing several dead runs, behind a hook that never ends, would wait 50 s for each): $script:RefClock / $script:RefBudgetMs
+# are set by the action that wants a bound (`prepare`, ~30 s; what is left over, the prune deletes later). $ms = the time a git call would be given: the lesser of it and what is left.
+$script:RefClock = $null; $script:RefBudgetMs = 0; $script:RefHung = $false
+function Get-RefMs([int]$want) { if (-not $script:RefClock) { return $want }; [int][Math]::Max(0, [Math]::Min($want, $script:RefBudgetMs - $script:RefClock.ElapsedMilliseconds)) }
 # Deletes the refs $names from repo.git with `git update-ref --stdin`, one `delete <ref>` line per name, and returns how many are gone. A failure never fails the caller.
 # One `update-ref --stdin` is all or nothing: one ref that cannot be locked keeps every other one. So (1) a `.lock` file older than an hour under the ref folders of the names (and
 # refs\mq-base) goes first (no live git holds a ref lock that long: the one a killed `update-ref` left would stop every later prune), (2) when the batch (30 s) fails each name is
@@ -168,14 +178,23 @@ function Remove-Refs([string[]]$names) {
     try {
         if (-not $names.Count) { return 0 }
         $gd = "$Root\repo.git"; $cut = [DateTime]::UtcNow.AddHours(-1)
+        if ($script:RefHung) { return 0 }      # a deletion of this call was ended already (a hook that never ends): the next ones would wait as long again, and the prune deletes later
+        # (`packed-refs.lock` is in the repository's top folder: every delete of a packed ref needs it, and a killed `update-ref` leaves it)
+        try { if ([IO.File]::Exists("$gd\packed-refs.lock") -and [IO.File]::GetLastWriteTimeUtc("$gd\packed-refs.lock") -lt $cut) { [IO.File]::Delete("$gd\packed-refs.lock") } } catch { }
         $under = @(@($names | ForEach-Object { $_ -replace '^(refs/(?:heads/)?[^/]+)/.*$', '$1' }) + 'refs/mq-base' | Select-Object -Unique)
         foreach ($sub in $under) {
             foreach ($f in @(Get-ChildItem "$gd\$($sub -replace '/', '\')" -Recurse -Force -File -Filter '*.lock' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -lt $cut })) {
                 try { [IO.File]::Delete($f.FullName) } catch { }
             }
         }
-        if ((Invoke-GitBounded @('--git-dir', $gd, 'update-ref', '--stdin') ((($names | ForEach-Object { "delete $_" }) -join "`n") + "`n") 30000) -ne 0) {
-            foreach ($n in $names) { if ((Invoke-GitBounded @('--git-dir', $gd, 'update-ref', '-d', $n) '' 20000) -eq -1) { break } }
+        $ms = Get-RefMs 30000
+        if ($ms -le 0) { return 0 }
+        if ((Invoke-GitBounded @('--git-dir', $gd, 'update-ref', '--stdin') ((($names | ForEach-Object { "delete $_" }) -join "`n") + "`n") $ms) -ne 0) {
+            foreach ($n in $names) {
+                $ms = Get-RefMs 20000
+                if ($ms -le 0) { break }
+                if ((Invoke-GitBounded @('--git-dir', $gd, 'update-ref', '-d', $n) '' $ms) -eq -1) { $script:RefHung = $true; break }
+            }
         }
         $left = @(& git --git-dir $gd for-each-ref '--format=%(refname)' $under 2>$null)
         return @($names | Where-Object { $left -notcontains $_ }).Count
@@ -254,7 +273,7 @@ function Stop-StaleAgentCalls {
         foreach ($b in @("$BootShort" -split '\|' | Where-Object { $_ })) { $limit[$b] = [int]$StaleShortSec }
         foreach ($b in @("$BootLong" -split '\|' | Where-Object { $_ })) { $limit[$b] = [int]$StaleLongSec }
         if ($limit.Count -eq 0) { return }
-        $all = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+        $all = @(Get-CimInstance Win32_Process -OperationTimeoutSec 20 -ErrorAction Stop)
         $byId = @{}; foreach ($p in $all) { $byId[[int]$p.ProcessId] = $p }
         $safe = @{}
         for ($x = [int]$PID; $x -and $byId.ContainsKey($x) -and -not $safe.ContainsKey($x); $x = [int]$byId[$x].ParentProcessId) { $safe[$x] = $true }
@@ -287,6 +306,7 @@ function Stop-StaleAgentCalls {
 switch ($Action) {
     'prepare' {
         Stop-StaleAgentCalls
+        $script:RefClock = [Diagnostics.Stopwatch]::StartNew(); $script:RefBudgetMs = 30000
         foreach ($d in 'wt', 'run', 'bin', 'slot', 'lock') { New-Item -ItemType Directory -Force "$Root\$d" | Out-Null }
         if (-not (Test-Path "$Root\repo.git\HEAD")) { git init --bare -q "$Root\repo.git" }
         # A run folder with no `exit` whose runner is gone (the machine restarted, the runner was killed) and whose heartbeat is older than twice its poll limit is closed here:
@@ -305,10 +325,10 @@ switch ($Action) {
                 if ((Get-AgeSeconds ([DateTime]::UtcNow) $since) -le 2 * $pl) { continue }
                 $pt2 = Read-Small "$r2\pid"
                 if ((Get-RunnerState $pt2 $r2) -ne 'gone') { continue }
-                $rid2 = (Get-PidInfo $pt2).Id; if ($rid2) { Remove-RunLocks $r2 $rid2 }
-                Remove-RunRefsOf $dd.Name
+                Remove-RunLocks $r2 $pt2
                 Add-Content "$r2\log" 'remote: the runner is gone (machine restarted or runner killed); the run is closed by the next prepare'
                 Write-Exit $r2 3 'runner gone (machine restarted or runner killed)'
+                Remove-RunRefsOf $dd.Name      # after the exit: the run is closed whatever the repository's hooks do; the deletions of this whole prepare share ~30 s (the prune deletes what is left)
             } catch { }
         }
         # Old finished runs go; a run without an exit file may still be running.
@@ -359,6 +379,11 @@ switch ($Action) {
             $w = Wait-RunnerPid 5; if ($w) { Out-Line "RC-STARTED $w"; exit 0 }
         }
         New-Item -ItemType Directory -Force $rd | Out-Null
+        # A claim an earlier start left and died after (killed, the machine went down before its job file was whole): no job file, no pid, no exit, and the claim older than 30 s (a live start
+        # writes the job within a moment of its claim). It goes with the half-written temp files, and this start takes the claim.
+        if ((Test-Path "$rd\claim") -and -not (Test-Path "$rd\job.json") -and -not (Test-Path "$rd\pid") -and -not (Test-Path "$rd\exit") -and ([DateTime]::UtcNow - (Get-Item -LiteralPath "$rd\claim").CreationTimeUtc).TotalSeconds -gt 30) {
+            foreach ($rm in "$rd\job.json.tmp", "$rd\claim") { try { Remove-Item -LiteralPath $rm -Force -ErrorAction SilentlyContinue } catch { } }
+        }
         # The claim: only the call that creates this file starts a runner. A second call with the same run id (the first one's answer was lost and
         # it is still waiting for the runner's pid) must not start another one: it waits for the pid and answers with it.
         $claimed = $false
@@ -384,10 +409,13 @@ switch ($Action) {
         try {
             New-Item -ItemType Directory -Force "$rd\bin" | Out-Null
             [IO.File]::WriteAllBytes($rp, [Convert]::FromBase64String($RunnerB64))
-            [IO.File]::WriteAllBytes("$rd\job.json", [Convert]::FromBase64String($JobB64))
+            # the job file appears whole (a temp file, then a rename): a start killed in the middle of the write leaves no torn `job.json` that the retried start would compare with and the runner read
+            [IO.File]::WriteAllBytes("$rd\job.json.tmp", [Convert]::FromBase64String($JobB64))
+            if ($TestDieBeforeJobRename) { [Diagnostics.Process]::GetCurrentProcess().Kill() }      # test hook: this start is killed before the rename
+            Move-Item -LiteralPath "$rd\job.json.tmp" -Destination "$rd\job.json" -Force
         } catch {
             $wm = ($_.Exception.Message -replace '\s+', ' ').Trim()
-            foreach ($rm in $rp, "$rd\job.json", "$rd\claim") { try { Remove-Item -LiteralPath $rm -Force -ErrorAction SilentlyContinue } catch { } }
+            foreach ($rm in $rp, "$rd\job.json.tmp", "$rd\job.json", "$rd\claim") { try { Remove-Item -LiteralPath $rm -Force -ErrorAction SilentlyContinue } catch { } }
             foreach ($rm in "$rd\bin", $rd) { try { [IO.Directory]::Delete($rm) } catch { } }
             Out-Line "RC-FAIL cannot write the run folder $rd`: $wm"; exit 3
         }
@@ -424,7 +452,7 @@ switch ($Action) {
         } else {
             $si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
             $cl = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$rp`" -RunDir `"$rd`""
-            $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cl; CurrentDirectory = $Root; ProcessStartupInformation = $si }
+            $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -OperationTimeoutSec 30 -Arguments @{ CommandLine = $cl; CurrentDirectory = $Root; ProcessStartupInformation = $si }
             if ($r.ReturnValue -ne 0) { Out-Line "RC-FAIL create returned $($r.ReturnValue)"; exit 3 }
             Out-Line "RC-STARTED $($r.ProcessId)"
         }
@@ -491,18 +519,18 @@ switch ($Action) {
             for ($i = 0; $i -lt 24 -and -not (Test-Path "$rd\exit"); $i++) { Start-Sleep -Milliseconds 500 }
             if (-not (Test-Path "$rd\exit")) {
                 if ((Get-RunnerState $pt $rd) -eq 'live') { Stop-Process -Id $rid -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }   # its job objects close with it and take the command's tree, or the sync's git calls, down
-                Remove-RunLocks $rd $rid
-                Remove-RunRefsOf $RunId
+                Remove-RunLocks $rd $pt
                 Add-Content "$rd\log" 'remote: the runner did not answer -Stop; ended by pid'
                 if ($hand) { Write-Exit $rd 130 'stopped by hand: -Stop (the runner was ended by pid)' } else { Write-Exit $rd 3 'stopped by -Stop (the runner was ended by pid)' }
+                Remove-RunRefsOf $RunId      # after the exit: a hook that never ends (up to 50 s) holds up nothing the run's end waits for
             }
             Out-Line "RC-STOPPED $rid"
         } else {
             # No such runner any more (it died, or its pid now belongs to a stranger): kill nothing, close the run as infrastructure.
-            Remove-RunLocks $rd $rid
-            Remove-RunRefsOf $RunId
+            Remove-RunLocks $rd $pt
             Add-Content "$rd\log" 'remote: -Stop found no live runner for this run (it died); nothing was killed'
             Write-Exit $rd 3 'the runner is gone (died without writing an exit)'
+            Remove-RunRefsOf $RunId      # after the exit (see above)
             Out-Line "RC-STOPPED $rid not a live runner"
         }
     }
@@ -582,11 +610,11 @@ switch ($Action) {
         $d = Get-PSDrive -Name $Root.Substring(0, 1) -ErrorAction SilentlyContinue
         Out-Line ("free_gb=" + $(if ($d) { [int]($d.Free / 1GB) } else { '' }))
         # Free physical memory (KB in CIM): a machine can be idle in CPU and still out of memory (a long analysis).
-        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+        $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 20 -ErrorAction SilentlyContinue
         Out-Line ("mem_free_gb=" + $(if ($os) { ([double]$os.FreePhysicalMemory / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { '' }))
         # The commit headroom: the commit limit minus the commit charge, the page file included (`FreeVirtualMemory`, KB). What the jobs' committed memory (usage `mem_mb`) is measured against.
         Out-Line ("commit_free_gb=" + $(if ($os) { ([double]$os.FreeVirtualMemory / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { '' }))
-        $b = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue
+        $b = Get-CimInstance Win32_Battery -OperationTimeoutSec 20 -ErrorAction SilentlyContinue
         Out-Line ("ac=" + $(if (-not $b) { 'none' } elseif (@($b | Where-Object { $_.BatteryStatus -in 1, 4, 5 }).Count -gt 0) { 'no' } else { 'yes' }))
         $busy = Read-Small "$Root\busy"
         Out-Line ("busy=" + $(if (Test-Path "$Root\busy") { if ($busy) { $busy -replace '\s+', ' ' } else { 'drain' } } else { 'none' }))
@@ -602,7 +630,7 @@ switch ($Action) {
         }
         Out-Line "runners=$runners"
         # Capacity: the machine's physical memory and logical CPUs. The queue's room uses them when the machine's config has no MemGb / Threads.
-        $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+        $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 20 -ErrorAction SilentlyContinue
         Out-Line ("mem_total_gb=" + $(if ($cs) { ([double]$cs.TotalPhysicalMemory / 1GB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { '' }))
         Out-Line ("cpus=" + [Environment]::ProcessorCount)
         # heavy: a long job the machine's config names (`Heavy.Match`: a regular expression on a process's command line, `Heavy.Ignore`: the processes
@@ -615,7 +643,7 @@ switch ($Action) {
             $heavyName = if ($HeavyName) { "$HeavyName" } else { 'yes' }
             $heavy = try {
                 if ($TestHeavyUnreadable) { throw 'test hook: the process list cannot be read' }
-                $hit = @(Get-CimInstance Win32_Process -Property CommandLine, ProcessId -ErrorAction Stop | Where-Object {
+                $hit = @(Get-CimInstance Win32_Process -Property CommandLine, ProcessId -OperationTimeoutSec 20 -ErrorAction Stop | Where-Object {
                     $cl = "$($_.CommandLine)"; [int]$_.ProcessId -ne $PID -and $cl -match $HeavyMatch -and -not ($HeavyIgnore -and $cl -match $HeavyIgnore) })
                 if ($hit.Count) { $heavyName } else { '' }
             } catch { $heavyName }
@@ -644,10 +672,10 @@ switch ($Action) {
             if ($hc -gt 0) { Out-Line "heavy_cpu=$hc" }
         }
         # Two raw samples 2 s apart; locale independent. PercentProcessorTime of _Total counts idle time of one logical CPU.
-        $a = Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter "Name='_Total'"
+        $a = Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter "Name='_Total'" -OperationTimeoutSec 20 -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
-        $c = Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter "Name='_Total'"
-        $dt = [double]($c.Timestamp_Sys100NS - $a.Timestamp_Sys100NS)
+        $c = Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter "Name='_Total'" -OperationTimeoutSec 20 -ErrorAction SilentlyContinue
+        $dt = if ($a -and $c) { [double]($c.Timestamp_Sys100NS - $a.Timestamp_Sys100NS) } else { 0.0 }
         $cpu = if ($dt -gt 0) { [int][Math]::Round(100 * (1 - ([double]($c.PercentProcessorTime - $a.PercentProcessorTime) / $dt))) } else { -1 }
         Out-Line "cpu_pct=$cpu"
     }

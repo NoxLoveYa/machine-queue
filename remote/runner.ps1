@@ -326,6 +326,8 @@ public static class MqJob {
     public static int RunSyncCapture(string file, string[] args, string dir, Stream log, Stream capture, int graceMs) { return Exec(true, file, args, dir, log, capture, graceMs); }
     // A sync call that is ended with its children when it is still there after limitMs (a git whose hook never ends): returns 124 then, else the exit code.
     public static int RunSyncLimited(string file, string[] args, string dir, Stream log, int graceMs, int limitMs) { return Exec(true, file, args, dir, log, null, graceMs, limitMs); }
+    // Both: stdout into `capture`, ended with its children after limitMs (124). The run's own refs are listed and deleted with it (a hook of the repository can hang).
+    public static int RunSyncCaptureLimited(string file, string[] args, string dir, Stream log, Stream capture, int graceMs, int limitMs) { return Exec(true, file, args, dir, log, capture, graceMs, limitMs); }
     // Ends every process in the sync job now (the watchdog, while the run is still syncing: a stop, the busy flag, nobody polling). The job stays usable: the runner's next call
     // starts with its own abort check.
     public static void TerminateSync() { lock (jobLock) { if (syncJob != IntPtr.Zero) TerminateJobObject(syncJob, 3); } }
@@ -429,7 +431,7 @@ function Get-StartTicks([int]$id) {
     $p = Get-Process -Id $id -ErrorAction SilentlyContinue
     if (-not $p) { return [long]0 }
     try { return [long]$p.StartTime.ToFileTimeUtc() } catch { }
-    try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction Stop; if ($c) { return [long]$c.CreationDate.ToUniversalTime().ToFileTimeUtc() } else { return [long]0 } } catch { return [long]-1 }
+    try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -OperationTimeoutSec 20 -ErrorAction Stop; if ($c) { return [long]$c.CreationDate.ToUniversalTime().ToFileTimeUtc() } else { return [long]0 } } catch { return [long]-1 }
 }
 function Test-SameStart([long]$a, [long]$b) { [Math]::Abs($a - $b) -le 50 }
 # The age in seconds of a file stamped $fileUtc, at $nowUtc: UTC against UTC, so the daylight-saving step never moves it (local time minus local time is an hour wrong across it,
@@ -529,6 +531,15 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
     # An error in one pass (a file that cannot be read, a process that vanishes under the walk) must not end the thread: the pass is dropped and the next one tries again, with one
     # WARNING line in the run's log (then one in 30 passes: a persistent error is not a flood). A thread that ends anyway is seen by the main thread (Get-WatchdogDeath).
     $errCount = 0; $threwOnce = $false
+    # Seconds since the stamp of `polled` last CHANGED, on this thread's Stopwatch (see Get-PollAge in the main script: the same text): a step of the machine's clock is not "nobody polls".
+    $pollTrack = @{ Stamp = $null; At = 0.0 }
+    function Get-PollAge {
+        if (-not [IO.File]::Exists("$dir\polled")) { return 0.0 }
+        $s = [long]0; try { $s = [IO.File]::GetLastWriteTimeUtc("$dir\polled").Ticks } catch { }
+        $now = $clk.Elapsed.TotalSeconds
+        if ($s -ne $pollTrack.Stamp) { $pollTrack.Stamp = $s; $pollTrack.At = $now }
+        $now - $pollTrack.At
+    }
     function Write-Warn([string]$text) {
         try { $f = New-Object IO.FileStream("$dir\log", 'Append', 'Write', 'ReadWrite'); try { $b = (New-Object Text.UTF8Encoding $false).GetBytes("remote: WARNING: $text`n"); $f.Write($b, 0, $b.Length) } finally { $f.Dispose() } } catch { }
     }
@@ -552,8 +563,8 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
                     $t = Get-BusyText $busy
                     if ($t) { [IO.File]::WriteAllText("$dir\preempted", $t); $why = 'busy' }
                 }
-                if (-not $why -and (Test-Path "$dir\polled")) {
-                    $age = Get-AgeSeconds ([DateTime]::UtcNow) ([IO.File]::GetLastWriteTimeUtc("$dir\polled"))
+                if (-not $why) {
+                    $age = Get-PollAge
                     if ($age -gt $limit) { [IO.File]::WriteAllText("$dir\nopoller", "$([int]$age)"); $why = 'nopoller' }
                 }
                 if (-not $why) {
@@ -583,7 +594,7 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
                 # a git of the sync that hangs: a stop, the busy flag or nobody polling ends the sync job's calls (its process and children); the runner's next call
                 # starts with its own abort check (Test-Abort), which ends the run. Nothing is written here: the runner decides what the run says.
                 $abort = (Test-Path "$dir\stop") -or [bool](Get-BusyText $busy)
-                if (-not $abort -and (Test-Path "$dir\polled")) { $abort = (Get-AgeSeconds ([DateTime]::UtcNow) ([IO.File]::GetLastWriteTimeUtc("$dir\polled"))) -gt $limit }
+                if (-not $abort) { $abort = (Get-PollAge) -gt $limit }
                 if ($abort) { [MqJob]::TerminateSync() }
             }
         } catch {
@@ -629,7 +640,8 @@ function Lock-Dir([string]$dir) {
         if (-not $text) {
             # the owner made the folder and has not written its pid yet
             $made = (Get-Item $dir -ErrorAction SilentlyContinue)
-            if ($made -and (Get-AgeSeconds ([DateTime]::UtcNow) $made.CreationTimeUtc) -lt 10) { return $false }
+            # (a negative age, the clock stepped back, is old: a grace that grew with the step would hold the folder for ever)
+            if ($made) { $age = ([DateTime]::UtcNow - $made.CreationTimeUtc).TotalSeconds; if ($age -ge 0 -and $age -lt 10) { return $false } }
         } elseif (Test-OwnerAlive $text) { return $false }
         $tomb = "$dir.stale.$PID." + [Guid]::NewGuid().ToString('N').Substring(0, 6)
         try { [IO.Directory]::Move($dir, $tomb) } catch { return $false }     # another contender won the takeover
@@ -651,20 +663,57 @@ function Get-BusyNow {
     }
     $t
 }
+# Seconds since somebody polled this run: the agent's `poll` rewrites <RunDir>\polled, and what counts is that its stamp CHANGED; the time since it did is read on this process's own
+# Stopwatch (monotonic). A step of the machine's clock (an hour forward by a time sync) leaves the stamp's age unchanged but made every live run read "nobody polls". 0 when there is
+# no file. (The watchdog thread keeps a copy of its own: the same text.)
+$pollClock = [Diagnostics.Stopwatch]::StartNew(); $pollTrack = @{ Stamp = $null; At = 0.0 }
+function Get-PollAge {
+    if (-not [IO.File]::Exists("$RunDir\polled")) { return 0.0 }
+    $s = [long]0; try { $s = [IO.File]::GetLastWriteTimeUtc("$RunDir\polled").Ticks } catch { }
+    $now = $pollClock.Elapsed.TotalSeconds
+    if ($s -ne $pollTrack.Stamp) { $pollTrack.Stamp = $s; $pollTrack.At = $now }
+    $now - $pollTrack.At
+}
+[void](Get-PollAge)      # the first reading is the runner's start (the stamp it wrote itself): the age counts from here, not from the first time somebody asks
 function Test-StopByHand { ((Get-Content -Raw -LiteralPath "$RunDir\stop" -ErrorAction SilentlyContinue) -replace '\s', '') -eq 'hand' }
 function Test-Abort {
     if (Test-Path "$RunDir\stop") { if (Test-StopByHand) { throw 'stopped by hand: -Stop' } else { throw 'stopped by -Stop' } }
     $bn = Get-BusyNow
     if ($bn) { throw "preempted: the busy flag says '$bn'" }
-    if (Test-Path "$RunDir\polled") {
-        $age = Get-AgeSeconds ([DateTime]::UtcNow) ([IO.File]::GetLastWriteTimeUtc("$RunDir\polled"))
-        if ($age -gt $pollLimit) { throw "no poller for $([int]$age) s (nobody follows this run)" }
-    }
+    $age = Get-PollAge
+    if ($age -gt $pollLimit) { throw "no poller for $([int]$age) s (nobody follows this run)" }
+}
+# One CIM query of the process list, bounded: it runs in a runspace of its own, with the cmdlet's own 20 s operation timeout, and is waited for 25 s at most (a WMI service that hangs
+# held the run in `running` for ever, before the exit file). Returns the objects, or $null when the query failed or did not answer; one that did not answer is not asked again in this run
+# ($script:cimHung: another 25 s per query would add up). The caller logs and goes on. (`testCimHang`, test hook: the query sleeps that many seconds first.)
+$script:cimHung = $false
+function Get-CimBounded([string]$class, [string]$filter = '') {
+    if ($script:cimHung) { return $null }
+    $q = [powershell]::Create()
+    try {
+        [void]$q.AddScript({
+            param($c, $f, $hang)
+            if ($hang) { Start-Sleep -Seconds $hang }
+            if ($f) { @(Get-CimInstance $c -Filter $f -OperationTimeoutSec 20 -ErrorAction Stop) } else { @(Get-CimInstance $c -OperationTimeoutSec 20 -ErrorAction Stop) }
+        }).AddArgument($class).AddArgument($filter).AddArgument([int]$job.testCimHang)
+        $h = $q.BeginInvoke()
+        if (-not $h.AsyncWaitHandle.WaitOne(25000)) {
+            $script:cimHung = $true
+            Log "the process list (CIM, $class) did not answer in 25 s: not asked again in this run"
+            return $null      # (the runspace is left to its own end: disposing it would wait for the hang)
+        }
+        $r = @($q.EndInvoke($h))
+        if ($q.HadErrors) { Log "the process list (CIM, $class) failed: $((@($q.Streams.Error | ForEach-Object { $_.Exception.Message }) -join '; ') -replace '\s+', ' ')"; $q.Dispose(); return $null }
+        $q.Dispose()
+        return ,$r
+    } catch { Log "the process list (CIM, $class) failed: $($_.Exception.Message -replace '\s+', ' ')"; return $null }
 }
 function Stop-Leftovers {
     # Processes whose image lies under this worktree (test binaries of an earlier run), never this runner.
     $prefix = $wt.TrimEnd('\') + '\'
-    foreach ($p in Get-CimInstance Win32_Process) {
+    $all = Get-CimBounded 'Win32_Process'
+    if ($null -eq $all) { Log 'leftover processes under the worktree were not looked for (no process list)'; return }
+    foreach ($p in $all) {
         if ($p.ProcessId -ne $PID -and $p.ExecutablePath -and $p.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
             Log "stopping leftover pid $($p.ProcessId) $($p.ExecutablePath)"
             Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
@@ -707,7 +756,9 @@ function Remove-StaleIndexLock([string]$dir) {
     $lock = Join-Path $dir '.git\index.lock'
     if (-not [IO.File]::Exists($lock)) { return }
     try {
-        foreach ($g in @(Get-CimInstance Win32_Process -Filter "Name='git.exe'" -ErrorAction Stop)) {
+        $gits = Get-CimBounded 'Win32_Process' "Name='git.exe'"
+        if ($null -eq $gits) { Log "index.lock in $dir stays: the process list cannot be read (no way to tell whether a live git holds it)"; return }
+        foreach ($g in $gits) {
             $why = Test-GitMayHoldLock $dir "$($g.CommandLine)"
             if ($why) { Log "index.lock in $dir stays: git pid $($g.ProcessId): $why"; return }
         }
@@ -783,23 +834,27 @@ function Sync-Submodules([string]$dir, [string]$relPrefix) {
 }
 
 # The run's own refs in repo.git (the worktree's commit and each submodule's) are deleted once the checkout has read them, and again on every way out: a run that dies leaves
-# them to the agent's prune. Bounded (a git that hangs is killed after 20 s), and a failure here never fails the run.
+# them to the agent's prune. Bounded: each git call is ended after 20 s with what it started (a hook), and the first one that is ended stops the rest. The calls run in the sync's job
+# object (KILL_ON_JOB_CLOSE): a runner killed meanwhile takes them with it. A stale `packed-refs.lock` (an hour old or more: a killed `update-ref` left it, no live git holds one that
+# long) goes first, or no delete of a packed ref ever works again. A failure here never fails the run.
 function Remove-RunRefs {
     try {
         $git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
         $gd = "$root\repo.git"
         if (-not (Test-Path "$gd\HEAD")) { return }
-        $run = { param([string[]]$a)
-            $psi = New-Object Diagnostics.ProcessStartInfo
-            $psi.FileName = $git.Source; $psi.Arguments = (($a | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_.Replace('"', '\"') + '"' } else { $_ } }) -join ' ')
-            $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
-            $p = [Diagnostics.Process]::Start($psi)
-            $o = $p.StandardOutput.ReadToEndAsync(); [void]$p.StandardError.ReadToEndAsync()
-            if (-not $p.WaitForExit(20000)) { try { $p.Kill() } catch { }; return '' }
-            $o.Result
+        Remove-OldRefLock "$gd\packed-refs.lock"
+        foreach ($sub in 'wip-run', 'wipsub-run') {
+            foreach ($f in @(Get-ChildItem "$gd\refs\heads\$sub" -Recurse -Force -File -Filter '*.lock' -ErrorAction SilentlyContinue)) { Remove-OldRefLock $f.FullName }
         }
-        $names = @((& $run @('--git-dir', $gd, 'for-each-ref', '--format=%(refname)', "refs/heads/wip-run/$($job.runId)", "refs/heads/wipsub-run/$($job.runId)")) -split "`r?`n" | Where-Object { $_ })
-        foreach ($n in $names) { [void](& $run @('--git-dir', $gd, 'update-ref', '-d', $n)) }
+        $cwd = [IO.Directory]::GetCurrentDirectory()
+        $ms = New-Object IO.MemoryStream
+        $c = [MqJob]::RunSyncCaptureLimited($git.Source, [string[]]@('--git-dir', $gd, 'for-each-ref', '--format=%(refname)', "refs/heads/wip-run/$($job.runId)", "refs/heads/wipsub-run/$($job.runId)"), $cwd, $log.BaseStream, $ms, 5000, 20000)
+        if ($c -ne 0) { if ($c -eq 124) { Log "listing the run's refs did not end in 20 s: ended (the agent's prune deletes them)" }; return }
+        foreach ($n in @((New-Object Text.UTF8Encoding $false).GetString($ms.ToArray()) -split "`r?`n" | Where-Object { $_ })) {
+            if ([MqJob]::RunSyncLimited($git.Source, [string[]]@('--git-dir', $gd, 'update-ref', '-d', $n), $cwd, $log.BaseStream, 5000, 20000) -eq 124) {
+                Log "deleting the run's refs did not end in 20 s: ended (the agent's prune deletes them)"; return
+            }
+        }
     } catch { }
 }
 
@@ -976,4 +1031,5 @@ try {
 Write-Done $code
 try { $log.Dispose() } catch { }
 try { $ps.Stop(); $rs.Dispose() } catch { }
+if ($script:cimHung) { [Environment]::Exit($code) }      # a process-list query that never answered still runs in its runspace: the process ends whatever it does
 exit $code

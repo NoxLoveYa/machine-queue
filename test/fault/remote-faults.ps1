@@ -158,7 +158,12 @@ function New-RebootedWorld([string]$tag) {
     # the power goes: the poller, the runner and the command end at the same instant
     $cmdPid = Get-CmdPid $w 'R'; $runnerPid = Get-RunnerPid $rd.FullName
     Stop-Tree $pl
-    foreach ($p in $cmdPid, $runnerPid) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }
+    # The runner goes first: its job object (KILL_ON_JOB_CLOSE) takes the command with it at once, and the dead runner closes nothing. (The command first would let a live runner see it end
+    # and close the run itself: no slot or lock left, no reboot.) Then the wait is for both to be gone.
+    Stop-Process -Id $runnerPid -Force -ErrorAction SilentlyContinue
+    [void](Wait-Until { -not (Test-Alive $runnerPid) } 30)
+    [void](Wait-Until { -not (Test-Alive $cmdPid) } 30)
+    Stop-Process -Id $cmdPid -Force -ErrorAction SilentlyContinue
     [void](Wait-Until { -not (Test-Alive $cmdPid) -and -not (Test-Alive $runnerPid) } 30)
     $w.Dead = $rd; $w.RunId = $rd.Name; $w.RunnerPid = $runnerPid; $w.CmdPid = $cmdPid
     $w
@@ -169,17 +174,18 @@ function Test-MachineReboot {
     if (-not $w) { return }
     # the probe sees no live runner, and the next run is not blocked by what the dead one left (its slot, its lock)
     $leftBefore = @(Get-ChildItem "$($w.WRoot)\slot", "$($w.WRoot)\lock" -ErrorAction SilentlyContinue)
+    Check 'F05' "the dead runner left its slot and lock behind ($($leftBefore.Count): $(($leftBefore | ForEach-Object Name) -join ' '))" ($leftBefore.Count -gt 0)
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $n = Start-Mq 'remote' (@('-Machine', 'builder', '-Poll', '1', '--') + (Get-QuickCmd $w)) $w.Vars
     $rn = Wait-Proc $n 120
-    Check 'F05' "the next run after the reboot starts and ends with exit 0 ($([int]$sw.Elapsed.TotalSeconds) s, exit $($rn.Code))" ($rn.Code -eq 0)
+    Check 'F05' "the next run after the reboot starts and ends with exit 0 ($([int]$sw.Elapsed.TotalSeconds) s, exit $($rn.Code))" ($rn.Code -eq 0) (($rn.Out -split "`n" | Select-Object -Last 6) -join ' / ')
     $leftAfter = @(Get-ChildItem "$($w.WRoot)\slot", "$($w.WRoot)\lock" -ErrorAction SilentlyContinue)
-    Check 'F05' "no slot or lock of the dead runner is left once the next run has ended ($($leftBefore.Count) before, $($leftAfter.Count) after)" ($leftAfter.Count -eq 0)
+    Check 'F05' "no slot or lock of the dead runner is left once the next run has ended ($($leftBefore.Count) before, $($leftAfter.Count) after)" ($leftAfter.Count -eq 0) (($rn.Out -split "`n" | Select-Object -Last 6) -join ' / ')
     # the old run: following it ends within the bound as infrastructure (nobody is there), and a stop closes it
     $rf = "$($w.Root)\attach.json"
     $at = Start-Mq 'remote' @('-Machine', 'builder', '-Poll', '1', '-Attach', $w.RunId, '-ResultFile', $rf) $w.Vars
     $ra = Wait-Proc $at 90
-    Check 'F05' "-Attach of the run that died with the machine ends within the bound as infrastructure, not a hang (exit $($ra.Code))" ($ra.Done -and $ra.Code -eq 3 -and (Test-ResultInfra $rf 'heartbeat lost|runner is gone|not found'))
+    Check 'F05' "-Attach of the run that died with the machine ends within the bound as infrastructure, not a hang (exit $($ra.Code))" ($ra.Done -and $ra.Code -eq 3 -and (Test-ResultInfra $rf 'heartbeat lost|runner is gone|not found')) (($ra.Out -split "`n" | Select-Object -Last 6) -join ' / ')
     $st = Start-Mq 'remote' @('-Machine', 'builder', '-Stop', $w.RunId, '-Internal') $w.Vars
     [void](Wait-Proc $st 90)
     Check 'F05' "-Stop closes it: an exit file 3 with the reason that the runner is gone (exit '$(Read-Small "$($w.Dead.FullName)\exit")')" ((Read-Small "$($w.Dead.FullName)\exit") -eq '3' -and (Read-Small "$($w.Dead.FullName)\infra") -match 'runner is gone')
