@@ -510,8 +510,9 @@ function Invoke-JobMainCore($o) {
         # MQ_CLI: the command a project's wrapper gives for `mq job` (for example scripts\job.ps1); without it the repo's own bin\mq.ps1 job
         $cli = if ($env:MQ_CLI) { $env:MQ_CLI } else { 'mq job' }
         $selfCmd = if ($env:MQ_CLI) { $env:MQ_CLI } else { 'bin\mq.ps1 job' }
-        # (-ExecutionPolicy Bypass: a worker's default policy may block a script file)
-        Write-JobError ('-SelfTest runs a queue with real processes, and is refused on the dispatcher machine (this controller). Run it on a worker: ' + $cli + ' -Machine <worker> -- powershell -NoProfile -ExecutionPolicy Bypass -File ' + $selfCmd + ' -SelfTest' + "`n" + '      (-Local runs it here)')
+        # (the repo's own bin\mq.ps1 is a script file: a worker's default execution policy may block it, so its command line says -ExecutionPolicy Bypass; a project's wrapper is its own business)
+        $policy = if ($env:MQ_CLI) { '' } else { ' -ExecutionPolicy Bypass' }
+        Write-JobError ('-SelfTest runs a queue with real processes, and is refused on the dispatcher machine (this controller). Run it on a worker: ' + $cli + ' -Machine <worker> -- powershell -NoProfile' + $policy + ' -File ' + $selfCmd + ' -SelfTest' + "`n" + '      (-Local runs it here)')
         return 2
     }
     if ($o.Fake -or $o.SelfTest) { . (Join-Path $PSScriptRoot 'job-selftest.ps1') }
