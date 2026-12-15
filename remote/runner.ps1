@@ -76,6 +76,7 @@ function Set-State([string]$s) { Write-RunFile 'state' $s }
 # first (the poller prints it; the queue reads it as infrastructure). Never throws.
 function Set-Infra([string]$why) {
     $text = $why -replace '[|\r\n]', ' '
+    $script:infraText = $text
     $err = $null
     try { Write-RunFile 'infra' $text; return } catch { $err = $_.Exception }
     $lead = if (Test-DiskFull $err) { "disk full on $root" } else { "cannot write the run folder on $root ($($err.Message -replace '[|\r\n]', ' '))" }
@@ -87,6 +88,13 @@ function Write-ExitFile([int]$c) {
     try { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); Move-Item -Force "$RunDir\exit.tmp" "$RunDir\exit"; return } catch { }
     try { [IO.File]::WriteAllText("$RunDir\exit", "$c"); return } catch { }
     if (Clear-RunLog) { try { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); Move-Item -Force "$RunDir\exit.tmp" "$RunDir\exit" } catch { try { [IO.File]::WriteAllText("$RunDir\exit", "$c") } catch { } } }
+}
+# What the run ends with, as soon as it is classified and before the work that comes after the command (Stop-Leftovers, Remove-RunRefs: up to a minute): `result` = `<code>\n<infra>`,
+# whole through a rename. When the runner cannot write its own `exit` (the agent's -Stop ended it by pid, it was killed) the agent's closers use it instead of a fixed 3
+# (docs/transport/runner.md). Never throws, never clears the log: it is not the exit file.
+$script:infraText = ''
+function Write-Result([int]$c) {
+    try { [IO.File]::WriteAllText("$RunDir\result.tmp", "$c`n$script:infraText"); Move-Item -Force "$RunDir\result.tmp" "$RunDir\result" } catch { }
 }
 # state done, then the exit file: the exit file is written whatever the state write does (a write that fails after its retries must not leave a finished run with no exit)
 function Write-Done([int]$c) { try { Set-State 'done' } catch { Log "could not write the state: $($_.Exception.Message)" } finally { Write-ExitFile $c } }
@@ -1035,6 +1043,8 @@ try {
         $why = "no poller for $((Get-Content -Raw "$RunDir\nopoller").Trim()) s (nobody follows this run)"
         Log "stopped: $why"; Set-Infra $why; $code = 3
     }
+    Write-Result $code
+    if ($job.testHoldAfterResultMs) { Start-Sleep -Milliseconds ([int]$job.testHoldAfterResultMs) }      # test hook: the runner stays busy after its result (as Stop-Leftovers or Remove-RunRefs can)
     Stop-Leftovers
 } catch {
     $m = $_.Exception.Message
@@ -1042,6 +1052,7 @@ try {
     elseif ($m -like 'stopped by hand*') { Log $m; Set-Infra $m; $code = 130 }
     elseif ($m -like 'no poller for*') { Log "stopped: $m"; Set-Infra $m; $code = 3 }
     else { Log "runner error: $m"; Set-Infra "runner error: $m"; $code = 3 }
+    Write-Result $code
 } finally {
     # (`ending`: the watchdog's sync branch must not end the ref deletion's calls with TerminateSync: they are the run's way out, bounded by their own 20 s)
     try { Set-State 'ending' } catch { }

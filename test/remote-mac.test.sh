@@ -1744,6 +1744,53 @@ NW0=$SECONDS
 NWT=$((SECONDS - NW0))
 check "stop wait (Q4T N2): a runner that ignores TERM and a 15 s caller: RC-STOPPED within the 15 s ($NWT s), the runner killed by pid, the run closed (exit 3)" bash -c "grep -q '^RC-STOPPED' '$W/stop-$RNW.out' && grep -qx 3 '$RDNW/exit' && grep -q 'killed by pid' '$RDNW/log' && [ $NWT -le 14 ] && ! kill -0 $NWL 2>/dev/null"
 
+# 15k (Q5T L1). A closer that cannot let the runner write its own `exit` (the agent's -Stop killing a runner that ignores TERM, a stop that finds the runner gone, prepare finding it dead) decides in the
+# runner's own order: a stop by hand 130; else the `result` the runner already wrote (`<code>\n<infra>`, a torn one ignored); else a standing `hung`/`limit` 124 with its text; else 3.
+stop_ignoring_term() {     # $1 run id, $2 extra files' setup command (run with RD set); the runner ignores TERM, the caller waits 15 s (the wait is cut to 5 s)
+  local id="$1" rd="$W/root/run/$1" pid
+  mkrun "$id" "x" 10
+  bash -c 'trap "" TERM INT HUP; while :; do sleep 1; done' "$rd/bin/runner.sh" & pid=$!; track "$pid"
+  printf '%s %s' "$pid" "$(pstart_of "$pid")" > "$rd/pid"
+  RD="$rd"; eval "$2"
+  { dog 35 15; cat "$REMOTE_DIR/agent.sh"; } | env ACTION=stop ROOT="$W/root" RUN_ID="$id" bash -s > "$W/stop-$id.out" 2>&1
+  LAST_PID=$pid
+}
+RLM=20261215-130023-f113; stop_ignoring_term "$RLM" "printf 'time limit 2 s' > \"\$RD/limit\""
+check "closer (Q5T L1): a runner that ignores TERM, a non-hand stop, a standing limit: the run is closed 124 'time limit 2 s', not 3 (exit $(cat "$W/root/run/$RLM/exit" 2>/dev/null))" bash -c "grep -q '^RC-STOPPED' '$W/stop-$RLM.out' && grep -qx 124 '$W/root/run/$RLM/exit' && grep -qx 'time limit 2 s' '$W/root/run/$RLM/infra' && grep -q 'killed by pid' '$W/root/run/$RLM/log' && ! kill -0 $LAST_PID 2>/dev/null"
+RLR=20261215-130024-f114; stop_ignoring_term "$RLR" "printf '0\n' > \"\$RD/result\"; printf 'time limit 2 s' > \"\$RD/limit\""
+check "closer (Q5T L1): the same with a result of 0 written before the limit file: the result wins, exit 0 and no infra" bash -c "grep -qx 0 '$W/root/run/$RLR/exit' && [ ! -s '$W/root/run/$RLR/infra' ]"
+RLT=20261215-130025-f115; stop_ignoring_term "$RLT" "printf '5\nsome reason' > \"\$RD/result\""
+check "closer (Q5T L1): a result with a code and a reason: that code and that reason (exit 5)" bash -c "grep -qx 5 '$W/root/run/$RLT/exit' && grep -qx 'some reason' '$W/root/run/$RLT/infra'"
+RLX=20261215-130026-f116; stop_ignoring_term "$RLX" "printf 'tor' > \"\$RD/result\"; printf 'time limit 2 s' > \"\$RD/limit\""
+check "closer (Q5T L1): a torn result is ignored: the limit decides (124)" bash -c "grep -qx 124 '$W/root/run/$RLX/exit'"
+RLY=20261215-130027-f117; stop_ignoring_term "$RLY" "printf 'tor' > \"\$RD/result\""
+check "closer (Q5T L1): a torn result and nothing else: exit 3, as before" bash -c "grep -qx 3 '$W/root/run/$RLY/exit' && grep -q 'killed by pid' '$W/root/run/$RLY/infra'"
+# the runner is gone: -Stop (by hand or not) and prepare
+RLG=20261215-130028-f118; mkrun "$RLG" "$DEADPID 123" 10 ""; printf '0\n' > "$W/root/run/$RLG/result"; printf 'time limit 2 s' > "$W/root/run/$RLG/limit"
+env ACTION=stop ROOT="$W/root" RUN_ID="$RLG" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RLG.out" 2>&1
+check "closer (Q5T L1): a stop (not by hand) of a run whose runner is gone and whose result is 0: exit 0, not 3" bash -c "grep -qx 0 '$W/root/run/$RLG/exit'"
+RLH=20261215-130029-f119; mkrun "$RLH" "$DEADPID 123" 10 ""; printf '0\n' > "$W/root/run/$RLH/result"
+env ACTION=stop WHY=hand ROOT="$W/root" RUN_ID="$RLH" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RLH.out" 2>&1
+check "closer (Q5T L1): a hand stop of a run whose runner is gone: 130, whatever the result says" bash -c "grep -qx 130 '$W/root/run/$RLH/exit' && grep -q 'stopped by hand' '$W/root/run/$RLH/infra' && [ \"\$(cat '$W/root/run/$RLH/stop')\" = hand ]"
+RLN=20261215-130030-f11a; mkrun "$RLN" "$DEADPID 123" 10 ""
+env ACTION=stop ROOT="$W/root" RUN_ID="$RLN" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RLN.out" 2>&1
+check "closer (Q5T L1): a stop of a run whose runner is gone, no result, no limit: exit 3, as before" bash -c "grep -qx 3 '$W/root/run/$RLN/exit' && grep -q 'the runner is gone' '$W/root/run/$RLN/infra'"
+RLP=20261215-130031-f11b; mkrun "$RLP" "$DEADPID 123" 2000 ""; printf '7\nit said so' > "$W/root/run/$RLP/result"
+RLQ=20261215-130032-f11c; mkrun "$RLQ" "$DEADPID 123" 2000 ""; printf 'time limit 2 s' > "$W/root/run/$RLQ/hung"
+env ACTION=prepare ROOT="$W/root" bash "$REMOTE_DIR/agent.sh" > "$W/prepare-q5t.out" 2>&1
+check "closer (Q5T L1): prepare closes a dead run with a result by that result (exit 7 'it said so'), one with only a hung file 124" bash -c "grep -qx 7 '$W/root/run/$RLP/exit' && grep -qx 'it said so' '$W/root/run/$RLP/infra' && grep -qx 124 '$W/root/run/$RLQ/exit'"
+# the runner itself writes `result` at its classification (before its cleanup), also when stopped: a command ending with 3 is the only one that stays at 3
+RLW=20261215-130033-f11d
+start_with "$RLW" rw1 "bash -c 'exit 7'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_POLL_LIMIT=300')"
+wait_for "$W/root/run/$RLW/exit" '^[0-9]+$' 400
+check "runner (Q5T L1): the runner writes result at its classification: '7' alone on its first line, no infra, no temp file left, exit 7" bash -c "[ \"\$(sed -n 1p '$W/root/run/$RLW/result')\" = 7 ] && [ -z \"\$(sed -n 2p '$W/root/run/$RLW/result')\" ] && [ ! -f '$W/root/run/$RLW/result.tmp' ] && grep -qx 7 '$W/root/run/$RLW/exit'"
+RLZ=20261215-130034-f11e; RDLZ="$W/root/run/$RLZ"
+start_with "$RLZ" rz1 "bash -c 'exit 7'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_POLL_LIMIT=300\nJOB_TEST_DELAY_AFTER_RUN_MS=30000')"
+wait_for "$RDLZ/log" 'command took' 400
+env ACTION=stop ROOT="$W/root" RUN_ID="$RLZ" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RLZ.out" 2>&1
+wait_for "$RDLZ/exit" '^[0-9]+$' 300
+check "runner (Q5T L1): a stop while the runner is held after the command: on_stop writes result 7 and exit 7" bash -c "grep -qx 7 '$RDLZ/exit' && [ \"\$(sed -n 1p '$RDLZ/result')\" = 7 ]"
+
 # ---- the end: nothing this test started outlives it ----
 # every tracked process is ended (TERM, a bounded wait, KILL), then: no tracked pid lives, no process of this test's own process group is left (its descendants and orphans: a `sleep 300`
 # of a stub runner is one), and no process names this test's own folder or markers.

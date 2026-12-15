@@ -148,7 +148,7 @@ $script:RunnerHooks = [ordered]@{
     testDelayInSyncMs = 'DELAY_IN_SYNC_MS'; testStopHeartbeat = 'STOP_HEARTBEAT'; testWatchdogThrow = 'WATCHDOG_THROW'; testWatchdogExit = 'WATCHDOG_EXIT'
     testHoldTick = 'HOLD_TICK'; testHoldFinalUsage = 'HOLD_FINAL_USAGE'; testUsageReplaceFails = 'USAGE_REPLACE_FAILS'
     testSyncChild = 'SYNC_CHILD'; testSyncCaptureChild = 'SYNC_CAPTURE_CHILD'; testCimHang = 'CIM_HANG'
-    testHoldSync = 'HOLD_SYNC'; testDelayInTickMs = 'DELAY_IN_TICK_MS'; testDelayInSpawnMs = 'DELAY_IN_SPAWN_MS'; testSamplePsFail = 'SAMPLE_PS_FAIL'; testNoPerl = 'NO_PERL'
+    testHoldAfterResultMs = 'HOLD_AFTER_RESULT_MS'; testHoldSync = 'HOLD_SYNC'; testDelayInTickMs = 'DELAY_IN_TICK_MS'; testDelayInSpawnMs = 'DELAY_IN_SPAWN_MS'; testSamplePsFail = 'SAMPLE_PS_FAIL'; testNoPerl = 'NO_PERL'
 }
 function Get-TestHook([string]$suffix) { [Environment]::GetEnvironmentVariable("MQ_REMOTE_TEST_$suffix") }
 function Get-AgentScript($m, [string]$action, [System.Collections.IDictionary]$vars) {

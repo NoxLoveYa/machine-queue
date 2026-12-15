@@ -1,7 +1,7 @@
 #!/bin/bash
 # runner.sh -- runs ONE job detached on a macOS worker (bash 3.2, LF). agent.sh starts it with
 # `nohup caffeinate -i bash runner.sh <rundir>`. It sources <rundir>/job.sh and writes
-# <rundir>/{pid,state,heartbeat,polled,log,exit,infra,held,peak,usage}.
+# <rundir>/{pid,state,heartbeat,polled,log,exit,infra,result,held,peak,usage}.
 # The job file (shell text the controller writes) sets JOB_* variables, the command as the array JOB_CMD, and the command's variables (the machine's
 # `Env`, the project's thread variables, `mq remote -Env`) as `JOB_ENV+=(NAME=value)` lines. They reach ONLY the command (`env -- "${JOB_ENV[@]}" ...` below), never
 # this script: a job's TZ, LC_ALL, JOB_LIMIT, RUNDIR or PATH cannot change what the runner reads or does. JOB_PREFIX is the project's `Prefix` (default `mq`),
@@ -64,6 +64,7 @@ CHILD=
 CHILD_START=
 CMD_CODE=           # the command's own exit code once it ended on its own (nothing ended it): a later stop keeps it
 USAGE_WAIT=200      # x 0.05 s: how long the final usage line waits for a sampler tick that holds the usage lock (on_stop shortens it)
+INFRA_TEXT=         # the reason `infra` last recorded: the second line of `result`
 
 log() { echo "remote: $*"; }
 # Writes of the run's own files never end the runner when they fail (the disk is full): the exit file must still appear. `testfull` is the test hook (job file
@@ -82,10 +83,18 @@ put_file() {
   printf %s "$2" > "$1" 2>/dev/null
 }
 state() { testfull && return 1; printf %s "$1" > "$RUNDIR/state" 2>/dev/null; }
+# What the run ends with, as soon as it is classified and before the work that comes after the command (cleanup, refs): `result` = `<code>\n<infra>`, whole through a rename. When the runner
+# cannot write its own `exit` (killed, or ended by the agent's -Stop) the agent's and the watcher's closers use it instead of a fixed 3 (docs/transport/runner.md). Never fails the run.
+write_result() {
+  testfull && return 0
+  printf '%s\n%s' "$1" "$INFRA_TEXT" > "$RUNDIR/result.tmp" 2>/dev/null && mv -f "$RUNDIR/result.tmp" "$RUNDIR/result" 2>/dev/null
+  return 0
+}
 # The reason of an end the runner chose. When it cannot be written the log is cleared for room and the reason says `disk full on <root>`.
 infra() {
   local t
   t="$(printf %s "$1" | tr '|\r\n' '   ')"
+  INFRA_TEXT="$t"
   if ! testfull && printf %s "$t" > "$RUNDIR/infra" 2>/dev/null; then return 0; fi
   free_room
   printf 'disk full on %s: %s' "$JOB_ROOT" "$t" > "$RUNDIR/infra" 2>/dev/null
@@ -247,6 +256,7 @@ on_stop() {
     if [ -n "$CMD_CODE" ]; then log "stopped after the command ended (exit $CMD_CODE)"; code=$CMD_CODE
     else log "stopped"; infra "stopped by -Stop"; fi
   fi
+  write_result "$code"
   # the command is ended and reaped first (its CPU is then in `times`), and only then the usage's final line is written: a stopped run reports what it used
   # (the usage lock is waited for 2 s, not 10: the agent's -Stop waits 20 s for the exit file, and the command's tree (5 s) and the git sync's (5 s) take their share around it)
   if [ -n "$CHILD" ]; then USAGE_WAIT=40; killtree "$CHILD" "$CHILD_START"; wait "$CHILD" 2>/dev/null; CHILD=; end_command; fi
@@ -436,8 +446,11 @@ sample_ps() { [ -n "$JOB_TEST_SAMPLE_PS_FAIL" ] && return 1; lps -axo pid=,ppid=
     rm -f "$RUNDIR/child"
     remove_run_refs      # the refs this run pushed (a runner killed before its checkout, or in `finish`, never deleted them); before `exit`: whoever sees the exit finds them gone
     # a `stop` file says who killed it: -Stop (agent `stop` kills a runner that does not answer) ends as that stop does; otherwise the runner died on its own
-    ec=3; why="runner died (killed or crashed)$ended"
+    # (the same order as the agent's close_run: a hand stop, else the `result` the runner had already classified, else a standing `hung`/`limit` = 124, else 3)
+    ec=3; why="runner died (killed or crashed)$ended"; rc1="$(sed -n 1p "$RUNDIR/result" 2>/dev/null | tr -d '\r')"
     if [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then ec=130; why='stopped by hand: -Stop (the runner was killed by pid)'
+    elif [[ $rc1 =~ ^-?[0-9]{1,9}$ ]]; then ec="$rc1"; why="$(sed -n 2p "$RUNDIR/result" 2>/dev/null | tr -d '\r')"
+    elif [ -f "$RUNDIR/hung" ] || [ -f "$RUNDIR/limit" ]; then ec=124; why="$(cat "$RUNDIR/hung" "$RUNDIR/limit" 2>/dev/null | head -1)"
     elif [ -f "$RUNDIR/stop" ]; then why='stopped by -Stop (the runner was killed by pid)'; fi
     if [ ! -f "$RUNDIR/exit" ]; then
       printf %s "$why" > "$RUNDIR/infra" 2>/dev/null
@@ -724,5 +737,6 @@ elif [ -f "$RUNDIR/blind" ]; then
   why="$(cat "$RUNDIR/blind")"
   log "stopped: $why"; infra "$why"; code=3
 fi
+write_result "$code"
 stop_leftovers
 finish "$code"

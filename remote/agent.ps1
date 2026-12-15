@@ -90,6 +90,18 @@ function Write-Exit([string]$rd, [int]$code, [string]$infra) {
     if ($infra) { [IO.File]::WriteAllText("$rd\infra", $infra) }
     [IO.File]::WriteAllText("$rd\exit.tmp", "$code"); Move-Item -Force "$rd\exit.tmp" "$rd\exit"
 }
+# Closes a run whose runner cannot write its own `exit` (killed by pid, gone, found dead by prepare). One order, the runner's own: a stop by hand (the `stop` file says `hand`)
+# is 130; else the result the runner already classified (`result` = `<code>\n<infra>`; a file that does not parse is ignored); else a standing `hung`/`limit` is 124 with that
+# file's text; else 3, infrastructure, with $plainInfra. $handInfra = the reason a hand stop gives. (`result` before `limit`: the watchdog may write one after a natural exit.)
+function Close-Run([string]$rd, [string]$handInfra, [string]$plainInfra) {
+    if ((Read-Small "$rd\stop") -eq 'hand') { Write-Exit $rd 130 $handInfra; return }
+    $res = @((Read-Small "$rd\result") -split "\r?\n", 2); $n = 0
+    if ($res[0] -and [int]::TryParse($res[0].Trim(), [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) {
+        Write-Exit $rd $n $(if ($res.Count -gt 1) { $res[1].Trim() } else { '' }); return
+    }
+    foreach ($f in 'hung', 'limit') { if (Test-Path "$rd\$f") { Write-Exit $rd 124 (Read-Small "$rd\$f"); return } }
+    Write-Exit $rd 3 $plainInfra
+}
 # Locks a dead or killed runner left (its `held` file): removed only while they still carry that runner's whole name, `<pid> <start>` as the run's `pid` file ($pidText) holds it (a
 # lock a stranger took over with the same pid but another start is the stranger's; the starts are the same process when they differ by under 50 ticks). A `pid` file with no start names the pid alone.
 function Remove-RunLocks([string]$rd, [string]$pidText) {
@@ -335,7 +347,7 @@ switch ($Action) {
                 if ((Get-RunnerState $pt2 $r2) -ne 'gone') { continue }
                 Remove-RunLocks $r2 $pt2
                 Add-Content "$r2\log" 'remote: the runner is gone (machine restarted or runner killed); the run is closed by the next prepare'
-                Write-Exit $r2 3 'runner gone (machine restarted or runner killed)'
+                Close-Run $r2 'stopped by hand: -Stop (the runner is gone)' 'runner gone (machine restarted or runner killed)'
                 Remove-RunRefsOf $dd.Name      # after the exit: the run is closed whatever the repository's hooks do; the deletions of this whole prepare share ~30 s (the prune deletes what is left)
             } catch { }
         }
@@ -543,7 +555,7 @@ switch ($Action) {
                 if ((Get-RunnerState $pt $rd) -eq 'live') { Stop-Process -Id $rid -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }   # its job objects close with it and take the command's tree, or the sync's git calls, down
                 Remove-RunLocks $rd $pt
                 Add-Content "$rd\log" 'remote: the runner did not answer -Stop; ended by pid'
-                if ($hand) { Write-Exit $rd 130 'stopped by hand: -Stop (the runner was ended by pid)' } else { Write-Exit $rd 3 'stopped by -Stop (the runner was ended by pid)' }
+                Close-Run $rd 'stopped by hand: -Stop (the runner was ended by pid)' 'stopped by -Stop (the runner was ended by pid)'
                 Remove-RunRefsOf $RunId      # after the exit: a hook that never ends (up to 50 s) holds up nothing the run's end waits for
             }
             Out-Line "RC-STOPPED $rid"
@@ -551,7 +563,7 @@ switch ($Action) {
             # No such runner any more (it died, or its pid now belongs to a stranger): kill nothing, close the run as infrastructure.
             Remove-RunLocks $rd $pt
             Add-Content "$rd\log" 'remote: -Stop found no live runner for this run (it died); nothing was killed'
-            Write-Exit $rd 3 'the runner is gone (died without writing an exit)'
+            Close-Run $rd 'stopped by hand: -Stop (the runner is gone)' 'the runner is gone (died without writing an exit)'
             Remove-RunRefsOf $RunId      # after the exit (see above)
             Out-Line "RC-STOPPED $rid not a live runner"
         }
