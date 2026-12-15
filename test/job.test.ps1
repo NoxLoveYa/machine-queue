@@ -2327,9 +2327,9 @@ $dutyLook = { param($dir, [double]$cpu, [double]$nowS, $leases = @(), $ps = $nul
 $dutyWalk = { param($dir, $cpu, $from, $to, $step = 60) $r = $null; for ($s = $from; $s -le $to; $s += $step) { $r = & $dutyLook $dir $cpu $s }; $r }
 # the cycle as far as the first back-off: the machine empty from 300, loud; the probe that started at 902 decides at 906
 $dutyToBackoff = { param($d) [void](& $dutyWalk $d 40 300 840); [void](& $dutyLook $d 40 906 @() 902) }
-CheckTry 'duty: a timing ticket on an EMPTY machine at 40 %: refused with the CPU, keeps its hold (a short job jumps it), the wait is the rest of the quiet time (600 s); at 20 % it is admitted at once' {
+CheckTry 'duty: a timing ticket on an EMPTY machine at 40 %: refused with the CPU, keeps its hold (no short job jumps it: the machine is empty, H2), the wait is the rest of the quiet time (600 s); at 20 % it is admitted at once' {
     $a = & $dutyLook (& $dutyDir) 40 300; $b = & $dutyLook (& $dutyDir) 20 300
-    $a.Why -eq 'cpu 40 % (exclusive needs under 30)' -and $a.Hold -and -not $a.Admitted -and $a.A.Assign['t2'] -eq 'builder' -and $a.Duty.Until -eq 0 -and $a.Duty.WindowEnd -eq ($T0 + 900 * $S10) -and (& $nearS $a.Wait 600) -and $b.Admitted }
+    $a.Why -eq 'cpu 40 % (exclusive needs under 30)' -and $a.Hold -and -not $a.Admitted -and -not $a.A.Assign.ContainsKey('t2') -and $a.A.Why['t2']['builder'] -eq 'held for timing' -and $a.Duty.Until -eq 0 -and $a.Duty.WindowEnd -eq ($T0 + 900 * $S10) -and (& $nearS $a.Wait 600) -and $b.Admitted }
 CheckTry 'duty: our own CPU never blocks it once the machine is empty: 8 threads of ours at 100 % are there (it waits for the machine to empty and holds), and when they have gone the probe at 5 % admits it' {
     $d = & $dutyDir; $a = & $dutyLook $d 100 300 @(& $ll 2 8 $old200 'ra'); $b = & $dutyLook $d 5 310
     $a.Why -eq 'waits for the machine to empty' -and $a.Hold -and -not $a.Admitted -and $b.Admitted }
@@ -2351,13 +2351,16 @@ CheckTry 'duty: the quiet time is not over: loud for 540 s after the machine bec
     $d = & $dutyDir; $a1 = & $dutyWalk $d 40 300 840; $early = & $dutyLook $d 40 905 @() 890; $late = & $dutyLook $d 40 906 @() 902
     $rec = Read-ExclusiveDuty $d
     $a1.Duty.Until -eq 0 -and $early.Duty.Until -eq 0 -and $early.Hold -and $late.Duty.Until -eq ($T0 + 2706 * $S10) -and $late.Why -eq 'cpu 40 % on the empty machine for 10 min: other jobs run for 30 min, then it holds again' -and -not $late.Hold -and -not $late.Admitted -and
-        (& $nearS $late.Wait 1800) -and $late.A.Assign['t2'] -eq 'builder' -and $rec.Backoff['builder|timing'].Until -eq ($T0 + 2706 * $S10) -and [Math]::Abs($rec.Backoff['builder|timing'].Cpu - 40) -lt 1e-6 }
-CheckTry 'duty: during the back-off the admission reads the file (the room says so, Test-JobFits refuses the exclusive job), the wait shrinks with the clock, our jobs may be on the machine, no hold, other jobs are placed' {
+        [double]::IsInfinity($late.Wait) -and $late.A.Assign['t2'] -eq 'builder' -and $rec.Backoff['builder'].Until -eq ($T0 + 2706 * $S10) -and [Math]::Abs($rec.Backoff['builder'].Cpu - 40) -lt 1e-6 -and $rec.Backoff['builder'].Len -eq 1800 -and $rec.Backoff.Count -eq 1 }
+CheckTry 'duty: during the back-off the admission reads the file (the room says so), the wait is infinite (H3), our jobs may be on the machine, no hold, other jobs are placed; the back-off only lets the hold go (M1): an empty machine that reads quiet (5 %) still takes the exclusive job, one that reads loud is refused with the back-off text' {
     $d = & $dutyDir; & $dutyToBackoff $d
     $room = Get-MachineRoom (& $lp @{ CpuPct = 5; ProbeStart = [long]($T0 + 1000 * $S10) }) @() $bldM $ranking
     Set-RoomExclusiveDutyFromFile $room $d 'builder' $tkTim2 $ranking ([long]($T0 + 1000 * $S10))
+    $roomLoud = Get-MachineRoom (& $lp @{ CpuPct = 40; ProbeStart = [long]($T0 + 1000 * $S10) }) @() $bldM $ranking
+    Set-RoomExclusiveDutyFromFile $roomLoud $d 'builder' $tkTim2 $ranking ([long]($T0 + 1000 * $S10))
     $mid = & $dutyLook $d 40 1000 @(& $ll 2 2 $old200 'r1') $null $tkTim2 @{ Runners = 1 }
-    $room.ExclusiveDuty['timing'].Until -eq ($T0 + 2706 * $S10) -and -not (Test-JobFits $nTim $room).Fits -and (Test-JobFits $nTim $room).Why -like 'cpu 40 % on the empty machine*' -and (& $nearS $mid.Wait 1706) -and -not $mid.Hold -and $mid.A.Assign['t2'] -eq 'builder' }
+    $room.ExclusiveDuty['timing'].Until -eq ($T0 + 2706 * $S10) -and (Test-JobFits $nTim $room).Fits -and -not (Test-JobFits $nTim $roomLoud).Fits -and (Test-JobFits $nTim $roomLoud).Why -like 'cpu 40 % on the empty machine*' -and [double]::IsInfinity($mid.Wait) -and -not $mid.Hold -and $mid.A.Assign['t2'] -eq 'builder' -and
+        $mid.Why -like 'cpu 40 % on the empty machine*' }
 CheckTry 'duty: the back-off ends: the ticket holds again, the quiet time counts from the end of the back-off (the machine stayed empty: no second back-off until 600 s later, and then only for a probe that started after it)' {
     $d = & $dutyDir; & $dutyToBackoff $d; [void](& $dutyWalk $d 40 960 2640)
     $over = & $dutyLook $d 40 2710; $mid = & $dutyWalk $d 40 2770 3250; $again = & $dutyLook $d 40 3320 @() 3310
@@ -2384,7 +2387,7 @@ CheckTry 'duty: a state file that is empty, torn, a list, text, or has the wrong
 CheckTry 'duty: a back-off dated ahead of the clock (the clock stepped back, or a hand-made file) is none beyond its length: one 10 days ahead and one 1 h ahead are ignored and dropped; one 25 min ahead (inside the length) stands' {
     $d = & $dutyDir; $f = Join-Path $d 'exclusive-duty.json'; $now = $T0 + 300 * $S10; $ok = $true
     foreach ($case in @(@(864000, $false), @(3600, $false), @(1500, $true))) {
-        $o = @{ Empty = @{ builder = @{ Since = "$($now - 100 * $S10)"; Seen = "$($now - 10 * $S10)" } }; Backoff = @{ 'builder|timing' = @{ Until = "$($now + $case[0] * $S10)"; Cpu = '40' } } }
+        $o = @{ Empty = @{ builder = @{ Since = "$($now - 100 * $S10)"; Seen = "$($now - 10 * $S10)" } }; Backoff = @{ 'builder' = @{ Until = "$($now + $case[0] * $S10)"; Cpu = '40'; Len = '1800' } } }
         [IO.File]::WriteAllText($f, ($o | ConvertTo-Json -Compress -Depth 5)); $a = & $dutyLook $d 40 300
         if (($a.Duty.Until -gt 0) -ne $case[1]) { $ok = $false }
     }
@@ -2400,14 +2403,17 @@ CheckTry 'duty: Free.ExclusiveQuietSeconds and ExclusiveBackoffSeconds move the 
     $bad = @{ Free = @{ ExclusiveQuietSeconds = 'x'; ExclusiveBackoffSeconds = 5 } }; $big = @{ Free = @{ ExclusiveQuietSeconds = 99999; ExclusiveBackoffSeconds = '9' } }
     $st.Room.ExclusiveDuty['timing'].Until -eq ($T0 + 530 * $S10) -and (Get-ExclusiveQuietSeconds $ranking) -eq 600 -and (Get-ExclusiveBackoffSeconds $ranking) -eq 1800 -and (Get-ExclusiveQuietSeconds $bad) -eq 600 -and (Get-ExclusiveBackoffSeconds $bad) -eq 1800 -and (Get-ExclusiveQuietSeconds $big) -eq 600 -and (Get-ExclusiveBackoffSeconds $big) -eq 1800 -and
         (Get-ExclusiveQuietSeconds $rk) -eq 120 -and (Get-ExclusiveBackoffSeconds $rk) -eq 300 }
-CheckTry 'duty: no exclusive ticket waits: the empty times are forgotten and the file goes; an unexpired back-off is kept for the next ticket of the class' {
+CheckTry 'duty (H1): a process with no waiting exclusive ticket (another project, or a ticket that is gone) leaves the empty time and the back-off of the machine alone while the owner looks after them (Seen young); an empty time nobody has seen for 2 minutes goes, then the file goes; an unexpired back-off is kept for the next ticket of the class' {
     $d = & $dutyDir; [void](& $dutyLook $d 40 300); $f = Join-Path $d 'exclusive-duty.json'; $had = Test-Path $f
     $st = & $stateOf $bldM (& $lp @{ CpuPct = 40; ProbeStart = [long]($T0 + 310 * $S10) }) @(); Update-ExclusiveDuty $d @($st) @(& $tkAt 't2' 10 'wt2' 'test') $ranking ([long]($T0 + 320 * $S10))
+    $kept = (Read-ExclusiveDuty $d).Empty['builder'].Since -eq ($T0 + 300 * $S10)
+    $st = & $stateOf $bldM (& $lp @{ CpuPct = 40; ProbeStart = [long]($T0 + 410 * $S10) }) @(); Update-ExclusiveDuty $d @($st) @(& $tkAt 't2' 10 'wt2' 'test') $ranking ([long]($T0 + 430 * $S10))
     $gone = -not (Test-Path $f)
     $d2 = & $dutyDir; & $dutyToBackoff $d2
     $st2 = & $stateOf $bldM (& $lp @{ CpuPct = 40; ProbeStart = [long]($T0 + 910 * $S10) }) @(); Update-ExclusiveDuty $d2 @($st2) @(& $tkAt 't2' 10 'wt2' 'test') $ranking ([long]($T0 + 920 * $S10))
+    $st2 = & $stateOf $bldM (& $lp @{ CpuPct = 40; ProbeStart = [long]($T0 + 1100 * $S10) }) @(); Update-ExclusiveDuty $d2 @($st2) @(& $tkAt 't2' 10 'wt2' 'test') $ranking ([long]($T0 + 1120 * $S10))
     $rec2 = Read-ExclusiveDuty $d2
-    $had -and $gone -and $rec2.Empty.Count -eq 0 -and $rec2.Backoff.ContainsKey('builder|timing') }
+    $had -and $kept -and $gone -and $rec2.Empty.Count -eq 0 -and $rec2.Backoff.ContainsKey('builder') -and $rec2.Backoff['builder'].Until -eq ($T0 + 2706 * $S10) }
 CheckTry 'duty: a machine whose probe gave no CPU reading changes nothing (no empty time, no back-off, no file)' {
     $d = & $dutyDir; $st = & $stateOf $bldM ([pscustomobject]@{ Ok = $true; MemFreeGb = 28; Runners = 0; ProbeStart = $T0 }) @(); Update-ExclusiveDuty $d @($st) $tkTim2 $ranking ([long]($T0 + 300 * $S10))
     $null -eq $st.Room.CpuPct -and -not (Test-Path (Join-Path $d 'exclusive-duty.json')) }
@@ -2415,10 +2421,14 @@ CheckTry 'duty: Free.ExclusiveCpuIdle 101 turns the rule off (the timing job is 
     $rk = @{} + $ranking; $rk.Free = @{} + $ranking.Free; $rk.Free.ExclusiveCpuIdle = 101
     $room = Get-MachineRoom (& $lp @{ CpuPct = 100 }) @() $bldM $rk
     (Test-JobFits $nTim $room).Fits -and (Get-ExclusiveCpuIdle @{ Free = @{ ExclusiveCpuIdle = 0 } }) -eq 30 -and (Get-ExclusiveCpuIdle @{ Free = @{ ExclusiveCpuIdle = 'x' } }) -eq 30 }
-CheckTry 'duty: a hand-made room with no ExclusiveDuty, and a need with no class: Test-JobFits has no back-off; with a record the reason names the CPU, the quiet time and the back-off' {
+CheckTry 'duty (M1): a hand-made room with no ExclusiveDuty, and a need with no class: Test-JobFits has no back-off; with a record the back-off does not refuse an empty quiet machine (CPU 5 %: fits), and the reason of a loud one, or of one with a job on it, names the CPU, the quiet time and the back-off' {
     $room = @{ Jobs = 0; Cap = 4; Exclusive = $false; Heavy = $false; MemGb = 20.0; CpuPct = 5.0; ExclusiveCpuIdle = 30.0 }
-    $room2 = @{} + $room; $room2.ExclusiveDuty = @{ timing = @{ Until = 5L; WindowEnd = 0L; Cpu = 41.4; Quiet = 600.0; Backoff = 1800.0 } }
-    (Test-JobFits $nTim $room).Fits -and -not (Test-JobFits $nTim $room2).Fits -and (Test-JobFits $nTim $room2).Why -eq 'cpu 41 % on the empty machine for 10 min: other jobs run for 30 min, then it holds again' -and (Test-JobFits @{ MemGb = 1; MinMemGb = 1; Threads = 1; Exclusive = $true; Whole = $true } $room2).Fits }
+    $duty = @{ timing = @{ Until = 5L; WindowEnd = 0L; Cpu = 41.4; Quiet = 600.0; Backoff = 1800.0 } }
+    $room2 = @{} + $room; $room2.ExclusiveDuty = $duty
+    $loud = @{} + $room2; $loud.CpuPct = 45.0
+    $busy = @{} + $room2; $busy.Jobs = 1
+    $txt = 'cpu 41 % on the empty machine for 10 min: other jobs run for 30 min, then it holds again'
+    (Test-JobFits $nTim $room).Fits -and (Test-JobFits $nTim $room2).Fits -and -not (Test-JobFits $nTim $loud).Fits -and (Test-JobFits $nTim $loud).Why -eq $txt -and -not (Test-JobFits $nTim $busy).Fits -and (Test-JobFits $nTim $busy).Why -eq $txt -and (Test-JobFits @{ MemGb = 1; MinMemGb = 1; Threads = 1; Exclusive = $true; Whole = $true } $room2).Fits -and (Test-NeedHeldByForeignLoad $nTim $room2 0) -and -not (Test-NeedHeldByForeignLoad $nTim $room 0) }
 CheckTry 'duty: Get-JobNeed gives an exclusive need its class (the room keeps the duty cycle per class); the need of a shared class has none' {
     $nTim.Class -eq 'timing' -and -not $needS.ContainsKey('Class') -and -not (Get-JobNeed 'test' $bldM $ranking).ContainsKey('Class') }
 CheckTry 'duty: the tail of a job that ended (50 % for 150 s, then 5 %) costs the wait for the tail, not the hold: refused with the CPU, held, no back-off, then admitted' {
@@ -2454,8 +2464,19 @@ CheckTry 'jump: no short job jumps a held timing job while it waits for a fresh 
     }
     $d30 = @{ 'test|builder' = 30 }; $gateH = @{ Id = 'g'; Class = 'timing' }
     $now = & $stateOf $bldM (& $lp @{ CpuPct = 0 }) @(); $stale = & $stateOf $bldM $pr @(); $stale.Room = Get-MachineRoom $pr @() $bldM $ranking @($gone)
+    $drain = & $stateOf $bldM (& $lp @{ CpuPct = 0; Runners = 1 }) @(& $ll 2 2 $old200 'r1')
     @($res | Where-Object { -not $_.Fresh -or -not $_.Hold -or $_.Jumped -ne 0 -or $_.T2 -or $_.Why -ne 'held for timing' }).Count -eq 0 -and
-        -not (Test-ShortJobMayJump 'test' $stale $gateH $ranking $d30).Allowed -and (Test-ShortJobMayJump 'test' $now $gateH $ranking $d30).Allowed }
+        -not (Test-ShortJobMayJump 'test' $stale $gateH $ranking $d30).Allowed -and (Test-ShortJobMayJump 'test' $drain $gateH $ranking $d30).Allowed -and
+        -not (Test-ShortJobMayJump 'test' $now $gateH $ranking $d30).Allowed }
+CheckTry 'jump (H2): no short job jumps a held exclusive job once the machine is empty (Jobs 0: the quiet window of the duty cycle, not the drain), whatever the CPU; with a job of ours still there (the drain) it does' {
+    $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $res = foreach ($cpu in 40, 5) {
+        $e = & $dutyLook (& $dutyDir) $cpu 300 @() $null $tk
+        $d = & $dutyLook (& $dutyDir) $cpu 300 @(& $ll 2 2 $old200 'r1') $null $tk @{ Runners = 1 }
+        [pscustomobject]@{ Cpu = $cpu; EmptyJumped = $e.A.Jumped.ContainsKey('t2'); EmptyPlaced = $e.A.Assign.ContainsKey('t2'); DrainJumped = $d.A.Jumped.ContainsKey('t2') }
+    }
+    $loud = $res[0]; $quiet = $res[1]
+    -not $loud.EmptyJumped -and -not $loud.EmptyPlaced -and $loud.DrainJumped -and -not $quiet.EmptyJumped }
 CheckTry 'wait estimate: a timing job on a machine with none of ours and a lease closed after the probe started waits one ProbeSeconds for the fresh probe (not 0); 45 for ProbeSeconds 45; a room without such a lease stays 0' {
     $gone = & $closedAt 8 'r16' 10; $tk = @(& $tkAt 't1' 0 'wt' 'timing'); $pr = & $lp @{ CpuPct = 0 }
     $st = & $stateOf $bldM $pr @(); $st.Room = Get-MachineRoom $pr @() $bldM $ranking @($gone)

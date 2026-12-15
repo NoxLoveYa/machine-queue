@@ -401,6 +401,32 @@ try {
             } finally { ${function:New-TicketId} = $origTicketId; Close-Lease $hold }
             $m2 = Read-Entry 'm2-ticket'
             $code -eq 3 -and $m2.outcome -eq 'infra' -and @($m2.attempts).Count -eq 0 -and $m2.reason -like 'waited * s without a turn (limit 2 s)*' }
+        # N1 (round 4): Ctrl+C (a PipelineStoppedException out of the loop) ends the entry `stopped` with the reason `interrupted`, not an empty reason; a throw keeps its own message
+        # (a real stop: the loop runs in a runspace of its own, its attempt sleeps, and PowerShell.Stop() ends the pipeline as Ctrl+C does)
+        CheckTry 'N1: the pipeline stopped under a running attempt (Ctrl+C) ends the entry stopped with the reason "interrupted", not an empty one' {
+            $jd = Join-Path $td 'jobs-n1'; Initialize-JobsDir $jd; $marker = Join-Path $td 'n1-attempt.marker'
+            $body = @'
+param($repo, $jd, $mini, $ranking, $marker)
+$ErrorActionPreference = 'Stop'
+foreach ($f in 'config', 'machines', 'remote-lib', 'job-lib', 'job-queue', 'job-journal') { . (Join-Path $repo "lib\$f.ps1") }
+$script:JournalWho = 'job'
+function New-TicketId { 'n1-stop' }
+$ctx = @{ Dir = $jd; Worktree = 'jt'; Class = 'build'; Command = @('cargo', 'test'); Machines = @($mini); Ranking = $ranking; Toolchain = 'R'; MaxWaitSeconds = 60
+    Now = { Get-Date }; Probe = { param($m) [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 32; CpuPct = 5; Busy = 'none'; Ac = 'yes'; Runners = ''; Heavy = ''; Host = 'mini' } }
+    Attempt = { param($m, $cmd, $ticket, $rid) [IO.File]::WriteAllText($marker, 'in the attempt'); Start-Sleep -Seconds 120; @{ Code = 0; Abandoned = $false } }
+    Say = { param($t) }; PollMs = 50; Group = ''; Only = ''; IdleMs = 30000; Journal = $true; Parent = ''; Pinned = @(); Project = 'app' }
+Invoke-JobQueue $ctx
+'@
+            $rs = [runspacefactory]::CreateRunspace(); $rs.Open(); $ps = [powershell]::Create(); $ps.Runspace = $rs
+            try {
+                [void]$ps.AddScript($body).AddArgument($repo).AddArgument($jd).AddArgument($mini).AddArgument($ranking).AddArgument($marker)
+                $async = $ps.BeginInvoke()
+                $sw = [Diagnostics.Stopwatch]::StartNew(); while (-not (Test-Path -LiteralPath $marker) -and $sw.Elapsed.TotalSeconds -lt 60 -and -not $async.IsCompleted) { Start-Sleep -Milliseconds 50 }
+                $inAttempt = Test-Path -LiteralPath $marker
+                $ps.Stop()
+            } finally { $ps.Dispose(); $rs.Dispose() }
+            $e = Read-Entry 'n1-stop'
+            $inAttempt -and $e.state -eq 'stopped' -and $e.outcome -eq 'stopped' -and $e.reason -eq 'interrupted' }
         Reset-Journal
         # (2) a placement that Get-PlacementReason cannot work out (it throws: replaced here; a Run that is no number no longer does, the table reads it as the default): the job still runs
         Reset-Journal
