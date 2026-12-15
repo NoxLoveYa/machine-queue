@@ -709,7 +709,7 @@ function Get-RampSeconds($Ranking) {
 # The learning knobs: the ranking's Jobs.Learn over their defaults (docs/scheduler.md, "Learned reservations"). Enabled = $false: the class table only (a rollback with no code
 # change); Live = $false: no correction of a running job from the probe, and the probe's `run=` lines are not read at all; ProbeTerms = $false: the probe's commit headroom and macOS memory
 # pressure are not read. The full rollback to the decisions before the learning briefs: Enabled, Live and ProbeTerms $false, AdmitPerProbe 0, CpuFullPct 0 (0 = that gate is off).
-# A value that is no number is ignored: the default applies and Get-RankingWarnings says so. A flag (Enabled, Live, ProbeTerms) is true only for the boolean $true, any other value counts as false, with the same warning. Numbers are doubles; read the counts (Window, AdmitPerProbe) with [int].
+# A value that is no number is ignored: the default applies and Get-RankingWarnings says so. A flag (Enabled, Live, ProbeTerms) is the boolean $true or $false; the text 'true' / 'false' (any case) is understood with a warning that says to write the boolean, any other value counts as false with the same warning. Numbers are doubles; read the counts (Window, AdmitPerProbe) with [int].
 # Returns @{ Config; Problems } (Problems: the texts of the values that were ignored).
 function Read-LearnConfig($Ranking) {
     $c = @{ Enabled = $true; Live = $true; ProbeTerms = $true; Window = 10.0; MaxAgeDays = 30.0; MemMarginPct = 20.0; MemPlusGb = 0.25; MemMinGb = 0.5; CoresMarginPct = 25.0; FirstRunFloor = 0.5; AdmitPerProbe = 2.0; CpuFullPct = 95.0 }

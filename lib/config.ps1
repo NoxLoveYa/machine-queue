@@ -235,7 +235,11 @@ function Test-ProjectConfig($Raw) {
             if ($Raw.NeedKey.ContainsKey('Wrappers') -and -not (Test-MqStringList $Raw.NeedKey.Wrappers)) { $err.Add('NeedKey.Wrappers must be a list of script names') }
             foreach ($k in 'Window', 'MaxAgeDays', 'MaxEntries') {
                 $cap = $script:NeedKeyCaps[$k]
-                if ($Raw.NeedKey.ContainsKey($k) -and (-not (Test-MqInt $Raw.NeedKey[$k]) -or $Raw.NeedKey[$k] -lt 1 -or $Raw.NeedKey[$k] -gt $cap)) { $err.Add("NeedKey.$k must be a whole number, 1 to $cap") }
+                if (-not $Raw.NeedKey.ContainsKey($k)) { continue }
+                $v = $Raw.NeedKey[$k]
+                # Window above its cap was valid before the cap (200): a warning and the cap, never a command that fails (Get-ProjectConfig clamps it; the writer does too)
+                if ($k -eq 'Window' -and (Test-MqInt $v) -and $v -gt $cap) { $warn.Add("NeedKey.Window = $v is over $cap, the most samples a store entry keeps: $cap is used"); continue }
+                if (-not (Test-MqInt $v) -or $v -lt 1 -or $v -gt $cap) { $err.Add("NeedKey.$k must be a whole number, 1 to $cap") }
             }
         }
     }
@@ -283,6 +287,7 @@ function Get-ProjectConfig([string]$Path = '', [string]$Dir = '.', [hashtable]$U
         foreach ($w in $t.Warnings) { $warn.Add($w) }
     }
     $get = { param($k, $d) if ($raw.ContainsKey($k)) { $raw[$k] } else { $d } }
+    $nk = { $n = & $get 'NeedKey' @{}; if ($n -is [hashtable] -and $n.ContainsKey('Window') -and (Test-MqInt $n.Window) -and $n.Window -gt $script:NeedKeyCaps.Window) { $n = @{} + $n; $n.Window = $script:NeedKeyCaps.Window }; $n }      # (Window past its cap: the cap, Test-ProjectConfig warned)
     $abs = {
         param($k)
         if (-not $raw.ContainsKey($k)) { return '' }
@@ -318,6 +323,6 @@ function Get-ProjectConfig([string]$Path = '', [string]$Dir = '.', [hashtable]$U
         Presets = $presets; Classify = @(& $get 'Classify' @())
         CargoClasses = (& $get 'CargoClasses' @{}); Cargo = (& $get 'Cargo' @{}); Toolchain = $toolchain
         SyncDenyPath = @(& $get 'SyncDenyPath' @()); SyncMaxMb = (& $get 'SyncMaxMb' $null); Prefix = (& $get 'Prefix' 'mq')
-        Dispatcher = $disp; DispatcherSet = @($dispSet); DispatcherProblem = $dispProblem; MachineDefaults = (& $get 'MachineDefaults' @{}); NeedKey = (& $get 'NeedKey' @{}); Warnings = @($warn)
+        Dispatcher = $disp; DispatcherSet = @($dispSet); DispatcherProblem = $dispProblem; MachineDefaults = (& $get 'MachineDefaults' @{}); NeedKey = (& $nk); Warnings = @($warn)
     }
 }

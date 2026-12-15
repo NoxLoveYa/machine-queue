@@ -212,7 +212,7 @@ silence blocks nothing; `CpuFullPct = 0` = off).
 
 **Knobs** (`Jobs.Learn`, defaults in `Get-LearnConfig`): `Enabled` $true, `Live` $true, `ProbeTerms` $true, `Window` 10, `MaxAgeDays` 30, `MemMarginPct` 20, `MemPlusGb` 0.25, `MemMinGb` 0.5, `CoresMarginPct` 25,
 `FirstRunFloor` 0.5, `AdmitPerProbe` 2, `CpuFullPct` 95. A number that is no number (`'abc'`, a negative one) is ignored: the default applies and `mq job -Status` warns. A flag (`Enabled`, `Live`, `ProbeTerms`)
-follows the rule of every flag of the ranking: only the boolean `$true` is true, any other value (`'true'`, `'false'`, `'no'`, `1`, `0`) counts as false and `mq job -Status` warns. `Live = $false` stops the correction of running jobs and the reading of the probe's `run=` lines (every orphan holds `Jobs.Default`). `ProbeTerms = $false`
+follows the rule of every flag of the ranking: the booleans `$true` and `$false` are read as they are; the text `'true'` or `'false'` (any case) is understood too, with a warning that says to write the boolean; any other value (`'no'`, `1`, `0`) counts as false and `mq job -Status` warns. `Live = $false` stops the correction of running jobs and the reading of the probe's `run=` lines (every orphan holds `Jobs.Default`). `ProbeTerms = $false`
 drops the commit term and the memory pressure gate. `RampSeconds` and `ThreadOvercommit` stay in `Jobs`.
 
 **Rollback to the decisions before the learning briefs** (no code change):
@@ -221,7 +221,8 @@ per-probe limit, no CPU gate. The room then equals the old formulas whatever the
 To get the default of a job of unknown size from before the 2-thread rule (half the machine) add `Default = @{ MemGb = 6; Share = 0.5 }` to `Jobs`: `Jobs = @{ Default = @{ MemGb = 6; Share = 0.5 }; Learn = @{ ... } }`.
 
 `mq job -History -Needs -Seed` imports the journal's peaks as samples (memory only), so history counts on day one, in one locked write. It skips an attempt the runner measured (it has `cpuSec` or
-`avgCores`: its sample was stored when it ended) and one whose exact entry in the store already holds a sample of the same peak that ended within 5 s of it; a second import adds nothing.
+`avgCores`: its sample was stored when it ended), one whose exact entry in the store already holds a sample that ended at or after it ("the store has newer runs of this command": the window is by write order, so
+an older attempt written now would push a newer live run out) and one with the same peak that ended within 5 s of it. Of the rest it imports the newest `Window` attempts of each command, oldest first; a second import adds nothing.
 Attempts of one import never count against each other (two runs with the same peak minutes apart are two runs).
 
 **A key with no `ok` run never lowers the table.** The estimate carries `OkRuns`, the usable samples whose outcome is `ok`. With none (a first run that failed in 3 s with 50 MB, or only
