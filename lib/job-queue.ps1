@@ -324,6 +324,9 @@ function New-Ticket([string]$dir, [hashtable]$f) {
     # `Channel`: the project's `Toolchain` (the key of the probe cache's `Toolchains` map): the id above is compared with the worker's id of THIS channel. A ticket without it is an
     # older version's: its id is compared with the state's `Rustc`.
     if ($f.ContainsKey('Channel') -and "$($f.Channel)") { $t['Channel'] = "$($f.Channel)" }
+    # An exclusive class's ticket carries its hold: `Exclusive` and `FirstChoice` (the machine it holds, from the ranking of the process that queues it). Every process that reads the ticket keeps that
+    # machine free for it (Get-TicketHoldMachine), even one whose own ranking has no such class (another project's jobs would fill the machine for ever); released while the machine's back-off stands.
+    if ($f.ContainsKey('Exclusive') -and $f.Exclusive -eq $true -and $f.ContainsKey('FirstChoice') -and "$($f.FirstChoice)") { $t['Exclusive'] = $true; $t['FirstChoice'] = "$($f.FirstChoice)" }
     Write-AtomicText (Join-Path $dir "queue\$($t.Id).json") ($t | ConvertTo-Json -Compress)
     [pscustomobject]$t
 }
@@ -528,13 +531,16 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
 # run) it starts when the probe's CPU is under Free.ExclusiveCpuIdle, whoever's the CPU is. When the CPU has not read that quiet Free.ExclusiveQuietSeconds after the machine became empty (a probe
 # that STARTED after those seconds decides), the hold is let go for Free.ExclusiveBackoffSeconds: other jobs run there, then the ticket holds again. The state is a small file in the jobs folder,
 # `exclusive-duty.json`, per MACHINE (one cycle for every exclusive class there: two classes in step, never one holding while the other backs off):
-# { Empty: { <machine>: { Since; Seen } }, Backoff: { <machine>: { Until; Cpu; Len } } }, every stamp as text of UTC ticks. `Since` = when a queue process first saw the machine empty (`Seen` is
-# refreshed every 30 s: a record that nobody has looked at for 2 minutes is counted afresh); `Until` = the end of a back-off, `Len` = its length in seconds (the ranking of the process that began it:
-# another project's ranking may have another length, and every reader checks the record against its own). A missing, torn or corrupt file is no back-off and no empty time; a stamp ahead of the
-# clock (the clock stepped back) is dropped, and a back-off further ahead than its length is none, so no step of the clock makes a back-off longer than its length (a step forward ends it early).
-# The window after a back-off counts from its end. The file is shared by every project of the jobs folder: a process creates, refreshes and clears the records of a machine only while ITS ranking
-# has a waiting exclusive ticket for it (the machine's other users must not erase the quiet time that counts for it); any process drops a record nobody looks after (an empty time not seen for
-# 2 minutes, an expired back-off with no empty time). The file is written atomically, under `exclusive-duty.lock` (no waiting: a process that does not get it works from its own reading this round).
+# { Empty: { <machine>: { Since; Seen } }, Backoff: { <machine>: { Until; Cpu; Len; Orphan? } } }, every stamp as text of UTC ticks. `Since` = when a queue process first saw the machine empty (`Seen` is
+# refreshed every 30 s). A record not seen for 2 minutes is not dead for that alone (a round that blocks on a slow probe of another machine takes minutes): it is counted afresh only when a lease of the
+# machine was admitted since it was last seen, or when it was not seen for ExclusiveQuietSeconds + 2 minutes (Step-ExclusiveDuty). `Until` = the end of a back-off, `Len` = its length in seconds (the
+# ranking of the process that began it: another project's ranking may have another length, and every reader checks the record against its own), `Orphan` = it began for a run no lease explains
+# (the machine counts as empty while only such runs are there). A missing, torn or corrupt file is no back-off and no empty time; a stamp ahead of the clock (the clock stepped back) is no empty time,
+# and a back-off further ahead than its length is cut to its length from now (Get-DutyBackoffUntil), so no step of the clock makes a back-off longer than its length (a step forward ends it early):
+# the empty time counts afresh once per clock step or damaged file. The window after a back-off counts from its end. The file is shared by every project of the jobs folder: a process creates,
+# refreshes and clears the records of a machine only while ITS ranking has a waiting exclusive ticket for it (the machine's other users must not erase the quiet time that counts for it); any process drops
+# a record nobody looks after (an empty time that is stale, an expired back-off with no empty time). The admission of an exclusive job ends the machine's empty time (Remove-ExclusiveEmptyTime). The file is
+# written atomically, under `exclusive-duty.lock` (no waiting: a process that does not get it works from its own reading this round); one that cannot be written is said once (Write-DutyWriteFailure).
 function Get-DutyPath([string]$dir) { Join-Path $dir 'exclusive-duty.json' }
 function Get-DutySlackSeconds { 60 }
 function Get-DutySeenSeconds { 30 }
@@ -567,7 +573,7 @@ function Read-ExclusiveDuty([string]$dir) {
                 $u = ConvertTo-OptionalTicks $v.Until
                 if ($u -gt 0) {
                     $cpu = ConvertTo-BoundedNumber $v.Cpu 0 100; $len = ConvertTo-BoundedNumber $v.Len 60 86400
-                    $rec.Backoff["$($p.Name)"] = @{ Until = $u; Cpu = $(if ($null -ne $cpu) { $cpu } else { 0.0 }); Len = $(if ($null -ne $len) { $len } else { 0.0 }) }
+                    $rec.Backoff["$($p.Name)"] = @{ Until = $u; Cpu = $(if ($null -ne $cpu) { $cpu } else { 0.0 }); Len = $(if ($null -ne $len) { $len } else { 0.0 }); Orphan = [bool]($v.PSObject.Properties['Orphan'] -and "$($v.Orphan)" -eq '1') }
                 }
             }
         }
@@ -578,8 +584,12 @@ function Write-ExclusiveDuty([string]$dir, $rec) {
     $o = [ordered]@{ Empty = [ordered]@{}; Backoff = [ordered]@{} }
     $inv = [Globalization.CultureInfo]::InvariantCulture
     foreach ($k in @($rec.Empty.Keys | Sort-Object { "$_" })) { $o.Empty["$k"] = [ordered]@{ Since = "$($rec.Empty[$k].Since)"; Seen = "$($rec.Empty[$k].Seen)" } }
-    foreach ($k in @($rec.Backoff.Keys | Sort-Object { "$_" })) { $o.Backoff["$k"] = [ordered]@{ Until = "$($rec.Backoff[$k].Until)"; Cpu = ([double]$rec.Backoff[$k].Cpu).ToString('R', $inv); Len = ([double]$rec.Backoff[$k].Len).ToString('R', $inv) } }
-    Write-AtomicText (Get-DutyPath $dir) ($o | ConvertTo-Json -Compress -Depth 4)
+    foreach ($k in @($rec.Backoff.Keys | Sort-Object { "$_" })) {
+        $o.Backoff["$k"] = [ordered]@{ Until = "$($rec.Backoff[$k].Until)"; Cpu = ([double]$rec.Backoff[$k].Cpu).ToString('R', $inv); Len = ([double]$rec.Backoff[$k].Len).ToString('R', $inv) }
+        if ($rec.Backoff[$k].Orphan) { $o.Backoff["$k"]['Orphan'] = '1' }
+    }
+    # (8 tries, about 0.2 s: a file that cannot be written must not hold the duty lock, and so every waiting process, for the 2 s of the default)
+    Write-AtomicText (Get-DutyPath $dir) ($o | ConvertTo-Json -Compress -Depth 4) 8
 }
 # Where the quiet time on $machine counts from: since the machine became empty, or the end of its last back-off when that is later (a stamp ahead of the clock counts as now). 0 = not empty.
 function Get-DutyWindowStart($rec, [string]$machine, [long]$nowT) {
@@ -591,47 +601,81 @@ function Get-DutyWindowStart($rec, [string]$machine, [long]$nowT) {
 }
 # The length of the back-off of $machine in seconds: the one stored in its record (the ranking of the process that began it), else this reader's.
 function Get-DutyBackoffLength($bo, $Ranking) { if ($bo -and [double]$bo.Len -gt 0) { [double]$bo.Len } else { Get-ExclusiveBackoffSeconds $Ranking } }
-# Is the back-off of $machine on? Its end is in the future, and no further ahead than its own length (a record further ahead is from a clock that stepped back: none).
+# Is the back-off of $machine on? Its end is in the future. One further ahead than its own length is from a clock that stepped back: it stands, as a back-off of that length from now (Get-DutyBackoffUntil).
 function Test-DutyBackoffOn($rec, [string]$machine, [long]$nowT, $Ranking) {
     $bo = $rec.Backoff[$machine]
-    [bool]($bo -and [long]$bo.Until -gt $nowT -and (([long]$bo.Until - $nowT) / 1e7) -le ((Get-DutyBackoffLength $bo $Ranking) + (Get-DutySlackSeconds)))
+    [bool]($bo -and [long]$bo.Until -gt $nowT)
+}
+# The end of the back-off of $machine as every reader takes it: the stored end, at most its length from now (so no clock, no file, makes a back-off longer than its length).
+function Get-DutyBackoffUntil($rec, [string]$machine, [long]$nowT, $Ranking) {
+    $bo = $rec.Backoff[$machine]
+    [Math]::Min([long]$bo.Until, $nowT + [long]((Get-DutyBackoffLength $bo $Ranking) * 1e7))
+}
+# The latest `admitted` stamp of the leases of each machine whose empty time has not been seen for Get-DutyStaleSeconds (open or closed records: a slot that is used again is written over by a later
+# admission, so the latest is never lost). The evidence that decides whether such an empty time is still one (Step-ExclusiveDuty): a lease admitted since it was last seen ended it.
+function Get-DutyLastAdmitted([string]$dir, $rec, [long]$nowT) {
+    $last = @{}
+    foreach ($n in @($rec.Empty.Keys)) {
+        if (($nowT - [long]$rec.Empty[$n].Seen) / 1e7 -le (Get-DutyStaleSeconds)) { continue }
+        $mx = [long]0
+        foreach ($l in @(Read-LeaseRecords $dir "$n")) { $a = ConvertTo-OptionalTicks (Get-MachineProp $l 'admitted'); if ($a -gt $mx) { $mx = $a } }
+        $last["$n"] = $mx
+    }
+    $last
 }
 # One look at the machines: changes $rec (the empty times and the back-offs) as the probes say; $true when it changed. $pairs: @{ Machine; Class } of the waiting exclusive tickets: a machine that
-# has one is this process's to keep (its empty time, its back-off); the records of any other machine are touched only when nobody looks after them.
-function Step-ExclusiveDuty($rec, [object[]]$states, [object[]]$pairs, $Ranking, [long]$nowT) {
+# has one is this process's to keep (its empty time, its back-off); the records of any other machine are touched only when nobody looks after them. $admitted: Get-DutyLastAdmitted (machine -> the latest
+# lease admission), the evidence for an empty time that was not seen for a while.
+# The machine is EMPTY when none of our jobs is there and no heavy run: a run no lease explains (an orphan) is no job of ours that ends by itself and does not count (the quiet time runs; it counts as a loud CPU
+# when the quiet time is over, so the hold is let go and the jobs that fit run beside it, as they would at a loud CPU).
+function Step-ExclusiveDuty($rec, [object[]]$states, [object[]]$pairs, $Ranking, [long]$nowT, $admitted = @{}) {
     $changed = $false; $slackT = [long]((Get-DutySlackSeconds) * 1e7)
-    $quietT = [long]((Get-ExclusiveQuietSeconds $Ranking) * 1e7); $backSec = Get-ExclusiveBackoffSeconds $Ranking; $backT = [long]($backSec * 1e7)
-    $stale = { param($em) -not $em -or [long]$em.Since -gt $nowT + $slackT -or [long]$em.Seen -gt $nowT + $slackT -or ($nowT - [long]$em.Seen) / 1e7 -gt (Get-DutyStaleSeconds) }
+    $quietSec = Get-ExclusiveQuietSeconds $Ranking; $quietT = [long]($quietSec * 1e7); $backSec = Get-ExclusiveBackoffSeconds $Ranking; $backT = [long]($backSec * 1e7)
+    # An empty time is counted afresh when it has no owner's record behind it: a stamp ahead of the clock (it stepped back), or a record nobody has refreshed for so long that its owners are gone. One not seen
+    # for a while (a round that blocks on a slow probe of another machine takes minutes) is still the same empty time unless a lease of the machine was admitted since it was last seen (the evidence:
+    # the machine was not empty); past ExclusiveQuietSeconds + 2 minutes it is dead whatever the leases say.
+    $stale = { param($em, $mn)
+        if (-not $em -or [long]$em.Since -gt $nowT + $slackT -or [long]$em.Seen -gt $nowT + $slackT) { return $true }
+        $age = ($nowT - [long]$em.Seen) / 1e7
+        if ($age -le (Get-DutyStaleSeconds)) { return $false }
+        if ($age -gt $quietSec + (Get-DutyStaleSeconds)) { return $true }
+        [bool]($admitted.ContainsKey("$mn") -and [long]$admitted["$mn"] -gt [long]$em.Seen)
+    }
+    # a back-off further ahead than its length (a clock that stepped back, a file made by hand) is cut to its length from now, never dropped: it stands, but no longer than its own length
+    $clamp = { param($b) $lenT = [long]((Get-DutyBackoffLength $b $Ranking) * 1e7); if ([long]$b.Until -gt $nowT + $lenT + $slackT) { $b.Until = $nowT + $lenT; $true } else { $false } }
     $owned = @{}; foreach ($p in @($pairs)) { $owned["$($p.Machine)"] = $true }
     foreach ($s in @($states)) {
         $n = "$($s.Name)"; $room = $s.Room
         if (-not $owned.ContainsKey($n)) { continue }
         if (-not $room -or (Test-NoResourceModel $s.Machine) -or $null -eq $room.CpuPct) { continue }      # (no reading: nothing is learned, nothing changes)
+        $orphans = [int]$room.Orphans
         $bo = $rec.Backoff[$n]
         if ($bo) {
-            # an expired back-off is kept while the machine stays empty (the quiet time counts from its end); a record further ahead than its length is dropped
-            $u = [long]$bo.Until
-            if (($u -le $nowT -and [int]$room.Jobs -gt 0) -or ($u -gt $nowT -and -not (Test-DutyBackoffOn $rec $n $nowT $Ranking))) { $rec.Backoff.Remove($n); $changed = $true }
+            # an expired back-off is kept while the machine stays empty (the quiet time counts from its end)
+            if ([long]$bo.Until -le $nowT -and [int]$room.Jobs - $orphans -gt 0) { $rec.Backoff.Remove($n); $changed = $true }
+            elseif ([long]$bo.Until -gt $nowT -and (& $clamp $bo)) { $changed = $true }
         }
-        $empty = ([int]$room.Jobs -eq 0 -and -not $room.Heavy)
+        $empty = ([int]$room.Jobs - $orphans -eq 0 -and -not $room.Heavy)
         if (-not $empty) { if ($rec.Empty.ContainsKey($n)) { $rec.Empty.Remove($n); $changed = $true }; continue }
         $em = $rec.Empty[$n]
-        if (& $stale $em) { $rec.Empty[$n] = @{ Since = $nowT; Seen = $nowT }; $changed = $true }
+        if (& $stale $em $n) { $rec.Empty[$n] = @{ Since = $nowT; Seen = $nowT }; $changed = $true }
         elseif (($nowT - [long]$em.Seen) / 1e7 -ge (Get-DutySeenSeconds)) { $em.Seen = $nowT; $changed = $true }
         if (Test-DutyBackoffOn $rec $n $nowT $Ranking) { continue }
         $w = Get-DutyWindowStart $rec $n $nowT
         $ps = [long]$room.ProbeStart
-        # the quiet time is over and a probe that started after it reads a CPU that is not quiet (a lease that closed after that probe started may be its own tail: a fresh probe decides)
-        if ($w -gt 0 -and $nowT -ge $w + $quietT -and $ps -ge $w + $quietT -and [int](Get-Field $room 'ClosedAfterProbe') -eq 0 -and (Test-RoomExclusiveCpu $room)) {
-            $rec.Backoff[$n] = @{ Until = $nowT + $backT; Cpu = [double]$room.CpuPct; Len = $backSec }; $changed = $true
+        # the quiet time is over and a probe that started after it reads a CPU that is not quiet, or a run no lease explains (a lease that closed after that probe started may be its own tail: a fresh probe decides)
+        $loud = Test-RoomExclusiveCpu $room
+        if ($w -gt 0 -and $nowT -ge $w + $quietT -and $ps -ge $w + $quietT -and [int](Get-Field $room 'ClosedAfterProbe') -eq 0 -and ($loud -or $orphans -gt 0)) {
+            $rec.Backoff[$n] = @{ Until = $nowT + $backT; Cpu = [double]$room.CpuPct; Len = $backSec; Orphan = [bool](-not $loud) }; $changed = $true
         }
     }
-    # the records nobody looks after: an empty time that nobody has seen for 2 minutes, and (with no empty time left) a back-off that has ended
-    foreach ($k in @($rec.Empty.Keys)) { if (-not $owned.ContainsKey("$k") -and (& $stale $rec.Empty[$k])) { $rec.Empty.Remove($k); $changed = $true } }
+    # the records nobody looks after: an empty time that nobody can vouch for (stale), and (with no empty time left) a back-off that has ended; one too far ahead is cut
+    foreach ($k in @($rec.Empty.Keys)) { if (-not $owned.ContainsKey("$k") -and (& $stale $rec.Empty[$k] "$k")) { $rec.Empty.Remove($k); $changed = $true } }
     foreach ($k in @($rec.Backoff.Keys)) {
         if ($owned.ContainsKey("$k")) { continue }
         $u = [long]$rec.Backoff[$k].Until
-        if (($u -le $nowT -and -not $rec.Empty.ContainsKey("$k")) -or ($u -gt $nowT -and -not (Test-DutyBackoffOn $rec "$k" $nowT $Ranking))) { $rec.Backoff.Remove($k); $changed = $true }
+        if ($u -le $nowT -and -not $rec.Empty.ContainsKey("$k")) { $rec.Backoff.Remove($k); $changed = $true }
+        elseif ($u -gt $nowT -and (& $clamp $rec.Backoff[$k])) { $changed = $true }
     }
     $changed
 }
@@ -640,11 +684,13 @@ function Step-ExclusiveDuty($rec, [object[]]$states, [object[]]$pairs, $Ranking,
 function Set-RoomExclusiveDuty($room, $rec, [string]$machine, [string[]]$classes, $Ranking, [long]$nowT) {
     if (-not $room) { return }
     $d = @{}; $quiet = Get-ExclusiveQuietSeconds $Ranking; $back = Get-ExclusiveBackoffSeconds $Ranking; $quietT = [long]($quiet * 1e7)      # (ticks stay long: a double of 6e17 has no 100-ns step)
-    $until = [long]0; $cpu = 0.0
-    if (Test-DutyBackoffOn $rec $machine $nowT $Ranking) { $bo = $rec.Backoff[$machine]; $until = [long]$bo.Until; $cpu = [double]$bo.Cpu; $back = Get-DutyBackoffLength $bo $Ranking }
+    $until = [long]0; $cpu = 0.0; $orph = $false
+    if (Test-DutyBackoffOn $rec $machine $nowT $Ranking) { $bo = $rec.Backoff[$machine]; $until = Get-DutyBackoffUntil $rec $machine $nowT $Ranking; $cpu = [double]$bo.Cpu; $back = Get-DutyBackoffLength $bo $Ranking; $orph = [bool]$bo.Orphan }
     $w = Get-DutyWindowStart $rec $machine $nowT
-    foreach ($cls in @($classes)) { $d[$cls] = @{ Until = $until; WindowEnd = $(if ($w -gt 0) { $w + $quietT } else { [long]0 }); Cpu = $cpu; Quiet = $quiet; Backoff = $back } }
+    foreach ($cls in @($classes)) { $d[$cls] = @{ Until = $until; WindowEnd = $(if ($w -gt 0) { $w + $quietT } else { [long]0 }); Cpu = $cpu; Quiet = $quiet; Backoff = $back; Orphan = $orph } }
     $room.ExclusiveDuty = $d
+    # the machine's own back-off, for the tickets that carry their hold (Get-TicketHoldMachine): their class may be none of this ranking's
+    if ($until -gt 0) { $room.MachineBackoff = @{ Until = $until; Cpu = $cpu; Quiet = $quiet; Backoff = $back; Orphan = $orph } } else { $room.Remove('MachineBackoff') }
 }
 # The round's look at the duty cycle (Invoke-JobQueue): steps the state file with the machines' rooms and puts the answer on each room. A process with no waiting exclusive ticket changes only the records
 # nobody looks after (Step-ExclusiveDuty); the file goes when nothing is left. Never throws on a file it cannot use.
@@ -654,7 +700,7 @@ function Update-ExclusiveDuty([string]$dir, [object[]]$states, [object[]]$ticket
     if (-not $classes.Count -and -not (Test-Path -LiteralPath $path)) { return }
     $pairs = @(); foreach ($s in @($states)) { foreach ($cls in $classes) { if ($Ranking.Classes[$cls] -is [hashtable] -and $Ranking.Classes[$cls].ContainsKey("$($s.Name)")) { $pairs += [pscustomobject]@{ Machine = "$($s.Name)"; Class = $cls } } } }
     $rec = Read-ExclusiveDuty $dir
-    $ch = Step-ExclusiveDuty $rec $states $pairs $Ranking $nowT
+    $ch = Step-ExclusiveDuty $rec $states $pairs $Ranking $nowT (Get-DutyLastAdmitted $dir $rec $nowT)
     if ($ch) {
         $lock = $null
         try { $lock = New-Object IO.FileStream (Join-Path $dir 'exclusive-duty.lock'), 'OpenOrCreate', 'ReadWrite', 'None' } catch { $lock = $null }
@@ -662,20 +708,50 @@ function Update-ExclusiveDuty([string]$dir, [object[]]$states, [object[]]$ticket
             try {
                 # read again under the lock and step again: the other processes' changes are not lost
                 $rec = Read-ExclusiveDuty $dir
-                [void](Step-ExclusiveDuty $rec $states $pairs $Ranking $nowT)
+                [void](Step-ExclusiveDuty $rec $states $pairs $Ranking $nowT (Get-DutyLastAdmitted $dir $rec $nowT))
                 try {
                     if ($rec.Empty.Count -eq 0 -and $rec.Backoff.Count -eq 0) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue } else { Write-ExclusiveDuty $dir $rec }
-                } catch { }
+                    $script:DutyWriteError = ''
+                } catch { Write-DutyWriteFailure $path $_ }
             } finally { $lock.Dispose() }
         }
     }
     foreach ($s in @($states)) { Set-RoomExclusiveDuty $s.Room $rec "$($s.Name)" $classes $Ranking $nowT }
 }
-# The back-offs as the file has them now, put on the room of an admission (under the machine's lock: no write, no wait).
+# The duty file cannot be written (read-only, no access, a full disk): the empty time never persists, so no back-off could ever begin and the hold would keep the machine for the whole max wait. Said once per
+# process, with the file and the cause; the cause stays in $script:DutyWriteError for the line and the journal reason of a job that gives up (Invoke-JobQueue).
+function Write-DutyWriteFailure([string]$path, $err) {
+    $msg = Format-MqOneLine $err.Exception.Message
+    $script:DutyWriteError = "${path}: $msg"
+    if (-not $script:DutyWriteWarned) {
+        $script:DutyWriteWarned = $true
+        try { Write-StateWarning "the exclusive duty cycle's state file $path cannot be written, so the quiet time and the back-off do not persist and an exclusive job keeps its hold until the max wait: $msg" } catch { }
+    }
+}
+# The back-offs as the file has them now, put on the room of an admission (under the machine's lock: no write, no wait). Also for a process whose ranking has no waiting exclusive class, when a ticket
+# carries a hold (Get-TicketHoldMachine): the back-off releases that hold in the admission's own look as it did in the round's.
 function Set-RoomExclusiveDutyFromFile($room, [string]$dir, [string]$machine, [object[]]$tickets, $Ranking, [long]$nowT) {
     $classes = @(Get-WaitingExclusiveClasses $tickets $Ranking)
-    if (-not $classes.Count) { return }
+    if (-not $classes.Count -and -not @($tickets | Where-Object { Get-TicketHoldMachine $_ }).Count) { return }
     Set-RoomExclusiveDuty $room (Read-ExclusiveDuty $dir) $machine $classes $Ranking $nowT
+}
+# An exclusive job was admitted on $machine: the machine is not empty any more, so the empty time that was counting there goes (under the duty lock, a short wait: the admission holds the machine's lock). Without it
+# a run shorter than the 2 minutes an empty time may go unseen leaves the old `Since`, and the first probe after the run reads the job's own CPU as foreign and starts a back-off at once.
+function Remove-ExclusiveEmptyTime([string]$dir, [string]$machine) {
+    $path = Get-DutyPath $dir
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    $lock = $null
+    for ($i = 0; $i -lt 10 -and -not $lock; $i++) {
+        try { $lock = New-Object IO.FileStream (Join-Path $dir 'exclusive-duty.lock'), 'OpenOrCreate', 'ReadWrite', 'None' } catch { Start-Sleep -Milliseconds 25 }
+    }
+    if (-not $lock) { return }
+    try {
+        $rec = Read-ExclusiveDuty $dir
+        if ($rec.Empty.ContainsKey($machine)) {
+            [void]$rec.Empty.Remove($machine)
+            if ($rec.Empty.Count -eq 0 -and $rec.Backoff.Count -eq 0) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue } else { Write-ExclusiveDuty $dir $rec }
+        }
+    } catch { } finally { $lock.Dispose() }
 }
 
 # ---- admission ----
@@ -747,6 +823,8 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
             }
             # a short job that went first on a machine held for a gate adds its expected run to that gate's wait account (still under the lock)
             if ($lease) { $jp = $res2.Jumped["$($ticket.Id)"]; if ($jp) { try { Add-Jumps $dir $m.Name "$($jp.Holder)" ([double]$jp.Seconds) } catch { } } }
+            # an exclusive job on the machine ends its empty time (the duty cycle counts afresh from the end of the run: its own tail is no foreign load)
+            if ($lease -and $need.Exclusive) { try { Remove-ExclusiveEmptyTime $dir $m.Name } catch { } }
             $out.Lease = $lease; $out.Need = $need
         }
     } finally { $lock.Dispose() }
@@ -812,7 +890,7 @@ function Get-AssignmentSignature([object[]]$tickets, [object[]]$states, $names, 
     $sb = New-Object Text.StringBuilder
     [void]$sb.Append([long][Math]::Floor($nowT / 5e7)).Append('|').Append((@($names) -join ',')).Append('|').Append($extra).Append('|')
     foreach ($t in @($tickets)) {
-        [void]$sb.Append("$($t.Id);$($t.Time);$($t.Class);$($t.Worktree);$($t.Group);$($t.Only);$($t.Turn);$($t.Running);$(@($t.Pinned) -join ',');$(@($t.Exclude) -join ',');$($t.Toolchain);$($t.Channel);")
+        [void]$sb.Append("$($t.Id);$($t.Time);$($t.Class);$($t.Worktree);$($t.Group);$($t.Only);$($t.Turn);$($t.Running);$(@($t.Pinned) -join ',');$(@($t.Exclude) -join ',');$($t.Toolchain);$($t.Channel);$($t.Exclusive);$($t.FirstChoice);")
         [void]$sb.Append((Format-SignatureValue $t.NeedKey)).Append('/')
     }
     [void]$sb.Append('|')
@@ -914,7 +992,10 @@ function Invoke-JobQueue([hashtable]$c) {
     # the learning key of the command, in the ticket (job-needs.ps1; a ticket without one is keyed by whoever reads it)
     $nk = $null
     if (Test-Path -LiteralPath 'function:Get-TicketNeedKeys') { try { $kc = Get-NeedKeyConfig $c.Ranking; $kc.Worktree = "$($c.WorktreePath)"; $nk = Get-TicketNeedKeys $c.Command "$($c.Class)" $kc } catch { $nk = $null } }
-    $ticket = New-Ticket $dir @{ Worktree = $c.Worktree; Class = $c.Class; Group = $c.Group; Only = $c.Only; Pinned = @($c.Pinned); Command = $c.Command; NeedKey = $nk; Toolchain = $(if ("$($c.Toolchain)") { "$($c.Toolchain)" } else { Get-NoToolchainMarker }); Channel = "$($c.Channel)" }
+    $tf = @{ Worktree = $c.Worktree; Class = $c.Class; Group = $c.Group; Only = $c.Only; Pinned = @($c.Pinned); Command = $c.Command; NeedKey = $nk; Toolchain = $(if ("$($c.Toolchain)") { "$($c.Toolchain)" } else { Get-NoToolchainMarker }); Channel = "$($c.Channel)" }
+    # an exclusive class's ticket carries the machine it holds (a -Local ticket holds none)
+    if (-not "$($c.Only)" -and (Test-ExclusiveClass "$($c.Class)" $c.Ranking)) { $tf['Exclusive'] = $true; $tf['FirstChoice'] = Get-ClassFirstChoice "$($c.Class)" $c.Ranking @($c.Pinned) }
+    $ticket = New-Ticket $dir $tf
     # every duration inside this process is a Stopwatch (monotonic: a step of the clock, an hour at the daylight-saving change, moves none of them); $c.Now is only the wall
     # clock the placement reads (maintenance windows, a busy flag's end)
     $queuedAt = [Diagnostics.Stopwatch]::StartNew(); $saySw = $null; $downSw = $null; $downAt = @{}; $inAttempt = 0.0
@@ -942,6 +1023,8 @@ function Invoke-JobQueue([hashtable]$c) {
         $waitedAll = $queuedAt.Elapsed.TotalSeconds - $inAttempt
         $allWhy = (($shown | ForEach-Object { "${_}: $(if ($why2.ContainsKey($_) -and $why2[$_]) { $why2[$_] } else { 'slot taken' })" }) -join '; ')
         $giveMsg = "waited $([int]$waitedAll) s without a turn (limit $maxWait s)$(if ($allWhy) { ": $allWhy" })"
+        # an exclusive job whose duty file could not be written never reached a back-off: the cause is part of the reason (the journal's `reason` too)
+        if ($script:DutyWriteError -and (Test-ExclusiveClass "$($c.Class)" $c.Ranking)) { $giveMsg += "; the exclusive duty cycle's state file cannot be written, so no back-off could begin ($script:DutyWriteError)" }
         & $say "job: ${giveMsg}: giving up (infrastructure, exit 3)"; & $jEnd 3 'infra' $giveMsg
     }
     $rankSig = ''; try { $rankSig = Get-RankingSignature $c.Ranking } catch { }

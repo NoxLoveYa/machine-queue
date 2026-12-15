@@ -111,9 +111,9 @@ $c40 = Invoke-DutySim { param($x) 40 } 6000; & $report 'constant foreign 40 %' $
 Check 'sim: a constant foreign load of 40 %: the timing job is never admitted (it measures nothing there), the machine backs off (2 or more times in 6000 s: other jobs run for 30 minutes each) and stands with no job at most 700 s (10 minutes, a probe period and a round) in any 40 minutes' ($c40.Adm.Count -eq 0 -and $c40.Backoffs -ge 2 -and $c40.MaxIdle -le 700 -and $c40.MaxRemain -le 1860)
 Check 'sim: ... and while it waits the reasons are the CPU (before the back-off) and the back-off text, nothing else' (@($c40.Whys.Keys | Where-Object { $_ -ne 'cpu N % (exclusive needs under N)' -and $_ -ne 'cpu N % on the empty machine for N min: other jobs run for N min, then it holds again' -and $_ -ne 'waits for the machine to empty' -and $_ -ne 'waits for a fresh probe' }).Count -eq 0 -and $c40.Whys.ContainsKey('cpu N % on the empty machine for N min: other jobs run for N min, then it holds again'))
 $stepSim = Invoke-DutySim { param($x) 40 } 7000 500 @{ At = 3000; Delta = 86400 }; & $report 'constant 40 %, the clock steps forward a day at 3000 s' $stepSim
-Check 'sim: a clock that steps a day FORWARD in the middle of a back-off: no back-off is longer than its length (1800 s + the clock slack), and the cycle goes on (2 or more back-offs)' ($stepSim.MaxRemain -le 1860 -and $stepSim.Backoffs -ge 2)
+Check 'sim: a clock that steps a day FORWARD in the middle of a back-off: no back-off is longer than its length (1800 s + the clock slack), and the cycle goes on (2 or more back-offs); the quiet time counts afresh once per clock step, so the machine stands with no job at most 1300 s (twice the quiet time and a round) in any 40 minutes' ($stepSim.MaxRemain -le 1860 -and $stepSim.Backoffs -ge 2 -and $stepSim.MaxIdle -le 1300)
 $backSim = Invoke-DutySim { param($x) 40 } 7000 500 @{ At = 3000; Delta = -3600 }; & $report 'constant 40 %, the clock steps back an hour at 3000 s' $backSim
-Check 'sim: a clock that steps an hour BACK in the middle of a back-off: no back-off is longer than its length (1800 s + the clock slack) either, and the cycle goes on' ($backSim.MaxRemain -le 1860 -and $backSim.Backoffs -ge 2)
+Check 'sim: a clock that steps an hour BACK in the middle of a back-off: no back-off is longer than its length (1800 s + the clock slack) either, and the cycle goes on; at most 1300 s with no job in any 40 minutes (once per clock step)' ($backSim.MaxRemain -le 1860 -and $backSim.Backoffs -ge 2 -and $backSim.MaxIdle -le 1300)
 Write-Host "  (the simulations took $([int]$swAll.Elapsed.TotalSeconds) s)"
 
 # ---- round 4: the cycle among other users of the machine (docs/scheduler.md "The CPU an exclusive job needs"): another project's process on the same jobs folder, short jobs that jump the hold,
@@ -213,6 +213,103 @@ $fb = Invoke-MultiSim { param($x) 40 } 4800 $one $null 0 $true; & $say 'H3 const
 Check 'sim H3: a class whose dispatcher entry is only a Fallback never goes there while its machine is reachable (it waits, the machine backs off and holds again), 2 or more back-offs' ($fb.DeskAsg -eq 0 -and $fb.Backoffs['timing'] -ge 2 -and $fb.MaxIdle -le 700)
 Write-Host "  (the round-4 simulations took $([int]$swR4.Elapsed.TotalSeconds) s)"
 
+# ---- round 5 (Q5e): slow rounds, a run no lease explains, a project whose ranking has no such class, the job's own tail, a damaged duty file. The same fake clock and machine, one or more queue processes. ----
+# $procs: @(@{ Rk = <ranking>; Runs = { param($t) $true when the process runs a round at second $t }; Admits = { param($ticket) $true for the tickets it admits }) }: the processes of the jobs folder, each with its own ranking;
+# $ex: @(@{ Id; Class; From }) the exclusive tickets (they carry their hold, as New-Ticket writes it); $o: @{ Stress (four `stress` jobs always waiting); ExDur; Requeue; Orphan (a run no lease explains stays on
+# the machine, 2 cores); Hook = { param($t, $dir, $SIMS) } run at the start of each second }. The foreign CPU is $foreignAt, which may read $SIMS.ExClose (when the last exclusive run closed).
+function Invoke-R5Sim([scriptblock]$foreignAt, [int]$secs, $ex, $procs, $o = @{}) {
+    $SIMS = @{ T = [DateTime]::UtcNow.Ticks - 20000 * $SEC; Run = New-Object Collections.ArrayList; FAt = $foreignAt; N = 0; ExClose = -1 }
+    $T0s = $SIMS.T; $rng = New-Object Random 7
+    $simdir = Join-Path $td ('r5sim' + [guid]::NewGuid().ToString('N').Substring(0, 8)); Initialize-JobsDir $simdir
+    $simclk = { [DateTime]::new($SIMS.T, 'Utc') }
+    $simprobe = { param($mm)
+        $sNow = ($SIMS.T - $T0s) / 1e7; $busy = 0.0; $lines = @()
+        foreach ($jj in $SIMS.Run) { $age = ($SIMS.T - $jj.StartT) / 1e7; $u = & $burst $jj $age; if ($jj.Ex) { $u = @{ Now = 1.0; Mean = 1.0 } }; $busy += $u.Now
+            $lines += [pscustomobject]@{ Id = $jj.RunId; MemMb = 1000; MemMax60Mb = 1000; PeakMb = 1000; Cores30 = $(if ($age -lt 5) { 0 } else { $u.Mean }); RunSec = $age } }
+        $nr = $SIMS.Run.Count
+        if ($o.Orphan) { $nr++; $lines += [pscustomobject]@{ Id = 'orphan-run'; MemMb = 1000; MemMax60Mb = 1000; PeakMb = 1000; Cores30 = 2.0; RunSec = 99999 }; $busy += 2.0 }
+        $cpu = [int][Math]::Round([Math]::Min(100.0, [double](& $SIMS.FAt $sNow) + 100.0 * $busy / 32.0))
+        [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = "$(27 - $nr)"; CpuPct = "$cpu"; Runners = "$nr"; Heavy = ''; Runs = @($lines | Where-Object { $_.RunSec -ge 5 }); Cpus = '32'; MemTotalGb = '32' } }
+    $pend = @{}; foreach ($e in $ex) { $pend[$e.Id] = @{ Class = $e.Class; From = [int]$e.From; Time = $SIMS.T - 10000 * $SEC + $e.From * $SEC } }
+    $boStarts = New-Object Collections.ArrayList; $was = $false; $exAdm = New-Object Collections.ArrayList; $stressAdm = 0; $idle = New-Object Collections.ArrayList
+    $exDur = $(if ($o.ExDur) { [int]$o.ExDur } else { 120 }); $requeue = $(if ($null -ne $o.Requeue) { [int]$o.Requeue } else { 500 })
+    for ($t = 0; $t -le $secs; $t += 10) {
+        $SIMS.T = $T0s + [long]$t * $SEC
+        foreach ($jj in @($SIMS.Run)) {
+            if ($t -ge $jj.End) {
+                $rec = [ordered]@{}; foreach ($kk in $jj.Lease.Info.Keys) { $rec[$kk] = $jj.Lease.Info[$kk] }; $rec['closed'] = [long]($SIMS.T - 1 * $SEC)
+                $b = (New-Object Text.UTF8Encoding $false).GetBytes(($rec | ConvertTo-Json -Compress)); $jj.Lease.Stream.SetLength(0); $jj.Lease.Stream.Position = 0; $jj.Lease.Stream.Write($b, 0, $b.Length); $jj.Lease.Stream.Flush(); $jj.Lease.Stream.Dispose()
+                [void]$SIMS.Run.Remove($jj); if ($jj.Ex) { $SIMS.ExClose = $t }
+            }
+        }
+        if ($o.Hook) { & $o.Hook $t $simdir $SIMS }
+        $tks = @()
+        foreach ($id in @($pend.Keys | Sort-Object)) { if ($t -ge $pend[$id].From) { $tks += [pscustomobject]@{ Id = $id; Time = $pend[$id].Time; Worktree = "wt-$id"; Class = $pend[$id].Class; Group = ''; Exclude = @(); Only = ''; Pinned = @(); Exclusive = $true; FirstChoice = 'builder' } } }
+        if ($o.Stress) { for ($q = 1; $q -le 4; $q++) { $tks += [pscustomobject]@{ Id = "s$($SIMS.N + $q)"; Time = $SIMS.T - 10 * $SEC + $q; Worktree = "w$($SIMS.N + $q)"; Class = 'stress'; Group = ''; Exclude = @(); Only = ''; Pinned = @() } } }
+        foreach ($pr in $procs) {
+            if (-not (& $pr.Runs $t)) { continue }
+            $rk = $pr.Rk
+            $probe = Get-ProbeCached $simdir $M $rk $simprobe $simclk
+            $held = @(Get-HeldLeases $simdir 'builder')
+            $closed = @(Read-LeaseRecords $simdir 'builder' | Where-Object { $_.PSObject.Properties['closed'] -and (($SIMS.T - [long]$_.closed) / 1e7) -lt 120 -and (($SIMS.T - [long]$_.closed) / 1e7) -ge -60 })
+            $room = Get-MachineRoom $probe $held $M $rk $closed
+            $st = [pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 4 - $room.Jobs; Reachable = $true; Worktrees = @(); Machine = $M; Room = $room; Leases = @($held); Jumps = (Read-Jumps $simdir 'builder') }
+            Update-ExclusiveDuty $simdir @($st) $tks $rk $SIMS.T
+            $a = Get-Assignments $tks @($st) $rk $null ([DateTime]::new($SIMS.T, 'Utc'))
+            foreach ($id in @($a.Assign.Keys)) {
+                $tkt = $tks | Where-Object { $_.Id -eq $id } | Select-Object -First 1
+                if (-not $tkt -or -not (& $pr.Admits $tkt)) { continue }
+                $need = Get-TicketNeed $tkt $M $rk $room.Capacity
+                $SIMS.N++
+                $info = [ordered]@{ grant = (Get-NeedGrant $need); pid = $PID; start = (Get-ProcessStart $PID); ticket = $id; class = "$($tkt.Class)"; memGb = $need.MemGb; threads = $need.Threads; exclusive = [bool]$need.Exclusive; admitted = [long]($SIMS.T + 1 * $SEC); from = "$($need.From)"; runs = [int]$need.Runs; run = "run$($SIMS.N)" }
+                $lease = Open-Lease $simdir 'builder' 8 $info
+                if (-not $lease) { continue }
+                $isEx = $pend.ContainsKey($id)
+                if ($need.Exclusive) { Remove-ExclusiveEmptyTime $simdir 'builder' }      # (what Invoke-Admission does after the lease is written)
+                $dur = $(if ($isEx) { $exDur } else { 240 + $rng.Next(0, 121) })
+                [void]$SIMS.Run.Add(@{ Lease = $lease; RunId = "run$($SIMS.N)"; StartT = [long]($SIMS.T + 1 * $SEC); End = $t + $dur; Ex = $isEx; Seed = $SIMS.N })
+                if ($isEx) { [void]$exAdm.Add($t); $pend[$id].From = $t + $dur + $requeue; $pend[$id].Time = $SIMS.T + ($dur + $requeue - 10000) * $SEC } else { $stressAdm++ }
+            }
+        }
+        $on = Test-DutyBackoffOn (Read-ExclusiveDuty $simdir) 'builder' $SIMS.T $K
+        if ($on -and -not $was) { [void]$boStarts.Add($t) }; $was = $on
+        [void]$idle.Add($(if ($SIMS.Run.Count -eq 0) { 10 } else { 0 }))
+    }
+    foreach ($jj in @($SIMS.Run)) { try { $jj.Lease.Stream.Dispose() } catch { } }
+    $win = 240; $maxIdle = 0; $cur = 0; $arr = $idle.ToArray()
+    for ($i = 0; $i -lt $arr.Length; $i++) { $cur += $arr[$i]; if ($i -ge $win) { $cur -= $arr[$i - $win] }; if ($cur -gt $maxIdle) { $maxIdle = $cur } }
+    [pscustomobject]@{ BoStarts = $boStarts.ToArray(); ExAdm = $exAdm.ToArray(); StressAdm = $stressAdm; MaxIdle = $maxIdle; Secs = $secs }
+}
+$say5 = { param($label, $r) Write-Host "  ${label}: back-offs at [$($r.BoStarts -join ',')], exclusive admitted $($r.ExAdm.Count)x at [$($r.ExAdm -join ',')], other jobs admitted $($r.StressAdm)x, max idle in 2400 s $($r.MaxIdle) s" }
+$swR5 = [Diagnostics.Stopwatch]::StartNew()
+$allT = { param($t) $true }; $mine = { param($tk) $true }; $f40 = { param($x) 40 }
+# F1: the only process with the waiting class runs a round only in the first 30 s of every 155 s (the rest is one round blocked in a 2 x 60 s stalled probe of another wanted machine): its empty time is "not
+# seen for 2 minutes" at every round, and was counted afresh each time, so the back-off never came (0 in 6000 s, the hold kept the machine up to the 6 h max wait and a Split class never opened)
+$slow = Invoke-R5Sim $f40 6000 $one @(@{ Rk = $K; Runs = { param($t) ($t % 155) -lt 30 }; Admits = $mine }) @{ Stress = $false }; & $say5 'F1 constant 40 %, rounds stall 125 s of every 155 s' $slow
+Check 'sim F1: rounds that stall 125 s of every 155 s (a slow probe of another machine) still give 2 or more back-offs in 6000 s (the empty time is not counted afresh while no lease was admitted; it was 0)' ($slow.BoStarts.Count -ge 2 -and $slow.ExAdm.Count -eq 0)
+# F2: a run no lease explains stays on the machine (2 cores): it was counted as a job, so the machine was never empty (no quiet time, no back-off, 0 other jobs admitted in 6000 s)
+$orph = Invoke-R5Sim { param($x) 0 } 4000 $one @(@{ Rk = $K; Runs = $allT; Admits = $mine }) @{ Stress = $true; Orphan = $true }; & $say5 'F2 no foreign load, a run no lease explains stays on the machine' $orph
+Check 'sim F2: a run no lease explains does not hold the cycle: 2 or more back-offs in 4000 s, the other jobs run (they were never admitted), the exclusive job never starts beside the orphan, and the machine stands with no job of ours at most 700 s in 40 minutes' ($orph.BoStarts.Count -ge 2 -and $orph.StressAdm -ge 4 -and $orph.ExAdm.Count -eq 0 -and $orph.MaxIdle -le 700)
+# F3: project A (the exclusive class) and project B (stress jobs; its ranking has no such class); no foreign load at all
+$KB = @{} + $K; $KB.Needs = @{} + $K.Needs; $KB.Classes = @{} + $K.Classes; [void]$KB.Needs.Remove('timing'); [void]$KB.Classes.Remove('timing')
+$onlyEx = { param($tk) "$($tk.Class)" -eq 'timing' }; $onlyOther = { param($tk) "$($tk.Class)" -ne 'timing' }
+$crossSame = Invoke-R5Sim { param($x) 0 } 3600 $one @(@{ Rk = $K; Runs = $allT; Admits = $onlyEx }, @{ Rk = $K; Runs = $allT; Admits = $onlyOther }) @{ Stress = $true }; & $say5 'F3 control: B has the same ranking as A' $crossSame
+$crossOther = Invoke-R5Sim { param($x) 0 } 3600 $one @(@{ Rk = $K; Runs = $allT; Admits = $onlyEx }, @{ Rk = $KB; Runs = $allT; Admits = $onlyOther }) @{ Stress = $true }; & $say5 'F3 B has a ranking with no timing class' $crossOther
+Check 'sim F3: another project whose ranking has no such class keeps the machine free for the exclusive ticket as one with the same ranking does: the exclusive job is admitted as often (3 or more times in an hour, the counts differ by at most 1; it was 2 against 8 in 6000 s)' ($crossSame.ExAdm.Count -ge 3 -and [Math]::Abs($crossOther.ExAdm.Count - $crossSame.ExAdm.Count) -le 1 -and $crossOther.StressAdm -ge 4)
+# L1: the exclusive job (60 s, queued again at once) has a loud tail of 40 s after each run (its own CPU), quiet otherwise after the first 560 s: the old empty time survived a run under 2 minutes and the first probe after it
+# read the tail as foreign: a back-off at 630 s
+$fx = { param($x) if ($x -lt 560) { 40 } elseif ($SIMS.ExClose -lt 0) { 0 } elseif ($x -lt $SIMS.ExClose + 40) { 40 } else { 0 } }
+$own = Invoke-R5Sim $fx 1500 $one @(@{ Rk = $K; Runs = $allT; Admits = $mine }) @{ Stress = $false; ExDur = 60; Requeue = 0 }; & $say5 'L1 the exclusive job''s own 40-s tail after each run' $own
+Check 'sim L1: the loud tail of the exclusive job''s own run is no reason for a back-off (the admission ends the empty time): no back-off, the job is admitted again after its tail (2 or more times in 1500 s)' ($own.BoStarts.Count -eq 0 -and $own.ExAdm.Count -ge 2)
+# L2: a damaged duty file (torn at 500 s) or one dated a day ahead (a clock that stepped back) costs one quiet time, once; the clock steps above cost the same (a step forward or back restarts the quiet time once)
+$corrupt = { param($t, $dir, $S) if ($t -eq 500) { [IO.File]::WriteAllText((Join-Path $dir 'exclusive-duty.json'), '{"Empty":{"builder":{"Since":"12') } }
+$bad = Invoke-R5Sim $f40 4500 $one @(@{ Rk = $K; Runs = $allT; Admits = $mine }) @{ Stress = $true; Hook = $corrupt }; & $say5 'L2 constant 40 %, the duty file is torn at 500 s' $bad
+Check 'sim L2: a duty file that is torn at 500 s restarts the quiet time once ("once per clock step or damaged file": the first back-off by 500 + 600 s + one round), the cycle goes on (2 or more back-offs), and the machine stands with no job at most 1300 s (twice the quiet time and a round) in any 40 minutes' ($bad.BoStarts.Count -ge 2 -and $bad.BoStarts[0] -le 1160 -and $bad.MaxIdle -le 1300)
+$future = { param($t, $dir, $S) if ($t -eq 500) { $f = "$($S.T + 86400 * $SEC)"; [IO.File]::WriteAllText((Join-Path $dir 'exclusive-duty.json'), "{`"Empty`":{`"builder`":{`"Since`":`"$f`",`"Seen`":`"$f`"}},`"Backoff`":{`"builder`":{`"Until`":`"$f`",`"Cpu`":`"40`",`"Len`":`"1800`"}}}") } }
+$fut = Invoke-R5Sim $f40 4500 $one @(@{ Rk = $K; Runs = $allT; Admits = $mine }) @{ Stress = $true; Hook = $future }; & $say5 'L2 constant 40 %, a duty file dated a day ahead at 500 s' $fut
+Check 'sim L2: a duty file whose stamps and back-off are a day ahead (a clock that stepped back) is cut to its length, not dropped: the cycle goes on (2 or more back-offs), at most 1300 s with no job in any 40 minutes' ($fut.BoStarts.Count -ge 2 -and $fut.MaxIdle -le 1300)
+Write-Host "  (the round-5 simulations took $([int]$swR5.Elapsed.TotalSeconds) s)"
+
 # ---- the real loop: a foreign load that never ends: the wait ends at the max wait with the reason (exit 3), after the back-off began ----
 CheckTry 'loop: Invoke-JobQueue with a CPU that stays at 40 % (quiet time 30 s, back-off 60 s, max wait 36 s): exit 3, "waited ... without a turn", and the machine''s reason is the back-off text (the wait was bounded, with its cause)' {
     $jd = Join-Path $td 'loop-jobs'; Initialize-JobsDir $jd
@@ -226,5 +323,22 @@ CheckTry 'loop: Invoke-JobQueue with a CPU that stays at 40 % (quiet time 30 s, 
     $code = @(Invoke-JobQueue $ctx | Where-Object { $_ -is [int] })[-1]
     $give = @($said | Where-Object { $_ -like 'job: waited * s without a turn (limit 36 s)*giving up (infrastructure, exit 3)' })
     $code -eq 3 -and $give.Count -eq 1 -and $give[0] -match 'builder: cpu 40 % on the empty machine for 1 min: other jobs run for 1 min, then it holds again' -and @(Get-Tickets $jd).Count -eq 0 }
+# F3: the ticket Invoke-JobQueue makes for an exclusive class carries the hold; one for another class does not; -Local holds nothing
+CheckTry 'loop (F3): the ticket of an exclusive class carries Exclusive and FirstChoice (the class''s first-choice machine, from the ranking alone); a plain class''s ticket and a -Local one carry none' {
+    $fm = [pscustomobject]@{ Name = 'builder'; MaxJobs = 4; Slots = 4; KeepFreeGb = '6'; MemGb = '32'; Threads = '32'; Transport = 'fake'; Os = 'windows' }
+    $probeFn = { param($m) [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = '28'; CpuPct = '5'; Runners = '0'; Heavy = ''; Runs = @(); Cpus = '32'; MemTotalGb = '32' } }
+    $got = @{}
+    foreach ($case in @(@('timing', ''), @('stress', ''), @('timing', 'builder'))) {
+        $jd = Join-Path $td ('loop-ticket-' + [guid]::NewGuid().ToString('N').Substring(0, 6)); Initialize-JobsDir $jd
+        $rk = @{} + $K; $rk.Free = @{} + $K.Free; $rk.Free.ProbeSeconds = 1
+        $script:seen = $null
+        $ctx = @{ Dir = $jd; Worktree = 'wt'; Class = $case[0]; Command = @('x'); Machines = @($fm); Ranking = $rk; Toolchain = 'R'; MaxWaitSeconds = 30; Now = { Get-Date }
+            Probe = { param($m) Get-ProbeCached $jd $m $rk $probeFn }; Attempt = { param($m, $cmd, $tk) $script:seen = $tk; @{ Code = 0; Abandoned = $false } }
+            Say = { param($t) }; PollMs = 100; Group = ''; Only = "$($case[1])"; IdleMs = 600000; Journal = $false; Pinned = @(); Project = 'app' }
+        $code = @(Invoke-JobQueue $ctx | Where-Object { $_ -is [int] })[-1]
+        $got["$($case[0])|$($case[1])"] = @{ Code = $code; Tk = $script:seen }
+    }
+    $a = $got['timing|']; $b = $got['stress|']; $c = $got['timing|builder']
+    $a.Code -eq 0 -and $a.Tk.Exclusive -eq $true -and $a.Tk.FirstChoice -eq 'builder' -and $b.Code -eq 0 -and -not $b.Tk.PSObject.Properties['Exclusive'] -and $c.Code -eq 0 -and -not $c.Tk.PSObject.Properties['FirstChoice'] }
 
 Complete-Tests

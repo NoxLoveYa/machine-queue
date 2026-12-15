@@ -2370,9 +2370,102 @@ CheckTry 'duty: our jobs back on the machine (not empty) clear the empty time an
     [void](& $dutyLook $d 40 2710 @(& $ll 2 2 $old200 'r1') $null $tkTim2 @{ Runners = 1 })
     $rec = Read-ExclusiveDuty $d; $empty = & $dutyLook $d 40 2800
     $rec.Empty.Count -eq 0 -and $rec.Backoff.Count -eq 0 -and $empty.Duty.WindowEnd -eq ($T0 + 3400 * $S10) }
-CheckTry 'duty: an empty time nobody looked at (last seen 11 minutes ago) is not counted: the quiet time starts again at this look' {
-    $d = & $dutyDir; [void](& $dutyLook $d 40 300); $a = & $dutyLook $d 40 1000 @() 995
-    $a.Duty.Until -eq 0 -and $a.Duty.WindowEnd -eq ($T0 + 1600 * $S10) -and (Read-ExclusiveDuty $d).Empty['builder'].Since -eq ($T0 + 1000 * $S10) }
+CheckTry 'duty: an empty time nobody looked at for ExclusiveQuietSeconds + 2 minutes (last seen 13 minutes ago) is not counted, whatever the leases say: the quiet time starts again at this look' {
+    $d = & $dutyDir; [void](& $dutyLook $d 40 300); $a = & $dutyLook $d 40 1100 @() 1095
+    $a.Duty.Until -eq 0 -and $a.Duty.WindowEnd -eq ($T0 + 1700 * $S10) -and (Read-ExclusiveDuty $d).Empty['builder'].Since -eq ($T0 + 1100 * $S10) }
+# F1 (Q5e): a round that blocks on a slow probe of another machine (60 s x 2 and a pause) takes 2 to 4 minutes, so a record "not seen for 2 minutes" is no proof that the machine was ever busy. It counts afresh only
+# when a lease of the machine was admitted after it was last seen (an open or a closed record: the machine was not empty), or when nobody can have been looking for ExclusiveQuietSeconds + 2 minutes.
+$dutyLease = { param($d, [double]$admittedAt, [bool]$close) $l = Open-Lease $d 'builder' 4 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = 'x'; class = 'test'; memGb = 1; threads = 1; exclusive = $false; admitted = [long]($T0 + $admittedAt * $S10); run = 'rx' }); if ($close) { Close-Lease $l } else { $l } }
+CheckTry 'duty (F1): an empty time not seen for 200 s (the round blocked on a slow probe) is the same empty time when no lease of the machine was admitted since: the quiet time is not restarted, Seen is refreshed' {
+    $d = & $dutyDir; [void](& $dutyLook $d 40 300); $a = & $dutyLook $d 40 500 @() 495; $rec = Read-ExclusiveDuty $d
+    $a.Duty.WindowEnd -eq ($T0 + 900 * $S10) -and $rec.Empty['builder'].Since -eq ($T0 + 300 * $S10) -and $rec.Empty['builder'].Seen -eq ($T0 + 500 * $S10) }
+CheckTry 'duty (F1): ... a lease admitted after the empty time was last seen (an open one, or a closed record) ends it: it counts afresh; one admitted before it was last seen does not' {
+    $dOpen = & $dutyDir; [void](& $dutyLook $dOpen 40 300); $held = & $dutyLease $dOpen 400 $false; $o = & $dutyLook $dOpen 40 500 @() 495; Close-Lease $held
+    $dClosed = & $dutyDir; [void](& $dutyLook $dClosed 40 300); & $dutyLease $dClosed 400 $true; $c = & $dutyLook $dClosed 40 500 @() 495
+    $dOld = & $dutyDir; [void](& $dutyLook $dOld 40 300); & $dutyLease $dOld 250 $true; $v = & $dutyLook $dOld 40 500 @() 495
+    $o.Duty.WindowEnd -eq ($T0 + 1100 * $S10) -and $c.Duty.WindowEnd -eq ($T0 + 1100 * $S10) -and $v.Duty.WindowEnd -eq ($T0 + 900 * $S10) }
+CheckTry 'duty (F1): the same rule for another project''s process that cleans the records nobody looks after: an empty time unseen for 200 s with no lease since stays, one with a lease since goes, one unseen for 13 minutes goes' {
+    $other = { param($d, [double]$at) $st = & $stateOf $bldM (& $lp @{ CpuPct = 40; ProbeStart = [long]($T0 + ($at - 5) * $S10) }) @(); Update-ExclusiveDuty $d @($st) @(& $tkAt 't2' 10 'wt2' 'test') $ranking ([long]($T0 + $at * $S10)); (Read-ExclusiveDuty $d).Empty.ContainsKey('builder') }
+    $d1 = & $dutyDir; [void](& $dutyLook $d1 40 300); $stays = & $other $d1 500
+    $d2 = & $dutyDir; [void](& $dutyLook $d2 40 300); & $dutyLease $d2 400 $true; $goes = -not (& $other $d2 500)
+    $d3 = & $dutyDir; [void](& $dutyLook $d3 40 300); $old = -not (& $other $d3 1100)
+    $stays -and $goes -and $old }
+# F2 (Q5e): a run no lease explains (an orphan: another session's, a dead controller's) is no job of ours that ends by itself. It used to count as a job: the machine was never empty, no quiet time ran, no
+# back-off began, the hold stayed for the whole max wait and the wait estimate (half a run per orphan) kept a Split class away. Now the machine is empty for the duty cycle, the job still does not start beside it.
+CheckTry 'duty (F2): a run no lease explains (Runners 1, no lease of ours) does not stop the quiet time: the timing job says "a run no lease explains is there" at 5 % CPU, keeps its hold, its wait is the rest of the quiet time, the back-off begins when the quiet time is over (the probe that started after it decides) and names the orphan' {
+    $d = & $dutyDir; $orph = @{ Runners = 1 }
+    $a = & $dutyLook $d 5 300 @() $null $tkTim2 $orph
+    foreach ($s in 360, 420, 480, 540, 600, 660, 720, 780, 840) { [void](& $dutyLook $d 5 $s @() $null $tkTim2 $orph) }
+    $early = & $dutyLook $d 5 905 @() 890 $tkTim2 $orph; $late = & $dutyLook $d 5 906 @() 902 $tkTim2 $orph
+    $a.St.Room.Jobs -eq 1 -and $a.St.Room.Orphans -eq 1 -and $a.Why -eq 'a run no lease explains is there' -and $a.Hold -and -not $a.Admitted -and $a.Duty.WindowEnd -eq ($T0 + 900 * $S10) -and (& $nearS $a.Wait 600) -and
+        $early.Duty.Until -eq 0 -and $early.Hold -and $late.Duty.Until -eq ($T0 + 2706 * $S10) -and $late.Duty.Orphan -and -not $late.Hold -and $late.Why -eq 'a run no lease explains is there' -and $late.A.Why['t2']['builder'] -ne 'held for timing' -and [double]::IsInfinity($late.Wait) -and
+        (Read-ExclusiveDuty $d).Backoff['builder'].Orphan }
+CheckTry 'duty (F2): the back-off of an orphan names it, not a CPU (the reason of a loud CPU is as before); no short job jumps into the quiet time of an orphaned machine; a job of ours there is still the drain (waits for the machine to empty, a short job jumps)' {
+    $room = @{ Jobs = 1; Orphans = 0; Cap = 4; Exclusive = $false; Heavy = $false; MemGb = 20.0; CpuPct = 5.0; ExclusiveCpuIdle = 30.0 }
+    $room.ExclusiveDuty = @{ timing = @{ Until = 5L; WindowEnd = 0L; Cpu = 5.0; Quiet = 600.0; Backoff = 1800.0; Orphan = $true } }
+    $loudRoom = @{} + $room; $loudRoom.ExclusiveDuty = @{ timing = @{ Until = 5L; WindowEnd = 0L; Cpu = 41.4; Quiet = 600.0; Backoff = 1800.0; Orphan = $false } }
+    $orphOnly = & $dutyLook (& $dutyDir) 5 300 @() $null $tkTim2 @{ Runners = 1 }
+    $drain = & $dutyLook (& $dutyDir) 5 300 @(& $ll 2 2 $old200 'r1') $null $tkTim2 @{ Runners = 1 }
+    (Test-JobFits $nTim $room).Why -eq 'a run no lease explains on the empty machine for 10 min: other jobs run for 30 min, then it holds again' -and (Test-JobFits $nTim $loudRoom).Why -eq 'cpu 41 % on the empty machine for 10 min: other jobs run for 30 min, then it holds again' -and
+        -not $orphOnly.A.Jumped.ContainsKey('t2') -and -not $orphOnly.A.Assign.ContainsKey('t2') -and $drain.Why -eq 'waits for the machine to empty' -and $drain.A.Jumped.ContainsKey('t2') }
+# F3 (Q5e): the hold of an exclusive ticket was computed from the ranking of each process, and a ticket carries no class need: a process whose ranking has no such class (another project's) never held the machine for
+# it and kept filling it (the exclusive job was admitted twice in 6000 s, 8 times with the same ranking). The ticket carries the hold (Exclusive, FirstChoice).
+$rkB = @{} + $ranking; $rkB.Needs = @{} + $ranking.Needs; $rkB.Classes = @{} + $ranking.Classes; [void]$rkB.Needs.Remove('timing'); [void]$rkB.Classes.Remove('timing')
+$tkCarry = { param($id, [double]$sec, $wt) $t = & $tkAt $id $sec $wt 'timing'; $t | Add-Member -NotePropertyName Exclusive -NotePropertyValue $true; $t | Add-Member -NotePropertyName FirstChoice -NotePropertyValue 'builder'; $t }
+# one look of a process with ranking $rk (and the states it makes with the main ranking's room): its duty step, its assignment
+$lookB = { param($dir, [double]$cpu, [double]$nowS, $tk, $rk, $leases = @(), $ps = $null, $extra = @{})
+    $x = @{ CpuPct = $cpu; ProbeStart = ($T0 + [long]$(if ($null -ne $ps) { $ps } else { $nowS - 5 }) * $S10) }; foreach ($e in $extra.Keys) { $x[$e] = $extra[$e] }
+    $st = & $stateOf $bldM (& $lp $x) @($leases)
+    Update-ExclusiveDuty $dir @($st) $tk $rk ($T0 + [long]$nowS * $S10)
+    $a = Get-Assignments $tk @($st) $rk $null (& $nowAt $nowS)
+    [pscustomobject]@{ St = $st; A = $a; Why2 = "$($a.Why['t2']['builder'])"; T2 = $a.Assign.ContainsKey('t2'); Hold = $a.Hold.ContainsKey('builder') } }
+CheckTry 'duty (F3): New-Ticket writes Exclusive and FirstChoice for an exclusive class only; Get-ClassFirstChoice is the lowest Run + Sync among the entries that are no Fallback or Split, within the pinned machines, and none for an unknown class' {
+    $d = & $dutyDir
+    $a = New-Ticket $d @{ Worktree = 'w1'; Class = 'timing'; Command = @('x'); Exclusive = $true; FirstChoice = 'builder' }
+    $b = New-Ticket $d @{ Worktree = 'w2'; Class = 'test'; Command = @('x') }
+    $c = New-Ticket $d @{ Worktree = 'w3'; Class = 'timing'; Command = @('x'); Exclusive = $true; FirstChoice = '' }
+    $read = @(Get-Tickets $d | Where-Object { $_.Id -eq $a.Id })[0]
+    $read.Exclusive -eq $true -and $read.FirstChoice -eq 'builder' -and (Get-TicketHoldMachine $read) -eq 'builder' -and -not $b.PSObject.Properties['Exclusive'] -and -not $b.PSObject.Properties['FirstChoice'] -and -not $c.PSObject.Properties['Exclusive'] -and
+        (Get-TicketHoldMachine $b) -eq '' -and (Get-ClassFirstChoice 'timing' $ranking) -eq 'builder' -and (Get-ClassFirstChoice 'build' $ranking) -eq 'mini' -and (Get-ClassFirstChoice 'build' $ranking @('builder')) -eq 'builder' -and (Get-ClassFirstChoice 'nothing' $ranking) -eq '' }
+CheckTry 'duty (F3): an exclusive ticket that carries its hold keeps the machine free in a process whose ranking has no such class (a job of its own class is held, as with the same ranking); a ticket of an older version (no fields) holds nothing there; a machine that is not free for the ticket holds nothing' {
+    $tk = @((& $tkCarry 't1' 0 'wt'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $same = & $lookB (& $dutyDir) 40 300 $tk $ranking; $other = & $lookB (& $dutyDir) 40 300 $tk $rkB
+    $old = & $lookB (& $dutyDir) 40 300 @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test')) $rkB
+    $st = & $stateOf $bldM (& $lp @{ CpuPct = 40 }) @() $false
+    $same.Hold -and -not $same.T2 -and $same.Why2 -eq 'held for timing' -and $other.Hold -and -not $other.T2 -and $other.Why2 -eq 'held for timing' -and -not $old.Hold -and $old.T2 -and $null -eq (Get-FirstChoice $tk[0] @($st) $rkB) -and (Get-FirstChoice $tk[0] @((& $stateOf $bldM (& $lp @{}))) $rkB) -eq 'builder' }
+CheckTry 'duty (F3): the carried hold is let go while the machine''s back-off stands (read from exclusive-duty.json, whatever the process''s ranking) and comes back when it ends; on a drain a short job jumps it under the same rule as a hold of the process''s own class, never into the empty machine' {
+    $d = & $dutyDir; & $dutyToBackoff $d
+    $tk = @((& $tkCarry 't1' 0 'wt'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $in = & $lookB $d 40 1000 $tk $rkB; $after = & $lookB $d 40 2710 $tk $rkB
+    $dr = & $lookB (& $dutyDir) 40 300 $tk $rkB @(& $ll 2 2 $old200 'r1') $null @{ Runners = 1 }; $em = & $lookB (& $dutyDir) 40 300 $tk $rkB
+    $in.T2 -and -not $in.Hold -and $in.St.Room.MachineBackoff.Until -eq ($T0 + 2706 * $S10) -and $after.Hold -and -not $after.T2 -and $dr.Hold -and $dr.A.Jumped.ContainsKey('t2') -and $dr.T2 -and -not $em.A.Jumped.ContainsKey('t2') }
+CheckTry 'duty (F3): the admission reads the back-off of another project''s hold too (Set-RoomExclusiveDutyFromFile with a ticket that carries a hold and no exclusive class in the ranking): the room has it; none without such a ticket' {
+    $d = & $dutyDir; & $dutyToBackoff $d
+    $room = @{ Jobs = 0 }; Set-RoomExclusiveDutyFromFile $room $d 'builder' @((& $tkCarry 't1' 0 'wt'), (& $tkAt 't2' 10 'wt2' 'test')) $rkB ([long]($T0 + 1000 * $S10))
+    $none = @{ Jobs = 0 }; Set-RoomExclusiveDutyFromFile $none $d 'builder' @(& $tkAt 't2' 10 'wt2' 'test') $rkB ([long]($T0 + 1000 * $S10))
+    $room.MachineBackoff.Until -eq ($T0 + 2706 * $S10) -and -not $none.ContainsKey('MachineBackoff') }
+# L1 (Q5e): an exclusive job's own tail started a back-off: no ticket owns the machine while the job runs, so the old empty time (Since) survived a run under 2 minutes and the first probe after it read the job's own CPU
+CheckTry 'duty (L1): the admission of an exclusive job ends the machine''s empty time (the real Invoke-Admission); that of a plain job does not' {
+    $dA = & $dutyDir; $dB = & $dutyDir
+    foreach ($dd in $dA, $dB) { Write-ExclusiveDuty $dd @{ Empty = @{ builder = @{ Since = [long]$T0; Seen = [long]$T0 } }; Backoff = @{} } }
+    $probe = & $lp @{ CpuPct = 5; ProbeStart = ($T0 + 290 * $S10) }; $states = @(& $stateOf $bldM $probe)
+    $tk = New-Ticket $dA @{ Worktree = 'wt'; Class = 'timing'; Command = @('x'); Exclusive = $true; FirstChoice = 'builder' }
+    $tp = New-Ticket $dB @{ Worktree = 'wt'; Class = 'test'; Command = @('x') }
+    $r = Invoke-Admission @{ Dir = $dA; Ranking = $ranking; Worktree = 'wt'; Command = @('x') } $tk $bldM $probe $states $null (& $nowAt 300)
+    $p = Invoke-Admission @{ Dir = $dB; Ranking = $ranking; Worktree = 'wt'; Command = @('x') } $tp $bldM $probe $states $null (& $nowAt 300)
+    foreach ($x in $r, $p) { if ($x -and $x.Lease) { Close-Lease $x.Lease } }
+    $r.Lease -and $r.Need.Exclusive -and (Read-ExclusiveDuty $dA).Empty.Count -eq 0 -and -not (Test-Path (Join-Path $dA 'exclusive-duty.json')) -and $p.Lease -and (Read-ExclusiveDuty $dB).Empty.ContainsKey('builder') }
+# L3 (Q5e): a duty file that cannot be written failed silently: Since never persisted, so no back-off could begin, and every round spent about 2 s in the retries under the duty lock
+CheckTry 'duty (L3): a read-only duty file is said once per process (the file and the cause), a round with it takes under 0.5 s, and the cause stays for the reason of a job that gives up; once it can be written the cause is gone' {
+    $d = & $dutyDir; $f = Join-Path $d 'exclusive-duty.json'; [IO.File]::WriteAllText($f, '{"Empty":{},"Backoff":{}}'); (Get-Item $f).IsReadOnly = $true
+    $script:DutyWriteWarned = $false; $script:DutyWriteError = ''
+    try {
+        $sw1 = [Diagnostics.Stopwatch]::StartNew(); $o1 = @(& { [void](& $dutyLook $d 40 300) } 6>&1 | Where-Object { $_ -is [Management.Automation.InformationRecord] }); $t1 = $sw1.ElapsedMilliseconds
+        $sw2 = [Diagnostics.Stopwatch]::StartNew(); $o2 = @(& { [void](& $dutyLook $d 40 360) } 6>&1 | Where-Object { $_ -is [Management.Automation.InformationRecord] }); $t2 = $sw2.ElapsedMilliseconds
+        $err = "$script:DutyWriteError"
+    } finally { (Get-Item $f).IsReadOnly = $false }
+    [void](& $dutyLook $d 40 420)
+    $o1.Count -eq 1 -and "$($o1[0].MessageData)" -like '*WARNING*exclusive-duty.json*cannot be written*' -and $o2.Count -eq 0 -and [Math]::Min($t1, $t2) -lt 500 -and $err -like '*exclusive-duty.json*' -and -not $script:DutyWriteError }
 CheckTry 'duty: Seen is refreshed every 30 s: looks every 20 s from 300 keep the empty time, so the back-off starts at 906' {
     $d = & $dutyDir; [void](& $dutyWalk $d 40 300 900 20); $a = & $dutyLook $d 40 906 @() 902
     $a.Duty.Until -gt 0 -and (Read-ExclusiveDuty $d).Empty['builder'].Since -eq ($T0 + 300 * $S10) }
@@ -2384,18 +2477,18 @@ CheckTry 'duty: a state file that is empty, torn, a list, text, or has the wrong
         if ($a.Duty.Until -ne 0 -or -not $a.Hold -or $a.Duty.WindowEnd -ne ($T0 + 900 * $S10) -or (Read-ExclusiveDuty $d).Empty['builder'].Since -ne ($T0 + 300 * $S10)) { $ok = $false; Write-Host "  junk '$junk': until $($a.Duty.Until) hold $($a.Hold) end $($a.Duty.WindowEnd)" }
     }
     $ok }
-CheckTry 'duty: a back-off dated ahead of the clock (the clock stepped back, or a hand-made file) is none beyond its length: one 10 days ahead and one 1 h ahead are ignored and dropped; one 25 min ahead (inside the length) stands' {
+CheckTry 'duty (L2): a back-off dated ahead of the clock (the clock stepped back, or a hand-made file) is cut to its length from now, not dropped: one 10 days ahead and one 1 h ahead stand for 1800 s from this look (the file is rewritten so); one 25 min ahead (inside the length) is as it was' {
     $d = & $dutyDir; $f = Join-Path $d 'exclusive-duty.json'; $now = $T0 + 300 * $S10; $ok = $true
-    foreach ($case in @(@(864000, $false), @(3600, $false), @(1500, $true))) {
+    foreach ($case in @(@(864000, 1800), @(3600, 1800), @(1500, 1500))) {
         $o = @{ Empty = @{ builder = @{ Since = "$($now - 100 * $S10)"; Seen = "$($now - 10 * $S10)" } }; Backoff = @{ 'builder' = @{ Until = "$($now + $case[0] * $S10)"; Cpu = '40'; Len = '1800' } } }
         [IO.File]::WriteAllText($f, ($o | ConvertTo-Json -Compress -Depth 5)); $a = & $dutyLook $d 40 300
-        if (($a.Duty.Until -gt 0) -ne $case[1]) { $ok = $false }
+        if ($a.Duty.Until -ne $now + $case[1] * $S10 -or (Read-ExclusiveDuty $d).Backoff['builder'].Until -ne $now + $case[1] * $S10) { $ok = $false; Write-Host "  ahead $($case[0]): until $(($a.Duty.Until - $now) / $S10) s from now" }
     }
     $ok }
-CheckTry 'duty: a clock that steps FORWARD a day during a back-off ends it; one that steps BACK an hour during it ends it too (the record is then further ahead than its length): never longer than Free.ExclusiveBackoffSeconds' {
+CheckTry 'duty (L2): a clock that steps FORWARD a day during a back-off ends it; one that steps BACK an hour during it keeps it for its length from the step (the record is then further ahead than its length: cut, not dropped, so the hold does not come back inside what was a back-off): never longer than Free.ExclusiveBackoffSeconds' {
     $d = & $dutyDir; & $dutyToBackoff $d; $fwd = & $dutyLook $d 40 (906 + 86400) @() (900 + 86400)
     $d2 = & $dutyDir; & $dutyToBackoff $d2; $back = & $dutyLook $d2 40 (1000 - 3600) @() (990 - 3600)
-    $fwd.Duty.Until -eq 0 -and $fwd.Hold -and $back.Duty.Until -eq 0 -and ($back.Duty.WindowEnd - ($T0 + (1000 - 3600) * $S10)) -le (600 * $S10) -and (Read-ExclusiveDuty $d2).Backoff.Count -eq 0 }
+    $fwd.Duty.Until -eq 0 -and $fwd.Hold -and $back.Duty.Until -eq ($T0 + (1000 - 3600 + 1800) * $S10) -and -not $back.Hold -and (Read-ExclusiveDuty $d2).Backoff['builder'].Until -eq ($T0 + (1000 - 3600 + 1800) * $S10) }
 CheckTry 'duty: Free.ExclusiveQuietSeconds and ExclusiveBackoffSeconds move the cycle (120 s, 300 s); a text or out-of-range value is the default (600, 1800)' {
     $rk = @{} + $ranking; $rk.Free = @{} + $ranking.Free; $rk.Free.ExclusiveQuietSeconds = 120; $rk.Free.ExclusiveBackoffSeconds = 300
     $d = & $dutyDir; $look = { param($at, $psAt) $st = & $stateOf $bldM (& $lp @{ CpuPct = 40; ProbeStart = [long]($T0 + $psAt * $S10) }) @(); Update-ExclusiveDuty $d @($st) $tkTim2 $rk ([long]($T0 + $at * $S10)); $st }
@@ -2403,15 +2496,15 @@ CheckTry 'duty: Free.ExclusiveQuietSeconds and ExclusiveBackoffSeconds move the 
     $bad = @{ Free = @{ ExclusiveQuietSeconds = 'x'; ExclusiveBackoffSeconds = 5 } }; $big = @{ Free = @{ ExclusiveQuietSeconds = 99999; ExclusiveBackoffSeconds = '9' } }
     $st.Room.ExclusiveDuty['timing'].Until -eq ($T0 + 530 * $S10) -and (Get-ExclusiveQuietSeconds $ranking) -eq 600 -and (Get-ExclusiveBackoffSeconds $ranking) -eq 1800 -and (Get-ExclusiveQuietSeconds $bad) -eq 600 -and (Get-ExclusiveBackoffSeconds $bad) -eq 1800 -and (Get-ExclusiveQuietSeconds $big) -eq 600 -and (Get-ExclusiveBackoffSeconds $big) -eq 1800 -and
         (Get-ExclusiveQuietSeconds $rk) -eq 120 -and (Get-ExclusiveBackoffSeconds $rk) -eq 300 }
-CheckTry 'duty (H1): a process with no waiting exclusive ticket (another project, or a ticket that is gone) leaves the empty time and the back-off of the machine alone while the owner looks after them (Seen young); an empty time nobody has seen for 2 minutes goes, then the file goes; an unexpired back-off is kept for the next ticket of the class' {
+CheckTry 'duty (H1): a process with no waiting exclusive ticket (another project, or a ticket that is gone) leaves the empty time and the back-off of the machine alone while the owner looks after them (Seen young); an empty time nobody has seen for ExclusiveQuietSeconds + 2 minutes goes (F1: not for 2 minutes alone), then the file goes; an unexpired back-off is kept for the next ticket of the class' {
     $d = & $dutyDir; [void](& $dutyLook $d 40 300); $f = Join-Path $d 'exclusive-duty.json'; $had = Test-Path $f
     $st = & $stateOf $bldM (& $lp @{ CpuPct = 40; ProbeStart = [long]($T0 + 310 * $S10) }) @(); Update-ExclusiveDuty $d @($st) @(& $tkAt 't2' 10 'wt2' 'test') $ranking ([long]($T0 + 320 * $S10))
     $kept = (Read-ExclusiveDuty $d).Empty['builder'].Since -eq ($T0 + 300 * $S10)
-    $st = & $stateOf $bldM (& $lp @{ CpuPct = 40; ProbeStart = [long]($T0 + 410 * $S10) }) @(); Update-ExclusiveDuty $d @($st) @(& $tkAt 't2' 10 'wt2' 'test') $ranking ([long]($T0 + 430 * $S10))
+    $st = & $stateOf $bldM (& $lp @{ CpuPct = 40; ProbeStart = [long]($T0 + 1010 * $S10) }) @(); Update-ExclusiveDuty $d @($st) @(& $tkAt 't2' 10 'wt2' 'test') $ranking ([long]($T0 + 1030 * $S10))
     $gone = -not (Test-Path $f)
     $d2 = & $dutyDir; & $dutyToBackoff $d2
     $st2 = & $stateOf $bldM (& $lp @{ CpuPct = 40; ProbeStart = [long]($T0 + 910 * $S10) }) @(); Update-ExclusiveDuty $d2 @($st2) @(& $tkAt 't2' 10 'wt2' 'test') $ranking ([long]($T0 + 920 * $S10))
-    $st2 = & $stateOf $bldM (& $lp @{ CpuPct = 40; ProbeStart = [long]($T0 + 1100 * $S10) }) @(); Update-ExclusiveDuty $d2 @($st2) @(& $tkAt 't2' 10 'wt2' 'test') $ranking ([long]($T0 + 1120 * $S10))
+    $st2 = & $stateOf $bldM (& $lp @{ CpuPct = 40; ProbeStart = [long]($T0 + 1700 * $S10) }) @(); Update-ExclusiveDuty $d2 @($st2) @(& $tkAt 't2' 10 'wt2' 'test') $ranking ([long]($T0 + 1720 * $S10))
     $rec2 = Read-ExclusiveDuty $d2
     $had -and $kept -and $gone -and $rec2.Empty.Count -eq 0 -and $rec2.Backoff.ContainsKey('builder') -and $rec2.Backoff['builder'].Until -eq ($T0 + 2706 * $S10) }
 CheckTry 'duty: a machine whose probe gave no CPU reading changes nothing (no empty time, no back-off, no file)' {
