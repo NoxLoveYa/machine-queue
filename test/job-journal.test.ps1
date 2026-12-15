@@ -243,8 +243,16 @@ try {
     Write-TestEntry 'skew-10s' 'running' 0 ($nowMs - 20 * 60000) ([ordered]@{ pid = $PID; pidStart = (Get-ProcessStartMs $PID) + 10000 })
     Write-TestEntry 'skew-60s' 'running' 0 ($nowMs - 20 * 60000) ([ordered]@{ pid = $PID; pidStart = (Get-ProcessStartMs $PID) + 60000 })
     Check 'sweep: an entry whose owner pid lives with a start 10 s off is left alone (node''s own start), one 60 s off is a reused pid and is swept' ((Invoke-JournalSweep) -eq 1 -and (Read-Entry 'skew-10s').state -eq 'running' -and (Read-Entry 'skew-60s').state -eq 'stopped')
-    # a file that is no whole JSON object is set aside by the sweep with one WARNING; a whole entry of another schema is left alone
+    # an entry whose owner pid is no int does not end the sweep of the entries after it
     $jd = Get-JournalDir
+    [IO.File]::WriteAllText("$jd\aa-badnum.json", ('{"schema":"job-journal/1","id":"aa-badnum","state":"running","updated":' + ($nowMs - 20 * 60000) + ',"owner":{"pid":1e300,"pidStart":1},"times":{},"attempts":[]}'))
+    Write-TestEntry 'zz-dead' 'running' 0 ($nowMs - 20 * 60000) $deadOwner
+    $swBad = & { Invoke-JournalSweep } 6>&1
+    CheckTry 'sweep: an entry whose owner pid is no int (1e300) is skipped with a warning and does not end the sweep of the entries after it' {
+        @($swBad | Where-Object { $_ -is [int] })[-1] -eq 1 -and (Read-Entry 'zz-dead').state -eq 'stopped' -and (Read-Entry 'aa-badnum').state -eq 'running' -and (($swBad | Where-Object { $_ -isnot [int] } | ForEach-Object { "$_" }) -join ' ') -match 'aa-badnum.json skipped'
+    }
+    Remove-Item "$jd\aa-badnum.json" -Force
+    # a file that is no whole JSON object is set aside by the sweep with one WARNING; a whole entry of another schema is left alone
     [IO.File]::WriteAllText("$jd\bad-cut.json", '{"schema":"job-journal/1","id":"x'); [IO.File]::WriteAllText("$jd\bad-text.json", 'not json'); [IO.File]::WriteAllText("$jd\bad-empty.json", '')
     [IO.File]::WriteAllText("$jd\other-schema.json", '{"schema":"job-journal/9","id":"y"}')
     $sw1 = & { [void](Invoke-JournalSweep) } 6>&1 | Out-String
@@ -365,12 +373,13 @@ try {
         [void](Invoke-TestJob 'ff-ticket-2' $ranking 1 '')
         CheckTry 'fail-first: a job with an empty Expect writes no field' { $null -eq (Read-Entry 'ff-ticket-2').PSObject.Properties['expect'] }
         Reset-Journal
-        # (2) a class table that Get-PlacementReason cannot sort (a machine of the table that is not in the machines file, with a Run that is no number): the job still runs
+        # (2) a placement that Get-PlacementReason cannot work out (it throws: replaced here; a Run that is no number no longer does, the table reads it as the default): the job still runs
         Reset-Journal
-        $badRank = Expand-RankingForMachines (Import-Ranking $rankingFile) @($mBuilder, $mMini); $badRank.Classes['build']['ghost'] = @{ Run = 'x'; Sync = 3 }
-        $badRun = Invoke-TestJob 'bad-ticket-1' $badRank 5
+        $origPlace = ${function:Get-PlacementReason}
+        ${function:Get-PlacementReason} = { throw 'cannot sort the class table' }
+        try { $badRun = Invoke-TestJob 'bad-ticket-1' $ranking 5 } finally { ${function:Get-PlacementReason} = $origPlace }
         $badEntry = Read-Entry 'bad-ticket-1'
-        Check 'dispatch: a journal hook that throws (placement of a ranking with Run = x) leaves the job its own exit code and one `job: journal:` line' ($badRun.Code -eq 5 -and $badRun.Warnings.Count -eq 1 -and $badRun.Warnings[0] -like 'job: journal: *')
+        Check 'dispatch: a journal hook that throws (the placement cannot be worked out) leaves the job its own exit code and one `job: journal:` line' ($badRun.Code -eq 5 -and $badRun.Warnings.Count -eq 1 -and $badRun.Warnings[0] -like 'job: journal: *')
         Check 'dispatch: ... and the entry still has its attempt and its end (no placement)' ($badEntry.state -eq 'failed' -and $badEntry.exit -eq 5 -and @($badEntry.attempts).Count -eq 1 -and $null -eq $badEntry.placement)
         # (4a) the journal cannot be written at all: MQ_JOURNAL_DIR is a file
         $fileDir = Join-Path $td 'journal-is-a-file'; [IO.File]::WriteAllText($fileDir, 'x', $utf8)

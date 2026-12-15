@@ -111,8 +111,8 @@ CheckTry "journal: a job that no machine can ever take completes as infra with t
     $code -eq 3 -and @($script:jlog | Where-Object { $_ -like 'attempt*' }).Count -eq 0 -and $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=no machine can take class prepared: .*desktop: class prepared is not offered here'
 }
 $code = & $runLoop 'jstop' 'prepared' @($mBuilder, $mDesk) $pUp { throw 'killed' } $jx
-CheckTry "journal: a job that is stopped (the attempt throws: Ctrl+C, a crash) completes as stopped with no exit code, closes no attempt, and leaves no lease and no ticket (the loop's result: $code)" {
-    $code -eq -99 -and $script:jlog[$script:jlog.Count - 1] -eq 'complete exit=null outcome=stopped reason=' -and @($script:jlog | Where-Object { $_ -like 'close*' }).Count -eq 0 -and @(Get-HeldLeases $script:qDir 'builder').Count -eq 0 -and @(Get-Tickets $script:qDir).Count -eq 0
+CheckTry "journal: a job that is stopped (the attempt throws: a crash) completes as stopped with no exit code and the error's text as its reason, closes no attempt, and leaves no lease and no ticket (the loop's result: $code)" {
+    $code -eq -99 -and $script:jlog[$script:jlog.Count - 1] -eq 'complete exit=null outcome=stopped reason=killed' -and @($script:jlog | Where-Object { $_ -like 'close*' }).Count -eq 0 -and @(Get-HeldLeases $script:qDir 'builder').Count -eq 0 -and @(Get-Tickets $script:qDir).Count -eq 0
 }
 foreach ($f in 'new', 'newthrow', 'placement', 'attempt', 'close', 'complete') {
     $script:jFail = $f
@@ -315,14 +315,14 @@ function Get-Assignments { $script:asgCalls++; $script:asgStop += "$($args[8])";
 $script:probeRounds = 0; $script:asgCalls = 0; $script:asgStop = @(); $script:calls = @()
 $pBusyThenUp = { $script:probeRounds++; $r = & $pUp; if ($script:probeRounds -le 10) { $r.Busy = 'drain until=2099-01-01T00:00' }; $r }
 $code = & $runLoop 'f4-cache' 'prepared' @($mBuilder, $mDesk) $pBusyThenUp { param($m) $script:calls += $m.Name; @{ Code = 0; Abandoned = $false } } @{ PollMs = 5 }
-CheckTry "F4: ten rounds of a busy machine cost at most 2 assignments (not one per round), the round that sees it free works it out again and the job runs; every call stops after the job's own ticket (exit $code, $($script:probeRounds) rounds, $($script:asgCalls) assignments)" {
-    $code -eq 0 -and ($script:calls -join ',') -eq 'builder' -and $script:probeRounds -ge 11 -and $script:asgCalls -le 5 -and $script:asgCalls -ge 2 -and @($script:asgStop | Where-Object { -not $_ }).Count -eq 0
+CheckTry "F4: ten rounds of a busy machine cost at most 2 assignments (not one per round), the round that sees it free works it out again and the job runs; the round is worked out for the whole queue and shared in queue\assign.json (exit $code, $($script:probeRounds) rounds, $($script:asgCalls) assignments)" {
+    $code -eq 0 -and ($script:calls -join ',') -eq 'builder' -and $script:probeRounds -ge 11 -and $script:asgCalls -le 5 -and $script:asgCalls -ge 2 -and @($script:asgStop | Where-Object { -not $_ }).Count -ge 2 -and @($script:asgStop | Where-Object { $_ }).Count -le 1 -and (Test-Path (Join-Path $script:qDir 'queue\assign.json'))
 }
 Remove-Item Function:\Get-Assignments; Set-Item Function:\Get-Assignments $realAsg
 
 # ---- Q7 round 0, M7: a ticket that is torn or corrupt ----
 $script:corrupted = $false
-$pCorrupt = { if (-not $script:corrupted) { $script:corrupted = $true; $f = @(Get-ChildItem (Join-Path $script:qDir 'queue') -Filter '*.json')[0]; [IO.File]::WriteAllText($f.FullName, '{"Id":') }; & $pUp }
+$pCorrupt = { if (-not $script:corrupted) { $script:corrupted = $true; $f = @(Get-ChildItem (Join-Path $script:qDir 'queue') -Filter '*.json' | Where-Object { $_.Name -ne 'assign.json' })[0]; [IO.File]::WriteAllText($f.FullName, '{"Id":') }; & $pUp }
 $script:calls = @()
 $code = & $runLoop 'm7-own' 'prepared' @($mBuilder, $mDesk) $pCorrupt $neverRuns $jx
 CheckTry "M7: the job's own ticket turning unreadable is written again at the next round: the job is placed and runs (exit $code, calls $($script:calls -join ','), $($script:qTurns) lines)" {
@@ -434,5 +434,36 @@ CheckTry "lease run: the same with the journal on (the journal's attempt has the
 $mBuilderFake = & $mach 'builder' 'windows' @{ Transport = 'fake' }
 $code = & $runLoop 'leaserun3' 'prepared' @($mBuilderFake, $mDesk) $pUp $leaseAttempt @{ Top = 'C:\work\app' }
 CheckTry "lease run: a fake machine has no run to stop: no run id, no run in the lease (exit $code)" { $code -eq 0 -and $script:leaseSeen.Run -eq '' -and $script:leaseSeen.RunIdArg -eq '' }
+
+# ---- round 2: a ranking number written as text (`'2m'`, `'6GB'`) never throws in the queue: the knob is ignored (the default applies), the job runs and ends with its code ----
+$knobs = [ordered]@{
+    'Jobs.HoldSeconds'      = { param($k) $k.Jobs.HoldSeconds = '2m' }
+    'Jobs.RampSeconds'      = { param($k) $k.Jobs.RampSeconds = '2m' }
+    'Jobs.ThreadOvercommit' = { param($k) $k.Jobs.ThreadOvercommit = 'x' }
+    'Jobs.Default.MemGb'    = { param($k) $k.Jobs.Default.MemGb = '6GB' }
+    'Jobs.ShortJobSeconds'  = { param($k) $k.Jobs.ShortJobSeconds = '2m' }
+    'Jobs.JumpBudgetSeconds' = { param($k) $k.Jobs.JumpBudgetSeconds = '5m' }
+    'Jobs.BlockedSeconds'   = { param($k) $k.Jobs.BlockedSeconds = '30m' }
+    'Free.MinFreeGb'        = { param($k) $k.Free.MinFreeGb = '20GB' }
+    'Free.MinFreeMemGb'     = { param($k) $k.Free.MinFreeMemGb = '8GB' }
+    'Free.KeepFreeGb.windows' = { param($k) $k.Free.KeepFreeGb.windows = '6GB' }
+    'Free.ProbeSeconds'     = { param($k) $k.Free.ProbeSeconds = '30s' }
+    'FallbackSeconds'       = { param($k) $k.FallbackSeconds = '3m' }
+    'Limit.Factor'          = { param($k) $k.Limit.Factor = 'x3' }
+    'Classes.test.builder.Run'   = { param($k) $k.Classes.test.builder.Run = '100s' }
+    'Classes.test.builder.Sync'  = { param($k) $k.Classes.test.builder.Sync = '3s' }
+    'Classes.test.builder.MemGb' = { param($k) $k.Classes.test.builder.MemGb = '4GB' }
+    'Needs.test.MemGb'      = { param($k) $k.Needs.test.MemGb = '6GB' }
+}
+$kn = 0
+foreach ($name in $knobs.Keys) {
+    $kn++
+    $kr = Import-Ranking $rankingFile; & $knobs[$name] $kr
+    $krx = Expand-RankingForMachines $kr @($mBuilder)
+    $script:calls = @()
+    $code = & $runLoop "knob$kn" 'test' @($mBuilder, $mDesk) $pUp { param($m) $script:calls += $m.Name; @{ Code = 0; Abandoned = $false } } @{ Ranking = $krx; Journal = $true; MaxWaitSeconds = 20 }
+    $reason = (@($script:jlog | Where-Object { $_ -like 'complete *' }) -join ' ')
+    CheckTry "round 2: $name is text: the job runs on builder and ends with its code, no throw (exit $code, $reason)" { $code -eq 0 -and ($script:calls -join ',') -eq 'builder' }
+}
 
 Complete-Tests

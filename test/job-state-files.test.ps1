@@ -10,6 +10,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $root 'lib\machines.ps1')
 . (Join-Path $root 'lib\job-lib.ps1')
 . (Join-Path $root 'lib\job-queue.ps1')
+. (Join-Path $root 'lib\job-needs.ps1')
 function Check([string]$what, $cond) { Assert-True ($cond -eq $true) $what }
 function CheckTry([string]$what, [scriptblock]$body) { try { Check $what (& $body) } catch { Assert-True $false "$what (threw: $($_.Exception.Message))" } }
 $sec = [long]10000000
@@ -137,6 +138,12 @@ foreach ($case in @(@('text', '"abc"'), @('digits20', '99999999999999999999'), @
         $r.Ok -and $probeCount.N -eq 1 -and [long]((Read-JsonFile (Join-Path $d 'probe-builder.json')).Time) -gt 0
     }
 }
+CheckTry 'round 2 probe cache: Free.ProbeSeconds written as text is the default (30 s): no throw, and a fresh file is reused' {
+    $d = New-Dir 'probe-ttltext'; $m = [pscustomobject]@{ Name = 'builder' }; $probeCount.N = 0
+    $rkT = @{ Free = @{ ProbeSeconds = '30s' } }
+    $a = Get-ProbeCached $d $m $rkT $okp; $b = Get-ProbeCached $d $m $rkT $okp
+    $a.Ok -and $b.Ok -and $probeCount.N -eq 1
+}
 CheckTry 'F2 probe cache: a failed probe after a file whose DownSince, ProbeStart or IdleCpuAt has 20 digits does not throw either' {
     $d = New-Dir 'probe-down'; $m = [pscustomobject]@{ Name = 'builder' }; $t0 = [DateTime]::UtcNow.Ticks
     [IO.File]::WriteAllText((Join-Path $d 'probe-builder.json'), ('{"Ok":false,"Time":' + ($t0 - 40 * $sec) + ',"DownSince":99999999999999999999,"ProbeStart":99999999999999999999,"IdleCpuPct":"5","IdleCpuAt":99999999999999999999}'))
@@ -174,6 +181,164 @@ CheckTry 'F2 stop marker: a marker whose time is text or has 20 digits is no sto
 }
 CheckTry 'F2 numbers: ConvertTo-OptionalTicks reads 18 digits at most (a 19-digit text may be over a long); ConvertTo-TicketTime keeps a double and a long' {
     (ConvertTo-OptionalTicks '999999999999999999') -eq 999999999999999999 -and (ConvertTo-OptionalTicks '9999999999999999999') -eq 0 -and (ConvertTo-OptionalTicks 'x') -eq 0 -and (ConvertTo-TicketTime 6.4e17) -eq 640000000000000000 -and (ConvertTo-TicketTime 5L) -eq 5 -and (ConvertTo-TicketTime 'abc') -eq 0
+}
+CheckTry 'round 2 numbers: ConvertTo-BoundedNumber gives a finite number within its range, else $null (text, NaN, an infinity, 1e300, a list, a flag, nothing); ConvertTo-NumberOrDefault the default for those' {
+    $bad = @('x', 'NaN', '1e300', '-1e300', 3000000000, [double]::NaN, [double]::PositiveInfinity, @(1, 2), @{ a = 1 }, $true, '', $null, -5)
+    $r = @(); foreach ($v in $bad) { $r += ($null -eq (ConvertTo-BoundedNumber $v 0 100)) }
+    @($r | Where-Object { -not $_ }).Count -eq 0 -and (ConvertTo-BoundedNumber '42' 0 100) -eq 42 -and (ConvertTo-BoundedNumber 7.5 0 100) -eq 7.5 -and (ConvertTo-BoundedNumber 100 0 100) -eq 100 -and
+        (ConvertTo-NumberOrDefault '2m' 120) -eq 120 -and (ConvertTo-NumberOrDefault 'NaN' 5) -eq 5 -and (ConvertTo-NumberOrDefault '30' 120) -eq 30 -and (ConvertTo-NumberOrDefault $null 7) -eq 7
+}
+
+# ---- round 2: wrong-typed numbers in a probe or lease file (the audit's fuzz matrix): no reader of a waiting job throws on any of them ----
+$h = @{ Transport = 'ssh'; Alias = 'b'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; MemGb = 32; Threads = 32 }
+$mbF = New-MachineObject 'builder' $h (Test-MachineConfig 'builder' $h) $false
+$K0F = Import-Ranking (Join-Path $PSScriptRoot 'fixtures\ranking.psd1')
+$deskF = New-DispatcherMachine $K0F 'C:\w'
+$allF = @($mbF, $deskF); $KF = Expand-RankingForMachines $K0F $allF
+$myStart = Get-ProcessStart $PID
+$vals = [ordered]@{ big = 1e300; nbig = -1e300; sbig = '1e300'; i33 = 3000000000; neg = -5; bool = $true; arr = @(1, 2); obj = @{ a = 1 }; empty = ''; text = 'x'; nul = $null; nan = 'NaN' }
+$chain = {
+    param($dir)
+    $now = Get-Date; $nowT = $now.ToUniversalTime().Ticks
+    Set-RankingNeedStore $KF $dir
+    $probeFn = { param($m) [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = '20'; CpuPct = '5'; Runners = '0'; Heavy = ''; Runs = @(); Cpus = '32'; MemTotalGb = '32' } }
+    $probe = Get-ProbeCached $dir $mbF $KF $probeFn
+    $held = @(Get-HeldLeases $dir 'builder'); $closed = @(Get-ClosedLeases $dir 'builder')
+    $f = Get-MachineFree $probe '' $held.Count $KF $now $mbF
+    [void](Test-MachineReachable $probe $nowT 180 0)
+    $room = Get-MachineRoom $probe $held $mbF $KF $closed $null
+    $tickets = @(Get-Tickets $dir | Where-Object { -not $_.Running })
+    foreach ($t in $tickets) { [void](Get-CapableMachines $t.Class @('builder', 'desktop') $KF @($t.Exclude) "$($t.Only)" (Get-TicketPinned $t)) }
+    $own = [pscustomobject]@{ Id = 'zz-own'; Time = $nowT; Pid = $PID; Start = $myStart; Worktree = 'wo'; Class = 'gate'; Group = ''; Only = ''; Pinned = @(); Exclude = @(); Running = $false; Turn = 0 }
+    $tickets = @($tickets) + $own
+    $st = [pscustomobject]@{ Name = 'builder'; Free = $f.Free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $true; Worktrees = @(Get-SharedWorktrees $held 'builder' $KF); Machine = $mbF; Room = $room; DispatcherHold = ''; Leases = @($held); Jumps = (Read-Jumps $dir 'builder') }
+    $states = @($st, [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @(); Machine = $deskF; Room = (Get-MachineRoom $null @() $deskF $KF); DispatcherHold = ''; Leases = @(); Jumps = $null })
+    [void](Get-AssignmentSignature $tickets $states @('builder', 'desktop') $nowT $null)
+    [void](Get-Assignments $tickets $states $KF @('builder', 'desktop') $now $null @{} '' 'zz-own')
+    [void](Get-TicketOrder $tickets)
+    [void](Get-StopNowAfter $dir 'builder' $nowT)
+}
+$fuzzFails = New-Object Collections.ArrayList; $fuzzRuns = 0
+$fuzz1 = { param($label, $dir) $script:fuzzRuns++; try { & $chain $dir } catch { [void]$fuzzFails.Add("$label : $($_.Exception.Message) @ $($_.InvocationInfo.ScriptLineNumber)") } }
+$baseLease = { [ordered]@{ pid = $PID; start = $myStart; slot = 1; ticket = 'tk1'; class = 'test'; memGb = 6; threads = 16; grant = 16; exclusive = $false; admitted = ([DateTime]::UtcNow.Ticks - 300e7); from = 'class'; runs = 0; run = 'run1'; worktree = 'w9' } }
+foreach ($fld in 'pid', 'start', 'class', 'memGb', 'threads', 'grant', 'exclusive', 'admitted', 'from', 'runs', 'run', 'worktree', 'closed') {
+    foreach ($vk in $vals.Keys) {
+        foreach ($closedV in $false, $true) {
+            $dd = New-Dir ('fz' + $fuzzRuns); $rec = & $baseLease
+            if ($closedV) { $rec['closed'] = [DateTime]::UtcNow.Ticks - 10e7 }
+            $rec[$fld] = $vals[$vk]
+            [IO.File]::WriteAllText((Join-Path $dd 'lease\builder-1.lease'), ($rec | ConvertTo-Json -Compress))
+            & $fuzz1 "lease$(if ($closedV) { '(closed)' }) $fld=$vk" $dd
+        }
+    }
+}
+$baseProbe = { param($age) $t = [DateTime]::UtcNow.Ticks - [long]($age * 1e7); [ordered]@{ Time = $t; ProbeStart = $t - 2e7; DownSince = 0; Ok = $true; PrevCpuPct = '5'; IdleCpuPct = '3'; IdleCpuAt = $t - 100e7; Settling = ''; SettleFrom = ''; TailSeconds = ''; Rustc = 'R'; Toolchains = @{}; ToolchainTimes = @{}; FreeGb = '100'; MemFreeGb = '20'; CpuPct = '5'; Busy = ''; Ac = ''; Runners = '1'; Heavy = ''; HeavyHeap = ''; HeavyCpu = ''; Host = 'b'; MemTotalGb = '32'; Cpus = '32'; Error = ''; CommitFreeGb = '30'; MemPressure = ''; Runs = @(@{ Id = 'run1'; MemMb = 1000; PeakMb = 2000; Cores30 = 4; RunSec = 300 }) } }
+foreach ($fld in 'Time', 'ProbeStart', 'DownSince', 'Ok', 'PrevCpuPct', 'IdleCpuPct', 'IdleCpuAt', 'Settling', 'SettleFrom', 'TailSeconds', 'Rustc', 'Toolchains', 'ToolchainTimes', 'FreeGb', 'MemFreeGb', 'CpuPct', 'Busy', 'Ac', 'Runners', 'Heavy', 'HeavyHeap', 'HeavyCpu', 'MemTotalGb', 'Cpus', 'CommitFreeGb', 'MemPressure', 'Runs', 'Runs.MemMb', 'Runs.PeakMb', 'Runs.Cores30', 'Runs.RunSec', 'Runs.Id') {
+    foreach ($vk in $vals.Keys) {
+        foreach ($age in 1, 3600) {
+            $dd = New-Dir ('fz' + $fuzzRuns); $p = & $baseProbe $age
+            if ($fld -like 'Runs.*') { $p.Runs[0][$fld.Substring(5)] = $vals[$vk] } else { $p[$fld] = $vals[$vk] }
+            [IO.File]::WriteAllText((Join-Path $dd 'probe-builder.json'), ($p | ConvertTo-Json -Compress -Depth 5))
+            $rec = & $baseLease; [IO.File]::WriteAllText((Join-Path $dd 'lease\builder-1.lease'), ($rec | ConvertTo-Json -Compress))
+            & $fuzz1 "probe(age $age) $fld=$vk" $dd
+        }
+    }
+}
+$baseTicket = { [ordered]@{ Id = 'tk2'; Pid = $PID; Start = $myStart; Time = [DateTime]::UtcNow.Ticks - 30e7; Turn = 0; Worktree = 'w2'; Class = 'test'; Group = ''; Only = ''; Pinned = @(); Exclude = @(); Running = $false; Command = @('x'); NeedKey = @{ Exact = 'e'; Family = 'f' }; Toolchain = '-'; Channel = '' } }
+foreach ($fld in 'Worktree', 'Class', 'Group', 'Only', 'Pinned', 'Exclude', 'Running', 'Command', 'NeedKey', 'Toolchain', 'Channel', 'Turn', 'Time', 'SameRetries') {
+    foreach ($vk in $vals.Keys) {
+        $dd = New-Dir ('fz' + $fuzzRuns); $t = & $baseTicket; $t[$fld] = $vals[$vk]
+        [IO.File]::WriteAllText((Join-Path $dd 'queue\tk2.json'), ($t | ConvertTo-Json -Compress -Depth 5))
+        & $fuzz1 "ticket $fld=$vk" $dd
+    }
+}
+foreach ($vk in $vals.Keys) {
+    $dd = New-Dir ('fz' + $fuzzRuns); [IO.File]::WriteAllText((Join-Path $dd 'lease\builder.jumps'), (@{ id = 'tk2'; seconds = $vals[$vk] } | ConvertTo-Json -Compress)); & $fuzz1 "jumps seconds=$vk" $dd
+    $dd = New-Dir ('fz' + $fuzzRuns); [IO.File]::WriteAllText((Join-Path $dd 'lease\builder.jumps'), (@{ id = $vals[$vk]; seconds = 5 } | ConvertTo-Json -Compress)); & $fuzz1 "jumps id=$vk" $dd
+    $dd = New-Dir ('fz' + $fuzzRuns); New-Item -ItemType Directory -Force (Join-Path $dd 'stopnow') | Out-Null; [IO.File]::WriteAllText((Join-Path $dd 'stopnow\builder.json'), (@{ at = $vals[$vk]; reason = 'x' } | ConvertTo-Json -Compress)); & $fuzz1 "stopnow at=$vk" $dd
+}
+CheckTry "round 2 fuzz: $fuzzRuns rounds of wrong-typed numbers and fields in lease, closed lease, probe, ticket, jumps and stop files through the readers and the assignment: none throws ($($fuzzFails.Count) did: $(@($fuzzFails | Select-Object -First 3) -join ' | '))" { $fuzzRuns -gt 1000 -and $fuzzFails.Count -eq 0 }
+CheckTry 'round 2 fuzz: a probe with a FreeGb that is no number makes no disk check; a lease with threads or memGb that is text reads as missing (the default need), CpuPct 150 is no reading' {
+    $now = Get-Date
+    $noDisk = Get-MachineFree ([pscustomobject]@{ Ok = $true; FreeGb = 'lots'; Busy = ''; Ac = '' }) '' 0 $KF $now $mbF
+    $lowDisk = Get-MachineFree ([pscustomobject]@{ Ok = $true; FreeGb = '5'; Busy = ''; Ac = '' }) '' 0 $KF $now $mbF
+    $room = Get-MachineRoom ([pscustomobject]@{ Ok = $true; CpuPct = '150'; MemFreeGb = 'x'; Runners = '1e300'; ProbeStart = [DateTime]::UtcNow.Ticks; Cpus = '32'; MemTotalGb = '32' }) @([pscustomobject]@{ memGb = 'x'; threads = '1e300'; grant = 'NaN'; class = 'test'; exclusive = $false; admitted = [DateTime]::UtcNow.Ticks; pid = $PID; start = $myStart }) $mbF $KF
+    $noDisk.Free -and -not $lowDisk.Free -and $null -eq $room.CpuPct -and $null -eq $room.MemFreeGb -and $room.Orphans -eq 0
+}
+
+# ---- round 2: a machine file that is half written is not absent: its jobs wait, they do not go to the dispatcher ----
+CheckTry 'round 2 placement: a machine whose file is invalid but young (Settling) stays among the placement names, one whose file is invalid for good, or which is disabled, does not; no class goes to the dispatcher meanwhile' {
+    $mdir = Join-Path $td 'machines-cfg'; New-Item -ItemType Directory -Force "$mdir\machines" | Out-Null
+    [IO.File]::WriteAllText("$mdir\machines\builder.psd1", "@{ Transport = 'ssh'; Alias = 'b'; Os = 'win")
+    $now = Get-Date
+    $cfg = Get-MachinesConfig $mdir $now 'desktop'; $bm = $cfg.Machines['builder']
+    $all = @($bm, $deskF); $KP = Expand-RankingForMachines $K0F $all
+    $names = @(Get-PlacementNames $all @{} $now 600)
+    $nowT = $now.ToUniversalTime().Ticks
+    $dState = [pscustomobject]@{ Name = 'desktop'; Free = $true; FreeSlots = 1; Reachable = $true; Worktrees = @(); Machine = $deskF; Room = (Get-MachineRoom $null @() $deskF $KP); DispatcherHold = ''; Leases = @(); Jumps = $null }
+    $to = @()
+    foreach ($cls in 'window', 'timing', 'stress', 'test', 'gate') {
+        $tk = [pscustomobject]@{ Id = "t-$cls"; Time = $nowT - 5e7; Pid = $PID; Start = 1; Worktree = 'w1'; Class = $cls; Group = ''; Only = ''; Pinned = @(); Exclude = @(); Running = $false }
+        $a = Get-Assignments @($tk) @($dState) $KP $names $now $null @{}
+        $to += "$($a.Assign["t-$cls"])"
+    }
+    # the file settles: it is still invalid 30 s later: permanent, the machine is absent and the dispatcher takes over
+    $later = $now.AddSeconds(30); (Get-Item "$mdir\machines\builder.psd1").LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-5)
+    $cfg2 = Get-MachinesConfig $mdir $later 'desktop'; $bm2 = $cfg2.Machines['builder']
+    $names2 = @(Get-PlacementNames @($bm2, $deskF) @{} $later 600)
+    $bm.Settling -and ($names -join ',') -eq 'builder,desktop' -and (@($to | Where-Object { $_ }).Count -eq 0) -and -not $bm2.Settling -and ($names2 -join ',') -eq 'desktop'
+}
+
+# ---- round 2: the parse of a ticket or a lease file is kept per text, never past a change ----
+CheckTry 'round 2 parse cache: Get-Tickets and Read-LeaseRecords return what the file says now (a rewritten file is parsed again, the same text is not), and a copy: changing a returned object changes the next read in no way' {
+    $d = New-Dir 'parsecache'
+    $mk = { param($cls) [IO.File]::WriteAllText((Join-Path $d 'queue\p1.json'), (@{ Id = 'p1'; Time = [DateTime]::UtcNow.Ticks; Pid = $PID; Start = (Get-ProcessStart $PID); Worktree = 'w'; Class = $cls; Running = $false } | ConvertTo-Json -Compress)) }
+    & $mk 'test'; $a = @(Get-Tickets $d); $a[0].Class = 'mutated'; $b = @(Get-Tickets $d)
+    & $mk 'gate'; $c = @(Get-Tickets $d)
+    $lf = Join-Path $d 'lease\builder-1.lease'
+    [IO.File]::WriteAllText($lf, '{"pid":1,"start":1,"class":"test","closed":5}'); $l1 = @(Read-LeaseRecords $d 'builder'); $l1[0].class = 'mutated'; $l2 = @(Read-LeaseRecords $d 'builder')
+    [IO.File]::WriteAllText($lf, '{"pid":1,"start":1,"class":"gate","closed":5}'); $l3 = @(Read-LeaseRecords $d 'builder')
+    $a[0].Class -eq 'mutated' -and $b[0].Class -eq 'test' -and $c[0].Class -eq 'gate' -and $l2[0].class -eq 'test' -and $l3[0].class -eq 'gate' -and $l2[0].leaseFile -eq $lf
+}
+
+# ---- round 2: the shared assignment of a round (queue\assign.json) ----
+CheckTry 'round 2 shared round: the first process works the round out and writes it; a second with the same signature reads it (no work) and gets the same assignment, reasons and estimates (an infinite one and a missing one too)' {
+    $d = New-Dir 'shared1'; $n = @{ N = 0 }
+    $compute = { param($est) $n.N++; $est['t1|builder'] = @{ Machine = 'builder'; Seconds = [double]::PositiveInfinity }; $est['t2|builder,desktop'] = $null; $est['t3|desktop'] = @{ Machine = 'desktop'; Seconds = 12.5 }
+        @{ Assign = @{ t1 = 'builder' }; Why = @{ t1 = @{}; t2 = @{ builder = 'full: 2 of 2 jobs'; desktop = "waits for it's turn" } }; Hold = @{ builder = @{ Id = 't2' } }; Jumped = @{} } }.GetNewClosure()
+    $a = Get-SharedRound $d 'sig-one' $compute
+    $b = Get-SharedRound $d 'sig-one' $compute
+    $c = Get-SharedRound $d 'sig-two' $compute
+    $n.N -eq 2 -and -not $a.Shared -and $b.Shared -and $c.Shared -eq $false -and $b.Res.Assign['t1'] -eq 'builder' -and $b.Res.Why['t2']['builder'] -eq 'full: 2 of 2 jobs' -and $b.Res.Why['t2']['desktop'] -eq "waits for it's turn" -and $b.Res.Why.ContainsKey('t1') -and
+        [double]::IsInfinity([double]$b.Est['t1|builder'].Seconds) -and $b.Est.ContainsKey('t2|builder,desktop') -and $null -eq $b.Est['t2|builder,desktop'] -and $b.Est['t3|desktop'].Seconds -eq 12.5 -and $b.Est['t3|desktop'].Machine -eq 'desktop'
+}
+CheckTry 'round 2 shared round: a torn, empty or wrong-typed assign.json is no answer (the round is worked out and the file written again); the file is no ticket (Get-Tickets reads past it, no warning)' {
+    $d = New-Dir 'shared2'; $n = @{ N = 0 }; $compute = { param($est) $n.N++; @{ Assign = @{ t1 = 'builder' }; Why = @{}; Hold = @{}; Jumped = @{} } }.GetNewClosure()
+    $f = Join-Path $d 'queue\assign.json'; $r = $true
+    foreach ($txt in '{"Sig":', '', 'null', '[1,2]', '{"Sig":"another round","Assign":[{"Id":"t1","Machine":"mini"}],"Why":[],"Est":[]}') {
+        [IO.File]::WriteAllText($f, $txt); $before = $n.N
+        $x = Get-SharedRound $d 'sig-x' $compute
+        if ($n.N -ne $before + 1 -or $x.Res.Assign['t1'] -ne 'builder') { $r = $false }
+    }
+    $out = @(Get-Tickets $d 6>&1)
+    $r -and $out.Count -eq 0 -and (Test-Path $f)
+}
+CheckTry 'round 2 shared round: a process that cannot get the lock (another works the round out) waits for the file at most Get-SharedRoundWaitMs, then works it out itself; with the lock held, a file that has its round is used at once' {
+    $d = New-Dir 'shared3'; $n = @{ N = 0 }; $compute = { param($est) $n.N++; @{ Assign = @{ t1 = 'builder' }; Why = @{}; Hold = @{}; Jumps = @{} } }.GetNewClosure()
+    $realWait = ${function:Get-SharedRoundWaitMs}; Set-Item function:Get-SharedRoundWaitMs { 400 }
+    $held = New-Object IO.FileStream (Join-Path $d 'queue\assign.lock'), 'OpenOrCreate', 'ReadWrite', 'None'
+    try {
+        $sw = [Diagnostics.Stopwatch]::StartNew(); $a = Get-SharedRound $d 'sig-w' $compute; $took = $sw.ElapsedMilliseconds
+        # the holder writes its answer while a second waiter polls: that one reads it and works nothing out
+        Write-SharedAssignment $d (Get-TextHash 'sig-w2') @{ Assign = @{ t9 = 'mini' }; Why = @{} } @{}
+        $b = Get-SharedRound $d 'sig-w2' $compute
+    } finally { $held.Dispose(); Set-Item function:Get-SharedRoundWaitMs $realWait }
+    $n.N -eq 1 -and -not $a.Shared -and $took -ge 350 -and $took -lt 4000 -and $b.Shared -and $b.Res.Assign['t9'] -eq 'mini'
+}
+CheckTry 'round 2 shared round: an assign.json that cannot be written (a folder in its place) is no failure: the round is worked out and returned' {
+    $d = New-Dir 'shared4'; New-Item -ItemType Directory (Join-Path $d 'queue\assign.json') | Out-Null; $n = @{ N = 0 }
+    $x = Get-SharedRound $d 'sig-y' ({ param($est) $n.N++; @{ Assign = @{ t1 = 'builder' }; Why = @{}; Hold = @{}; Jumped = @{} } }.GetNewClosure())
+    $x.Res.Assign['t1'] -eq 'builder' -and $n.N -eq 1
 }
 
 Complete-Tests

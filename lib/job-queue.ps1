@@ -35,6 +35,8 @@ function Write-AtomicText([string]$path, [string]$text, [int]$tries = 80) {
         }
     }
 }
+# A figure of a probe's `run=` line stored in the probe file: the number, 0 when the agent sent none (an older one) or text, NaN or a value out of range (never throws).
+function ConvertTo-RunFigure($v) { $d = ConvertTo-BoundedNumber $v 0 1e7; if ($null -eq $d) { 0.0 } else { $d } }
 function Read-JsonFile([string]$path) { try { [IO.File]::ReadAllText($path) | ConvertFrom-Json } catch { $null } }
 
 # A process is "the same" when its pid lives and its start time is the recorded one (a reused pid is a stranger). The start is read from
@@ -42,9 +44,10 @@ function Read-JsonFile([string]$path) { try { [IO.File]::ReadAllText($path) | Co
 # 0 = no such process; -1 = it lives but its start cannot be read (Get-HolderState says 'unknown': counted as alive for a while, never for ever: a lease is then judged by the
 # hold on its file, a ticket by its age).
 function Get-ProcessStart([int]$id) {
-    $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+    # (the .NET call, not Get-Process: 40 waiting jobs ask for every ticket's holder each second, and the cmdlet costs 10 times as much)
+    $p = $null; try { $p = [Diagnostics.Process]::GetProcessById($id) } catch { }
     if (-not $p) { return 0 }
-    try { return $p.StartTime.ToUniversalTime().Ticks } catch { }
+    try { return $p.StartTime.ToUniversalTime().Ticks } catch { } finally { $p.Dispose() }
     # (-OperationTimeoutSec: a hung WMI call must not stall the admission lock of a machine, which reads the leases and tickets under it; a timeout counts as alive)
     try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -OperationTimeoutSec 5 -ErrorAction Stop; if ($c -and $c.CreationDate) { return $c.CreationDate.ToUniversalTime().Ticks } } catch { }
     -1
@@ -169,11 +172,18 @@ function Read-LeaseRecords([string]$dir, [string]$machine) {
         try { $fs = New-Object IO.FileStream $f.FullName, 'Open', 'Read', 'ReadWrite' } catch { continue }
         try { $text = (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
         if (-not $text) { continue }
-        try { $rec = ($text | ConvertFrom-Json) } catch { continue }
+        # (parsed once per change of the text, as the tickets are: every waiting process reads the leases of every machine each second; the caller gets a copy)
+        $cached = $script:LeaseParseCache[$f.FullName]
+        if ($cached -and $cached.Text -ceq $text) { $rec = $cached.Rec.PSObject.Copy() }
+        else {
+            try { $rec = ($text | ConvertFrom-Json) } catch { continue }
+            if ($rec -is [pscustomobject]) { if ($script:LeaseParseCache.Count -gt 500) { $script:LeaseParseCache = @{} }; $script:LeaseParseCache[$f.FullName] = @{ Text = $text; Rec = $rec.PSObject.Copy() } }
+        }
         if ($rec) { $rec | Add-Member -NotePropertyName leaseFile -NotePropertyValue $f.FullName -Force; $out += $rec }
     }
     $out
 }
+$script:LeaseParseCache = @{}
 # Is every lease file of the machine whole, so that Read-LeaseRecords has missed none? Close-Lease empties a file before it writes the closed record, and a reader that comes in
 # between skips it: the read is repeated (up to 3 times, $between runs before each repeat: 50 ms) while a file is empty, cannot be opened or does not parse. A file that is still
 # empty after that is a discarded lease (Close-Lease -Discard: it ran nothing) and counts as whole; one that does not parse or open is not.
@@ -352,18 +362,29 @@ function Remove-Ticket([string]$dir, $t) { Remove-Item -Force (Join-Path $dir "q
 # Live tickets; a ticket whose process is gone is deleted (the waiter was killed), and so is a file that is no ticket (torn or corrupt) once it is 10 minutes old (its
 # waiter, if it lives, wrote it again long before: Invoke-JobQueue checks its own ticket every round). A ticket whose process lives but whose start cannot be read is kept
 # for Get-UnknownHolderSeconds after it was last written, not for ever.
+$script:TicketParseCache = @{}
 function Get-Tickets([string]$dir) {
     $out = @()
     $nowUtc = [DateTime]::UtcNow
+    if ($script:TicketParseCache.Count -gt 500) { $script:TicketParseCache = @{} }
     foreach ($f in Get-ChildItem (Join-Path $dir 'queue') -Filter '*.json' -ErrorAction SilentlyContinue) {
+        if ($f.Name -eq 'assign.json') { continue }      # (the shared assignment of the round, Get-SharedRound: no ticket)
         # a file that cannot be read now (its writer swaps it in) is skipped for this round, never judged bad
         $text = $null; try { $text = [IO.File]::ReadAllText($f.FullName) } catch { continue }
-        $t = $null; try { $t = $text | ConvertFrom-Json } catch { }
+        # A good ticket's text is parsed once per change (a waiting process reads every ticket each second, and the parse is most of the cost: 40 waiting jobs = 40 x 40 parses a second);
+        # the holder is asked every time. The caller gets a copy: it may change the object.
+        $cached = $script:TicketParseCache[$f.FullName]
+        if ($cached -and $cached.Text -ceq $text) { $t = $cached.Ticket.PSObject.Copy() }
+        else {
+            $t = $null; try { $t = $text | ConvertFrom-Json } catch { }
+            $age = Get-AgeSeconds $nowUtc $f.LastWriteTimeUtc
+            if (-not $t -or -not $t.Id) { Set-AsideBadTicket $f $age; continue }
+            # a file that parses but has a wrong type in it (an id that is no name, a Pid, Start, Time or Turn that is no number) is no ticket either: no reader may throw on it
+            $bad = Get-TicketFieldProblem $t
+            if ($bad) { Set-AsideBadTicket $f $age $bad; continue }
+            $script:TicketParseCache[$f.FullName] = @{ Text = $text; Ticket = $t.PSObject.Copy() }
+        }
         $age = Get-AgeSeconds $nowUtc $f.LastWriteTimeUtc
-        if (-not $t -or -not $t.Id) { Set-AsideBadTicket $f $age; continue }
-        # a file that parses but has a wrong type in it (an id that is no name, a Pid, Start, Time or Turn that is no number) is no ticket either: no reader may throw on it
-        $bad = Get-TicketFieldProblem $t
-        if ($bad) { Set-AsideBadTicket $f $age $bad; continue }
         $hd = Get-RecordHolder $t
         $hs = Get-HolderState $hd.Pid $hd.Start
         if ($hs -eq 'gone' -or ($hs -eq 'unknown' -and $age -gt (Get-UnknownHolderSeconds))) { Remove-Item -Force $f.FullName -ErrorAction SilentlyContinue; continue }
@@ -423,7 +444,9 @@ function Test-OwnTicketIntact([string]$dir, $ticket) {
 # returned probe's `Rustc` is the id of the caller's channel when the map has one.
 function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scriptblock]$clock = { [DateTime]::UtcNow }, [int]$lockWaitSeconds = 10, [string]$channel = '') {
     $path = Join-Path $dir "probe-$($m.Name).json"
-    $ttl = [int]$Ranking.Free.ProbeSeconds
+    # (a ProbeSeconds that is text is the default, 30; none at all = 0, every call probes: Get-RankingWarnings names the text)
+    $ttl = 0
+    if ($null -ne $Ranking.Free.ProbeSeconds) { $pv = ConvertTo-BoundedNumber $Ranking.Free.ProbeSeconds 0 86400; $ttl = $(if ($null -ne $pv) { [int]$pv } else { 30 }) }
     # the file's age in seconds; a file from the future (the clock stepped back) is neither fresh nor trusted: age < -slack
     $slack = Get-ProbeClockSlackSeconds
     # (a Time that is no number, or has too many digits, reads as 0: far in the past, so the file is not fresh and the next probe rewrites it)
@@ -482,14 +505,22 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
                 # IdleCpuPct / IdleCpuAt: the last CLEAN CPU reading, the probe's CPU from a probe that saw none of our jobs (no runner, no run line, no heavy run, no lease of ours held now or
                 # closed since the probe started): the whole of it is foreign. IdleCpuAt = that probe's start. A probe that saw ours (or failed) keeps the previous reading; Get-MachineRoom
                 # trusts it for Free.IdleCpuTrustSeconds. The hold decision for a job that needs the whole machine reads it when the probe cannot tell our CPU from the foreign (Test-RoomForeignHold).
-                # Settled by TIME: a probe that started less than Free.SettleSeconds (Get-SettleSeconds, 120) after one of our leases closed may catch only the tail of our jobs (a scan of fresh build
-                # output, a linker, an antivirus pass over the output), so it is marked `Settling` and stores no reading; the first probe past the window stores it. (Counting probes would never end
-                # when the tail is longer than two probe periods: the exclusive job is refused, its hold drops, the shared jobs refill, and the next drain makes the same tail.) The room reads the mark
-                # (Get-MachineRoom: 'waits for the CPU to settle'). A failed probe keeps the mark. No reading either while a lease file of the machine is torn (Test-LeaseFilesWhole): a lease
-                # that closes just now may be missed. An older controller's write keeps neither the reading nor the mark: at most one drain.
-                $idleCpu = ''; $idleAt = ''; $settling = ''
+                # Settled by QUIET (Get-SettleCapSeconds): a probe after one of our leases closed may catch only the tail of our jobs (a scan of fresh build output, a linker, an antivirus pass over the
+                # output; 150 s and more), so it stays `Settling` and stores no reading until the CPU reads under Free.ExclusiveCpuIdle (the tail is over: that reading is stored, and the seconds
+                # since the close are the measured tail, `TailSeconds`, which sizes the next cap), or until max(SettleSeconds, 1.5 x the last tail) after the close (600 s at most, with no tail
+                # measured yet and a quiet reading before; SettleSeconds when the reading before was loud: the load is not ours). A loud probe at the cap that reads lower than the probe before
+                # it (the CPU is still falling) extends the settle, to the hard limit, max(600, SettleSeconds), after the close: no wait is longer. A loud reading stored at the cap is the load
+                # of the machine (the exclusive job is refused, the hold drops, as before); it makes a known tail grow by 1.5 for the next settle (a tail that grew), and when even the hard limit saw
+                # it loud the tail is forgotten. (A fixed time never ended when the tail outlasted it: the job is refused, the hold drops, the shared jobs refill, and the next drain makes the same
+                # tail again.) The room reads the mark (Get-MachineRoom: 'waits for the CPU to settle'). A failed probe keeps the mark. No reading either while a lease file of the machine is torn
+                # (Test-LeaseFilesWhole): a lease that closes just now may be missed. An older controller's write keeps neither the reading nor the mark: at most one drain.
+                $idleCpu = ''; $idleAt = ''; $settling = ''; $settleFrom = ''; $tailSec = ''
                 if ($old -and $old.PSObject.Properties['IdleCpuPct'] -and $old.PSObject.Properties['IdleCpuAt'] -and "$($old.IdleCpuPct)" -match '^\d+(\.\d+)?$' -and "$($old.IdleCpuAt)" -match '^[1-9]\d{0,17}$') { $idleCpu = "$($old.IdleCpuPct)"; $idleAt = "$($old.IdleCpuAt)" }
-                if ($old -and -not $p.Ok -and $old.PSObject.Properties['Settling']) { $settling = "$($old.Settling)" }
+                if ($old -and $old.PSObject.Properties['TailSeconds']) { $tn = ConvertTo-BoundedNumber $old.TailSeconds 0 1e5; if ($null -ne $tn -and $tn -gt 0) { $tailSec = "$([int][Math]::Round($tn))" } }
+                if ($old -and -not $p.Ok) {
+                    if ($old.PSObject.Properties['Settling']) { $settling = "$($old.Settling)" }
+                    if ($old.PSObject.Properties['SettleFrom'] -and "$($old.SettleFrom)" -match '^[1-9]\d{0,17}$') { $settleFrom = "$($old.SettleFrom)" }
+                }
                 if ($p.Ok -and "$($p.CpuPct)" -match '^\d+(\.\d+)?$' -and "$($p.Runners)" -eq '0' -and -not (Test-HeavyProbe $p) -and @($p.Runs | Where-Object { $_ }).Count -eq 0) {
                     $whole = Test-LeaseFilesWhole $dir $m.Name
                     $recs = @(Read-LeaseRecords $dir $m.Name)
@@ -498,14 +529,32 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
                     $closedAts = @($recs | Where-Object { $_.PSObject.Properties['closed'] } | ForEach-Object { ConvertTo-OptionalTicks $_.closed } | Where-Object { $_ -le ($wroteAt + $skewT) })
                     $ours = @($closedAts | Where-Object { $_ -ge $probeStart }).Count + @(Get-HeldLeases $dir $m.Name).Count
                     if ($ours -eq 0 -and $whole) {
-                        $settle = Get-SettleSeconds $Ranking
-                        $recent = @($closedAts | Where-Object { $_ -lt $probeStart -and (($probeStart - $_) / 1e7) -lt $settle }).Count
-                        if ($recent -gt 0) { $settling = '1' } else { $idleCpu = "$($p.CpuPct)"; $idleAt = "$probeStart"; $settling = '' }
-                    } elseif ($p.Ok) { $settling = '' }
-                } elseif ($p.Ok) { $settling = '' }
-                $o = [ordered]@{ Time = $wroteAt; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; PrevCpuPct = $prevCpu; IdleCpuPct = $idleCpu; IdleCpuAt = $idleAt; Settling = $settling; Rustc = "$($p.Rustc)"; Toolchains = $tcs; ToolchainTimes = $tts; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)"
+                        $before = @($closedAts | Where-Object { $_ -gt 0 -and $_ -lt $probeStart })
+                        $lastClose = [long]0; if ($before.Count) { $lastClose = [long]($before | Measure-Object -Maximum).Maximum }
+                        $since = [double]::PositiveInfinity; if ($lastClose -gt 0) { $since = ($probeStart - $lastClose) / 1e7 }
+                        $lim = Get-ExclusiveCpuIdle $Ranking; $hard = Get-SettleHardSeconds $Ranking; $cpu = [double]$p.CpuPct
+                        $priorLoud = $false; if ($idleCpu -ne '' -and $idleAt -ne '') { $priorLoud = ([double]$idleCpu -ge $lim -and (($probeStart - [long]$idleAt) / 1e7) -le 3600) }
+                        $cap = Get-SettleCapSeconds $Ranking $tailSec $priorLoud
+                        $store = $true
+                        if ($cpu -lt $lim) {
+                            # quiet: the tail is over. Measured when the probe before saw this close's tail (Settling, from this close): the time since the close is the tail.
+                            if ($since -lt $cap -and $old -and "$($old.Settling)" -eq '1' -and "$($old.SettleFrom)" -eq "$lastClose") { $tailSec = "$([int][Math]::Round([Math]::Min($since, $hard)))" }
+                        } elseif ($since -lt $cap) { $store = $false }
+                        else {
+                            $prevN = ConvertTo-BoundedNumber $prevCpu 0 100
+                            if ($null -ne $prevN -and $cpu -le $prevN - 2 -and $since -lt $hard) { $store = $false }
+                            elseif ($since -le $cap + (Get-ProbeTrustSeconds)) {
+                                $tn = ConvertTo-BoundedNumber $tailSec 0 1e5
+                                if ($cap -ge $hard - 0.5) { $tailSec = '' }
+                                elseif ($null -ne $tn -and $tn -gt 0) { $tailSec = "$([int][Math]::Round([Math]::Min($since, $hard / 1.5)))" }
+                            }
+                        }
+                        if ($store) { $idleCpu = "$($p.CpuPct)"; $idleAt = "$probeStart"; $settling = ''; $settleFrom = '' } else { $settling = '1'; $settleFrom = "$lastClose" }
+                    } elseif ($p.Ok) { $settling = ''; $settleFrom = '' }
+                } elseif ($p.Ok) { $settling = ''; $settleFrom = '' }
+                $o = [ordered]@{ Time = $wroteAt; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; PrevCpuPct = $prevCpu; IdleCpuPct = $idleCpu; IdleCpuAt = $idleAt; Settling = $settling; SettleFrom = $settleFrom; TailSeconds = $tailSec; Rustc = "$($p.Rustc)"; Toolchains = $tcs; ToolchainTimes = $tts; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)"
                     # what the live runs there use (the probe's `run=` lines), the Windows commit headroom and the macOS memory pressure: measured, no decision reads them yet
-                    CommitFreeGb = "$($p.CommitFreeGb)"; MemPressure = "$($p.MemPressure)"; Runs = @($p.Runs | Where-Object { $_ } | ForEach-Object { [ordered]@{ Id = "$($_.Id)"; MemMb = [double]$_.MemMb; MemMax60Mb = [double]$_.MemMax60Mb; PeakMb = [double]$_.PeakMb; Cores30 = [double]$_.Cores30; RunSec = [double]$_.RunSec } }) }
+                    CommitFreeGb = "$($p.CommitFreeGb)"; MemPressure = "$($p.MemPressure)"; Runs = @($p.Runs | Where-Object { $_ } | ForEach-Object { [ordered]@{ Id = "$($_.Id)"; MemMb = (ConvertTo-RunFigure $_.MemMb); MemMax60Mb = (ConvertTo-RunFigure $_.MemMax60Mb); PeakMb = (ConvertTo-RunFigure $_.PeakMb); Cores30 = (ConvertTo-RunFigure $_.Cores30); RunSec = (ConvertTo-RunFigure $_.RunSec) } }) }
                 # a write that keeps failing (a reader holds the file ~2 s) must not end the job: the probe answer is still good, only not shared
                 try { Write-AtomicText $path ($o | ConvertTo-Json -Compress) } catch { }
                 return [pscustomobject]$o
@@ -645,7 +694,8 @@ function Get-BlockedSeconds([hashtable]$c) {
     if ($null -ne $c.UnreachableSeconds) { return [int]$c.UnreachableSeconds }
     if ("$env:MQ_BLOCKED_SECONDS" -match '^\d+$') { return [int]$env:MQ_BLOCKED_SECONDS }
     if ("$env:MQ_UNREACHABLE_SECONDS" -match '^\d+$') { return [int]$env:MQ_UNREACHABLE_SECONDS }
-    if ($c.Ranking -is [hashtable] -and $c.Ranking.Jobs -is [hashtable] -and $null -ne $c.Ranking.Jobs.BlockedSeconds) { return [int]$c.Ranking.Jobs.BlockedSeconds }
+    # (a BlockedSeconds that is text, as '30m', is the default: Get-RankingWarnings names it)
+    if ($c.Ranking -is [hashtable] -and $c.Ranking.Jobs -is [hashtable]) { $bn = ConvertTo-BoundedNumber $c.Ranking.Jobs.BlockedSeconds 0 1e9; if ($null -ne $bn) { return [int]$bn } }
     1800
 }
 # The total cap of a job's wait, always more than 0 (no job waits for ever): the first source that gives a number above 0, else 21600. A 0 (or less, or text) in a source
@@ -689,6 +739,68 @@ function Get-AssignmentSignature([object[]]$tickets, [object[]]$states, $names, 
     }
     [void]$sb.Append('|').Append((Format-SignatureValue $durs))
     $sb.ToString()
+}
+# ---- the shared assignment of a round ----
+# Every waiting process works out the same assignment from the same files, so with N waiting jobs the work was done N times (40 waiting jobs cost about 4.7 cores). One process works the
+# round out and writes it, with the hash of its signature (Get-AssignmentSignature), to `queue\assign.json` (the whole queue's answer: Assign, Why, and the estimates the admission reuses);
+# the others read it and recompute only when their signature differs (the files changed under them). The file is written under `queue\assign.lock` (FileShare None: the OS frees it when
+# its holder dies, however it dies), taken once per round with no wait: a process that does not get it polls for the file at most Get-SharedRoundWaitMs (5 s), then works the round out itself
+# as before, so a hung holder stalls nobody. Nothing here decides admission: Invoke-Admission re-checks the room under the machine's lock, so a shared answer that is a round old admits nothing
+# the room would refuse.
+function Get-SharedRoundWaitMs { 5000 }
+function Get-TextHash([string]$text) { $sha = [Security.Cryptography.SHA1]::Create(); try { [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '') } finally { $sha.Dispose() } }
+# The shared answer for the round whose signature hash is $hash, or $null (no file, a torn or corrupt one, another round's): @{ Res = @{ Assign; Why; Hold; Jumped }; Est }.
+function Read-SharedAssignment([string]$dir, [string]$hash) {
+    $j = Read-JsonFile (Join-Path $dir 'queue\assign.json')
+    if (-not $j -or "$($j.Sig)" -ne $hash) { return $null }
+    try {
+        $assign = @{}; foreach ($e in @($j.Assign)) { if ($e -and "$($e.Id)" -and "$($e.Machine)") { $assign["$($e.Id)"] = "$($e.Machine)" } }
+        $why = @{}; foreach ($e in @($j.Why)) { if ($e -and "$($e.Id)") { if (-not $why.ContainsKey("$($e.Id)")) { $why["$($e.Id)"] = @{} }; if ("$($e.Machine)") { $why["$($e.Id)"]["$($e.Machine)"] = "$($e.Text)" } } }
+        $est = @{}
+        foreach ($e in @($j.Est)) {
+            if (-not $e -or -not "$($e.Key)") { continue }
+            if (-not "$($e.Machine)") { $est["$($e.Key)"] = $null; continue }
+            $sec = 0.0; if (-not [double]::TryParse("$($e.Seconds)", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$sec)) { return $null }
+            $est["$($e.Key)"] = @{ Machine = "$($e.Machine)"; Seconds = $sec }
+        }
+        @{ Res = @{ Assign = $assign; Why = $why; Hold = @{}; Jumped = @{} }; Est = $est }
+    } catch { $null }
+}
+function Write-SharedAssignment([string]$dir, [string]$hash, $res, $est) {
+    $o = [ordered]@{ Sig = $hash; At = [DateTime]::UtcNow.Ticks; By = $PID
+        Assign = @($res.Assign.Keys | Sort-Object | ForEach-Object { [ordered]@{ Id = "$_"; Machine = "$($res.Assign[$_])" } })
+        Why = @($res.Why.Keys | Sort-Object | ForEach-Object { $id = $_; $w = $res.Why[$id]; $any = $false; foreach ($mn in @($w.Keys | Where-Object { "$_" -notlike '_*' } | Sort-Object)) { $any = $true; [ordered]@{ Id = "$id"; Machine = "$mn"; Text = "$($w[$mn])" } }; if (-not $any) { [ordered]@{ Id = "$id"; Machine = ''; Text = '' } } })
+        Est = @($est.Keys | Sort-Object | ForEach-Object { $v = $est[$_]; if ($v) { [ordered]@{ Key = "$_"; Machine = "$($v.Machine)"; Seconds = ([double]$v.Seconds).ToString('R', [Globalization.CultureInfo]::InvariantCulture) } } else { [ordered]@{ Key = "$_"; Machine = ''; Seconds = '' } } }) }
+    Write-AtomicText (Join-Path $dir 'queue\assign.json') ($o | ConvertTo-Json -Compress -Depth 4)
+}
+# The assignment of the round with signature $sig: the shared one when its file has it, else worked out by $compute (scriptblock $est -> the whole queue's Get-Assignments result, $est
+# filled with the estimates) and shared. Returns @{ Res; Est; Shared }. Never waits more than Get-SharedRoundWaitMs; a lock or file that cannot be used means the round is worked out here.
+function Get-SharedRound([string]$dir, [string]$sig, [scriptblock]$compute) {
+    $hash = Get-TextHash $sig
+    $path = Join-Path $dir 'queue\assign.json'
+    $r = Read-SharedAssignment $dir $hash
+    if ($r) { return @{ Res = $r.Res; Est = $r.Est; Shared = $true } }
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $stamp0 = [IO.File]::GetLastWriteTimeUtc($path).Ticks
+    while ($true) {
+        $lock = $null
+        try { $lock = New-Object IO.FileStream (Join-Path $dir 'queue\assign.lock'), 'OpenOrCreate', 'ReadWrite', 'None' }
+        catch { if (-not (Test-FileContention $_)) { break } }      # (a lock that cannot be made at all: no sharing, the round is worked out here)
+        if ($lock) {
+            try {
+                $r = Read-SharedAssignment $dir $hash; if ($r) { return @{ Res = $r.Res; Est = $r.Est; Shared = $true } }
+                $est = @{}; $res = & $compute $est
+                try { Write-SharedAssignment $dir $hash $res $est } catch { }      # (not shared when it cannot be written: the answer is still ours)
+                return @{ Res = $res; Est = $est; Shared = $false }
+            } finally { $lock.Dispose() }
+        }
+        # another process works the round out: wait for its file (a stat per poll, the file is read only when it changed), no longer than the bound
+        if ($sw.ElapsedMilliseconds -ge (Get-SharedRoundWaitMs)) { break }
+        Start-Sleep -Milliseconds 100
+        $stamp = [IO.File]::GetLastWriteTimeUtc($path).Ticks
+        if ($stamp -ne $stamp0) { $stamp0 = $stamp; $r = Read-SharedAssignment $dir $hash; if ($r) { return @{ Res = $r.Res; Est = $r.Est; Shared = $true } } }
+    }
+    $est = @{}; $res = & $compute $est
+    @{ Res = $res; Est = $est; Shared = $false }
 }
 # A not-free reason (Get-MachineFree's text) that is not load: the machine is out of reach, short of disk, flagged busy for a while, on battery or in maintenance. Load (a busy
 # CPU, a full machine) is not: it ends when the other jobs do.
@@ -772,7 +884,10 @@ function Invoke-JobQueue([hashtable]$c) {
             $c.RunDurationsNow = $durs
             $states = @(); $why = @{}; $probes = @{}; $freeMap = @{}; $freeShared = @{}
             Set-RankingNeedStore $c.Ranking $dir      # (what each waiting command used before: Get-TicketNeed reads it from the ranking)
-            $fb = if ($env:MQ_FALLBACK_SECONDS) { [int]$env:MQ_FALLBACK_SECONDS } elseif ($c.Ranking.ContainsKey('FallbackSeconds')) { [int]$c.Ranking.FallbackSeconds } else { 180 }     # (the env shortens it for the self test)
+            # (the env shortens it for the self test; a FallbackSeconds that is text is the default, 180: Get-RankingWarnings names it)
+            $fb = 180
+            $fbn = ConvertTo-BoundedNumber $env:MQ_FALLBACK_SECONDS 0 1e9; if ($null -eq $fbn -and $c.Ranking.ContainsKey('FallbackSeconds')) { $fbn = ConvertTo-BoundedNumber $c.Ranking.FallbackSeconds 0 1e9 }
+            if ($null -ne $fbn) { $fb = [int]$fbn }
             $nowT = $now.ToUniversalTime().Ticks
             foreach ($m in $usable) {
                 if (-not $want[$m.Name]) { continue }
@@ -842,7 +957,15 @@ function Invoke-JobQueue([hashtable]$c) {
             # the same tickets, probes, leases and rooms (Get-AssignmentSignature) in the same 5 s of the wall clock; a round where the dispatcher's admission hook was asked is never reused
             # (its answer is the hook's, not the files').
             $sig = Get-AssignmentSignature $tickets $states $names $nowT $durs
+            # With no dispatcher admission hook the round is the same for every waiting process: one works the whole queue out and shares it (Get-SharedRound), the others read it. With a hook
+            # the answer is the hook's too (asked per ticket, never shared), so each process works out its own as far as its own ticket.
+            $hooked = [bool]($c.DispatcherAdmission -or (Get-ProjectHook $c.Ranking 'Test-DispatcherAdmission'))
             if ($asg.Res -and $asg.Sig -eq $sig) { $res = $asg.Res; $c.EstCache = $asg.Est }
+            elseif (-not $hooked) {
+                $sh = Get-SharedRound $dir $sig { param($est) Get-Assignments $tickets $states $c.Ranking $names $now $durs $est }
+                $res = $sh.Res; $c.EstCache = $sh.Est
+                $asg = @{ Sig = $sig; Res = $res; Est = $c.EstCache }
+            }
             else {
                 $c.EstCache = @{}
                 $res = Get-Assignments $tickets $states $c.Ranking $names $now $durs $c.EstCache '' "$($ticket.Id)"
@@ -1039,9 +1162,13 @@ function Invoke-JobQueue([hashtable]$c) {
             }
             Start-Sleep -Milliseconds ([int]$c.PollMs)
         }
+    } catch {
+        # a throw out of the loop (a bug, a state file nobody foresaw): the journal keeps its cause, not an empty reason; the error goes on to the caller as before. Ctrl+C is no error.
+        if ($_.Exception -isnot [Management.Automation.PipelineStoppedException]) { try { $jr.Err = "$(Format-MqOneLine $_.Exception.Message)" } catch { } }
+        throw
     } finally {
-        # no result (Ctrl+C, a throw): the journal says stopped; a normal end has written its own
-        if ($jr.Entry -and -not $jr.Done) { & $jEnd $null 'stopped' '' }
+        # no result (Ctrl+C, a throw): the journal says stopped, with the error's text when there was one; a normal end has written its own
+        if ($jr.Entry -and -not $jr.Done) { & $jEnd $null 'stopped' "$($jr.Err)" }
         Remove-Ticket $dir $ticket
     }
 }

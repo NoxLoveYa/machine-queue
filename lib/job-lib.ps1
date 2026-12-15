@@ -476,7 +476,9 @@ function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [date
         if (-not $wid) { return (& $no 'toolchain missing' $true) }
         if ($wid -ne $toolchain) { return (& $no 'toolchain differs from the controller' $true) }
     }
-    if ($probe.FreeGb -ne $null -and "$($probe.FreeGb)" -ne '' -and [int]$probe.FreeGb -lt [int]$t.MinFreeGb) { return (& $no "disk: $($probe.FreeGb) GB free") }
+    # (a FreeGb that is no number, or no plausible one, is no disk check; a MinFreeGb that is no number is the default, 20: Get-RankingWarnings names it)
+    $fg = ConvertTo-BoundedNumber $probe.FreeGb 0 1e9
+    if ($null -ne $fg -and [Math]::Round($fg) -lt [Math]::Round((ConvertTo-NumberOrDefault $t.MinFreeGb 20))) { return (& $no "disk: $($probe.FreeGb) GB free") }
     # A heavy run there (the machine's `Heavy` key) does not make the machine not free: its memory and threads are RESERVED in the room (Get-MachineRoom), and
     # only a job that needs the whole machine waits for it (Test-JobFits).
     if ($probe.Ac -eq 'no') { return (& $no 'on battery') }
@@ -546,6 +548,19 @@ function ConvertTo-OptionalNumber($v) {
     if ([double]::TryParse($s, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { return $d }
     $null
 }
+# A number read from a file another process wrote (a probe, a lease), as a finite double within [$min, $max], else $null (text, NaN, an infinity, a number out of range, a list, a flag):
+# no reader may throw on a wrong-typed field, and none may let 1e300 through to its arithmetic.
+function ConvertTo-BoundedNumber($v, [double]$min, [double]$max) {
+    $d = ConvertTo-OptionalNumber $v
+    if ($null -eq $d -or [double]::IsNaN($d) -or [double]::IsInfinity($d) -or $d -lt $min -or $d -gt $max) { return $null }
+    $d
+}
+# A ranking knob that is a finite number, else $default (a typo such as '2m' never throws in the queue: Get-RankingWarnings names it).
+function ConvertTo-NumberOrDefault($v, [double]$default) {
+    $d = ConvertTo-OptionalNumber $v
+    if ($null -eq $d -or [double]::IsNaN($d) -or [double]::IsInfinity($d)) { return $default }
+    $d
+}
 function ConvertTo-OptionalTicks($v) { if ($null -ne $v -and "$v" -match '^\d{1,18}$') { [long]"$v" } else { [long]0 } }      # (18 digits: a 19-digit number may be over a long's range)
 # A ticket's `Time` (UTC ticks): a number (a double from arithmetic with 1e7 as well as a long), or text of up to 18 digits; anything else reads as 0, so no order or age ever throws on it.
 function ConvertTo-TicketTime($v) {
@@ -556,7 +571,7 @@ function ConvertTo-TicketTime($v) {
 function Format-Gb([double]$v) { ([Math]::Round($v, 1)).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture) }
 # The most jobs a machine runs at once (the machines file's MaxJobs; its older name Slots counts as MaxJobs; else 1).
 function Get-MachineCap($m) {
-    foreach ($k in 'MaxJobs', 'Slots') { $v = ConvertTo-OptionalNumber (Get-MachineProp $m $k); if ($null -ne $v -and $v -ge 1) { return [int]$v } }
+    foreach ($k in 'MaxJobs', 'Slots') { $v = ConvertTo-BoundedNumber (Get-MachineProp $m $k) 0 1e5; if ($null -ne $v -and $v -ge 1) { return [int]$v } }
     1
 }
 # The dispatcher has no resource model: one job (its admission hook is the slot), Needs are ignored there.
@@ -565,8 +580,8 @@ function Get-MachineCap($m) {
 function Test-SelfTestAllowed([bool]$local) { $local -or [bool]"$env:MQ_REMOTE_RUN" }
 function Test-NoResourceModel($m) { (-not $m) -or (Get-MachineProp $m 'Transport') -eq 'self' -or [bool](Get-MachineProp $m 'IsDispatcher') }
 function Get-HoldSeconds($Ranking) {
-    if ($env:MQ_HOLD_SECONDS) { return [double]$env:MQ_HOLD_SECONDS }
-    if ($Ranking.Jobs -and $null -ne $Ranking.Jobs.HoldSeconds) { return [double]$Ranking.Jobs.HoldSeconds }
+    $e = ConvertTo-OptionalNumber $env:MQ_HOLD_SECONDS; if ($null -ne $e -and -not [double]::IsNaN($e) -and -not [double]::IsInfinity($e)) { return $e }
+    if ($Ranking.Jobs) { return (ConvertTo-NumberOrDefault $Ranking.Jobs.HoldSeconds 120.0) }
     120.0
 }
 # Seconds a job needs to reach its peak memory: a job admitted that recently before a probe started is not yet at its reservation in that probe.
@@ -577,15 +592,15 @@ function Get-HoldSeconds($Ranking) {
 function Get-HeavyReserve($Ranking, $probe = $null, $m = $null) {
     $mh = Get-MachineProp $m 'Heavy'; if ($mh -isnot [hashtable]) { $mh = @{} }
     $g = $null; if ($Ranking.Jobs -and $Ranking.Jobs.Heavy -is [hashtable]) { $g = $Ranking.Jobs.Heavy }
-    $pick = { param($key, $dflt) if ($mh.ContainsKey($key) -and $null -ne $mh[$key]) { return [double]$mh[$key] }; if ($g -and $g.ContainsKey($key) -and $null -ne $g[$key]) { return [double]$g[$key] }; [double]$dflt }
+    $pick = { param($key, $dflt) if ($mh.ContainsKey($key)) { $v = ConvertTo-BoundedNumber $mh[$key] 0 1e9; if ($null -ne $v) { return $v } }; if ($g -and $g.ContainsKey($key)) { $v = ConvertTo-BoundedNumber $g[$key] 0 1e9; if ($null -ne $v) { return $v } }; [double]$dflt }
     $mem = & $pick 'MemGb' 8.0; $thr = & $pick 'Threads' 4
-    $ph = ConvertTo-OptionalNumber (Get-MachineProp $probe 'HeavyHeap'); $pc = ConvertTo-OptionalNumber (Get-MachineProp $probe 'HeavyCpu')
+    $ph = ConvertTo-BoundedNumber (Get-MachineProp $probe 'HeavyHeap') 0 1e6; $pc = ConvertTo-BoundedNumber (Get-MachineProp $probe 'HeavyCpu') 0 4096
     if ($null -ne $ph -and $ph -gt 0) { $mem = [double]$ph }
     if ($null -ne $pc -and $pc -ge 1) { $thr = [double]$pc }
     @{ MemGb = $mem; Threads = [int]$thr }
 }
 function Get-RampSeconds($Ranking) {
-    if ($Ranking.Jobs -and $null -ne $Ranking.Jobs.RampSeconds) { return [double]$Ranking.Jobs.RampSeconds }
+    if ($Ranking.Jobs) { return (ConvertTo-NumberOrDefault $Ranking.Jobs.RampSeconds 120.0) }
     120.0
 }
 # The learning knobs: the ranking's Jobs.Learn over their defaults (docs/scheduler.md, "Learned reservations"). Enabled = $false: the class table only (a rollback with no code
@@ -614,7 +629,7 @@ function Read-LearnConfig($Ranking) {
                 $min = if ($k -eq 'Window') { 1.0 } else { 0.0 }
                 if ($ok -and ([double]::IsNaN($d) -or [double]::IsInfinity($d) -or $d -lt $min)) { $ok = $false }
                 # (a count too big for the store's arithmetic would turn the learning off silently: Window at most 1000, MaxAgeDays at most 10 years; the value is cut, learning stays on)
-                if ($ok -and $k -eq 'Window') { $d = [Math]::Min($d, 1000.0) } elseif ($ok -and $k -eq 'MaxAgeDays') { $d = [Math]::Min($d, 3650.0) }
+                if ($ok -and $k -eq 'Window') { $d = [Math]::Min($d, 1000.0) } elseif ($ok -and $k -eq 'MaxAgeDays') { $d = [Math]::Min($d, 3650.0) } elseif ($ok) { $d = [Math]::Min($d, 1e9) }      # (every count is read with [int]: 1e300 would throw)
                 if ($ok) { $c[$k] = $d }
             }
             if (-not $ok) { $bad += "ranking: Jobs.Learn.$k = '$v' is not a valid value: the default ($($c[$k])) applies" }
@@ -643,25 +658,39 @@ function Get-IdleCpuTrustSeconds($Ranking) {
     if ($null -eq $v -or [double]::IsNaN($v) -or $v -le 0) { return 600.0 }
     [double]$v
 }
-# Free.SettleSeconds (default 120, at most 3600): after one of our leases closed, the probe's CPU may still be the tail of that job for this long (Get-ProbeCached stores no clean reading
-# inside the window). A value that is no number or not positive is the default.
+# Free.SettleSeconds (default 120, at most 3600): after one of our leases closed, the probe's CPU may still be the tail of that job: Get-ProbeCached stores no clean reading until the CPU is
+# quiet or this long has passed (the floor of the cap; Get-SettleCapSeconds). A value that is no number or not positive is the default.
 function Get-SettleSeconds($Ranking) {
     $v = $null; if ($Ranking -is [hashtable] -and $Ranking.Free -is [hashtable] -and $Ranking.Free.ContainsKey('SettleSeconds')) { $v = ConvertTo-OptionalNumber $Ranking.Free.SettleSeconds }
     if ($null -eq $v -or [double]::IsNaN($v) -or [double]::IsInfinity($v) -or $v -le 0) { return 120.0 }
     [Math]::Min([double]$v, 3600.0)
 }
+# The settle after one of our leases closed ends on QUIET, not on a fixed time (Get-ProbeCached): the probes stay `Settling` until the CPU reads under Free.ExclusiveCpuIdle, or until the cap
+# below, counted from the last close. The hard limit, max(600, SettleSeconds), is the longest any settle lasts: no wait here is longer, whatever the tail does.
+function Get-SettleHardSeconds($Ranking) { [Math]::Max(600.0, (Get-SettleSeconds $Ranking)) }
+# The cap of one settle (seconds after the last close): max(SettleSeconds, 1.5 x the last tail measured on this machine, up to the hard limit), where the tail is how long the CPU stayed over the
+# limit after a close (the probe file's `TailSeconds`: a scan of fresh build output by an antivirus can take 150 s and more). With no tail measured yet: the hard limit when the last clean CPU reading
+# was quiet (or none: the load after the close is then taken for our tail), SettleSeconds when it was loud ($priorLoud: the machine carries a load that is not ours, the wait would be for nothing).
+function Get-SettleCapSeconds($Ranking, $tailSeconds, [bool]$priorLoud) {
+    $settle = Get-SettleSeconds $Ranking; $hard = Get-SettleHardSeconds $Ranking
+    $tail = ConvertTo-BoundedNumber $tailSeconds 0 1e5
+    if ($null -ne $tail -and $tail -gt 0) { return [Math]::Max($settle, [Math]::Min($hard, 1.5 * $tail)) }
+    if ($priorLoud) { return $settle }
+    $hard
+}
 # The capacity of a machine: @{ MemGb; Cpus; KeepFreeGb } (MemGb, Cpus: $null = unknown). The machines file's MemGb / Threads win over what the
 # probe reports (MemTotalGb, Cpus); KeepFreeGb = the file's, else the default of the machine's OS (Free.KeepFreeGb: macos 2,
 # windows 6), else Free.MinFreeMemGb.
 function Get-MachineCapacity($probe, $m, $Ranking) {
-    $mem = ConvertTo-OptionalNumber (Get-MachineProp $m 'MemGb'); if ($null -eq $mem) { $mem = ConvertTo-OptionalNumber (Get-MachineProp $probe 'MemTotalGb') }
-    $cpu = ConvertTo-OptionalNumber (Get-MachineProp $m 'Threads'); if ($null -eq $cpu) { $cpu = ConvertTo-OptionalNumber (Get-MachineProp $probe 'Cpus') }
+    # (the probe's figures are bounded: a text, NaN or absurd MemTotalGb or Cpus is no figure, the capacity is then unknown)
+    $mem = ConvertTo-BoundedNumber (Get-MachineProp $m 'MemGb') 0 1e6; if ($null -eq $mem) { $mem = ConvertTo-BoundedNumber (Get-MachineProp $probe 'MemTotalGb') 0 1e6 }
+    $cpu = ConvertTo-BoundedNumber (Get-MachineProp $m 'Threads') 0 4096; if ($null -eq $cpu) { $cpu = ConvertTo-BoundedNumber (Get-MachineProp $probe 'Cpus') 0 4096 }
     if ($null -ne $mem -and $mem -le 0) { $mem = $null }
     if ($null -ne $cpu -and $cpu -lt 1) { $cpu = $null }
-    $keep = ConvertTo-OptionalNumber (Get-MachineProp $m 'KeepFreeGb')
+    $keep = ConvertTo-BoundedNumber (Get-MachineProp $m 'KeepFreeGb') 0 1e6
     if ($null -eq $keep) {
         $byOs = $Ranking.Free.KeepFreeGb; $os = "$(Get-MachineProp $m 'Os')"
-        $keep = if ($byOs -and $os -and $byOs.ContainsKey($os)) { [double]$byOs[$os] } else { [double]$Ranking.Free.MinFreeMemGb }
+        $keep = if ($byOs -and $os -and $byOs.ContainsKey($os)) { ConvertTo-NumberOrDefault $byOs[$os] 6 } else { ConvertTo-NumberOrDefault $Ranking.Free.MinFreeMemGb 8 }
     }
     @{ MemGb = $mem; Cpus = $(if ($null -ne $cpu) { [int]$cpu } else { $null }); KeepFreeGb = [double]$keep }
 }
@@ -673,7 +702,7 @@ function Get-ThreadShare([double]$share, $cap, $threads = $null) {
 # The thread setting of a table entry layered on $spec (@{ Share; Threads }, one of them $null): the entry's Threads (an absolute count) wins over its Share, either
 # replaces what $spec held, an entry with neither leaves $spec as it was.
 # A Threads or Share that is not a finite number is ignored here (the setting below it stands) and named by Get-RankingWarnings: a typo in the ranking never throws in the queue.
-function ConvertTo-ThreadNumber($v) { $d = ConvertTo-OptionalNumber $v; if ($null -ne $d -and ([double]::IsNaN($d) -or [double]::IsInfinity($d))) { return $null }; $d }
+function ConvertTo-ThreadNumber($v) { $d = ConvertTo-OptionalNumber $v; if ($null -ne $d -and ([double]::IsNaN($d) -or [double]::IsInfinity($d))) { return $null }; if ($null -ne $d) { $d = [Math]::Max(-1e6, [Math]::Min(1e6, $d)) }; $d }
 function Update-ThreadSpec($spec, $entry) {
     if (-not $entry) { return $spec }
     $t = ConvertTo-ThreadNumber $entry.Threads; $s = ConvertTo-ThreadNumber $entry.Share
@@ -683,13 +712,13 @@ function Update-ThreadSpec($spec, $entry) {
 }
 function Get-SpecThreads($spec, $cap) { if ($cap.Cpus) { Get-ThreadShare $(if ($null -ne $spec.Share) { $spec.Share } else { 0.0 }) $cap $spec.Threads } else { 0 } }
 function Get-ThreadLimit($cap, $Ranking) {
-    $over = 1.0; if ($Ranking.Jobs -and $null -ne $Ranking.Jobs.ThreadOvercommit) { $over = [double]$Ranking.Jobs.ThreadOvercommit }
+    $over = 1.0; if ($Ranking.Jobs) { $over = [Math]::Min(1000.0, [Math]::Max(0.0, (ConvertTo-NumberOrDefault $Ranking.Jobs.ThreadOvercommit 1.0))) }
     [Math]::Max(1, [int][Math]::Floor([int]$cap.Cpus * $over + 1e-9))
 }
 # What the Default entry (a class without a Needs entry, a run no lease knows) reserves on the machine: @{ MemGb; Threads }.
 function Get-DefaultNeed($m, $cap, $Ranking) {
     $mem = 6.0; $spec = Get-DefaultThreadSpec $Ranking
-    if ($Ranking.Jobs -and $Ranking.Jobs.Default -and $null -ne $Ranking.Jobs.Default.MemGb) { $mem = [double]$Ranking.Jobs.Default.MemGb }
+    if ($Ranking.Jobs -and $Ranking.Jobs.Default) { $mem = ConvertTo-NumberOrDefault $Ranking.Jobs.Default.MemGb 6.0 }
     @{ MemGb = $mem; Threads = Get-SpecThreads $spec $cap }
 }
 # Jobs.Default's thread setting: Threads (absolute) or Share (of the CPUs); with neither, 2 threads.
@@ -719,15 +748,15 @@ function Get-JobNeed([string]$class, $m, $Ranking, $cap = $null, $Estimate = $nu
     # Exclusive: the whole machine, before any learned branch (the gate's timing stays as measured); its start floor stays the table's
     if ($entry -and $entry.ContainsKey('Exclusive') -and $entry.Exclusive) {
         $floor = $def.MemGb
-        if ($entry.ContainsKey('MemGb')) { $floor = [double]$entry.MemGb; if ($cap.MemGb) { $floor = [Math]::Min($floor, [Math]::Max(0.0, [double]$cap.MemGb - [double]$cap.KeepFreeGb)) } }
+        if ($entry.ContainsKey('MemGb')) { $floor = ConvertTo-NumberOrDefault $entry.MemGb $floor; if ($cap.MemGb) { $floor = [Math]::Min($floor, [Math]::Max(0.0, [double]$cap.MemGb - [double]$cap.KeepFreeGb)) } }
         $xt = $(if ($cap.Cpus) { [int]$cap.Cpus } else { 0 })
         return @{ MemGb = $(if ($cap.MemGb) { [double]$cap.MemGb } else { 0.0 }); MinMemGb = [double]$floor; Threads = $xt; Grant = $xt; Exclusive = $true; Whole = $true; From = 'class'; Runs = 0; Match = '' }
     }
     $mem = $def.MemGb; $spec = Get-DefaultThreadSpec $Ranking; $from = if ($entry) { 'class' } else { 'default' }
-    if ($entry) { if ($entry.ContainsKey('MemGb')) { $mem = [double]$entry.MemGb }; $spec = Update-ThreadSpec $spec $entry }
+    if ($entry) { if ($entry.ContainsKey('MemGb')) { $mem = ConvertTo-NumberOrDefault $entry.MemGb $mem }; $spec = Update-ThreadSpec $spec $entry }
     $table = $Ranking.Classes[$class]
     $name = Get-MachineProp $m 'Name'
-    if ($table -and $name -and $table.ContainsKey($name)) { $e = $table[$name]; if ($e.ContainsKey('MemGb')) { $mem = [double]$e.MemGb; $from = 'class' }; if ($null -ne $e.Share -or $null -ne $e.Threads) { $from = 'class' }; $spec = Update-ThreadSpec $spec $e }
+    if ($table -and $name -and $table.ContainsKey($name)) { $e = $table[$name]; if ($e.ContainsKey('MemGb')) { $mem = ConvertTo-NumberOrDefault $e.MemGb $mem; $from = 'class' }; if ($null -ne $e.Share -or $null -ne $e.Threads) { $from = 'class' }; $spec = Update-ThreadSpec $spec $e }
     $threads = Get-SpecThreads $spec $cap
     # What the command used before (Get-NeedEstimate; the caller's, per ticket): its memory replaces the table's (it may be above it: reserving less than a job has used is how a
     # machine runs out of memory), its cores shrink the thread RESERVATION. The thread GRANT (CARGO_BUILD_JOBS, RUST_TEST_THREADS) is not learned: it stays the class's share.
@@ -768,12 +797,12 @@ function Get-NeedTableEntry([string]$class, $m, $Ranking) {
     if (Test-NoResourceModel $m) { return @{ Gb = $null; Key = '-'; Metric = $metric; Whole = $false; Default = $false } }
     $entry = $null; if ($Ranking.Needs -and $Ranking.Needs.ContainsKey($class)) { $entry = $Ranking.Needs[$class] }
     if ($entry -and $entry.ContainsKey('Exclusive') -and $entry.Exclusive) { return @{ Gb = $null; Key = 'whole machine'; Metric = $metric; Whole = $true; Default = $false } }
-    $gb = 6.0; if ($Ranking.Jobs -and $Ranking.Jobs.Default -and $null -ne $Ranking.Jobs.Default.MemGb) { $gb = [double]$Ranking.Jobs.Default.MemGb }
+    $gb = 6.0; if ($Ranking.Jobs -and $Ranking.Jobs.Default) { $gb = ConvertTo-NumberOrDefault $Ranking.Jobs.Default.MemGb 6.0 }
     $key = 'Jobs.Default.MemGb'; $isDefault = $true
-    if ($entry -and $entry.ContainsKey('MemGb')) { $gb = [double]$entry.MemGb; $key = "Needs.$class.MemGb"; $isDefault = $false }
+    if ($entry -and $entry.ContainsKey('MemGb')) { $gb = ConvertTo-NumberOrDefault $entry.MemGb $gb; $key = "Needs.$class.MemGb"; $isDefault = $false }
     $table = $null; if ($Ranking.Classes -and $Ranking.Classes.ContainsKey($class)) { $table = $Ranking.Classes[$class] }
     $name = Get-MachineProp $m 'Name'
-    if ($table -and $name -and $table.ContainsKey($name) -and $table[$name].ContainsKey('MemGb')) { $gb = [double]$table[$name].MemGb; $key = "Classes.$class.$name.MemGb"; $isDefault = $false }
+    if ($table -and $name -and $table.ContainsKey($name) -and $table[$name].ContainsKey('MemGb')) { $gb = ConvertTo-NumberOrDefault $table[$name].MemGb $gb; $key = "Classes.$class.$name.MemGb"; $isDefault = $false }
     @{ Gb = $gb; Key = $key; Metric = $metric; Whole = $false; Default = $isDefault }
 }
 # The live-run lines of a probe (L1: `Runs`, [{ Id; MemMb; MemMax60Mb; PeakMb; Cores30; RunSec }]) as plain numbers: @{ Id; MemMb; PeakMb; Cores30; RunSec }. A line with no id, or
@@ -783,9 +812,10 @@ function Get-ProbeRunList($probe) {
     foreach ($r in @(Get-Field $probe 'Runs')) {
         if ($null -eq $r) { continue }
         $id = "$(Get-Field $r 'Id')"; if (-not $id) { continue }
-        $mem = ConvertTo-OptionalNumber (Get-Field $r 'MemMb'); $peak = ConvertTo-OptionalNumber (Get-Field $r 'PeakMb')
+        # (a figure that is no finite number, or above 1e7 -- 10 TB, 10 million cores or seconds -- is no figure)
+        $mem = ConvertTo-BoundedNumber (Get-Field $r 'MemMb') 0 1e7; $peak = ConvertTo-BoundedNumber (Get-Field $r 'PeakMb') 0 1e7
         if ($null -eq $mem -and $null -eq $peak) { continue }
-        $cores = ConvertTo-OptionalNumber (Get-Field $r 'Cores30'); $sec = ConvertTo-OptionalNumber (Get-Field $r 'RunSec')
+        $cores = ConvertTo-BoundedNumber (Get-Field $r 'Cores30') 0 1e7; $sec = ConvertTo-BoundedNumber (Get-Field $r 'RunSec') 0 1e7
         $m1 = [Math]::Max(0.0, $(if ($null -ne $mem) { $mem } else { $peak })); $p1 = [Math]::Max($m1, $(if ($null -ne $peak) { $peak } else { 0.0 }))
         $out += @{ Id = $id; MemMb = $m1; PeakMb = $p1; Cores30 = [Math]::Max(0.0, $(if ($null -ne $cores) { $cores } else { 0.0 })); RunSec = [Math]::Max(0.0, $(if ($null -ne $sec) { $sec } else { 0.0 })) }
     }
@@ -833,14 +863,15 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
     $learn = Get-LearnConfig $Ranking
     $probeStart = [long]::MaxValue; $ps = ConvertTo-OptionalTicks (Get-MachineProp $probe 'ProbeStart'); if ($ps -gt 0) { $probeStart = $ps }
     $rampFrom = if ($ps -gt 0) { $ps - [long]((Get-RampSeconds $Ranking) * 1e7) } else { [long]::MaxValue }
-    $runners = ConvertTo-OptionalNumber (Get-MachineProp $probe 'Runners'); $runners = if ($null -ne $runners) { [int]$runners } else { 0 }
+    $runners = ConvertTo-BoundedNumber (Get-MachineProp $probe 'Runners') 0 1e5; $runners = if ($null -ne $runners) { [int]$runners } else { 0 }
     $runList = @(Get-ProbeRunList $probe); $runById = @{}; foreach ($r in $runList) { $runById[$r.Id] = $r }
     $def = Get-DefaultNeed $m $cap $Ranking
     # a lease with threads = 0 was admitted while the capacity was unknown (no thread grant: cargo takes every CPU): with the capacity known now it holds all CPUs
     # A lease with no `exclusive` field was written by an older queue version (which dispatches jobs here beside this one): its need is derived from its class
     # (Needs: an Exclusive class holds the whole machine), the memory and threads it lacks too. Without a class: Default.
     # U (its run's line in the probe) counts only for a lease the probe started after, and never for an exclusive one (it holds the whole machine anyway).
-    $row = { param($l) $mem = ConvertTo-OptionalNumber (Get-MachineProp $l 'memGb'); $thr = ConvertTo-OptionalNumber (Get-MachineProp $l 'threads')
+    # (every number of a lease file is read bounded: one that is text, NaN or out of range reads as missing, never throws)
+    $row = { param($l) $mem = ConvertTo-BoundedNumber (Get-MachineProp $l 'memGb') 0 1e6; $thr = ConvertTo-BoundedNumber (Get-MachineProp $l 'threads') 0 4096
         $cls = "$(Get-MachineProp $l 'class')"; $old = $null
         if ($cls -and $null -eq (Get-MachineProp $l 'exclusive') -and -not (Test-NoResourceModel $m)) { $old = Get-JobNeed $cls $m $Ranking $cap }
         if ($null -eq $mem -and $old) { $mem = $old.MemGb }
@@ -849,7 +880,7 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
         $memN = $(if ($null -ne $mem) { [double]$mem } else { $def.MemGb })
         $excl = $(if ($old) { [bool]$old.Exclusive } else { [bool](Get-MachineProp $l 'exclusive') })
         # the threads the job may be told to use (`grant`: a learned reservation can be below it); a lease without one, an older queue version's, grants its threads
-        $gr = ConvertTo-OptionalNumber (Get-MachineProp $l 'grant'); $grantN = if ($null -ne $gr -and $gr -gt 0) { [Math]::Max([int]$gr, $thrN) } else { $thrN }
+        $gr = ConvertTo-BoundedNumber (Get-MachineProp $l 'grant') 0 4096; $grantN = if ($null -ne $gr -and $gr -gt 0) { [Math]::Max([int]$gr, $thrN) } else { $thrN }
         $adm = ConvertTo-OptionalTicks (Get-MachineProp $l 'admitted'); $rid = "$(Get-MachineProp $l 'run')"
         $u = $null; if ($learn.Live -and -not $excl -and $rid -and $adm -le $probeStart -and $runById.ContainsKey($rid)) { $u = $runById[$rid] }
         # a first run shrinks only after max(RampSeconds, 0.8 x its class's median run on this machine): the class is the lease's, none = the ramp alone
@@ -873,10 +904,10 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
     # with ProbeTerms = $false the commit headroom and the memory pressure are not read (the rollback to the decisions before the learning briefs)
     $probeTerms = [bool]$learn.ProbeTerms
     $room = @{ MemGb = $null; Threads = $null; Jobs = ($rows.Count + $orphans); Cap = $max; Exclusive = (@($rows | Where-Object { $_.Excl }).Count -gt 0); Orphans = $orphans; Known = $false
-        MemFreeGb = (ConvertTo-OptionalNumber (Get-MachineProp $probe 'MemFreeGb')); Capacity = $cap; ThreadLimit = $null; EmptyMemGb = $null; EmptyThreads = $null; Heavy = $false
-        Admitted = @($unseen | Where-Object { -not $_.Known }).Count; AdmitLimit = [int]$learn.AdmitPerProbe; CpuPct = (ConvertTo-OptionalNumber (Get-MachineProp $probe 'CpuPct')); ForeignCpuPct = $null; CpuFullPct = [double]$learn.CpuFullPct; ExclusiveCpuIdle = (Get-ExclusiveCpuIdle $Ranking)
-        CpuPrevPct = (ConvertTo-OptionalNumber (Get-MachineProp $probe 'PrevCpuPct'))
-        MemPressure = $(if ($probeTerms) { ConvertTo-OptionalNumber (Get-MachineProp $probe 'MemPressure') } else { $null }) }
+        MemFreeGb = (ConvertTo-BoundedNumber (Get-MachineProp $probe 'MemFreeGb') 0 1e6); Capacity = $cap; ThreadLimit = $null; EmptyMemGb = $null; EmptyThreads = $null; Heavy = $false
+        Admitted = @($unseen | Where-Object { -not $_.Known }).Count; AdmitLimit = [int]$learn.AdmitPerProbe; CpuPct = (ConvertTo-BoundedNumber (Get-MachineProp $probe 'CpuPct') 0 100); ForeignCpuPct = $null; CpuFullPct = [double]$learn.CpuFullPct; ExclusiveCpuIdle = (Get-ExclusiveCpuIdle $Ranking)
+        CpuPrevPct = (ConvertTo-BoundedNumber (Get-MachineProp $probe 'PrevCpuPct') 0 100)
+        MemPressure = $(if ($probeTerms) { ConvertTo-BoundedNumber (Get-MachineProp $probe 'MemPressure') 0 100 } else { $null }) }
     # a lease that closed after the probe started: the probe's CPU still holds what it used, and its reservation (the most it could have used) is no figure of it; a job that needs
     # the whole machine waits for a probe that started after it (Test-JobFits, 'waits for a fresh probe')
     $room.ClosedAfterProbe = $closedSeen.Count
@@ -891,7 +922,7 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
     $room.ForeignCpuHiPct = $room.ForeignCpuPct
     $room.IdleCpuPct = $null
     $room.Settling = ("$(Get-MachineProp $probe 'Settling')" -eq '1')
-    $idleCpu = ConvertTo-OptionalNumber (Get-MachineProp $probe 'IdleCpuPct'); $idleAt = ConvertTo-OptionalTicks (Get-MachineProp $probe 'IdleCpuAt')
+    $idleCpu = ConvertTo-BoundedNumber (Get-MachineProp $probe 'IdleCpuPct') 0 100; $idleAt = ConvertTo-OptionalTicks (Get-MachineProp $probe 'IdleCpuAt')
     if ($null -ne $idleCpu -and $idleAt -gt 0 -and $ps -gt 0) { $idleAge = ($ps - $idleAt) / 1e7; if ($idleAge -ge 0 -and $idleAge -le (Get-IdleCpuTrustSeconds $Ranking)) { $room.IdleCpuPct = [double]$idleCpu } }
     if (Test-NoResourceModel $m) { return $room }
     # a heavy run there (the probe's `heavy` field; the machine's `Heavy` key): its memory and threads are reserved, a job that needs the whole machine waits for it (Test-JobFits), the others fit around it
@@ -917,7 +948,7 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
     $terms = @()
     if ($null -ne $cap.MemGb) { $terms += ([double]$cap.MemGb - $cap.KeepFreeGb - (& $sum $rows 'EffMem') - $orphMem - $gh.MemGb) }
     if ($null -ne $room.MemFreeGb) { $terms += ($room.MemFreeGb - $cap.KeepFreeGb - $unseenMem - $headroom) }
-    $commitFree = $null; if ($probeTerms) { $commitFree = ConvertTo-OptionalNumber (Get-MachineProp $probe 'CommitFreeGb') }
+    $commitFree = $null; if ($probeTerms) { $commitFree = ConvertTo-BoundedNumber (Get-MachineProp $probe 'CommitFreeGb') 0 1e6 }
     if ($null -ne $commitFree) { $terms += ($commitFree - $cap.KeepFreeGb - $unseenMem - $headroom) }
     if ($terms.Count) { $room.MemGb = [double]($terms | Measure-Object -Minimum).Minimum }
     # the room the machine would have with none of OUR leases (the orphans stay): what a hold may count on, since a ticket that would not fit
@@ -1012,7 +1043,8 @@ function Test-RoomExclusiveCpu($room) {
     $null -ne $lim -and $null -ne $cpu -and [double]$cpu -ge [double]$lim
 }
 # The probe is the first one that saw none of ours after ours ran there (Settling) and its CPU would refuse a job that needs the whole machine: that CPU may be the tail of our own jobs
-# (a scan of fresh build output), so the job waits for the next probe (Get-ProbeCached stores the clean reading only from that one) and keeps its hold. At most one probe: ProbeSeconds.
+# (a scan of fresh build output), so the job waits for the next probe and keeps its hold, until the CPU is quiet or the settle cap passed (Get-ProbeCached, Get-SettleCapSeconds: at most
+# max(600, SettleSeconds) after the close, never longer).
 function Test-RoomWaitsToSettle($room) { [bool](Get-Field $room 'Settling') -and (Test-RoomExclusiveCpu $room) }
 # Does a foreign CPU keep a hold from being worth it (the hold decision; admission reads Test-RoomExclusiveCpu: with none of our jobs there the probe's CPU is all foreign)? While our jobs
 # run, the probe is a 2-s sample and a run line a 30-s mean, so our share is only bracketed: ForeignCpuPct (low: every seen lease at the most it could have used) and ForeignCpuHiPct (high: every
@@ -1079,10 +1111,12 @@ function Get-AttemptLimit([string]$class, [string]$machine, $Ranking) {
     $table = $Ranking.Classes[$class]
     if (-not $table -or -not $table.ContainsKey($machine)) { return 0 }
     $e = $table[$machine]
-    $limit = [double]$Ranking.Limit.Factor * [double]$e.Run + [double]$Ranking.Limit.PlusSeconds
-    if ($e.ContainsKey('Cold')) { $limit = [Math]::Max($limit, [double]$Ranking.Limit.ColdFactor * [double]$e.Cold) }
-    [int]$limit
+    $limit = (ConvertTo-NumberOrDefault $Ranking.Limit.Factor 3) * (ConvertTo-NumberOrDefault $e.Run 300) + (ConvertTo-NumberOrDefault $Ranking.Limit.PlusSeconds 120)
+    if ($e.ContainsKey('Cold')) { $limit = [Math]::Max($limit, (ConvertTo-NumberOrDefault $Ranking.Limit.ColdFactor 2) * (ConvertTo-NumberOrDefault $e.Cold 0)) }
+    [int][Math]::Min($limit, 1e9)
 }
+# A class table entry's expected seconds on a machine: Run + Sync (a Run or Sync that is no number is the default, 300 and 0: Get-RankingWarnings names it).
+function Get-ClassRunScore($e) { (ConvertTo-NumberOrDefault $e.Run 300.0) + (ConvertTo-NumberOrDefault $e.Sync 0.0) }
 
 # Seconds without any new log output after which a remote run is stopped (remote -NoProgress): the class entry's NoProgress (a long step prints
 # output when the step ends, and a cold compile is silent for minutes); 0 = the remote runner's default (300 s).
@@ -1295,7 +1329,7 @@ function Get-Placement([string]$class, [object[]]$states, $Ranking, [string[]]$e
             }
             if ($splitText -and $why -is [hashtable]) { $why['_split'] = $splitText }
             $score = 0.0
-            if ($table -and $table.ContainsKey($s.Name)) { $score = [double]$table[$s.Name].Run + [double]$table[$s.Name].Sync }
+            if ($table -and $table.ContainsKey($s.Name)) { $score = Get-ClassRunScore $table[$s.Name] }
             if ($s.Name -eq (Get-DispatcherName $Ranking)) { $score += [double](Get-DispatcherInfo $Ranking).Penalty }
             if ($score -lt $bestScore -or ($score -eq $bestScore -and $best -and $s.Name -lt $best.Name)) { $best = $s; $bestScore = $score }
         }
@@ -1339,9 +1373,9 @@ function Test-ShortJobMayJump([string]$class, $s, $holder, $Ranking, $Durations 
     # ~ProbeSeconds wait per jump, and the budget does not count it: no jump until the holder has had that probe
     if ($room -and [int](Get-Field $room 'Jobs') -eq 0 -and ([int](Get-Field $room 'ClosedAfterProbe') -gt 0 -or (Test-RoomWaitsToSettle $room))) { return $no }
     $short = 120.0; $budget = 300.0
-    if ($Ranking.Jobs -and $null -ne $Ranking.Jobs.ShortJobSeconds) { $short = [double]$Ranking.Jobs.ShortJobSeconds }
+    if ($Ranking.Jobs) { $short = ConvertTo-NumberOrDefault $Ranking.Jobs.ShortJobSeconds 120.0 }
     if ("$env:MQ_SHORT_SECONDS" -match '^\d+(\.\d+)?$') { $short = [double]$env:MQ_SHORT_SECONDS }      # (the self test's knob: 0 = no job is short, the strict hold)
-    if ($Ranking.Jobs -and $null -ne $Ranking.Jobs.JumpBudgetSeconds) { $budget = [double]$Ranking.Jobs.JumpBudgetSeconds }
+    if ($Ranking.Jobs) { $budget = ConvertTo-NumberOrDefault $Ranking.Jobs.JumpBudgetSeconds 300.0 }
     $stats = Get-RunStats $class "$($s.Name)" $Ranking $Durations
     if ([double]$stats.Median -ge $short) { return $no }
     # the budget counts the jumper's p90 (a slow run of a usually short job delays the holder by that, not by its median)
@@ -1399,7 +1433,7 @@ function Get-RunStats([string]$class, [string]$machine, $Ranking, $Durations = $
     }
     if ($null -eq $med -or $med -le 0) {
         $t = $Ranking.Classes[$class]
-        $med = if ($t -and $t.ContainsKey($machine) -and $t[$machine].ContainsKey('Run')) { [double]$t[$machine].Run } else { 300.0 }
+        $med = if ($t -and $t.ContainsKey($machine) -and $t[$machine].ContainsKey('Run')) { ConvertTo-NumberOrDefault $t[$machine].Run 300.0 } else { 300.0 }
         $p90 = $med
     }
     if ($null -eq $p90 -or $p90 -lt $med) { $p90 = $med }
@@ -1447,7 +1481,7 @@ function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durati
         $el = if ($adm -gt 0) { [Math]::Max(0.0, ($nowT - $adm) / 1e7) } else { 0.0 }
         # what the lease reserved (memGb, threads, exclusive), else its class's need
         $ln = & $needOf $cls
-        $lm = ConvertTo-OptionalNumber (Get-MachineProp $l 'memGb'); $lt = ConvertTo-OptionalNumber (Get-MachineProp $l 'threads'); $lx = Get-MachineProp $l 'exclusive'
+        $lm = ConvertTo-BoundedNumber (Get-MachineProp $l 'memGb') 0 1e6; $lt = ConvertTo-BoundedNumber (Get-MachineProp $l 'threads') 0 4096; $lx = Get-MachineProp $l 'exclusive'
         $need = @{ MemGb = $(if ($null -ne $lm) { $lm } else { $ln.MemGb }); Threads = $(if ($null -ne $lt) { [int]$lt } else { $ln.Threads }); Exclusive = $(if ($null -ne $lx) { [bool]$lx } else { [bool]$ln.Exclusive }); Whole = [bool]$ln.Whole }
         [void]$run.Add(@{ End = (Get-RemainingSeconds (& $statsOf $cls) $el); Need = $need })
     }
@@ -1691,7 +1725,7 @@ function Get-FirstChoice($t, [object[]]$states, $Ranking) {
         if ($pinned.Count -and $pinned -notcontains $s.Name) { continue }
         if (@($t.Exclude) -contains $s.Name -or (Test-FallbackEntry "$($t.Class)" $s.Name $Ranking)) { continue }
         if (Test-WorktreeTaken "$($t.Class)" $s.Name "$($t.Worktree)" $s.Worktrees $Ranking) { continue }
-        $score = [double]$table[$s.Name].Run + [double]$table[$s.Name].Sync
+        $score = Get-ClassRunScore $table[$s.Name]
         if ($score -lt $bestScore -or ($score -eq $bestScore -and $best -and $s.Name -lt $best)) { $best = $s.Name; $bestScore = $score }
     }
     $best
@@ -1738,7 +1772,7 @@ function ConvertTo-JournalRoom($room) {
 function Get-PlacementReason([string]$class, [string]$chosen, [object[]]$states, $why, $Ranking, [string]$only = '', [string[]]$pinned = @(), $down = @{}, $need = $null, $room = $null, [string[]]$exclude = @()) {
     $table = $Ranking.Classes[$class]
     $pinned = @($pinned | Where-Object { $_ })
-    $real = @(); if ($table) { $real = @($table.Keys | Where-Object { -not (Test-FallbackEntry $class $_ $Ranking) } | Sort-Object { [double]$table[$_].Run + [double]$table[$_].Sync }, { "$_" }) }
+    $real = @(); if ($table) { $real = @($table.Keys | Where-Object { -not (Test-FallbackEntry $class $_ $Ranking) } | Sort-Object { Get-ClassRunScore $table[$_] }, { "$_" }) }
     $preferred = if ($real.Count) { "$($real[0])" } else { $chosen }
     $skipped = @()
     foreach ($n in $real) {
@@ -1804,7 +1838,10 @@ function Get-PlacementNames([object[]]$Machines, [hashtable]$Free = @{}, [dateti
     $names = @()
     foreach ($m in @($Machines | Where-Object { $_ })) {
         $n = "$($m.Name)"
-        if (Get-MachineAbsence $m $Now $GiveUpSeconds) { continue }
+        # a machine whose file is invalid only because it may be half written (Settling, set by Get-MachinesConfig; Get-MachineAbsence is then not permanent) stays: the job waits for
+        # the next reading of the file (no state: the Fallback waits, Test-SplitOpen says "no state: wait"), it does not go to the dispatcher. A disable (even a short one) is absent.
+        $ab = Get-MachineAbsence $m $Now $GiveUpSeconds
+        if ($ab -and -not (-not $ab.Permanent -and [bool](Get-MachineProp $m 'Settling'))) { continue }
         $fr = if ($Free.ContainsKey($n)) { $Free[$n] } else { $null }
         if ($fr -and -not $fr.Free -and $fr.Permanent -and -not (Test-NoResourceModel $m)) { continue }
         $names += $n
