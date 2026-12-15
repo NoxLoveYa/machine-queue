@@ -84,10 +84,13 @@ no entry for any enabled machine fails at once with exit 3 ([Jobs that can never
   room (`foreign` below) and a saturated machine is stopped by the CPU-full gate (`CpuFullPct`, two probes in a row). A `CpuIdle` key in an old ranking file is read without error, ignored, and `mq job -Status` warns.
   A job that needs the **whole machine** (an `Exclusive` class, or a clamped need) keeps one CPU rule: `Free.ExclusiveCpuIdle` (default 30; 101 or more = off). It does not start while the **foreign** CPU is at
   or over it (`cpu 40 % (exclusive needs under 30)`), because it measures the machine (a timing run's limits are 10-15 ms) and a foreign load makes that wrong. The foreign CPU is the room's `ForeignCpuPct`:
-  the probe's CPU less what the seen leases, the leases closed after the probe started, the orphans and a heavy run explain (the `foreign` term below, as a percent of the CPUs; the probe's CPU as it is
-  when the CPU count is unknown). Our own CPU never counts: a probe that still shows the CPU of a job that has just ended does not refuse the job. The load is not ours, so no hold is kept for the job
+  the probe's CPU less what the seen leases, the leases closed after the probe started, the orphans and a heavy run explain (the `foreign` term below, as a percent of the CPUs). A seen lease is
+  explained by the larger of its run line's 30-s mean (`Cores30`) and its reservation (the probe is a 2-s sample: our own burst is not foreign). With **no CPU count** (neither `Threads` nor the
+  probe's `Cpus`) our share cannot be told: with a lease, orphan or heavy run there the foreign CPU is unknown (no CPU refusal, the hold stays); with none of ours the probe's CPU is all foreign.
+  A lease that **closed after the probe started** may have used far less than it reserved, so the probe's CPU cannot be read: the job waits for a fresh probe (`waits for a fresh probe`, at most
+  `Free.ProbeSeconds`) and keeps its hold. The load is not ours, so no hold is kept for the job
   while it lasts (a hold would only idle the machine, with our jobs running there or not) and its wait estimate is unbounded, so a dispatcher may take the job (`Test-NeedHeldByForeignLoad`); the other jobs
-  keep being placed. The CPU-full gate and memory pressure are held the same way only while none of our jobs is there (they may be ours).
+  keep being placed. The CPU-full gate and memory pressure are held the same way only while none of our jobs is there (they may be ours). A heavy run there gives `a heavy run is there` and no hold.
 - `Get-MachineRoom` + `Test-JobFits`: memory and threads. A job's **need** (`Get-JobNeed`) is `Needs[class]` (or `Jobs.Default`), the class entry of the machine overriding `MemGb`, `Share` or `Threads`;
   `Exclusive` takes the whole machine. The threads are `Threads` (an absolute count, at most the machine's CPUs) or `Share` (`max(1, floor(Share x CPUs))`); `Threads` wins when both are given, and a later layer
   (Default, `Needs`, the machine's entry) replaces an earlier one. A `Threads` or `Share` that is no number is ignored (the layer below it stands) and `mq job -Status` names it. The built-in `Jobs.Default` is `MemGb = 6; Threads = 2`: a class with no `Needs` entry, and an orphan with no usage sample, reserve 6 GB and 2 threads
