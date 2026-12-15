@@ -281,7 +281,7 @@ poll_peak() { local f; f="$(grep '^RC|' "$K/poll.out" | tail -1 | awk -F'|' '{pr
 check "peak: the poll line carries it as its 8th field" poll_peak
 check "peak: no temp file is left in the run folder" lacks <(ls "$RD5") '^peak\.tmp$'
 
-# ---- 5b. the usage of a run (docs/transport.md, "Usage"), with the hang rule off (JOB_IDLE_SECONDS unset): the sampler runs all the same ----
+# ---- 5b. the usage of a run (docs/transport/limits-and-usage.md, "Usage"), with the hang rule off (JOB_IDLE_SECONDS unset): the sampler runs all the same ----
 # The stub commits 200 MB and burns 4 CPU-seconds (perl loops until its OWN user + system time reaches 4 s: a fixed amount of work, whatever the load, never a wall-clock
 # span), and its grandchild (a subshell's perl) uses 0.5 CPU-seconds and is gone in under a second: no tick can see it, `times` counts it. Run A is gated by a go file so the
 # probe can look at it; run B is only the short grandchild.
@@ -1067,7 +1067,7 @@ track "$!"
 wait_for "$RM3/exit" '^[0-9]+$' 300
 check "submodules: a gitlink whose commit was never pushed is not synced and the run goes on (the command runs)" bash -c "grep -q '^0\$' '$RM3/exit' && grep -q 'submodule libs/sub not synced' '$RM3/log'"
 
-# ---- 8. every run has refs of its own and tests the commit it was given; a per-run class has a folder per run (docs/transport.md "Sync", docs/scheduler.md "Checkout") ----
+# ---- 8. every run has refs of its own and tests the commit it was given; a per-run class has a folder per run (docs/transport/sync.md "Sync", docs/scheduler.md "Checkout") ----
 # The refs are pushed by hand, as the controller does (wip-run/<run id>), the job files are written by hand. The runner's test hook JOB_TEST_HOLD_SYNC keeps a run pushed and started
 # but not fetched until <run>/sync-go exists. Every wait is for a file, a state or a process, never a time.
 Q="$ROOT_TMP/perrun"; mkdir -p "$Q/root/run" "$Q/src"
@@ -1187,6 +1187,170 @@ env ACTION=prune ROOT="$Q/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d
 env ACTION=prune ROOT="$Q/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=0 bash "$REMOTE_DIR/agent.sh" > "$Q/prune3.out" 2>&1
 check "prune: a per-run folder (pn@2) is locked while its worktree (pn) is leased" has "$Q/prune2.out" '^WT\|pn@2\|[0-9]+\|[0-9]+\|locked\|0$'
 check "prune: and stale (its controller worktree is gone) when it is not" has "$Q/prune3.out" '^WT\|pn@2\|[0-9]+\|[0-9]+\|stale\|0$'
+
+# ---- 9. the audit of M-B: the negotiation refs (H1), a run id two jobs drew (M1), the submodules a job lists (M2), what a killed runner leaves (L2), the leftovers of a reused folder (L3) ----
+# H1: a run that has run before sends and fetches only what is new. The controller's push is a plain `git push` of the sync commit here (done by hand, as in 8); git's own count of the
+# objects it packs (trace2 `write_pack_file/wrote`) measures the push, and the fetch (the runner inherits the variable: upload-pack's pack-objects writes the count too).
+N="$ROOT_TMP/audit"; mkdir -p "$N/root/run" "$N/src"
+git init -q "$N/src" && git init -q --bare "$N/root/repo.git"
+i=1; while [ $i -le 60 ]; do echo "file $i" > "$N/src/f$i.txt"; i=$((i + 1)); done
+g -C "$N/src" add -A && g -C "$N/src" commit -q -m init
+packed() { grep -o '"key":"write_pack_file/wrote","value":"[0-9]*"' "$1" 2>/dev/null | sed 's/.*"value":"\([0-9]*\)"/\1/' | awk '{ s += $1 } END { print s + 0 }'; }
+n_job() {     # run id, commit, checkout mode, the command words
+  mkdir -p "$N/root/run/$1"
+  cat > "$N/root/run/$1/job.sh" <<EOS
+JOB_RUN_ID='$1'
+JOB_ROOT='$N/root'
+JOB_WORKTREE='n'
+JOB_REF='wip-run/$1'
+JOB_COMMIT='$2'
+JOB_CHECKOUT='$3'
+JOB_SLOTS=4
+JOB_AUTOCRLF='input'
+JOB_REPO_ID=''
+JOB_OWNER_PATH=''
+JOB_CLONE_PATH=''
+JOB_POLL_LIMIT=300
+JOB_SLOT_LIMIT=60
+JOB_CMD=($4)
+EOS
+}
+n_run() {     # run id, the file to change, checkout mode, the command words: a new commit, pushed and fetched with the objects counted, the run waited for
+  echo "change $RANDOM$RANDOM" > "$N/src/$2"; g -C "$N/src" add -A; g -C "$N/src" commit -q -m "$1"
+  N_SHA="$(git -C "$N/src" rev-parse HEAD)"
+  GIT_TRACE2_EVENT="$N/push-$1.trace" git -C "$N/src" push -q -f "$N/root/repo.git" "$N_SHA:refs/heads/wip-run/$1"
+  n_job "$1" "$N_SHA" "$3" "$4"
+  GIT_TRACE2_EVENT="$N/fetch-$1.trace" bash "$REMOTE_DIR/runner.sh" "$N/root/run/$1" </dev/null >/dev/null 2>&1 &
+  track "$!"
+  wait_for "$N/root/run/$1/exit" '^[0-9]+$' "${N_WAIT:-300}"
+}
+NK="$(sub_key_of n)"
+n_run 20261214-130001-aa000001 f1.txt shared true; n_run 20261214-130002-aa000002 f2.txt shared true
+P1="$(packed "$N/push-20261214-130001-aa000001.trace")"; P2="$(packed "$N/push-20261214-130002-aa000002.trace")"; F2="$(packed "$N/fetch-20261214-130002-aa000002.trace")"
+check "negotiation (H1): the first push of a worktree sends its history ($P1 objects), the second only what is new ($P2), and the second fetch too ($F2); both runs end with exit 0" bash -c "[ '$P1' -ge 60 ] && [ '$P2' -gt 0 ] && [ '$P2' -lt 10 ] && [ '$F2' -gt 0 ] && [ '$F2' -lt 10 ] && grep -qx 0 '$N/root/run/20261214-130001-aa000001/exit' && grep -qx 0 '$N/root/run/20261214-130002-aa000002/exit'"
+check "negotiation (H1): repo.git keeps refs/mq-base/<key of the worktree> and the folder refs/mq/base, both at the checked-out HEAD; no run ref and no tracking ref is left" bash -c "H=\$(git -C '$N/root/wt/n' rev-parse HEAD) && [ \"\$(git --git-dir '$N/root/repo.git' rev-parse refs/mq-base/$NK)\" = \"\$H\" ] && [ \"\$(git -C '$N/root/wt/n' rev-parse refs/mq/base)\" = \"\$H\" ] && [ -z \"\$(git --git-dir '$N/root/repo.git' for-each-ref refs/heads/wip-run)\" ] && [ -z \"\$(git -C '$N/root/wt/n' for-each-ref refs/remotes)\" ]"
+# the same in a per-run folder, reused by the second run (n@1); and L3: what the first run left untracked is gone for the second, the owner marker stays
+n_run 20261214-130003-aa000003 f3.txt per-run "bash -c 'echo left > junk.txt'"; n_run 20261214-130004-aa000004 f4.txt per-run "bash -c '[ ! -e junk.txt ]'"
+P4="$(packed "$N/push-20261214-130004-aa000004.trace")"; F4="$(packed "$N/fetch-20261214-130004-aa000004.trace")"
+check "negotiation (H1): per-run, the push ($P4) and the fetch ($F4) of a later run into the reused folder n@1 are small too" bash -c "[ '$P4' -gt 0 ] && [ '$P4' -lt 10 ] && [ '$F4' -gt 0 ] && [ '$F4' -lt 10 ] && [ \"\$(git -C '$N/root/wt/n@1' rev-parse refs/mq/base)\" = \"\$(git -C '$N/root/wt/n@1' rev-parse HEAD)\" ]"
+check "per-run leftovers (L3): run 2 in the reused folder does not see run 1's junk.txt (exit 0), the owner marker is still there" bash -c "grep -qx 0 '$N/root/run/20261214-130004-aa000004/exit' && grep -qx 'remote: per-run folder n@1' '$N/root/run/20261214-130004-aa000004/log' && [ ! -e '$N/root/wt/n@1/junk.txt' ] && grep -qx 'name=n@1' '$N/root/wt/n@1/.mq-owner'"
+
+# N1: a git that hangs while the runner deletes its refs (a reference-transaction hook that never ends for the delete of a run ref) is ended after 20 s together with what it started (the
+# hook); the run still ends with exit 0 and nothing is left running (the end checks of this test look for a leftover `sleep`)
+mkdir -p "$N/root/repo.git/hooks"
+cat > "$N/root/repo.git/hooks/reference-transaction" <<'EOS'
+#!/bin/bash
+[ "$1" = prepared ] || exit 0
+if grep -q ' 0\{40\} refs/heads/wip-run/'; then exec sleep 300; fi
+exit 0
+EOS
+chmod +x "$N/root/repo.git/hooks/reference-transaction"
+N_WAIT=900 n_run 20261214-130005-aa000005 f5.txt shared true
+rm -f "$N/root/repo.git/hooks/reference-transaction"
+check "bounded refs (N1): the run ends with exit 0 although deleting its refs hangs; the log says the deletion was ended after 20 s" bash -c "grep -qx 0 '$N/root/run/20261214-130005-aa000005/exit' && grep -q 'deleting the run.s refs did not end in 20 s' '$N/root/run/20261214-130005-aa000005/log'"
+rm -f "$N"/root/repo.git/refs/heads/wip-run/*.lock; git --git-dir "$N/root/repo.git" for-each-ref --format='%(refname)' refs/heads/wip-run | while read -r rf; do git --git-dir "$N/root/repo.git" update-ref -d "$rf"; done
+
+# M1: two controllers drew one run id. The agent: a second `start` of the id with ANOTHER job is refused and never answers the first run's pid; the same job again answers that pid.
+RBN="$(base64 < "$REMOTE_DIR/runner.sh" | tr -d '\n')"
+a_job() {     # run id, commit: the job file text (the Q repo's worktree 't', a command that waits for its go file)
+  cat <<EOS
+JOB_RUN_ID='$1'
+JOB_ROOT='$Q/root'
+JOB_WORKTREE='t'
+JOB_REF='wip-run/$1'
+JOB_COMMIT='$2'
+JOB_CHECKOUT='per-run'
+JOB_SLOTS=4
+JOB_AUTOCRLF='input'
+JOB_REPO_ID=''
+JOB_OWNER_PATH=''
+JOB_CLONE_PATH=''
+JOB_POLL_LIMIT=300
+JOB_SLOT_LIMIT=60
+JOB_CMD=(bash '$Q/cmd.sh' '$Q/mark-col' '$Q/go-col')
+EOS
+}
+a_start() { env ACTION=start ROOT="$Q/root" RUN_ID="$1" RUNNER_B64="$RBN" JOB_B64="$(a_job "$1" "$2" | base64 | tr -d '\n')" bash "$REMOTE_DIR/agent.sh" 2>&1 | tail -1; }
+COL=20261214-120000-c0de0001; DCOL="$(q_run $COL)"
+q_push $COL "$SHA_A"
+CA="$(a_start $COL "$SHA_A")"; track "${CA#RC-STARTED }"
+wait_for "$Q/mark-col" '.' 300
+q_push $COL "$SHA_B"      # the other controller's push of the same name: A has fetched, so only its job and its pid are at stake
+CB="$(a_start $COL "$SHA_B")"
+CA2="$(a_start $COL "$SHA_A")"
+: > "$Q/go-col"
+wait_for "$DCOL/exit" '^[0-9]+$' 300
+check "collision (M1): the first start answers RC-STARTED <pid>, the second (another commit, one run id) RC-FAIL run id taken by another job, the first job's own retry the same pid ($CA | $CB | $CA2)" bash -c "case '$CA' in 'RC-STARTED '[0-9]*) ;; *) exit 1 ;; esac && [ '$CB' = 'RC-FAIL run id taken by another job' ] && [ '$CA2' = '$CA' ]"
+check "collision (M1): A ends with exit 0 and its own tree and commit (TREE=ONE, HEAD=A); its job file still names A's commit; B was never run" bash -c "grep -qx 0 '$DCOL/exit' && grep -qx 'TREE=ONE' '$DCOL/log' && grep -qx 'HEAD=$SHA_A' '$DCOL/log' && grep -q \"JOB_COMMIT='$SHA_A'\" '$DCOL/job.sh' && ! grep -q 'TREE=TWO' '$DCOL/log'"
+git --git-dir "$Q/root/repo.git" update-ref -d "refs/heads/wip-run/$COL" 2>/dev/null      # (the second controller's push: the leftover of a collision, the prune deletes it after a day)
+
+# M2: a submodule the job lists whose ref is overwritten while the run is held before its fetch ends the run as infrastructure; the refs of the runs of 7 are gone, the base refs are kept
+check "submodules (L6): the runners of 7 deleted their wipsub-run refs after the checkout, and kept refs/mq-base/<key of t>-<key of libs/sub>" bash -c "[ -z \"\$(git --git-dir '$M/root/repo.git' for-each-ref refs/heads/wipsub-run)\" ] && git --git-dir '$M/root/repo.git' rev-parse -q --verify refs/mq-base/$(sub_key_of t)-$(sub_key_of libs/sub) && git --git-dir '$M/root/repo.git' rev-parse -q --verify refs/mq-base/$(sub_key_of t)-$(sub_key_of libs/sub/inner) && git --git-dir '$M/root/repo.git' rev-parse -q --verify refs/mq-base/$(sub_key_of t)"
+SM=20261214-120100-5ab00001; DSM="$M/root/run/$SM"; mkdir -p "$DSM"
+# (the first commit of libs/sub, which holds the nested gitlink: the later ones of 7 were made with `commit -a`, which dropped it)
+git -C "$M/par" update-index --cacheinfo "160000,$SUB_SHA,libs/sub" && g -C "$M/par" commit -q -m par-nested
+PAR_SHA="$(git -C "$M/par" rev-parse HEAD)"
+git -C "$M/par" push -q -f "$M/root/repo.git" "HEAD:refs/heads/wip-run/$SM"; push_subs "$SM" "$SUB_SHA"
+cat > "$DSM/job.sh" <<EOS
+JOB_RUN_ID='$SM'
+JOB_ROOT='$M/root'
+JOB_WORKTREE='sm'
+JOB_REF='wip-run/$SM'
+JOB_COMMIT='$PAR_SHA'
+JOB_SLOTS=1
+JOB_AUTOCRLF='input'
+JOB_REPO_ID=''
+JOB_OWNER_PATH=''
+JOB_CLONE_PATH=''
+JOB_POLL_LIMIT=300
+JOB_SLOT_LIMIT=60
+JOB_TEST_HOLD_SYNC=1
+JOB_SUBS+=($(sub_key_of libs/sub)=$SUB_SHA)
+JOB_SUBS+=($(sub_key_of libs/sub/inner)=$INNER_SHA)
+JOB_CMD=(bash -c 'echo ran > "$M/ran-sm"')
+EOS
+bash "$REMOTE_DIR/runner.sh" "$DSM" </dev/null >/dev/null 2>&1 &
+track "$!"
+wait_for "$DSM/state" '^syncing$' 300
+g -C "$M/inner" commit -q --allow-empty -m other
+git -C "$M/inner" push -q -f "$M/root/repo.git" "HEAD:refs/heads/wipsub-run/$SM/$(sub_key_of libs/sub/inner)"
+touch "$DSM/sync-go"
+wait_for "$DSM/exit" '^[0-9]+$' 300
+m2_ok() { grep -qx 3 "$DSM/exit" && grep -q 'submodule libs/sub/inner: its ref holds' "$DSM/infra" && grep -q 'the run is not given what it was sent' "$DSM/infra" && [ ! -e "$M/ran-sm" ]; }
+m2_ok || { echo "M2 diag: exit=$(cat "$DSM/exit" 2>/dev/null) infra=$(cat "$DSM/infra" 2>/dev/null)"; tail -n 8 "$DSM/log" 2>/dev/null; }
+check "submodules (M2): the nested submodule's ref was overwritten before the fetch: exit 3, infrastructure with the reason, the command never ran" m2_ok
+check "submodules (M2): and the run's refs are gone all the same" bash -c "[ -z \"\$(git --git-dir '$M/root/repo.git' for-each-ref refs/heads/wipsub-run refs/heads/wip-run)\" ]"
+
+# L2: a runner killed (kill -9) before its checkout leaves its ref; its watcher deletes it before it writes the exit file
+KH=20261214-120200-ca110001; DKH="$(q_run $KH)"
+q_push $KH "$SHA_A"; q_job $KH "$SHA_A" shared "$Q/mark-kh" "$Q/go-open" 'JOB_TEST_HOLD_SYNC=1'; q_start $KH
+wait_for "$DKH/state" '^syncing$' 300
+check "killed run (L2): a held run is pushed and not yet fetched: its ref is in repo.git" bash -c "git --git-dir '$Q/root/repo.git' rev-parse -q --verify refs/heads/wip-run/$KH"
+kill -9 "$(cut -d' ' -f1 "$DKH/pid")" 2>/dev/null
+wait_for "$DKH/exit" '^[0-9]+$' 300
+check "killed run (L2): the exit file says 3 and the watcher deleted the ref (before it wrote the exit file)" bash -c "grep -qx 3 '$DKH/exit' && ! git --git-dir '$Q/root/repo.git' rev-parse -q --verify refs/heads/wip-run/$KH"
+check "killed run (L2): the runs killed in their command (section 8) have no ref left either (only the young run ref of the prune test stays)" [ -z "$(run_refs_left | grep -v 29990101-000000-beef)" ]
+
+# the agent's `stop` of a run whose runner is gone deletes its refs too (a runner that died with no watcher left, or was ended by pid)
+KS=20261214-120300-ca110002; DKS="$(q_run $KS)"
+q_push $KS "$SHA_A"; mkdir -p "$DKS"; printf '%s Mon Jan  1 00:00:00 2001' "$DEADPID" > "$DKS/pid"; : > "$DKS/claim"
+env ACTION=stop ROOT="$Q/root" RUN_ID="$KS" bash "$REMOTE_DIR/agent.sh" > "$Q/stop-ks.out" 2>&1
+check "stop (L2): a run whose runner is gone is closed as infrastructure and its ref is deleted" bash -c "grep -qx 3 '$DKS/exit' && ! git --git-dir '$Q/root/repo.git' rev-parse -q --verify refs/heads/wip-run/$KS"
+
+# BASES: prune deletes the negotiation refs of a worktree that has no folder left, keeps those of a worktree with a folder (a per-run folder <key>@<n> counts for <key>, a foreign one too)
+B="$ROOT_TMP/bases"; mkdir -p "$B/root/wt/perrun-wt-z@1" "$B/root/wt/kept-wt-z" "$B/root/lock/perrun-wt-z@1"
+git init -q --bare "$B/root/repo.git"; git -C "$N/src" push -q -f "$B/root/repo.git" "HEAD:refs/heads/seed"
+for rf in "$(sub_key_of gone-wt-z)" "$(sub_key_of gone-wt-z)-$(sub_key_of libs/sub)" "$(sub_key_of perrun-wt-z)" "$(sub_key_of kept-wt-z)"; do git --git-dir "$B/root/repo.git" update-ref "refs/mq-base/$rf" refs/heads/seed; done
+printf 'repo=R1\npath=/p/gone\nclone=/c\nname=perrun-wt-z@1\n' > "$B/root/wt/perrun-wt-z@1/.mq-owner"
+echo "$$ $(pstart_of $$)" > "$B/root/lock/perrun-wt-z@1/pid"
+prune_bases() { env ACTION=prune ROOT="$B/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY="$1" bash "$REMOTE_DIR/agent.sh" 2>&1; }
+prune_bases 0 > "$B/p0.out"
+check "prune bases: without APPLY the 2 orphans are counted (BASES|2|stale) and nothing is deleted" bash -c "grep -qx 'BASES|2|stale' '$B/p0.out' && [ \"\$(git --git-dir '$B/root/repo.git' for-each-ref refs/mq-base | wc -l | tr -d ' ')\" = 4 ]"
+prune_bases 1 > "$B/p1.out"
+check "prune bases: APPLY deletes the 2 orphans (BASES|2|deleted), keeps those of the worktrees with a folder; the per-run folder is locked by its own @1 lock and stays" bash -c "grep -qx 'BASES|2|deleted' '$B/p1.out' && grep -qE '^WT\|perrun-wt-z@1\|[0-9]+\|[0-9]+\|locked\|0\$' '$B/p1.out' && [ \"\$(git --git-dir '$B/root/repo.git' for-each-ref refs/mq-base | wc -l | tr -d ' ')\" = 2 ] && [ -d '$B/root/wt/perrun-wt-z@1' ]"
+rm -rf "$B/root/lock/perrun-wt-z@1"
+prune_bases 1 > "$B/p2.out"
+check "prune bases: without the lock the per-run folder is stale and goes, and its base ref goes with it in the same prune; the foreign folder's base stays" bash -c "grep -qE '^WT\|perrun-wt-z@1\|[0-9]+\|[0-9]+\|stale\|1\$' '$B/p2.out' && grep -qx 'BASES|1|deleted' '$B/p2.out' && [ \"\$(git --git-dir '$B/root/repo.git' for-each-ref --format='%(refname)' refs/mq-base)\" = 'refs/mq-base/$(sub_key_of kept-wt-z)' ]"
 
 # ---- the end: nothing this test started outlives it ----
 # every tracked process is ended (TERM, a bounded wait, KILL), then: no tracked pid lives, no process of this test's own process group is left (its descendants and orphans: a `sleep 300`

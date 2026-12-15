@@ -1,4 +1,4 @@
-# Run a command on another build machine over SSH: `mq remote ...` is Invoke-RemoteMain (docs/transport.md). From any worktree:
+# Run a command on another build machine over SSH: `mq remote ...` is Invoke-RemoteMain (docs/transport/mq-remote.md). From any worktree:
 #   mq remote [-Machine builder] -- <command>                    # any command, in a per-worktree folder on the machine
 #   mq remote -Probe [-Machine builder,mini] [-ProbeItems msvc]  # reachable, toolchain, disk, memory, CPU, runs, busy flag, AC
 #   mq remote -Attach <run id> [-Machine m]                      # follow a run again (after a dropped poller)
@@ -29,7 +29,7 @@
 # What it does: (1) HEAD plus every uncommitted and untracked (not ignored) file becomes one temporary commit built in a temporary index (this
 # worktree's files, index and branch are untouched); untracked files that must not travel (*.exe *.dll *.node *.pdb *.run *.idx *.dmp *.etl .env*, the
 # project's `SyncDenyPath`, or over `SyncMaxMb`, default 20 MB) stop it with exit 1 before anything is written; every initialised submodule (nested ones too) gets
-# the same, a sync commit of its own that its parent's commit names as the gitlink (a submodule with no commit: exit 1; docs/transport.md, "Submodules");
+# the same, a sync commit of its own that its parent's commit names as the gitlink (a submodule with no commit: exit 1; docs/transport/sync.md, "Submodules");
 # (2) pushed to a bare repo on the machine (<root>/repo.git, ref wip-run/<run id>, a submodule's ref wipsub-run/<run id>/<key>: refs of this run alone); (3) a DETACHED runner (Windows: Win32_Process.Create; macOS: nohup under caffeinate -i) takes a slot,
 # stops leftover processes of this worktree, checks the commit out in <root>/wt/<worktree key> (its own build output, kept between runs), runs the
 # command and writes run/<id>/{log,exit,heartbeat,infra}; (4) this command polls every 5 s and streams the log. A dropped SSH connection or a killed
@@ -140,7 +140,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
         } catch { Write-Host "remote: warning: no lease for run ${runId}: $($_.Exception.Message)" }
     }
     function Exit-With([int]$code, [bool]$infra = $false, [string]$reason = '', [long]$peakMb = 0, $usage = $null) {
-        # the figures of the runner's usage line (docs/transport.md, "Usage"); 0 = not measured
+        # the figures of the runner's usage line (docs/transport/limits-and-usage.md, "Usage"); 0 = not measured
         $uf = @{ PeakCores = 0.0; AvgCores = 0.0; CpuSec = 0.0; RunSec = 0.0 }
         if ($usage) { foreach ($k in @($uf.Keys)) { if ($usage.PSObject.Properties[$k]) { $uf[$k] = [double]$usage.$k } } }
         if ($ResultFile) {
@@ -336,7 +336,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
         # Untracked files that are not ignored travel with it: those that must not (programs, secrets, the project's own deny list, big blobs) stop it
         # here, before git writes anything.
         try { [Console]::OutputEncoding = $utf8 } catch { }
-        # The same for every initialised submodule below (nested ones too): its own untracked files, its own sync commit (docs/transport.md, "Submodules").
+        # The same for every initialised submodule below (nested ones too): its own untracked files, its own sync commit (docs/transport/sync.md, "Submodules").
         $deny = @('*.exe', '*.dll', '*.node', '*.pdb', '*.run', '*.idx', '*.dmp', '*.etl', '.env*') + @($project.SyncDenyPath)
         $maxMb = if ($project.SyncMaxMb) { [int]$project.SyncMaxMb } else { 20 }
         $syncTree = $null; $refused = @()
@@ -348,12 +348,18 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
         $commit = $null
         try { $commit = New-SyncCommit $syncTree $name $syncAcc } catch { Fail $_.Exception.Message }
         if ($RunIdArg -and -not (Test-RunId $RunIdArg)) { Fail "'$RunIdArg' is not a run id" }
-        $runId = if ($RunIdArg) { $RunIdArg } else { New-RunId }
+        # (MQ_REMOTE_TEST_RUN_ID: a test hook, the run id of the FIRST attempt of a direct run: the tests make two controllers draw one id)
+        $runId = if ($RunIdArg) { $RunIdArg } elseif ($env:MQ_REMOTE_TEST_RUN_ID -and (Test-RunId $env:MQ_REMOTE_TEST_RUN_ID)) { $env:MQ_REMOTE_TEST_RUN_ID } else { New-RunId }
         $st.Run = $runId
-        # The run's own refs (docs/transport.md, "Sync"): a second run of this worktree, or a retry, pushes its own, so no run can fetch another's code.
+        # The run's own refs (docs/transport/sync.md, "Sync"): a second run of this worktree, or a retry, pushes its own, so no run can fetch another's code.
         $ref = Get-RunRef $runId
-        $pushItems = @($syncAcc | ForEach-Object { [pscustomobject]@{ Dir = $_.Dir; Commit = $_.Commit; Ref = $(if ($_.Rel) { Get-SubRef $runId $_.Rel } else { $ref }); Rel = $_.Rel } })
+        # what is pushed, to which refs (a run id that was taken by another job is replaced below: the refs follow it)
+        $itemsFor = { param([string]$id) @($syncAcc | ForEach-Object { [pscustomobject]@{ Dir = $_.Dir; Commit = $_.Commit; Ref = $(if ($_.Rel) { Get-SubRef $id $_.Rel } else { Get-RunRef $id }); Rel = $_.Rel } }) }
+        $pushItems = & $itemsFor $runId
         $subItems = @($pushItems | Where-Object { $_.Rel })
+        # the job file lists the submodules pushed for the run (key -> sha): the runner ends the run as infrastructure when one of them is not there as sent
+        $subMap = [ordered]@{}
+        foreach ($si in $subItems) { $subMap[(Get-SubKey $si.Rel)] = $si.Commit }
         $repoId = Get-RepoId $top
         $owner = Get-NormPath $top
         $clone = Get-CloneDir $top
@@ -397,11 +403,14 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             # ---- 2. prepare, push, start: the first machine that takes the job ----
             $env:GIT_SSH_COMMAND = 'ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8'
             $chosen = $null
-            foreach ($m in $machines) {
+            :machines foreach ($m in $machines) {
                 $r = Invoke-AgentRetry $m 'prepare' @{ Interactive = $(if ($Interactive -and $m.Os -eq 'windows') { 1 } else { 0 }) }
                 if ($r.Code -ne 0 -or $r.Out -notmatch 'RC-OK busy=(.*)') { Write-Host "remote: $($m.Name): cannot reach or prepare (exit $($r.Code)) $($r.Out.Trim()) $($r.Err.Trim())"; continue }
                 $busy = $Matches[1].Trim()
                 if ($busy -ne 'none' -and -not $IgnoreBusy) { Write-Host "remote: $($m.Name) is flagged busy ($busy); -IgnoreBusy overrides"; continue }
+                # A run id that another job took on this machine (two controllers drew one: `start` answers `RC-FAIL run id taken by another job`) is replaced by a new one and the
+                # push and the start are made again, up to 4 times; a run id the caller gave (-RunId, the queue's lease) cannot be replaced.
+                for ($idTry = 1; $idTry -le 4; $idTry++) {
                 $pushed = $false
                 # SSH to a machine stalls now and then (a call in four or five): a push that stalls or fails is tried again (the same commit, the same ref: idempotent)
                 # before the machine counts as one that did not take the job.
@@ -423,9 +432,9 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                     }
                     if (-not $pushed -and $pushTry -lt 3) { Start-Sleep -Seconds 3 }
                 }
-                if (-not $pushed) { continue }
+                if (-not $pushed) { continue machines }
                 # (a backstop: a job file that cannot be made is a refusal with a result file, never an exception that leaves none)
-                try { $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $name; Ref = $ref; Commit = $commit; Checkout = (& $checkoutOf $m); Command = $Command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone; Interactive = ($Interactive -and $m.Os -eq 'windows'); PollLimit = [Math]::Max(300, $Lost + 120); Env = $EnvPairs; Threads = $Threads; Limit = $Limit; IdleSeconds = $IdleLimit; IdleCpu = $IdleCpu }) } catch { Fail $_.Exception.Message 1 }
+                try { $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $name; Ref = $ref; Commit = $commit; Subs = $subMap; Checkout = (& $checkoutOf $m); Command = $Command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone; Interactive = ($Interactive -and $m.Os -eq 'windows'); PollLimit = [Math]::Max(300, $Lost + 120); Env = $EnvPairs; Threads = $Threads; Limit = $Limit; IdleSeconds = $IdleLimit; IdleCpu = $IdleCpu }) } catch { Fail $_.Exception.Message 1 }
                 $b64 = { param($t) [Convert]::ToBase64String($utf8.GetBytes($t)) }
                 $startVars = [ordered]@{ RunId = $runId; JobB64 = (& $b64 $job); RunnerB64 = (& $b64 (Get-RunnerText $m)); Interactive = $(if ($Interactive -and $m.Os -eq 'windows') { 1 } else { 0 }) }
                 # the lease comes before the start: from the moment the runner may be there, the room counts the run (a machine that does not take the job gives it back below)
@@ -440,17 +449,26 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 }
                 if ($r.Code -ne 0 -or $r.Out -notmatch 'RC-STARTED (\d+)') {
                     Write-Host "remote: $($m.Name): could not start the runner (exit $($r.Code)) $($r.Out.Trim()) $($r.Err.Trim())"
+                    if ($r.Out -match 'RC-FAIL run id taken by another job') {
+                        # The run folder under this id is ANOTHER job's: it is never stopped from here (a stop would end that run), and its runner's pid is not ours to follow. Our lease is given back.
+                        Close-RunLease -Discard
+                        if ($RunIdArg -or $idTry -ge 4) { continue machines }
+                        $runId = New-RunId; $st.Run = $runId; $ref = Get-RunRef $runId; $pushItems = & $itemsFor $runId
+                        Write-Host "remote: $($m.Name): run id taken by another job; trying again as $runId ($idTry of 4)"
+                        continue
+                    }
                     # a stalled call may have started it all the same (its answer was lost), and so may a start that answered RC-FAIL (the runner was slow to
                     # begin): the run id is never used again, so end it (a no-op when it never started), through the retrying call: a stalled stop would leave it
                     $stopR = Invoke-AgentRetry $m 'stop' @{ RunId = $runId } 30 3 2
                     # The lease is emptied only when the machine says the run was never there (no run folder: nothing started). Any other answer (the call did not get through, the run is
                     # there) may mean a runner that goes on: the lease is closed as a finished run's is, and its record explains the runner to the room for a while (Get-ClosedKeepSeconds).
                     Close-RunLease -Discard:("$($stopR.Out)" -match 'RC-STOPPED no such run')
-                    continue
+                    continue machines
                 }
                 $chosen = $m
                 Write-Host ("remote: {0}: synced in {1:N1} s, runner pid {2} started" -f $m.Name, $sync.Elapsed.TotalSeconds, $Matches[1])
-                break
+                break machines
+                }
             }
             if (-not $chosen) { Fail 'no machine took the job (unreachable, busy, push or start failed)' 3 }
             $st.Machine = $chosen.Name

@@ -37,7 +37,7 @@ Check 'QSh: closes, escapes and reopens a single quote' ((QSh "a'b") -eq "'a'\''
 # PowerShell reads U+2018..U+201B as single quotes too: a value holding one must not end the string early.
 $smart = "a" + [char]0x2019 + "; Write-Output injected; " + [char]0x2018 + "b" + [char]0x201A + [char]0x201B
 Check 'Q: typographic single quotes (U+2018..U+201B) stay inside the string' ((Invoke-Expression (Q $smart)) -eq $smart)
-Check 'Test-RunId: only the generated shape passes' ((Test-RunId '20261212-101010-ab12') -and -not (Test-RunId '..\x') -and -not (Test-RunId '20261212-101010-AB12') -and -not (Test-RunId '') -and -not (Test-RunId "20261212-101010-ab12`n"))
+Check 'Test-RunId: only the generated shape passes (8 hex digits, and the 4 of the older controllers)' ((Test-RunId '20261212-101010-ab12') -and (Test-RunId '20261212-101010-ab12cd34') -and -not (Test-RunId '20261212-101010-ab12c') -and -not (Test-RunId '20261212-101010-ab12cd345') -and -not (Test-RunId '..\x') -and -not (Test-RunId '20261212-101010-AB12') -and -not (Test-RunId '') -and -not (Test-RunId "20261212-101010-ab12`n"))
 Check 'worktree key: leaf plus a short hash of the full path (same leaf elsewhere is another folder)' (
     (Get-WorktreeKey 'C:\a\My Tree') -match '^My_Tree-[0-9a-f]{8}$' -and (Get-WorktreeKey 'C:\a\x') -ne (Get-WorktreeKey 'C:\b\x') -and
     (Get-WorktreeKey 'C:\a\x') -eq (Get-WorktreeKey 'c:/A/x/'))
@@ -138,7 +138,7 @@ $one = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Com
 Check 'job file (Windows): a one-word command stays an array' (@($one.command).Count -eq 1 -and $one.command[0] -eq 'hostname')
 $ju = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = $cmd })
 Check 'job file (macOS): LF only, one JOB_CMD array' ($ju -notmatch "`r" -and $ju -match "(?m)^JOB_CMD=\('cargo' ")
-# the run's own refs, the commit the runner must find at HEAD, and the checkout mode (docs/transport.md "Sync", docs/scheduler.md "Checkout")
+# the run's own refs, the commit the runner must find at HEAD, and the checkout mode (docs/transport/sync.md "Sync", docs/scheduler.md "Checkout")
 $sha = 'ab' * 20
 $jk = (New-JobFile $a ([ordered]@{ RunId = '20261214-120000-ab12'; Worktree = 'w'; Ref = (Get-RunRef '20261214-120000-ab12'); Commit = $sha.ToUpperInvariant(); Command = @('x') })) | ConvertFrom-Json
 $jkp = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Commit = $sha; Checkout = 'per-run'; Command = @('x') })) | ConvertFrom-Json
@@ -149,6 +149,21 @@ Check 'run refs: wip-run/<run id> and wipsub-run/<run id>/<key> are two folders 
     (Get-RunRef 'a') -notlike 'wip/*' -and (Get-SubRef 'a' 'x') -notlike 'wip-run*')
 Check 'job file: the commit (lower case) and the checkout mode reach the runner on both OS; the default and anything but per-run is shared' (
     $jk.commit -eq $sha -and $jk.ref -eq 'wip-run/20261214-120000-ab12' -and $jk.checkout -eq 'shared' -and $jkp.checkout -eq 'per-run' -and $jkm -match "(?m)^JOB_COMMIT='$sha'$" -and $jkm -match "(?m)^JOB_CHECKOUT='per-run'$" -and $jkd -match "(?m)^JOB_CHECKOUT='shared'$")
+# the slot wait is capped at 12 h (the agent's prune deletes a run's refs 24 h after its commit), and `subs` / JOB_SUBS list the pushed submodules (key -> sha) for the runner's M2 check
+$env:MQ_REMOTE_SLOT_LIMIT = '999999'
+$jcap = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Commit = $sha; Command = @('x') })) | ConvertFrom-Json
+$jcapm = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Commit = $sha; Command = @('x') })
+$env:MQ_REMOTE_SLOT_LIMIT = '43200'
+$jcap2 = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Commit = $sha; Command = @('x') })) | ConvertFrom-Json
+Remove-Item Env:MQ_REMOTE_SLOT_LIMIT
+Check 'job file: MQ_REMOTE_SLOT_LIMIT is capped at 43200 s (12 h), on both OS; 43200 itself passes' ($jcap.slotLimit -eq 43200 -and $jcapm -match '(?m)^JOB_SLOT_LIMIT=43200$' -and $jcap2.slotLimit -eq 43200)
+$subKey = Get-SubKey 'libs/sub'; $subSha = 'cd' * 20
+$jsub = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Commit = $sha; Subs = ([ordered]@{ $subKey = $subSha.ToUpperInvariant() }); Command = @('x') })) | ConvertFrom-Json
+$jsubm = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Commit = $sha; Subs = ([ordered]@{ $subKey = $subSha }); Command = @('x') })
+$jnosub = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Commit = $sha; Command = @('x') })) | ConvertFrom-Json
+$jnosubm = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Commit = $sha; Command = @('x') })
+Check 'job file: the pushed submodules travel as subs (key -> sha, lower case; JOB_SUBS+=(key=sha) on macOS); none, none' (
+    $jsub.subs.$subKey -eq $subSha -and $jsubm -match "(?m)^JOB_SUBS\+=\($subKey=$subSha\)$" -and $null -eq $jnosub.subs -and $jnosubm -notmatch 'JOB_SUBS')
 $rkTable = @{ Classes = @{ scr = @{ a = @{ Run = 10; Checkout = 'per-run' }; b = @{ Run = 10; Checkout = 'Shared' }; c = @{ Run = 10 }; d = @{ Run = 10; Checkout = 'PER-RUN' } }; plain = @{ a = @{ Run = 10 } } } }
 Check 'Get-ClassCheckout: per-run only where the class entry of that machine says so (any case); no entry, no class, no ranking, another value: shared' (
     (Get-ClassCheckout 'scr' 'a' $rkTable) -eq 'per-run' -and (Get-ClassCheckout 'scr' 'd' $rkTable) -eq 'per-run' -and (Get-ClassCheckout 'scr' 'b' $rkTable) -eq 'shared' -and (Get-ClassCheckout 'scr' 'c' $rkTable) -eq 'shared' -and
@@ -159,7 +174,7 @@ if ($bash) {
     Check 'job file (macOS): sourced by bash it gives back every argument' ($r.Out -eq (@('r1') + $cmd -join '|') + '|input')
 }
 
-# ---- the prefix (docs/transport.md "The prefix"): default mq, the project's Prefix once Set-RemotePrefix has it ----
+# ---- the prefix (docs/transport/calls.md "The prefix"): default mq, the project's Prefix once Set-RemotePrefix has it ----
 $jp0 = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') })) | ConvertFrom-Json
 $jp0m = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') })
 $ag0 = Get-AgentScript $a 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })
@@ -264,7 +279,7 @@ Check 'remote command (Windows): the long bootstrap differs from the short one o
 # The bootstrap is FROZEN byte for byte: a leftover call of an older controller on a shared worker is recognised by its exact command line, and an
 # older controller recognises ours the same way. These are the base64 texts of the extraction base (the release this transport was moved from): the short one, the
 # long one, the unbounded legacy one and the 3 s read the tests use. A change to the text needs the old text added to the legacy list
-# (docs/transport.md "The bootstrap"), never an edit of these.
+# (docs/transport/calls.md "The bootstrap"), never an edit of these.
 $frozen = @{
     Short  = 'JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwADAALQBbAGkAbgB0AF0AJAByAGMAVAAuAEUAbABhAHAAcwBlAGQATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAOwBpAGYAKAAkAHIAYwBXACAALQBsAHQAIAAxACAALQBvAHIAIAAtAG4AbwB0ACAAJAByAGMAUgAuAFcAYQBpAHQAKAAkAHIAYwBXACkAKQB7AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBFAHIAcgBvAHIALgBXAHIAaQB0AGUATABpAG4AZQAoACcAcgBjADoAIABuAG8AIABzAGMAcgBpAHAAdAAgAG8AbgAgAHMAdABkAGkAbgAgAHcAaQB0AGgAaQBuACAAMwAwACAAcwAnACkAOwBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBFAHgAaQB0ACgAMgA1ADUAKQB9ADsAJAByAGMATgA9ACQAcgBjAFIALgBSAGUAcwB1AGwAdAA7AGkAZgAoACQAcgBjAE4AIAAtAGwAdAAgADEAKQB7AGIAcgBlAGEAawB9ADsAJAByAGMATQAuAFcAcgBpAHQAZQAoACQAcgBjAEIALAAwACwAJAByAGMATgApADsAaQBmACgAJAByAGMAQgBbACQAcgBjAE4ALQAxAF0AIAAtAGUAcQAgADAAKQB7AGIAcgBlAGEAawB9AH0AOwAkAHIAYwBBAD0AJAByAGMATQAuAFQAbwBBAHIAcgBhAHkAKAApADsAJAByAGMATAA9ACQAcgBjAEEALgBMAGUAbgBnAHQAaAA7AGkAZgAoACQAcgBjAEwAIAAtAGcAdAAgADAAIAAtAGEAbgBkACAAJAByAGMAQQBbACQAcgBjAEwALQAxAF0AIAAtAGUAcQAgADAAKQB7ACQAcgBjAEwALQAtAH0AOwBJAG4AdgBvAGsAZQAtAEUAeABwAHIAZQBzAHMAaQBvAG4AIAAoAFsAVABlAHgAdAAuAEUAbgBjAG8AZABpAG4AZwBdADoAOgBVAFQARgA4AC4ARwBlAHQAUwB0AHIAaQBuAGcAKAAkAHIAYwBBACwAMAAsACQAcgBjAEwAKQApAA=='
     Long   = 'JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwADAALQBbAGkAbgB0AF0AJAByAGMAVAAuAEUAbABhAHAAcwBlAGQATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAOwBpAGYAKAAkAHIAYwBXACAALQBsAHQAIAAxACAALQBvAHIAIAAtAG4AbwB0ACAAJAByAGMAUgAuAFcAYQBpAHQAKAAkAHIAYwBXACkAKQB7AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBFAHIAcgBvAHIALgBXAHIAaQB0AGUATABpAG4AZQAoACcAcgBjADoAIABuAG8AIABzAGMAcgBpAHAAdAAgAG8AbgAgAHMAdABkAGkAbgAgAHcAaQB0AGgAaQBuACAAMwAwACAAcwAnACkAOwBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBFAHgAaQB0ACgAMgA1ADUAKQB9ADsAJAByAGMATgA9ACQAcgBjAFIALgBSAGUAcwB1AGwAdAA7AGkAZgAoACQAcgBjAE4AIAAtAGwAdAAgADEAKQB7AGIAcgBlAGEAawB9ADsAJAByAGMATQAuAFcAcgBpAHQAZQAoACQAcgBjAEIALAAwACwAJAByAGMATgApADsAaQBmACgAJAByAGMAQgBbACQAcgBjAE4ALQAxAF0AIAAtAGUAcQAgADAAKQB7AGIAcgBlAGEAawB9AH0AOwAkAHIAYwBBAD0AJAByAGMATQAuAFQAbwBBAHIAcgBhAHkAKAApADsAJAByAGMATAA9ACQAcgBjAEEALgBMAGUAbgBnAHQAaAA7AGkAZgAoACQAcgBjAEwAIAAtAGcAdAAgADAAIAAtAGEAbgBkACAAJAByAGMAQQBbACQAcgBjAEwALQAxAF0AIAAtAGUAcQAgADAAKQB7ACQAcgBjAEwALQAtAH0AOwBJAG4AdgBvAGsAZQAtAEUAeABwAHIAZQBzAHMAaQBvAG4AIAAoAFsAVABlAHgAdAAuAEUAbgBjAG8AZABpAG4AZwBdADoAOgBVAFQARgA4AC4ARwBlAHQAUwB0AHIAaQBuAGcAKAAkAHIAYwBBACwAMAAsACQAcgBjAEwAKQApADsAIwBsAG8AbgBnAA=='
@@ -319,7 +334,7 @@ $pg2 = Read-PollLine 'RC|done|1x|0|11||old reason'
 $pg3 = Read-PollLine 'RC|done|99999999999|0|11||'
 Check 'poll line: an exit field that is no integer (garbage, cut off, too big) is infrastructure: exit 3, "runner exit file unreadable", never a cast error; a negative one is a number' ($pg.Exit -eq 3 -and $pg.Infra -eq 'runner exit file unreadable' -and $pg2.Exit -eq 3 -and $pg2.Infra -eq 'runner exit file unreadable' -and $pg3.Exit -eq 3 -and $pg3.Infra -eq 'runner exit file unreadable' -and (Read-PollLine 'RC|done|-1073741819|0|11||').Exit -eq -1073741819 -and $null -eq (Read-PollLine 'RC|running||0|11||').Exit)
 Check 'poll line: noise and a short line are refused' ($null -eq (Read-PollLine 'garbage') -and $null -eq (Read-PollLine 'RC|x|1'))
-Check 'run id: date, time and 4 hex digits' ((New-RunId) -match '^\d{8}-\d{6}-[0-9a-f]{4}$')
+Check 'run id: date, time and 8 hex digits (M1: 4 digits drew one id twice in a second, 1 time in 65,536)' ((New-RunId) -match '^\d{8}-\d{6}-[0-9a-f]{8}$' -and (@(1..200 | ForEach-Object { New-RunId } | Sort-Object -Unique).Count -ge 199))
 
 # ---- the probe answer and the toolchain rule ----
 $kv = Read-ProbeOutput "host=bld`r`nrustc=abc123`nfree_gb=40`nheavy=`nnoise line`nruntimes=2"

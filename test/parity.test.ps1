@@ -86,7 +86,7 @@ function Format-MqText([string]$t) {
     $t = [regex]::Replace($t, '\(HEAD [0-9a-f]{7,12} \+', '(HEAD <head> +')
     $t = [regex]::Replace($t, '\d+ script lines', '<n> script lines')
     $t = [regex]::Replace($t, 'synced in [\d.,]+ s, runner pid \d+', 'synced in <n> s, runner pid <pid>')
-    $t = [regex]::Replace($t, '(run \d{8}-\d{6}-[0-9a-f]{4} on) \S+, worktree', '$1 <host>, worktree')
+    $t = [regex]::Replace($t, '(run \d{8}-\d{6}-[0-9a-f]{4,8} on) \S+, worktree', '$1 <host>, worktree')
     $t = [regex]::Replace($t, 'command took [\d.,]+ s', 'command took <n> s')
     $t = [regex]::Replace($t, 'waited \d+ s', 'waited <n> s')
     $t = [regex]::Replace($t, ' in \d+ s, exit', ' in <n> s, exit')

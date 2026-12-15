@@ -243,7 +243,7 @@ try {
     $rf = Join-Path $work 'res-cmd.json'
     $r = Wait-Remote (Start-Remote @('-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', '"exit 3"'))
     $j = Get-Content $rf -Raw | ConvertFrom-Json
-    Check 'result file: the command exits 3 itself: code 3, infra false' ($r.Code -eq 3 -and $j.code -eq 3 -and $j.infra -eq $false -and $j.machine -eq 'local' -and $j.runId -match '^\d{8}-\d{6}-[0-9a-f]{4}$')
+    Check 'result file: the command exits 3 itself: code 3, infra false' ($r.Code -eq 3 -and $j.code -eq 3 -and $j.infra -eq $false -and $j.machine -eq 'local' -and $j.runId -match '^\d{8}-\d{6}-[0-9a-f]{8}$')
     $rf = Join-Path $work 'res-busy.json'
     Set-Content "$root\busy" 'drain'
     $r = Wait-Remote (Start-Remote @('-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', '"exit 0"'))
@@ -978,7 +978,7 @@ Start-Sleep -Seconds 600
     $r = Wait-Remote (Start-Remote @('-Probe') $repo @{ MQ_PROJECT_CONFIG = (Join-Path $work 'tc.psd1') }) 120
     Check "probe: a Toolchain the worker does not have is reported as missing (exit $($r.Code))" ($r.Code -eq 0 -and $r.Out -match "toolchain 'no-such-toolchain-xyz' missing")
 
-    # 23. submodules in the sync (docs/transport.md): a parent with a submodule that has a nested one, uncommitted and untracked files at both levels, and
+    # 23. submodules in the sync (docs/transport/sync.md, "Submodules"): a parent with a submodule that has a nested one, uncommitted and untracked files at both levels, and
     #     URLs nothing can reach (the machine must be sent what the controller has, never fetch). Plain git repositories at the submodule paths,
     #     `git submodule add <url> <path>` on an existing repository records them without a clone.
     function Invoke-G([string]$dir, [string[]]$a) { & git -c user.name=t -c user.email=t@t -C $dir @a | Out-Null }
@@ -1065,7 +1065,7 @@ Start-Sleep -Seconds 600
     $r = Wait-Remote (Start-Remote $okRun $par4) 120
     Check "uninitialised submodule: not synced, said so, and the run is fine (exit $($r.Code))" ($r.Code -eq 0 -and $r.Out -match 'submodule libs/sub has no checkout here' -and (Test-Path "$root\wt\$key4\libs\sub") -and -not (Test-Path "$root\wt\$key4\libs\sub\.git") -and (Read-File "$root\wt\$key4\p.txt") -eq 'p1')
 
-    # 24. the usage of a run (docs/transport.md, "Usage"). The stub commits 200 MB and burns 4 CPU-seconds of its own (its process time, not 4 s of the clock: on a loaded machine
+    # 24. the usage of a run (docs/transport/limits-and-usage.md, "Usage"). The stub commits 200 MB and burns 4 CPU-seconds of its own (its process time, not 4 s of the clock: on a loaded machine
     # it takes longer than 4 s and still burns the same CPU), and given a go file goes on until it exists.
     # `<run>\usage` is rewritten every tick; its final line (cpu_sec exact, peak_mb, avg_cores) is written before `exit`; the poll carries it as the 9th field, the result file
     # as peakCores, avgCores, cpuSec and runSec, the journal entry as attempts[].peakCores, avgCores, cpuSec; the probe has a `run=` line while it runs and `commit_free_gb`.
@@ -1284,7 +1284,7 @@ Start-Sleep -Seconds 600
 
     # 27. QO audit Low 5 and the paths of a lease that does not end with the run. MQ_TEST_NET_DOWN_ACTIONS (lib/remote-lib.ps1, Invoke-Agent) makes the named actions answer 255
     #     without reaching the worker, as a dead link does; MQ_TEST_THROW_AFTER_LEASE (lib/remote-main.ps1) throws between the lease and the start, as a Ctrl+C does.
-    function Get-RunIdOf([string]$text) { if ($text -match 'run id (\d{8}-\d{6}-[0-9a-f]{4})') { $Matches[1] } else { '' } }
+    function Get-RunIdOf([string]$text) { if ($text -match 'run id (\d{8}-\d{6}-[0-9a-f]{8})') { $Matches[1] } else { '' } }
     # the room as the queue sees it with $runners runs reported by a probe that began $afterAdmitted ticks after the lease of $rec was admitted (the closed leases count: Get-ClosedLeases)
     function Get-ClosedRoom([string]$jobs, [string]$machine, [int]$runners, $rec) {
         & {
@@ -1329,7 +1329,7 @@ Start-Sleep -Seconds 600
     $abB = @($abFiles | Where-Object { $_.Machine -eq 'b' -and "$($_.Rec.run)" -eq $abRun })
     Check "-Machine a,b: the start fails on a, the run goes to b and ends (exit $($r.Code)): a keeps a closed record of the run, b's lease is closed at the end, nothing is held" ($abRun -and $r.Code -eq 0 -and $r.Out -match 'could not start the runner' -and $abA.Count -eq 1 -and $abA[0].Rec.closed -and $abB.Count -eq 1 -and $abB[0].Rec.closed -and @($abFiles | Where-Object { -not $_.Rec.closed }).Count -eq 0)
 
-    # 28. every run has refs of its own, and a run tests the commit it was given (docs/transport.md, "Sync"); a class that builds nothing runs in a folder per run (`Checkout = 'per-run'`, docs/scheduler.md).
+    # 28. every run has refs of its own, and a run tests the commit it was given (docs/transport/sync.md, "Sync"); a class that builds nothing runs in a folder per run (`Checkout = 'per-run'`, docs/scheduler.md).
     #     Machine `par`: this test's root, room for 4 runs. The command writes a mark (its tree and commit) when it starts and goes on once its `go` file exists; the runner's test hook
     #     `HOLD_SYNC` keeps a run pushed and started but not fetched until `sync-go` is in its run folder. Every wait is for a file or a state, never a time.
     Write-TestFile (Join-Path $mhome 'machines\par.psd1') "@{ Alias = 'par'; Os = 'windows'; Root = '$root'; MaxJobs = 4; Transport = 'local' }"
@@ -1444,10 +1444,11 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     Remove-Item $goPR -ErrorAction SilentlyContinue
     $k1 = Start-Held 'kill1' $goPR @('-Checkout', 'per-run')
     Check 'killed run: the run is in its command, holding the lock of @1' ((Wait-Until { Test-Path $k1.Mark } 90) -and (Test-Path "$root\lock\$key28@1\pid"))
-    $kPid = [int]((Read-File "$($k1.Dir)\pid") -split '\s+')[0]
+    # killed by the `<pid> <start>` pair the runner wrote (never by the bare pid: a number can be reused)
+    $kRec = @((Read-File "$($k1.Dir)\pid") -split '\s+'); $kPid = [int]$kRec[0]; $kStart = if ($kRec.Count -gt 1) { [long]$kRec[1] } else { 0 }
     try { $k1.P.Kill() } catch { }
-    if ($kPid -gt 0) { Stop-Process -Id $kPid -Force -ErrorAction SilentlyContinue }
-    Check 'killed run: the runner is gone (the lock of @1 is left behind with its dead owner)' ((Wait-Until { -not (Alive $kPid) } 30) -and (Test-Path "$root\lock\$key28@1\pid"))
+    if ($kPid -gt 0 -and $kStart -gt 0 -and (Alive $kPid) -and [Math]::Abs((Get-StartTicks $kPid) - $kStart) -le 50) { Stop-Process -Id $kPid -Force -ErrorAction SilentlyContinue }
+    Check 'killed run: the runner is gone (the lock of @1 is left behind with its dead owner), and its ref was deleted at the checkout' ((Wait-Until { -not (Alive $kPid) } 30) -and (Test-Path "$root\lock\$key28@1\pid") -and @(Get-RunRefs) -notcontains "refs/heads/$($k1.Job.ref)")
     Set-Content $goPR 'go'
     $k2 = Start-Held 'kill2' $goPR @('-Checkout', 'per-run')
     $ok2 = Wait-Remote $k2.P 120
@@ -1463,6 +1464,145 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
         if ($case.N -eq 'per-run') { Check "class entry: Checkout = 'per-run' puts `"checkout`": `"per-run`" in the job file and <key>@<n> in the plan (exit $($rd.Code))" ($rd.Code -eq 0 -and $rd.Out -match '"checkout":\s+"per-run"' -and $rd.Out -match [regex]::Escape("$key28@<n>")) }
         else { Check "class entry: no Checkout is the shared folder (exit $($rd.Code))" ($rd.Code -eq 0 -and $rd.Out -match '"checkout":\s+"shared"' -and $rd.Out -notmatch '@<n>') }
     }
+
+    # 29. the audit of M-B (docs/transport/sync.md, "The negotiation refs", docs/transport/runner.md, "A run id taken by another job")
+    # H1: a run that has run before sends and fetches only what is new. The push is measured by git's own count of the objects it packs (trace2, `write_pack_file/wrote`), the
+    # fetch by the `remote: Total <n>` line of a fetch into the folder the runner left (a probe commit pushed by hand: what the next run would fetch).
+    function Get-PackedObjects([string]$f) { $n = 0; foreach ($l in @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue)) { if ($l -match '"key":"write_pack_file/wrote","value":"(\d+)"') { $n += [int]$Matches[1] } }; $n }
+    function Get-ProbeFetchTotal([string]$src, [string]$folder) {
+        & { $ErrorActionPreference = 'Continue'
+            Set-Content "$src\probe.txt" "probe $(Get-Random)"; git -C $src add -A *> $null; git -C $src -c user.name=t -c user.email=t@t commit -q -m probe *> $null
+            git -C $src push -q --force "$root\repo.git" 'HEAD:refs/heads/wip-run/probe-neg' *> $null
+            $out = (git -C $folder fetch --progress --no-recurse-submodules origin '+refs/heads/wip-run/probe-neg:refs/remotes/origin/wip-run/probe-neg' 2>&1 | Out-String)
+            git -C $folder update-ref -d refs/remotes/origin/wip-run/probe-neg *> $null
+            git --git-dir "$root\repo.git" update-ref -d refs/heads/wip-run/probe-neg *> $null
+            if ($out -match 'remote: Total (\d+)') { [int]$Matches[1] } else { -1 }
+        }
+    }
+    $wH = Join-Path $work 'neg'; New-Item -ItemType Directory $wH | Out-Null
+    & { $ErrorActionPreference = 'Continue'; git init -q $wH *> $null; 1..40 | ForEach-Object { Set-Content "$wH\f$_.txt" "file $_" }; git -C $wH add -A *> $null; git -C $wH -c user.name=t -c user.email=t@t commit -q -m init *> $null }
+    $keyH = Get-WorktreeKey $wH; $baseH = Get-SubKey $keyH; $folderH = "$root\wt\$keyH"
+    $negRun = { param([string]$file, [string[]]$extra, [string]$cmd, [string]$trace) Set-Content "$wH\$file" "changed $(Get-Random)"; Wait-Remote (Start-Remote (@('-Machine', 'par') + $extra + @('--', 'powershell', '-NoProfile', '-Command', "`"$cmd`"")) $wH @{ GIT_TRACE2_EVENT = $trace }) 120 }
+    $h1 = & $negRun 'f1.txt' @() 'exit 0' "$work\neg1.trace"
+    $h2 = & $negRun 'f2.txt' @() 'exit 0' "$work\neg2.trace"
+    $nh1 = Get-PackedObjects "$work\neg1.trace"; $nh2 = Get-PackedObjects "$work\neg2.trace"
+    Check "negotiation (H1): the first push of a worktree sends its history ($nh1 objects, exit $($h1.Code)), the second only what is new ($nh2 objects, exit $($h2.Code); before this fix it sent all of them again)" ($h1.Code -eq 0 -and $h2.Code -eq 0 -and $nh1 -ge 40 -and $nh2 -gt 0 -and $nh2 -lt 10)
+    $baseSha = (& git --git-dir "$root\repo.git" rev-parse -q --verify "refs/mq-base/$baseH" 2>$null)
+    $folderBase = (& git -C $folderH rev-parse -q --verify refs/mq/base 2>$null); $folderHead = (& git -C $folderH rev-parse HEAD 2>$null)
+    Check "negotiation (H1): repo.git keeps refs/mq-base/<16 hex of the worktree key> and the folder refs/mq/base, both at the checked-out HEAD; no run ref, no tracking ref is left" ($baseSha -and $baseSha -eq $folderHead -and $folderBase -eq $folderHead -and @(& git --git-dir "$root\repo.git" for-each-ref --format='%(refname)' "refs/heads/wip-run" 2>$null | Where-Object { $_ -match $keyH }).Count -eq 0 -and @(& git -C $folderH for-each-ref --format='%(refname)' refs/remotes 2>$null).Count -eq 0)
+    $ft = Get-ProbeFetchTotal $wH $folderH
+    Check "negotiation (H1): the fetch of the next run into that folder receives only what is new ($ft objects; all of them are over 40)" ($ft -gt 0 -and $ft -lt 10)
+    # the same in a per-run folder (<key>@1, reused by the second run): the push base is the worktree's, the fetch base the folder's; and L3: what run 1 left untracked is gone for run 2
+    $h3 = & $negRun 'f3.txt' @('-Checkout', 'per-run') 'Set-Content junk.txt left; exit 0' "$work\neg3.trace"
+    $h4 = & $negRun 'f4.txt' @('-Checkout', 'per-run') 'if (Test-Path junk.txt) { exit 9 } else { exit 0 }' "$work\neg4.trace"
+    $nh4 = Get-PackedObjects "$work\neg4.trace"
+    Check "negotiation (H1): per-run, the push of a later run is small too ($nh4 objects, exits $($h3.Code)/$($h4.Code))" ($h3.Code -eq 0 -and $nh4 -gt 0 -and $nh4 -lt 10)
+    Check "per-run leftovers (L3): run 2 in the reused folder $keyH@1 does not see run 1's untracked junk.txt (exit $($h4.Code)); the owner marker is still there" ($h4.Code -eq 0 -and (Read-File "$root\wt\$keyH@1\.mq-owner") -match "(?m)^name=$([regex]::Escape($keyH))@1$" -and -not (Test-Path "$root\wt\$keyH@1\junk.txt"))
+    $folderH1 = "$root\wt\$keyH@1"
+    Check 'negotiation (H1): the per-run folder has its own refs/mq/base at its HEAD' ((& git -C $folderH1 rev-parse -q --verify refs/mq/base 2>$null) -and (& git -C $folderH1 rev-parse -q --verify refs/mq/base 2>$null) -eq (& git -C $folderH1 rev-parse HEAD 2>$null))
+    $ft1 = Get-ProbeFetchTotal $wH $folderH1
+    Check "negotiation (H1): and so does the fetch of the next run into it ($ft1 objects)" ($ft1 -gt 0 -and $ft1 -lt 10)
+
+    # M1: a run id that two controllers drew. The agent: a second `start` of the id with ANOTHER job is refused (and never answers the first run's pid), the same job again is the same pid
+    $colId = New-RunId; $colRd = "$root\run\$colId"
+    # (New-StartVars writes one file per run id: each job's vars are copied away before the next is made)
+    $colVarsA = New-StartVars $colId $true; Copy-Item $colVarsA "$colVarsA.a" -Force; $colVarsA = "$colVarsA.a"
+    $colVarsB = New-StartVars $colId $false 'wip/none' ('1' * 40); Copy-Item $colVarsB "$colVarsB.b" -Force; $colVarsB = "$colVarsB.b"
+    $ca = Start-Ps $agentStart "`"$colVarsA`"" $repo @{ MQ_TEST_REPO = $repo }
+    Check 'collision (M1): the first start has taken the run id (its runner is 5 s from writing its pid)' (Wait-Until { (Test-Path "$colRd\claim") -and -not (Test-Path "$colRd\pid") } 30)
+    $cb = Start-Ps $agentStart "`"$colVarsB`"" $repo @{ MQ_TEST_REPO = $repo }
+    $coa = (Wait-Remote $ca 90).Out; $cob = (Wait-Remote $cb 90).Out
+    Check "collision (M1): the first start answers RC-STARTED, the second (another job, one run id) RC-FAIL run id taken by another job ($($coa.Trim()) | $($cob.Trim()))" ($coa -match 'RC-STARTED \d+' -and $cob -match 'RC-FAIL run id taken by another job' -and $cob -notmatch 'RC-STARTED')
+    $coPid = ((Read-File "$colRd\pid") -split '\s+')[0]
+    $cc = (Wait-Remote (Start-Ps $agentStart "`"$colVarsB`"" $repo @{ MQ_TEST_REPO = $repo }) 90).Out
+    $cd = (Wait-Remote (Start-Ps $agentStart "`"$colVarsA`"" $repo @{ MQ_TEST_REPO = $repo }) 90).Out
+    Check "collision (M1): once the runner has its pid the other job is still refused, and the first job's own retry answers its pid ($coPid; $($cc.Trim()) | $($cd.Trim()))" ($cc -match 'RC-FAIL run id taken by another job' -and $cd -match "RC-STARTED $coPid\b" -and (Read-File "$colRd\job.json") -match ('0' * 40))
+    [void](Wait-Until { Test-Path "$colRd\exit" } 60)
+    # the controller: B draws A's id (the test hook), start is refused, B takes a new id and runs ITS commit; A goes on with its own and is not stopped
+    $goCol = Join-Path $work 'go-collide'
+    Set-Content "$w28\tree.txt" 'ONE'
+    $colA = Start-Held 'colA' $goCol @('-Checkout', 'per-run')
+    Check 'collision (M1): run A is in its command' (Wait-Until { Test-Path $colA.Mark } 90)
+    Set-Content "$w28\tree.txt" 'TWO'
+    $colB = Start-Held 'colB' $goCol @('-Checkout', 'per-run') @{ MQ_REMOTE_TEST_RUN_ID = $colA.Run }
+    Check 'collision (M1): run B ends up with a run id of its own and is in its command, while A still is' ((Wait-Until { Test-Path $colB.Mark } 90) -and $colB.Run -and $colB.Run -ne $colA.Run -and (Get-RunState $colA) -eq 'running')
+    Check "collision (M1): each tests its own tree and commit (marks: $(Read-File $colA.Mark) | $(Read-File $colB.Mark))" ((Read-File $colA.Mark) -eq "ONE $($colA.Job.commit)" -and (Read-File $colB.Mark) -eq "TWO $($colB.Job.commit)" -and $colA.Job.commit -ne $colB.Job.commit)
+    Set-Content $goCol 'go'
+    $oColA = Wait-Remote $colA.P 120; $oColB = Wait-Remote $colB.P 120
+    Check "collision (M1): B's controller said the id was taken and tried again with a new one; A's result is its own (TREE=ONE, exit $($oColA.Code)), B's its own (TREE=TWO, exit $($oColB.Code))" ($oColB.Out -match 'run id taken by another job; trying again as \d{8}-\d{6}-[0-9a-f]{8}' -and $oColA.Code -eq 0 -and $oColA.Out -match 'TREE=ONE' -and $oColA.Out -notmatch 'TREE=TWO' -and $oColB.Code -eq 0 -and $oColB.Out -match 'TREE=TWO' -and $oColB.Out -notmatch 'TREE=ONE')
+    Check "collision (M1): A's run folder still holds A's job (its commit), and A's log has no word of B" ((Read-File "$($colA.Dir)\job.json") -match $colA.Job.commit -and (Read-File "$($colA.Dir)\log") -notmatch [regex]::Escape($colB.Run))
+
+    # M2: a submodule the job lists whose ref is overwritten while the run is held before its fetch ends the run as infrastructure (exit 3), the command never starts; and after a
+    # normal run its refs are gone and the base refs of the submodules are kept
+    function Start-Held-In([string]$cwd) {      # Start-Held for the worktree $cwd, a plain command, held before its fetch
+        $watch = New-RunDirWatcher
+        $p = Start-Remote (@('-Machine', 'par') + $okRun) $cwd $hold
+        [void](Wait-Until { $d = & $watch; $d -and (Test-Path "$($d.FullName)\job.json") } 90)
+        $d = & $watch
+        $job = if ($d) { Read-File "$($d.FullName)\job.json" | ConvertFrom-Json } else { $null }
+        [pscustomobject]@{ P = $p; Dir = "$($d.FullName)"; Run = "$($d.Name)"; Job = $job }
+    }
+    $parM = Join-Path $work 'smh\par'; New-SubParent $parM
+    $subM = "$parM\libs\sub"; $innerM = "$subM\inner"; $keyM = Get-WorktreeKey $parM
+    $zNormal = Wait-Remote (Start-Remote $okRun $parM) 120
+    $zRefs = @(& git --git-dir "$root\repo.git" for-each-ref --format='%(refname)' refs/heads/wipsub-run refs/mq-base 2>$null)
+    $zBases = @($zRefs | Where-Object { $_ -like 'refs/mq-base/*' })
+    Check "submodules (M2): after a run the runner deleted its wipsub-run refs (Low 6) and kept the negotiation refs of the worktree and of both submodules (exit $($zNormal.Code); refs: $($zRefs -join ' '))" ($zNormal.Code -eq 0 -and @($zRefs | Where-Object { $_ -like 'refs/heads/wipsub-run/*' -and $_ -match $keyM }).Count -eq 0 -and $zRefs -contains "refs/mq-base/$(Get-SubKey $keyM)" -and $zRefs -contains "refs/mq-base/$(Get-SubKey $keyM)-$(Get-SubKey 'libs/sub')" -and $zRefs -contains "refs/mq-base/$(Get-SubKey $keyM)-$(Get-SubKey 'libs/sub/inner')")
+    $zh = Start-Held-In $parM
+    Check 'submodules (M2): a held run lists both submodules in its job file (subs)' ($zh.Job -and @($zh.Job.subs.PSObject.Properties).Count -eq 2 -and (Wait-Until { (Get-RunState $zh) -eq 'syncing' } 60))
+    $zInnerKey = Get-SubKey 'libs/sub/inner'
+    & { $ErrorActionPreference = 'Continue'; git -C $innerM push -q --force "$root\repo.git" "HEAD:refs/heads/wipsub-run/$($zh.Run)/$zInnerKey" *> $null }
+    Set-Content "$($zh.Dir)\sync-go" 'go'
+    $zo = Wait-Remote $zh.P 120
+    Check "submodules (M2): the nested submodule's ref was overwritten before the fetch: exit 3, infrastructure, the run says which submodule and what it was given, the command never ran (exit $($zo.Code))" ($zo.Code -eq 3 -and $zo.Out -match 'infrastructure: runner error: submodule libs/sub/inner: its ref holds' -and $zo.Out -match 'the run is not given what it was sent')
+    Check 'submodules (M2): and its refs are gone all the same' (@(& git --git-dir "$root\repo.git" for-each-ref --format='%(refname)' "refs/heads/wipsub-run/$($zh.Run)" "refs/heads/wip-run/$($zh.Run)" 2>$null).Count -eq 0)
+
+    # L2 + Low 6: a runner killed (by the <pid> <start> pair, as the agent names it) before its checkout leaves its refs; `-Stop` closes the run and deletes them
+    $kh = Start-Held 'killhold' $goOpen @() $hold
+    Check 'killed run (L2): a held run is pushed and not yet fetched: its ref is in repo.git' ((Wait-Until { (Get-RunState $kh) -eq 'syncing' } 60) -and @(Get-RunRefs) -contains "refs/heads/$($kh.Job.ref)")
+    $khRec = @((Read-File "$($kh.Dir)\pid") -split '\s+'); $khPid = [int]$khRec[0]; $khStart = if ($khRec.Count -gt 1) { [long]$khRec[1] } else { 0 }
+    if ($khPid -gt 0 -and $khStart -gt 0 -and (Alive $khPid) -and [Math]::Abs((Get-StartTicks $khPid) - $khStart) -le 50) { Stop-Process -Id $khPid -Force -ErrorAction SilentlyContinue }
+    Check 'killed run (L2): the runner is gone and could not delete its ref' ((Wait-Until { -not (Alive $khPid) } 30) -and @(Get-RunRefs) -contains "refs/heads/$($kh.Job.ref)")
+    [void](Wait-Remote (Start-Remote @('-Stop', $kh.Run)) 60)
+    [void](Wait-Remote $kh.P 60)
+    Check "killed run (L2): `-Stop` closed the run as infrastructure and deleted its ref ($(Read-File "$($kh.Dir)\exit"))" ((Read-File "$($kh.Dir)\exit") -eq '3' -and @(Get-RunRefs) -notcontains "refs/heads/$($kh.Job.ref)")
+
+    # N1 / BASES: prune deletes the negotiation refs of a worktree that has no folder left (one `update-ref --stdin`), keeps those of a worktree that has one (a per-run folder `<key>@<n>` counts for `<key>`)
+    # (a root of its own, `zp`: a prune -Apply of this test's main root would delete the folders of the cases above, whose worktrees are not this repository's)
+    $zr = Join-Path $root 'zprune'; New-Item -ItemType Directory -Force "$zr\wt", "$zr\lock" | Out-Null
+    Write-TestFile (Join-Path $mhome 'machines\zp.psd1') "@{ Alias = 'zp'; Os = 'windows'; Root = '$zr'; MaxJobs = 1; Transport = 'local' }"
+    $mz = Resolve-Machine (Import-Machines $mhome) 'zp'
+    & { $ErrorActionPreference = 'Continue'; git init --bare -q "$zr\repo.git" *> $null; git -C $wH push -q --force "$zr\repo.git" 'HEAD:refs/heads/seed' *> $null }
+    $seedZ = (& git --git-dir "$zr\repo.git" rev-parse refs/heads/seed 2>$null)
+    $goneKey = 'gone-wt-z'; $goneRefs = @("refs/mq-base/$(Get-SubKey $goneKey)", "refs/mq-base/$(Get-SubKey $goneKey)-$(Get-SubKey 'libs/sub')")
+    $perKey = 'perrun-wt-z'; $perRef = "refs/mq-base/$(Get-SubKey $perKey)"
+    $keptKey = 'kept-wt-z'; $keptRef = "refs/mq-base/$(Get-SubKey $keptKey)"
+    New-Item -ItemType Directory -Force "$zr\wt\$perKey@1", "$zr\wt\$keptKey" | Out-Null
+    [IO.File]::WriteAllText("$zr\wt\$perKey@1\.mq-owner", "repo=$repoId`npath=c:\no\such\perrun`nclone=$cloneDir`nname=$perKey@1`n")
+    & { $ErrorActionPreference = 'Continue'; foreach ($rf in @($goneRefs) + @($perRef, $keptRef)) { git --git-dir "$zr\repo.git" update-ref $rf $seedZ *> $null } }
+    $listZ = { @(& git --git-dir "$zr\repo.git" for-each-ref --format='%(refname)' refs/mq-base 2>$null) }
+    $pb0 = (Invoke-Agent $mz 'prune' (Get-PruneVars 0) 120).Out
+    $leftBefore = & $listZ
+    Check 'prune bases: without -Apply the 2 orphans are counted (BASES|2|stale) and nothing is deleted' ($pb0 -match '(?m)^BASES\|2\|stale' -and @($goneRefs | Where-Object { $leftBefore -contains $_ }).Count -eq 2)
+    # a per-run folder is locked by its own `@n` lock (a live owner): prune says so, and deletes nothing of it (Low 6)
+    New-Item -ItemType Directory -Force "$zr\lock\$perKey@1" | Out-Null; [IO.File]::WriteAllText("$zr\lock\$perKey@1\pid", "$PID $(Get-StartTicks $PID)")
+    $pb1 = (Invoke-Agent $mz 'prune' (Get-PruneVars 1) 120).Out
+    $leftAfter = & $listZ
+    Check "prune bases: -Apply deletes the 2 orphans (BASES|2|deleted) and keeps those of the worktrees that have a folder (a foreign one too); the per-run folder is locked by its own @1 lock and stays" ($pb1 -match '(?m)^BASES\|2\|deleted' -and @($goneRefs | Where-Object { $leftAfter -contains $_ }).Count -eq 0 -and $leftAfter -contains $perRef -and $leftAfter -contains $keptRef -and (Get-WtLine $pb1 "$perKey@1") -match '\|locked\|0$' -and (Test-Path "$zr\wt\$perKey@1"))
+    Remove-Item -Recurse -Force "$zr\lock\$perKey@1" -ErrorAction SilentlyContinue
+    $pb2 = (Invoke-Agent $mz 'prune' (Get-PruneVars 1) 120).Out
+    $leftEnd = & $listZ
+    Check 'prune bases: without the lock the per-run folder is stale and goes, and its base ref goes with it in the same prune' ((Get-WtLine $pb2 "$perKey@1") -match '\|stale\|1$' -and -not (Test-Path "$zr\wt\$perKey@1") -and $leftEnd -notcontains $perRef -and $leftEnd -contains $keptRef -and $pb2 -match '(?m)^BASES\|1\|deleted')
+
+    # Low 6: a job file with no commit ends as infrastructure and runs nothing (the Windows twin of the macOS case)
+    $nocId = New-RunId; $nocRd = "$root\run\$nocId"
+    $nocJob = (New-JobFile $m ([ordered]@{ RunId = $nocId; Worktree = "noc-$nocId"; Ref = 'wip/two-starts'; Commit = $seedSha; Command = @('cmd', '/c', 'echo SHOULD-NOT-RUN'); RepoId = ''; OwnerPath = ''; Clone = '' })) | ConvertFrom-Json
+    $nocJob.PSObject.Properties.Remove('commit')
+    $nocFile = Join-Path $work "start-vars-$nocId.xml"
+    Export-Clixml -Path $nocFile -InputObject ([ordered]@{ RunId = $nocId; JobB64 = (& $b64 ($nocJob | ConvertTo-Json -Depth 4)); RunnerB64 = (& $b64 (Get-RunnerText $m)); Interactive = 0 })
+    [void](Wait-Remote (Start-Ps $agentStart "`"$nocFile`"" $repo @{ MQ_TEST_REPO = $repo }) 90)
+    [void](Wait-Until { Test-Path "$nocRd\exit" } 60)
+    Check "job.json without commit: the run ends as infrastructure and runs nothing (exit $((Read-File "$nocRd\exit")), $((Read-File "$nocRd\infra")))" ((Read-File "$nocRd\exit") -eq '3' -and (Read-File "$nocRd\infra") -match 'incomplete \(no commit\)' -and (Read-File "$nocRd\log") -notmatch 'SHOULD-NOT-RUN')
 } finally {
     foreach ($p in $started) { try { if (-not $p.HasExited) { $p.Kill() } } catch { } }     # only Process objects this test started
     foreach ($c in $cimStarted) { try { if ((Get-Process -Id $c.Id -ErrorAction SilentlyContinue) -and (Get-StartTicks $c.Id) -eq $c.Created) { Stop-Process -Id $c.Id -Force } } catch { } }

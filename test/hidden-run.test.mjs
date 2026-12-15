@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 // lib/hidden-run.js: strips `--local "<reason>"` and `--journal <id>`, runs the command with the exit code passed through, and writes a journal entry of
-// its own for a run the queue did not start (docs/transport.md "hidden-run"). Every run writes into this test's own journal folder.
+// its own for a run the queue did not start (docs/transport/mq-remote.md "hidden-run"). Every run writes into this test's own journal folder.
 const HIDDEN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'hidden-run.js');
 const NODE = process.execPath;
 const JS = 'console.log(process.argv.slice(1).join(String.fromCharCode(44)))';

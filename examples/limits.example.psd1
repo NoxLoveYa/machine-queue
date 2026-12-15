@@ -1,4 +1,4 @@
-# Whole-run limits and the hang rule of the queue's remote attempts, read from the project config's `Limits` file (docs/transport.md "The hang rule").
+# Whole-run limits and the hang rule of the queue's remote attempts, read from the project config's `Limits` file (docs/transport/limits-and-usage.md "The hang rule").
 # The queue hands each attempt's numbers to `mq remote` (-Limit, -IdleLimit, -IdleCpu), whose runner on the machine enforces them.
 # Separate from the ranking (placement): a class listed here overrides only the time limit; the others keep the ranking's formula,
 # max(3 x median + 120 s, 2 x cold build). The class names and the numbers below are invented: measure your own (`mq job -History`).

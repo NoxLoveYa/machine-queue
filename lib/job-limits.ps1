@@ -1,5 +1,5 @@
 # The time limit and the hang rule of a queue attempt: one table for every run, read from the project config's `Limits` file (examples/limits.example.psd1,
-# docs/transport.md "The hang rule"). Dot-sourced after job-lib.ps1 (Get-AttemptLimit). Nothing here touches placement.
+# docs/transport/limits-and-usage.md "The hang rule"). Dot-sourced after job-lib.ps1 (Get-AttemptLimit). Nothing here touches placement.
 #
 # The file is a data file:
 #   @{

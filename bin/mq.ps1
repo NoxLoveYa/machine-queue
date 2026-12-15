@@ -1,6 +1,6 @@
 # mq: the one entry of machine-queue.  mq <job|remote|machine> ...   (docs/config.md)
 #   mq job [switches] -- <command>      run a command on a free machine (lib/job-main.ps1, docs/scheduler.md)
-#   mq remote [switches] -- <command>   run or follow a command on one machine (lib/remote-main.ps1, docs/transport.md)
+#   mq remote [switches] -- <command>   run or follow a command on one machine (lib/remote-main.ps1, docs/transport/mq-remote.md)
 #   mq machine <list|probe|add|disable|enable|remove|import> ...   (mq machine help; lib/machine-commands.ps1, docs/machines.md)
 # No param block: every argument, switches included, arrives in $args as given (an array is never splatted: Windows PowerShell 5.1
 # binds a splatted -p or -- as parameter syntax). Exit codes: 0 done, 1 bad use or failed validation; job and remote add 3 (infrastructure),

@@ -1,4 +1,4 @@
-# What a command needs, learned from what it used (docs/needs.md; docs/transport.md, "Usage"). Two parts, no decision of its own:
+# What a command needs, learned from what it used (docs/needs.md; docs/transport/limits-and-usage.md, "Usage"). Two parts, no decision of its own:
 #   - the learning key: Get-NeedKey gives a command an exact key and a family key, so the same job run from another worktree, with another --target-dir or through a
 #     wrapper script keeps one history. The rules for a tool's command line live in its preset (lib/presets/cargo.ps1: Get-CargoNeedKey).
 #   - the store: <jobs dir>/needs.json (schema job-needs/1), one entry per machine, kind (exact or family) and key, each with its last samples. Add-NeedSample appends

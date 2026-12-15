@@ -2,7 +2,7 @@
 
 What to install on the controller and on each worker, and how to check it. Names are invented: workers `builder`
 (Windows) and `mini` (macOS), user `alice`, build roots `C:\mq` and `~/mq`. The commands of the quick start are in the
-[README](../README.md#quick-start); what a call to a worker does is in [transport.md](transport.md).
+[README](../README.md#quick-start); what a call to a worker does is in [transport.md](transport.md) (the index of the transport docs).
 
 ## The controller
 
@@ -92,7 +92,7 @@ bare `repo.git`, one folder per worktree, run folders and state. Give it enough 
 
 1. `mq machine list` shows each machine `enabled` and not `invalid`.
 2. `mq remote -Probe -Machine builder,mini` makes one call per worker and prints what the queue sees: reachable,
-   toolchain, free disk, memory, CPUs, runs, busy flag, AC power ([transport.md](transport.md#the-agent)). A failed call
+   toolchain, free disk, memory, CPUs, runs, busy flag, AC power ([transport/calls.md](transport/calls.md#the-agent)). A failed call
    is an ssh failure: check key, alias and sshd first.
 3. `mq machine probe` checks the config of every machine, then calls each one: ssh alias, key, sshd, the agent's shell,
    git and the toolchain, each with a `fix:` line when it fails (`--config-only` skips the calls; [machines.md](machines.md)).
@@ -108,6 +108,6 @@ bare `repo.git`, one folder per worktree, run folders and state. Give it enough 
 | `mq remote -Probe` says the machine is unreachable | `ssh -n -o ConnectTimeout=8 <alias> hostname` fails: address, key, sshd not running |
 | a prompt for a password or passphrase | the key is not authorised on the worker, or has a passphrase and no agent |
 | the first run fails creating `repo.git` or checking out | git is not on the PATH an ssh session gets: install it system-wide or add `PathAppend` |
-| a job says the toolchain differs | the project's `Toolchain` is set and the worker's differs ([transport.md](transport.md#the-toolchain-rule)) |
+| a job says the toolchain differs | the project's `Toolchain` is set and the worker's differs ([transport/calls.md](transport/calls.md#the-toolchain-rule)) |
 | `no machine can ever take class X` | the ranking has no entry for the machine or its `os:` entry, or the machine is disabled or invalid ([scheduler.md](scheduler.md#jobs-that-can-never-be-placed)) |
 | new connections refused after hours | dead sshd sessions: apply the sshd limits above |

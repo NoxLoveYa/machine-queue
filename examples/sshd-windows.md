@@ -1,6 +1,6 @@
 # sshd settings for a Windows worker
 
-`mq` ends every call it makes to a worker by itself (a bounded bootstrap and a watchdog, [transport.md](../docs/transport.md)),
+`mq` ends every call it makes to a worker by itself (a bounded bootstrap and a watchdog, [transport/calls.md](../docs/transport/calls.md)),
 but a session whose client died is still kept by sshd until its time runs out, and sshd counts every open session against
 `MaxStartups`. Measured on one Windows worker over 11 hours without these settings: 1,024 sshd and 609 powershell processes
 stayed, then new connections were refused (about 1 call in 4 stalled). The macOS worker's lines are in
