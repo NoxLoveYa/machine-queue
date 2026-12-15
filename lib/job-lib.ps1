@@ -14,7 +14,7 @@ $script:RankingTableKeys = @('Free', 'Jobs', 'Limit')
 # What a ranking file may hold (Get-RankingWarnings names every other key: a typo is never silently ignored). A project's own keys go under `Project`, which the queue never reads.
 $script:RankingFileKeys = @('Free', 'Jobs', 'Limit', 'Needs', 'Classes', 'First', 'Unforced', 'DefaultClass', 'FallbackSeconds', 'Kinds', 'Project', 'DesktopPenalty', 'DesktopWaitMinutes', 'Dispatcher')
 # The keys Import-Ranking adds to the table from the project config (a ranking made by hand has them too).
-$script:RankingAddedKeys = @('Classify', 'Presets', 'CargoClasses', 'Cargo', 'Toolchain', 'Hooks', 'ProjectName', 'NeedKey', 'NeedStore', 'FileKeys')
+$script:RankingAddedKeys = @('Classify', 'Presets', 'CargoClasses', 'Cargo', 'Toolchain', 'Hooks', 'ProjectName', 'NeedKey', 'NeedStore', 'FileKeys', 'ShapeProblems')
 $script:RankingSubKeys = @{
     'Free' = @('MinFreeGb', 'MinFreeMemGb', 'KeepFreeGb', 'ExclusiveCpuIdle', 'ExclusiveQuietSeconds', 'ExclusiveBackoffSeconds', 'ProbeSeconds', 'IdleCpuTrustSeconds', 'SettleSeconds', 'CpuIdle')
     'Jobs' = @('BlockedSeconds', 'MaxWaitSeconds', 'HoldSeconds', 'ThreadOvercommit', 'RampSeconds', 'Default', 'ShortJobSeconds', 'JumpBudgetSeconds', 'Heavy', 'Learn')
@@ -47,6 +47,19 @@ function Import-Ranking([string]$Path = '', $Config = $null) {
     }
     $r.First = @($r.First | Where-Object { $_ } | ForEach-Object { "$_" })
     $r.Unforced = @($r.Unforced | Where-Object { $_ } | ForEach-Object { "$_" })
+    # the shape of the tables the queue reads by name: a Needs entry or a class's machine entry that is no table (`Needs = @{ unit = 6 }`) would throw in every poll of every waiting job;
+    # it is dropped here, with a warning (Get-RankingWarnings shows ShapeProblems)
+    $shape = @()
+    if ($r.Needs -isnot [hashtable]) { $shape += "ranking: Needs is not a table (@{ unit = @{ MemGb = 6 } }): ignored"; $r.Needs = @{} }
+    else { foreach ($cn in @($r.Needs.Keys | Sort-Object { "$_" })) { if ($r.Needs[$cn] -isnot [hashtable]) { $shape += "ranking: Needs.$cn is not a table (@{ MemGb = 6 }): ignored"; $r.Needs.Remove($cn) } } }
+    if ($r.Classes -isnot [hashtable]) { $shape += "ranking: Classes is not a table (@{ unit = @{ builder = @{ MemGb = 6 } } }): ignored"; $r.Classes = @{} }
+    else {
+        foreach ($cn in @($r.Classes.Keys | Sort-Object { "$_" })) {
+            if ($r.Classes[$cn] -isnot [hashtable]) { $shape += "ranking: Classes.$cn is not a table (@{ builder = @{ MemGb = 6 } }): ignored"; $r.Classes[$cn] = @{}; continue }
+            foreach ($mk in @($r.Classes[$cn].Keys | Sort-Object { "$_" })) { if ($r.Classes[$cn][$mk] -isnot [hashtable]) { $shape += "ranking: Classes.$cn.$mk is not a table (@{ MemGb = 6 }): ignored"; $r.Classes[$cn].Remove($mk) } }
+        }
+    }
+    $r.ShapeProblems = $shape
     $disp = Get-DispatcherDefaults
     if ($Config) {
         foreach ($k in $Config.Dispatcher.Keys) { $disp[$k] = $Config.Dispatcher[$k] }
@@ -216,6 +229,7 @@ function Get-RankingNumberWarnings($Ranking) {
 function Get-RankingWarnings($Ranking, [object[]]$Machines) {
     $known = @($Machines | Where-Object { $_ } | ForEach-Object { "$($_.Name)" }) + @(Get-DispatcherName $Ranking)
     $w = @((Read-LearnConfig $Ranking).Problems)
+    if ($Ranking -is [hashtable] -and $Ranking.ShapeProblems) { $w += @($Ranking.ShapeProblems) }
     $w += @(Get-LearnKnobWarnings $Ranking)
     $w += @(Get-RankingKeyWarnings $Ranking)
     $w += @(Get-RankingNumberWarnings $Ranking)
@@ -669,7 +683,7 @@ function Get-RampSeconds($Ranking) {
 # The learning knobs: the ranking's Jobs.Learn over their defaults (docs/scheduler.md, "Learned reservations"). Enabled = $false: the class table only (a rollback with no code
 # change); Live = $false: no correction of a running job from the probe, and the probe's `run=` lines are not read at all; ProbeTerms = $false: the probe's commit headroom and macOS memory
 # pressure are not read. The full rollback to the decisions before the learning briefs: Enabled, Live and ProbeTerms $false, AdmitPerProbe 0, CpuFullPct 0 (0 = that gate is off).
-# A value that is no number (or no boolean) is ignored: the default applies and Get-RankingWarnings says so. Numbers are doubles; read the counts (Window, AdmitPerProbe) with [int].
+# A value that is no number is ignored: the default applies and Get-RankingWarnings says so. A flag (Enabled, Live, ProbeTerms) is true only for the boolean $true, any other value counts as false, with the same warning. Numbers are doubles; read the counts (Window, AdmitPerProbe) with [int].
 # Returns @{ Config; Problems } (Problems: the texts of the values that were ignored).
 function Read-LearnConfig($Ranking) {
     $c = @{ Enabled = $true; Live = $true; ProbeTerms = $true; Window = 10.0; MaxAgeDays = 30.0; MemMarginPct = 20.0; MemPlusGb = 0.25; MemMinGb = 0.5; CoresMarginPct = 25.0; FirstRunFloor = 0.5; AdmitPerProbe = 2.0; CpuFullPct = 95.0 }
@@ -680,11 +694,10 @@ function Read-LearnConfig($Ranking) {
             if (-not $l.ContainsKey($k) -or $null -eq $l[$k]) { continue }
             $v = $l[$k]; $ok = $false
             if ($c[$k] -is [bool]) {
-                $b = $false
-                if ($v -is [bool]) { $b = $v; $ok = $true }
-                elseif ($v -is [string]) { $ok = [bool]::TryParse($v.Trim(), [ref]$b) }
-                elseif (($v -is [int] -or $v -is [long] -or $v -is [double]) -and ($v -eq 0 -or $v -eq 1)) { $b = ($v -eq 1); $ok = $true }
-                if ($ok) { $c[$k] = $b }
+                # one rule for every flag of the ranking (ConvertTo-RankingFlag): only the boolean $true is true; any other value counts as false, with a warning
+                $c[$k] = ConvertTo-RankingFlag $v
+                if ($v -isnot [bool]) { $bad += "ranking: Jobs.Learn.$k = '$v' is not `$true or `$false: it counts as false" }
+                continue
             } else {
                 $d = 0.0
                 if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) { $d = [double]$v; $ok = $true }
@@ -790,7 +803,7 @@ function Get-DefaultThreadSpec($Ranking) {
 function Get-JobNeed([string]$class, $m, $Ranking, $cap = $null, $Estimate = $null) {
     if (Test-NoResourceModel $m) { return @{ MemGb = 0.0; MinMemGb = 0.0; Threads = 0; Grant = 0; Exclusive = $false; Whole = $false; From = 'default'; Runs = 0; Match = '' } }
     if (-not $cap) { $cap = Get-MachineCapacity $null $m $Ranking }
-    $entry = $null; if ($Ranking.Needs -and $Ranking.Needs.ContainsKey($class)) { $entry = $Ranking.Needs[$class] }
+    $entry = $null; if ($Ranking.Needs -is [hashtable] -and $Ranking.Needs.ContainsKey($class) -and $Ranking.Needs[$class] -is [hashtable]) { $entry = $Ranking.Needs[$class] }      # (Import-Ranking drops what is no table; a hand-made ranking may still hold one: it is no entry)
     $def = Get-DefaultNeed $m $cap $Ranking
     # Exclusive: the whole machine, before any learned branch (the gate's timing stays as measured); its start floor stays the table's
     if ($entry -and $entry.ContainsKey('Exclusive') -and (ConvertTo-RankingFlag $entry.Exclusive)) {
@@ -801,9 +814,9 @@ function Get-JobNeed([string]$class, $m, $Ranking, $cap = $null, $Estimate = $nu
     }
     $mem = $def.MemGb; $spec = Get-DefaultThreadSpec $Ranking; $from = if ($entry) { 'class' } else { 'default' }
     if ($entry) { if ($entry.ContainsKey('MemGb')) { $mem = ConvertTo-NumberOrDefault $entry.MemGb $mem }; $spec = Update-ThreadSpec $spec $entry }
-    $table = $Ranking.Classes[$class]
+    $table = $null; if ($Ranking.Classes -is [hashtable]) { $table = $Ranking.Classes[$class] }
     $name = Get-MachineProp $m 'Name'
-    if ($table -and $name -and $table.ContainsKey($name)) { $e = $table[$name]; if ($e.ContainsKey('MemGb')) { $mem = ConvertTo-NumberOrDefault $e.MemGb $mem; $from = 'class' }; if ($null -ne $e.Share -or $null -ne $e.Threads) { $from = 'class' }; $spec = Update-ThreadSpec $spec $e }
+    if ($table -is [hashtable] -and $name -and $table.ContainsKey($name) -and $table[$name] -is [hashtable]) { $e = $table[$name]; if ($e.ContainsKey('MemGb')) { $mem = ConvertTo-NumberOrDefault $e.MemGb $mem; $from = 'class' }; if ($null -ne $e.Share -or $null -ne $e.Threads) { $from = 'class' }; $spec = Update-ThreadSpec $spec $e }
     $threads = Get-SpecThreads $spec $cap
     # What the command used before (Get-NeedEstimate; the caller's, per ticket): its memory replaces the table's (it may be above it: reserving less than a job has used is how a
     # machine runs out of memory), its cores shrink the thread RESERVATION. The thread GRANT (CARGO_BUILD_JOBS, RUST_TEST_THREADS) is not learned: it stays the class's share.
@@ -842,14 +855,14 @@ function Get-NeedTableEntry([string]$class, $m, $Ranking) {
     $os = "$(Get-MachineProp $m 'Os')"
     $metric = if ($os -eq 'macos') { 'rss' } elseif ($os -eq 'windows') { 'commit' } else { '-' }
     if (Test-NoResourceModel $m) { return @{ Gb = $null; Key = '-'; Metric = $metric; Whole = $false; Default = $false } }
-    $entry = $null; if ($Ranking.Needs -and $Ranking.Needs.ContainsKey($class)) { $entry = $Ranking.Needs[$class] }
+    $entry = $null; if ($Ranking.Needs -is [hashtable] -and $Ranking.Needs.ContainsKey($class) -and $Ranking.Needs[$class] -is [hashtable]) { $entry = $Ranking.Needs[$class] }
     if ($entry -and $entry.ContainsKey('Exclusive') -and (ConvertTo-RankingFlag $entry.Exclusive)) { return @{ Gb = $null; Key = 'whole machine'; Metric = $metric; Whole = $true; Default = $false } }
     $gb = 6.0; if ($Ranking.Jobs -and $Ranking.Jobs.Default) { $gb = ConvertTo-NumberOrDefault $Ranking.Jobs.Default.MemGb 6.0 }
     $key = 'Jobs.Default.MemGb'; $isDefault = $true
     if ($entry -and $entry.ContainsKey('MemGb')) { $gb = ConvertTo-NumberOrDefault $entry.MemGb $gb; $key = "Needs.$class.MemGb"; $isDefault = $false }
-    $table = $null; if ($Ranking.Classes -and $Ranking.Classes.ContainsKey($class)) { $table = $Ranking.Classes[$class] }
+    $table = $null; if ($Ranking.Classes -is [hashtable] -and $Ranking.Classes.ContainsKey($class)) { $table = $Ranking.Classes[$class] }
     $name = Get-MachineProp $m 'Name'
-    if ($table -and $name -and $table.ContainsKey($name) -and $table[$name].ContainsKey('MemGb')) { $gb = ConvertTo-NumberOrDefault $table[$name].MemGb $gb; $key = "Classes.$class.$name.MemGb"; $isDefault = $false }
+    if ($table -is [hashtable] -and $name -and $table.ContainsKey($name) -and $table[$name] -is [hashtable] -and $table[$name].ContainsKey('MemGb')) { $gb = ConvertTo-NumberOrDefault $table[$name].MemGb $gb; $key = "Classes.$class.$name.MemGb"; $isDefault = $false }
     @{ Gb = $gb; Key = $key; Metric = $metric; Whole = $false; Default = $isDefault }
 }
 # The live-run lines of a probe (L1: `Runs`, [{ Id; MemMb; MemMax60Mb; PeakMb; Cores30; RunSec }]) as plain numbers: @{ Id; MemMb; PeakMb; Cores30; RunSec }. A line with no id, or

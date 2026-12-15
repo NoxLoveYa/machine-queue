@@ -114,7 +114,8 @@ command acts on grows with each release: this release reads and validates all of
 
 **The ranking file is read leniently** (the project config above is strict). A number written as text that parses (`'30'`) is that number; other text (`'2m'`, `'6GB'`) gives the key's
 default, and `mq job -Status` warns, naming the key, the value and the default. A boolean accepts only `$true` and `$false`: any other value (`'false'`, `'no'`, `0`) is a warning and counts as
-false. An unknown key is a warning. None of these stops a command.
+false; this holds for every flag, `Jobs.Learn.Enabled`, `Live` and `ProbeTerms` included. A `Needs` entry, a class or a class's machine entry
+that is no table (`Needs = @{ unit = 6 }`) is a warning and is ignored. An unknown key is a warning. None of these stops a command.
 
 ## The snapshot
 

@@ -30,14 +30,21 @@ if (-not $own) {
     }
 }
 if (-not $own) {
+    # (a call from a session binds `a,b` as an array and loses `--`: Get-MqSessionArgv gives the arguments as they were typed, as a -File run would see them)
+    $sess = Get-MqSessionArgv $args $MyInvocation.Line $MyInvocation.OffsetInLine $PSCommandPath
+    if ($sess.Lost) {
+        Write-Host 'mq: PowerShell took the `--` out of this command line and it cannot be put back here. Run it through bin\mq.cmd (or: powershell -NoProfile -File bin\mq.ps1 ...), which keeps every argument as typed.'
+        exit 1
+    }
+    $argv = $sess.Args
     $nonce = [guid]::NewGuid().ToString('N')
     $env:MQ_LAUNCHED = $nonce
-    $packed = ConvertTo-MqArgvPack ([string[]]@($args | ForEach-Object { "$_" }))
+    $packed = ConvertTo-MqArgvPack $argv
     $viaCommandLine = $packed.Length -gt 30000      # (an environment variable holds 32,767 characters: a command line that long goes the old way)
     if (-not $viaCommandLine) { $env:MQ_ARGV = $packed }
     $ErrorActionPreference = 'Continue'      # (a caller that redirects 2>&1 must not turn the child's stderr into a terminating error)
     try {
-        if ($viaCommandLine) { & ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @args }
+        if ($viaCommandLine) { & ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @argv }
         else { & ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath $nonce }
     }
     finally { Remove-Item -Path Env:MQ_LAUNCHED, Env:MQ_ARGV -ErrorAction SilentlyContinue }
