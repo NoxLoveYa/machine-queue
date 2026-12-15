@@ -88,8 +88,14 @@ no entry for any enabled machine fails at once with exit 3 ([Jobs that can never
   explained by the larger of its run line's 30-s mean (`Cores30`) and its reservation (the probe is a 2-s sample: our own burst is not foreign). With **no CPU count** (neither `Threads` nor the
   probe's `Cpus`) our share cannot be told: with a lease, orphan or heavy run there the foreign CPU is unknown (no CPU refusal, the hold stays); with none of ours the probe's CPU is all foreign.
   A lease that **closed after the probe started** may have used far less than it reserved, so the probe's CPU cannot be read: the job waits for a fresh probe (`waits for a fresh probe`, at most
-  `Free.ProbeSeconds`) and keeps its hold. The load is not ours, so no hold is kept for the job
-  while it lasts (a hold would only idle the machine, with our jobs running there or not) and its wait estimate is unbounded, so a dispatcher may take the job (`Test-NeedHeldByForeignLoad`); the other jobs
+  `Free.ProbeSeconds`; its wait estimate is `ProbeSeconds`, not 0) and keeps its hold, and no short job jumps it meanwhile (`Test-ShortJobMayJump`: each jump would cost one more fresh-probe wait that the jump budget
+  does not count). Admission is the simple rule: a whole-machine job starts only when none of our jobs is there, and then the probe's whole CPU is foreign.
+  While our jobs still run, the **hold** (the machine drains for the job) is decided by whether the foreign load is real, and the probe cannot tell exactly: it is a 2-s sample, our run lines are 30-s means.
+  So the room has two bounds (`Test-RoomForeignHold`): `ForeignCpuPct` (low: every seen lease explained by `max(Cores30, reservation)`) and `ForeignCpuHiPct` (high: every seen lease by its `Cores30` only; a lease with no
+  run line by its reservation). Low at or over the limit: certainly foreign, no hold. High under the limit: certainly fine, the hold stays. In between, the **last clean reading** decides: the probe cache keeps
+  `IdleCpuPct` and `IdleCpuAt` (the CPU and start of the last probe that saw none of ours: no runner, no run line, no heavy run, no lease of ours held or closed since the probe started; a probe that saw ours or failed keeps
+  the previous reading). The room trusts it for `Free.IdleCpuTrustSeconds` (default 600) before the probe: a trusted reading at or over the limit means no hold, a lower one or none trusted keeps the hold (the drain it causes
+  makes a clean reading at once, so a hidden load costs one drain, and the next ten minutes are free of holds; after that one more drain at most). When no hold is kept the job's wait estimate is unbounded, so a dispatcher may take the job (`Test-NeedHeldByForeignLoad`); the other jobs
   keep being placed. The CPU-full gate and memory pressure are held the same way only while none of our jobs is there (they may be ours). A heavy run there gives `a heavy run is there` and no hold.
 - `Get-MachineRoom` + `Test-JobFits`: memory and threads. A job's **need** (`Get-JobNeed`) is `Needs[class]` (or `Jobs.Default`), the class entry of the machine overriding `MemGb`, `Share` or `Threads`;
   `Exclusive` takes the whole machine. The threads are `Threads` (an absolute count, at most the machine's CPUs) or `Share` (`max(1, floor(Share x CPUs))`); `Threads` wins when both are given, and a later layer
