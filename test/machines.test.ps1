@@ -714,5 +714,20 @@ $a4b = Invoke-Session "& '$stubMq' job -x a,b -- cargo test -- --nocapture; exit
 Assert-Equal ((Get-ArgsLines $a4b) -join '|') '["-x","a,b","--","cargo","test","--","--nocapture"]' 'session args (A4): ... with an array argument before them too'
 $ss6 = Invoke-Session "& '$stubMq' job echo '--' 'a,b'; exit `$LASTEXITCODE"
 Assert-Equal (Get-ArgsLine $ss6) '["echo","--","a,b"]' 'session args: a quoted "--" is an ordinary argument, nothing is lost and no hint'
+# round 6 (L4): an array in a VARIABLE or an expression is its items, one argument each (it ran as "--release,-p,x"); only a comma list written on the line is joined with ","; an empty array is no argument
+$b1 = Invoke-Session "`$x = @('--release', '-p', 'x'); & '$stubMq' job -- cargo build `$x; exit `$LASTEXITCODE"
+Assert-Equal (Get-ArgsLine $b1) '["--","cargo","build","--release","-p","x"]' 'session args (L4): an array variable after -- is passed item by item (what mq.cmd passes: three arguments, not one "--release,-p,x")'
+$b2 = Invoke-Session "`$x = @('--release', '-p', 'x'); & '$stubMq' job cargo build `$x; exit `$LASTEXITCODE"
+Assert-Equal (Get-ArgsLine $b2) '["cargo","build","--release","-p","x"]' 'session args (L4): ... also with no -- on the line'
+$b3 = Invoke-Session "& '$stubMq' job -Machine a,b -- x; exit `$LASTEXITCODE"
+Assert-Equal (Get-ArgsLine $b3) '["-Machine","a,b","--","x"]' 'session args (L4): a comma list written on the line is still the text a,b'
+$b4 = Invoke-Session "`$m = 'a','b'; & '$stubMq' job -Machine (`$m -join ',') -- x `$m; exit `$LASTEXITCODE"
+Assert-Equal (Get-ArgsLine $b4) '["-Machine","a,b","--","x","a","b"]' 'session args (L4): a variable holding a list is its items, a string joined by the caller stays one argument'
+$b5 = Invoke-Session "& '$stubMq' job -- -x @(); exit `$LASTEXITCODE"
+Assert-Equal (Get-ArgsLine $b5) '["--","-x"]' 'session args (L4): an empty array @() is no argument (it added an empty one)'
+$b6 = Invoke-Session "`$none = @(); & '$stubMq' job cargo `$none test; exit `$LASTEXITCODE"
+Assert-Equal (Get-ArgsLine $b6) '["cargo","test"]' 'session args (L4): an empty array variable is no argument either'
+$b7 = Invoke-Session "`$x = @('p', 'q'); & '$stubMq' job -Machine a,b cargo `$x; exit `$LASTEXITCODE"
+Assert-Equal (Get-ArgsLine $b7) '["-Machine","a,b","cargo","p","q"]' 'session args (L4): a comma list and an array variable on one line each get their own rule'
 
 Complete-Tests

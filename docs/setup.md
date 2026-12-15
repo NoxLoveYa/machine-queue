@@ -14,7 +14,11 @@ What to install on the controller and on each worker, and how to check it. Names
   default policy (Restricted) refuses to run. `mq.ps1` called from a PowerShell session starts its own process too, so a
   `Set-Location` or an environment variable of a command never stays in your shell. From a session it also keeps the
    arguments as typed (`-Machine a,b` stays `a,b`, a bare `--` stays; PowerShell drops only the first bare `--` of a call, a later one
-   (`mq job -- cargo test -- --nocapture`) reaches mq as it is). A call is refused, on stderr and with exit 1, with a hint to use
+   (`mq job -- cargo test -- --nocapture`) reaches mq as it is). An array in a variable (`mq job -- cargo build $x`) is its items,
+   one argument each; an empty array is none; only a comma list written on the line is joined with `,`. **A wrapper function that
+   forwards its arguments (`function mq { & mq.ps1 @args }`) loses a bare `--`: PowerShell removes it again when it splats the
+   array, and the line of the call (`& mq.ps1 @args`) shows nothing of it, so mq cannot tell. Write the wrapper as
+   `function mq { & mq.cmd @args }` (a process keeps every argument), or call `mq.cmd` directly.** A call is refused, on stderr and with exit 1, with a hint to use
    `mq.cmd` when it has a `--` and a splatted variable (`mq job @args -- cargo test`: any number of arguments stands in front of the
    `--`), when an argument is an expression that is more than one argument, or when it cannot be told from another call on the same
    line. A call through a variable or an alias is found by its column on the line, so another call of `mq.ps1` with a `--` there

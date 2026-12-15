@@ -84,18 +84,23 @@ clock times (epoch ms) kept for people and for readers; **the store decides noth
   deleted because of its age or its date. **Readers use the clock, and only to skip:** a sample older than `MaxAgeDays` (30) by the reader's own clock, or dated more than a day ahead of it,
   is not counted, so the estimate only ever counts samples of the last `MaxAgeDays` by the real age, whatever the file holds; such samples stay in the file until the counter pushes them out.
   The one age rule left is the seed's: an attempt older than `MaxAgeDays` by the writer's own clock is not imported (no reader would count it), and `-Seed` says how many attempts it left out and why.
-  The seed's samples are written as the newest ones (they take the next numbers like any write), so run it on a store with no history of the command; an attempt already sampled live is skipped.
+  The seed's samples take the next numbers like any write, so the seed never imports an attempt that ended before a sample the store already holds for the command ("the store has newer runs
+  of this command"), imports at most the newest `Window` attempts of a command, oldest first, and a second import adds nothing.
+  **A counter at or above 9e15** (a hand edit: `usedN` 9223372036854775807, `n` 2^53+1) is not trusted: the write numbers the store again from 1 in the same order, so `seq` never overflows and readers keep ordering by `n`.
+  A sample that is not exactly the writer's shape (an unknown key in the place of a known one, a number at 9e15 or more, an outcome other than `ok`, `failed` or `limit`) is rebuilt or, when unusable, dropped when its file is read for a write.
   **The counter of an old file.** A file with no `seq` (an older version wrote it) is upgraded by the next write, once and with no loss: its samples get `n` in the order they are stored (oldest
   first), its entries get `usedN` in the order of their `used`, above every counter the file holds, and `seq` is at least the largest counter present (a counter edited down never goes back).
   A file an older version wrote may hold `swept` and `sweptAt` fields: they are ignored and the next write leaves them out.
   A lock that cannot be opened (no access) and any other failure of a write are warned once too: the sample is lost, the queue goes on. So is a `needs.lock` that stays held for the whole wait
-  (`needs.lock busy for 2 s`: a process that hangs holds it): the sample is dropped, and learning waits until the lock is free.
+  (`needs.lock busy for 2 s`: a process that hangs holds it): the sample is dropped, and learning waits until the lock is free. A `needs.json` another program holds open without sharing is warned too
+  (`held by another program: the sample is dropped`); the file is left as it is.
 - **Cost.** One write reads and writes at most 256 KB (JSON through `System.Web.Extensions`' serializer on Windows PowerShell 5.1, `ConvertFrom-Json` elsewhere) and trims
   only the entries of its sample; no other entry is looked at. **Measured in a fresh process per write, as a job's end runs it** (a Windows worker like `builder`, PS 5.1; `test/needs.test.ps1` prints them), 256 KB store: **87-108 ms
   under the lock** (200 KB: 87-90 ms; 256 KB, which also cuts the store to 80%: 98-108 ms), and 340-390 ms from the call to its return, because the first run of every
   step (loading the serializer's assembly, compiling the functions) is paid once per process, **before** the lock (`Initialize-NeedWriter`). Eight such processes released
-  together on a 256 KB store all store their sample (the last one returns after 1.2 s, the lock wait 2 s is not reached). Before this fix every write threw in the fast
-  serializer (a PSObject wrapper in the model) and fell back to `ConvertTo-Json`: 200-460 ms under the lock in a fresh process, and samples lost with about 8 writers.
+  together on a 256 KB store all store their sample (the last one returns after 1.2 s, the lock wait 2 s is not reached). PowerShell 7 reads the file with `ConvertFrom-Json -AsHashtable`
+  (the same shapes as the serializer's), so an entry and a sample of the writer's own shape are kept as they are there too; `test/needs.test.ps1` checks the time under the lock (330 ms or less for a
+  205 KB store, so six writers fit the 2 s wait) and six writers at once under each interpreter it finds (`pwsh` when it is on the PATH, else it says it skipped it). History: [history.md](history.md#the-needs-writers-fallback-before-round-4).
   In one process that writes again and again (the tests): 30-55 ms at the size limit, 90-150 ms for the one write that cuts a 1 MB store to the limit, about 200-240 ms
   for a write that checks nothing but its own entries. The store stays one file (not one append-only file per key): one read, one rename, and a cut that sees every entry.
 - **Writing.** Under `needs.lock` (an exclusive open, tried every 50 ms for 2 s), through a temp file and a rename (3 tries, 20 ms apart, when a holder that shares no Delete

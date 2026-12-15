@@ -238,9 +238,19 @@ foreach ($cap in @(@('Window', 100), @('MaxAgeDays', 3650), @('MaxEntries', 1000
     Assert-Equal @((Test-ProjectConfig @{ NeedKey = @{ $k = $max } }).Errors).Count 0 "NeedKey.$k = $max (the cap) is fine"
     foreach ($bad in ($max + 1), 3000000000) {
         $e = @((Test-ProjectConfig @{ NeedKey = @{ $k = $bad } }).Errors)
+        if ($k -eq 'Window') { Assert-True ($e.Count -eq 0 -and @((Test-ProjectConfig @{ NeedKey = @{ $k = $bad } }).Warnings).Count -eq 1) "NeedKey.$k = $bad is a warning (the cap is used), not an error (round 6)"; continue }
         Assert-True ($e.Count -eq 1 -and "$e" -match "NeedKey\.$k must be a whole number, 1 to $max") "NeedKey.$k = $bad is an error naming the range"
     }
 }
+
+# round 6 (L3): NeedKey.Window above its cap (200 was valid before round 5) is a warning and the cap, never a project config that stops every command
+$w3 = Test-ProjectConfig @{ NeedKey = @{ Window = 200 } }
+Assert-True (@($w3.Errors).Count -eq 0 -and @($w3.Warnings).Count -eq 1 -and "$($w3.Warnings)" -match 'NeedKey\.Window = 200 is over 100.*100 is used') 'L3: NeedKey.Window = 200 is a warning that names the cap, not an error'
+$d3 = New-TestRoot
+Write-TestFile (Join-Path $d3 'machine-queue.psd1') "@{ NeedKey = @{ Window = 200; MaxAgeDays = 7 } }"
+$pc3 = $null; try { $pc3 = Get-ProjectConfig -Dir $d3 } catch { }
+Assert-True ($null -ne $pc3 -and $pc3.NeedKey.Window -eq 100 -and $pc3.NeedKey.MaxAgeDays -eq 7 -and @($pc3.Warnings | Where-Object { "$_" -match 'NeedKey\.Window = 200' }).Count -eq 1) 'L3: Get-ProjectConfig with NeedKey.Window = 200 loads, warns once and gives Window 100 (it threw)'
+Assert-True (@((Test-ProjectConfig @{ NeedKey = @{ Window = 0 } }).Errors).Count -eq 1 -and @((Test-ProjectConfig @{ NeedKey = @{ Window = 'x' } }).Errors).Count -eq 1) 'L3: a Window below 1 or no number is still an error'
 
 # ---- the cargo preset's default Toolchain: the channel of rust-toolchain.toml ----
 $d = New-TestRoot

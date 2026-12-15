@@ -517,8 +517,8 @@ while (-not [IO.File]::Exists("$Sync\stop") -and [DateTime]::UtcNow -lt $until) 
 }
 Write-Output "reads=$reads nulls=$nulls"
 '@
-function Start-TestPs([string]$script, [string[]]$argv) {
-    $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', ('-NoProfile -ExecutionPolicy Bypass -File "' + $script + '" ' + (($argv | ForEach-Object { '"' + $_ + '"' }) -join ' '))
+function Start-TestPs([string]$script, [string[]]$argv, [string]$exe = 'powershell.exe') {
+    $psi = New-Object Diagnostics.ProcessStartInfo $exe, ('-NoProfile -ExecutionPolicy Bypass -File "' + $script + '" ' + (($argv | ForEach-Object { '"' + $_ + '"' }) -join ' '))
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     $p = [Diagnostics.Process]::Start($psi)
     @{ P = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
@@ -559,6 +559,31 @@ foreach ($bytes in 262000, 205000) {      # (262000: over 90% of the limit, so t
     Write-Host "info - one fresh process, one write to a $([int]($bytes / 1024)) KB store, no sweep due (total = from the call to its return, held = under the lock): $(($runs | ForEach-Object { $_ -replace '\s+', ' ' }) -join ' | ') ms"
 }
 Assert-True (@($freshMs | Where-Object { $_ -match '^stored=True writer=fast ' }).Count -eq 6) 'fresh writer: alone, six times, it stores with the fast writer'
+
+# The cost of a write in each interpreter that can run this code: Windows PowerShell 5.1 (this run's own) and, when `pwsh` is on the PATH, PowerShell 7 (it has no fast serializer: every write used to rebuild
+# every entry). A writer waits 2 s for the lock, so six that end together all store only when one write holds the lock for about a sixth of that: the time under the lock, best of 3, alone, on a 205 KB store
+# (what a cut leaves), must be 330 ms or less. Then six fresh processes released together onto the store all store (a long lock wait here: the bound above is what makes the default 2 s enough).
+$costExes = [ordered]@{ 'Windows PowerShell' = 'powershell.exe' }
+$pw7 = Get-Command pwsh -ErrorAction SilentlyContinue
+if ($pw7) { $costExes['pwsh'] = $pw7.Source } else { Write-Host 'skip - pwsh is not on the PATH: the PowerShell 7 write-cost test is skipped (the Windows PowerShell one runs)' }
+foreach ($label in $costExes.Keys) {
+    $exeC = $costExes[$label]
+    $heldMs = @(1..3 | ForEach-Object {
+        $dOne = New-TestRoot; $syncOne = New-TestRoot; [void](New-BigFixture $dOne ($t0 + 700000) 205000)
+        [IO.File]::WriteAllText((Join-Path $syncOne 'go'), 'x')
+        $o = Wait-TestPs (Start-TestPs $childFresh @($libPath, $dOne, $syncOne, "$_", "$($t0 + 800000)") $exeC)
+        if ($o -match '^stored=True .* held=(\d+)$') { [int]$Matches[1] } else { Write-Host "info - $label writer: $o"; 99999 }
+    })
+    Write-Host "info - $label : one fresh process, one write to a 205 KB store, time under the lock: $($heldMs -join ', ') ms"
+    Assert-True (($heldMs | Measure-Object -Minimum).Minimum -le 330) "write cost ($label): a write to a 205 KB store holds the lock for 330 ms or less (best of 3: $(($heldMs | Measure-Object -Minimum).Minimum) ms), so six writers fit the 2 s lock wait"
+    $dSix = New-TestRoot; $syncSix = New-TestRoot; [void](New-BigFixture $dSix ($t0 + 700000) 205000)
+    $six = @(1..6 | ForEach-Object { Start-TestPs $childFresh @($libPath, $dSix, $syncSix, "$_", "$($t0 + 800000 + $_)") $exeC })
+    $readySix = @(1..6 | ForEach-Object { Wait-TestFile (Join-Path $syncSix "ready-$_") }) -notcontains $false
+    [IO.File]::WriteAllText((Join-Path $syncSix 'go'), 'x')
+    $outSix = @($six | ForEach-Object { Wait-TestPs $_ })
+    $keysSix = @((Get-Store $dSix).entries | ForEach-Object { $_.key })
+    Assert-True ($readySix -and @($outSix | Where-Object { $_ -match '^stored=True ' }).Count -eq 6 -and @(1..6 | Where-Object { $keysSix -contains "fresh $_" }).Count -eq 6 -and (Get-Item (Join-Path $dSix 'needs.json')).Length -le 262144) "write cost ($label): six fresh processes released together onto a 205 KB store all store their sample, the store stays within its size"
+}
 
 # a reader spinning on the store (it opens the file every round) while 100 writes happen: no write is lost to a sharing violation, and the reader never gets nothing
 $dRace = New-TestRoot; $syncRace = New-TestRoot
@@ -829,10 +854,12 @@ Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 900)) $seedMachines $seedCf
 Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 900 @{ cpuSec = 58; avgCores = 1 })) $seedMachines $seedCfg $seedNow) 0 'seed: an attempt that carries cpuSec / avgCores was sampled live by the runner: not imported'
 $dM3b = New-TestRoot
 Assert-Equal (Import-NeedSeed $dM3b (& $jOne (& $attS 900 @{ cpuSec = 58; avgCores = 1 })) $seedMachines $seedCfg $seedNow) 0 'seed: a measured attempt is skipped even when the store has nothing of it'
-Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 1500)) $seedMachines $seedCfg $seedNow) 1 'seed: another peak at the same time is another run: it is added'
+Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 1500)) $seedMachines $seedCfg $seedNow) 0 'seed: another peak that ended before a live sample of the store is not added (the store has newer runs of this command)'
+$endLater = & $jOne ([pscustomobject]@{ machine = 'builder'; started = ($endS + 120000); ended = ($endS + 180000); outcome = 'ok'; peakMemMb = 1500 })
+Assert-Equal (Import-NeedSeed $dM3 $endLater $seedMachines $seedCfg $seedNow) 1 'seed: another peak that ended after the store''s newest sample is another run: it is added'
 $dM3c = New-TestRoot
-[void](Add-NeedSample $dM3c (New-S @{ Now = ($endS + 11 * 60000); PeakMb = 900; Sec = 58 }))
-Assert-Equal (Import-NeedSeed $dM3c (& $jOne (& $attS 900)) $seedMachines $seedCfg $seedNow) 1 'seed: a sample of the same peak 11 minutes away is another run'
+[void](Add-NeedSample $dM3c (New-S @{ Now = ($endS - 11 * 60000); PeakMb = 900; Sec = 58 }))
+Assert-Equal (Import-NeedSeed $dM3c (& $jOne (& $attS 900)) $seedMachines $seedCfg $seedNow) 1 'seed: a sample of the same peak 11 minutes before the attempt is another run'
 # N2: all the samples of a seed are written under one lock
 $dN2 = New-TestRoot
 $jMany = @(1..5 | ForEach-Object { [pscustomobject]@{ kind = 'test'; class = 'unit'; command = "cargo test -p crate$_ --lib"; attempts = @([pscustomobject]@{ machine = 'builder'; started = ($endS - 60000); ended = ($endS + $_); outcome = 'ok'; peakMemMb = (500 + $_) }, [pscustomobject]@{ machine = 'builder'; started = ($endS - 60000); ended = ($endS + 3600000 + $_); outcome = 'ok'; peakMemMb = (700 + $_) }) } })
@@ -927,7 +954,7 @@ $oldAtt = [pscustomobject]@{ machine = 'builder'; started = ($seedClock - 10 * $
 $gotA = Import-NeedSeed $dA @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @($oldAtt) }) $seedMachines $seedCfg $seedClock
 $stA = Read-NeedStore $dA
 $estA1 = Get-NeedEstimate $stA 'builder' $kA1 $null $seedClock; $estA2 = Get-NeedEstimate $stA 'builder' $kA2 $null $seedClock
-Assert-True ($gotA -eq 1 -and $estA0.MemGb -eq 3.8 -and $estA1.MemGb -eq 3.8 -and $estA1.Runs -eq 4 -and $null -ne $estA2 -and $estA2.PeakMb -eq 5000) 'seed: one 10-day-old attempt beside 3 live runs of 3000 MB: the live samples stay, the estimate stays 3.8 GB (4 runs), the other key is still there'
+Assert-True ($gotA -eq 0 -and $estA0.MemGb -eq 3.8 -and $estA1.MemGb -eq 3.8 -and $estA1.Runs -eq 3 -and $null -ne $estA2 -and $estA2.PeakMb -eq 5000) 'seed: one 10-day-old attempt beside 3 live runs of 3000 MB: it is older than the live runs, so it is not imported (round 6); the live samples stay, the estimate stays 3.8 GB (3 runs), the other key is still there'
 Assert-Equal @((Get-Store $dA).entries).Count 4 'seed: no entry of the store was swept away'
 # a seed older than MaxAgeDays (by the writer's clock) is not stored at all
 $dA2 = New-TestRoot
@@ -1266,6 +1293,83 @@ $script:NeedWarned = $false
 try { $outL5 = @(Add-NeedSample $dL5 (New-S) 3>&1) } finally { $holdBad.Dispose() }
 Assert-True (@($outL5 | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $outL5).Count -eq 1 -and "$(Get-Warnings $outL5)" -match 'cannot be moved to needs\.json\.bad' -and [IO.File]::ReadAllText((Join-Path $dL5 'needs.json')) -ceq '{ not json') 'bad (L5): a move to needs.json.bad that fails drops the sample with a warning that names it, and the file stays as it was'
 Assert-True ((Add-NeedSample $dL5 (New-S)) -and (Test-Path (Join-Path $dL5 'needs.json.bad'))) 'bad (L5): ... and the next write, with the .bad free, moves it and stores'
+
+# ---- round 6 (Q6c) ----
+$min6 = 60000L
+function New-PinEntry6([string]$key, $usedN, $n) { [ordered]@{ machine = 'builder'; kind = 'exact'; key = $key; class = 'c'; used = $t0; usedN = $usedN; samples = @(& $sm $t0 700 $n) } }
+function Get-Counters6($d) { $st = Get-Store $d; @($st.seq) + @($st.entries | ForEach-Object { $_.usedN; @($_.samples) | ForEach-Object { $_.n } }) | Where-Object { $null -ne $_ } }
+# M1: a counter hand-edited to long.MaxValue or 2^53+1 (on an entry or on a sample) stops nothing: it is numbered again on read, the next writes store, no counter reaches 9e15, readers order by n
+foreach ($case in @(@('usedN = long.MaxValue', [long]::MaxValue, $true), @('usedN = 2^53+1', 9007199254740993L, $true), @('sample n = long.MaxValue', [long]::MaxValue, $false), @('sample n = 2^53+1', 9007199254740993L, $false))) {
+    $d6m = New-TestRoot
+    $pin = if ($case[2]) { New-PinEntry6 'pin' $case[1] 11 } else { New-PinEntry6 'pin' 11 $case[1] }
+    Write-Store5 $d6m (@((New-HotEntry5 'hot' 10 10), $pin)) 11
+    $outM1 = @(1..3 | ForEach-Object { $script:NeedStoreCache = @{}; $script:NeedWarned = $false; Add-Clk $d6m 'hot' ($t0 - 5 * $day + $_ * 1000) (5000 + $_) 3>&1 })
+    $hotM1 = Get-Samples5 $d6m 'hot'; $cs = @(Get-Counters6 $d6m)
+    Assert-True ((@($outM1 | Where-Object { $_ -is [bool] -and $_ }).Count -eq 3) -and (Get-Warnings $outM1).Count -eq 0 -and -not (Test-Path (Join-Path $d6m 'needs.json.bad')) -and @(5001, 5002, 5003 | Where-Object { @($hotM1 | ForEach-Object { $_.peakMemMb }) -contains $_ }).Count -eq 3) "counter M1 ($($case[0])): three writes all store, no warning, no .bad, the new samples are kept"
+    Assert-True ($cs.Count -gt 0 -and @($cs | Where-Object { [double]$_ -ge 9e15 }).Count -eq 0) "counter M1 ($($case[0])): every counter of the store (seq, usedN, n) is below 9e15 after the writes"
+    $e6 = Get-NeedEstimate (Read-NeedStore $d6m) 'builder' @{ Exact = 'hot'; Family = '' } (Get-LearnConfig @{ Jobs = @{ Learn = @{ Window = 3 } } }) ($t0 + $hr)
+    Assert-True ($e6.Runs -eq 3 -and $e6.PeakMb -eq 5003) "counter M1 ($($case[0])): a reader with Window 3 gets the three newest writes by n (5003 MB), though their clock is 5 days behind (it read by the clock and got 1010)"
+}
+# a counter near the limit that is still below it (the next numbers would cross): the store is numbered again from 1, order kept
+$d6n = New-TestRoot
+Write-Store5 $d6n (@((New-HotEntry5 'hot' 3 8999999999999990), (New-PinEntry6 'pin' 8999999999999999 8999999999999999))) 8999999999999999
+[void](Add-Clk $d6n 'hot' ($t0 + 1000) 3333); [void](Add-Clk $d6n 'hot' ($t0 + 2000) 3334)
+$cn = @(Get-Counters6 $d6n); $nHot = @(Get-Samples5 $d6n 'hot' | ForEach-Object { [long]$_.n })
+Assert-True ($cn.Count -gt 0 -and @($cn | Where-Object { [double]$_ -ge 9e15 -or [double]$_ -gt 100 }).Count -eq 0 -and $nHot.Count -eq 5 -and (@(1..4 | Where-Object { $nHot[$_] -le $nHot[$_ - 1] }).Count -eq 0)) 'counter M1: a seq near 9e15 is renumbered from 1 by the write that would cross it, the samples keep their order'
+# an entry or a sample with a time or a peak at 9e15 or more is rebuilt, not kept as it is
+$d6t = New-TestRoot
+Write-Store5 $d6t (@([ordered]@{ machine = 'builder'; kind = 'exact'; key = 'big'; class = 'c'; used = $t0; usedN = 3; samples = @((& $sm $t0 900 1), (& $sm $t0 9007199254740993 2)) })) 3
+[void](Add-Clk $d6t 'big' ($t0 + 1000) 950)
+Assert-True (@(Get-Samples5 $d6t 'big' | ForEach-Object { $_.peakMemMb }) -join ',' -eq '900,950') 'counter M1: a sample whose peak is past 9e15 is not kept (the other samples are)'
+
+# M2: a seed never pushes out newer live samples, and a journal longer than the window is not imported a few attempts at a time
+$dM2 = New-TestRoot; $kM2 = 'cargo test -p core --lib'
+foreach ($i in 1..10) { [void](Add-Clk $dM2 $kM2 ($seedClock - 2 * $day + $i * $hr) 6000) }
+$beforeM2 = Get-NeedEstimate (Read-NeedStore $dM2) 'builder' @{ Exact = $kM2; Family = '' } $null $seedClock
+$oldAtt = @(1..10 | ForEach-Object { [pscustomobject]@{ machine = 'builder'; started = ($seedClock - (20 - $_) * $day - 60000); ended = ($seedClock - (20 - $_) * $day); outcome = 'ok'; peakMemMb = 1200 } })
+$outM2 = @(Import-NeedSeed $dM2 @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = $kM2; attempts = $oldAtt }) $seedMachines $seedCfg $seedClock *>&1)
+$afterM2 = Get-NeedEstimate (Read-NeedStore $dM2) 'builder' @{ Exact = $kM2; Family = '' } $null $seedClock
+Assert-True (@($outM2 | Where-Object { $_ -is [int] -or $_ -is [long] })[-1] -eq 0 -and $beforeM2.PeakMb -eq 6000 -and $afterM2.PeakMb -eq 6000 -and $afterM2.Runs -eq 10 -and $afterM2.MemGb -eq $beforeM2.MemGb) 'seed M2: ten older 1200 MB attempts on ten live 6000 MB runs add nothing, the estimate stays 6000 MB (it fell to 1.7 GB)'
+Assert-True ((($outM2 | ForEach-Object { "$_" }) -join "`n") -match '10 the store has newer runs of this command') 'seed M2: ... and says why (the store has newer runs of this command)'
+$dM2b = New-TestRoot
+$jM2 = @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = $kM2; attempts = @(1..15 | ForEach-Object { [pscustomobject]@{ machine = 'builder'; started = ($seedClock - (20 - $_) * $day - 60000); ended = ($seedClock - (20 - $_) * $day); outcome = 'ok'; peakMemMb = (1000 + $_) } }) })
+$addM2 = @(1..3 | ForEach-Object { Import-NeedSeed $dM2b $jM2 $seedMachines $seedCfg $seedClock *>&1 | Where-Object { $_ -is [int] -or $_ -is [long] } | Select-Object -Last 1 })
+$peaksM2 = @(Get-Samples5 $dM2b $kM2 | ForEach-Object { $_.peakMemMb }); $nM2 = @(Get-Samples5 $dM2b $kM2 | ForEach-Object { [long]$_.n })
+Assert-True (($addM2 -join ',') -eq '10,0,0' -and ($peaksM2 -join ',') -eq '1006,1007,1008,1009,1010,1011,1012,1013,1014,1015' -and (@(1..9 | Where-Object { $nM2[$_] -le $nM2[$_ - 1] }).Count -eq 0)) "seed M2: a journal of 15 attempts imports the newest 10 (oldest first, numbered in time order) once; the 2nd and 3rd import add 0 ($($addM2 -join ','))"
+# the newest `Window` of each command: Window 3 in the config imports three
+$dM2c = New-TestRoot
+Assert-Equal (Import-NeedSeed $dM2c $jM2 $seedMachines ($seedCfg + @{ Window = 3 }) $seedClock) 3 'seed M2: with Window 3 the newest three attempts are imported'
+Assert-Equal (@(Get-Samples5 $dM2c $kM2 | ForEach-Object { $_.peakMemMb }) -join ',') '1013,1014,1015' 'seed M2: ... the newest ones, not the oldest'
+# a sample from the future (a clock that stepped ahead) does not block the seed
+$dM2d = New-TestRoot
+[void](Add-Clk $dM2d $kM2 ($seedClock + 300 * $day) 700)
+Assert-Equal (Import-NeedSeed $dM2d @($jM2[0]) $seedMachines $seedCfg $seedClock) 10 'seed M2: a store sample dated 300 days ahead (a clock that stepped) is no "newer run": the seed still imports'
+
+# L1: a sample with an unknown key in place of a known one, or an outcome that is no outcome, is not kept as it is (a 300 KB pad survived and cut 26 good entries)
+$d6l = New-TestRoot; $pad = 'x' * 300000
+$junkA = '{"t":' + $t0 + ',"outcome":"ok","sec":100,"peakMemMb":900,"avgCores":1,"peakCores":1,"n":500,"pad":"' + $pad + '"}'
+$junkB = '{"t":' + ($t0 + 1) + ',"outcome":"' + $pad + '","sec":100,"peakMemMb":901,"avgCores":1,"peakCores":1,"cpuSec":100,"n":501}'
+$goodL1 = @(1..60 | ForEach-Object { ConvertTo-Json -InputObject (New-HotEntry5 ("k{0:d3}" -f $_) 10 ($_ * 10)) -Depth 6 -Compress })
+[IO.File]::WriteAllText((Join-Path $d6l 'needs.json'), '{"schema":"job-needs/1","seq":700,"entries":[{"machine":"builder","kind":"exact","key":"junk","class":"c","used":' + $t0 + ',"usedN":700,"samples":[' + $junkA + ',' + $junkB + ']},' + ($goodL1 -join ',') + ']}')
+$outL1 = @(1..3 | ForEach-Object { $script:NeedStoreCache = @{}; Add-Clk $d6l "new$_" ($t0 + 100000 + $_) 1200 3>&1 })
+$rawL1 = [IO.File]::ReadAllText((Join-Path $d6l 'needs.json')); $keysL1 = @((Get-Store $d6l).entries | ForEach-Object { $_.key }); $junkS = @(Get-Samples5 $d6l 'junk')
+Assert-True ($rawL1 -cnotmatch '"pad"' -and $rawL1.Length -lt 262144 -and @(1..60 | Where-Object { $keysL1 -contains ("k{0:d3}" -f $_) }).Count -eq 60 -and (Get-Warnings $outL1).Count -eq 0) 'sample shape (L1): a sample with an unknown key in the place of a known one is rebuilt (the pad is gone), the store is within its size and none of the 60 good entries is cut'
+Assert-True ($junkS.Count -eq 1 -and $junkS[0].peakMemMb -eq 900 -and $junkS[0].cpuSec -eq 0) 'sample shape (L1): the rebuilt sample keeps its figures (900 MB; the missing cpuSec is 0), and the one with an outcome of 300,000 characters is dropped'
+
+# L2: needs.json held open by another program without sharing: the sample is dropped with a warning that says so, the file is not touched; free again, the next write stores
+$d6h = New-TestRoot; [void](Add-Clk $d6h 'k' $t0 600)
+$before6h = [IO.File]::ReadAllText((Join-Path $d6h 'needs.json'))
+$fsH = New-Object IO.FileStream (Join-Path $d6h 'needs.json'), 'Open', 'Read', 'None'
+$script:NeedWarned = $false
+try { $outH = @(Add-Clk $d6h 'k' ($t0 + 1000) 700 3>&1) } finally { $fsH.Dispose() }
+Assert-True (@($outH | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $outH).Count -eq 1 -and "$(Get-Warnings $outH)" -match 'held by another program.*sample is dropped' -and [IO.File]::ReadAllText((Join-Path $d6h 'needs.json')) -ceq $before6h) 'busy file (L2): a needs.json another program holds is not written: the sample is dropped with one warning that names it, the file is as it was'
+Assert-True (Add-Clk $d6h 'k' ($t0 + 2000) 800) 'busy file (L2): ... and the next write, with the file free, stores'
+
+# The shortcut of the writer's model holds for hashtables too (what PowerShell 7's ConvertFrom-Json -AsHashtable gives): an entry and a sample of the writer's own shape are the model itself, with no copy
+$hs = [ordered]@{ t = $t0; outcome = 'ok'; sec = 100; peakMemMb = 900; avgCores = 1.0; peakCores = 1.0; cpuSec = 100.0; n = 1L }
+$he = [ordered]@{ machine = 'builder'; kind = 'exact'; key = 'h'; class = 'c'; used = $t0; usedN = 2L; samples = [object[]]@($hs) }
+$hm = ConvertTo-NeedEntries ([ordered]@{ schema = 'job-needs/1'; seq = 2L; entries = [object[]]@($he) })
+Assert-True ($hm.List.Count -eq 1 -and [object]::ReferenceEquals($hm.List[0], $he) -and [object]::ReferenceEquals($he['samples'][0], $hs) -and $hm.Seq -eq 2) 'shortcut: an entry and a sample of the writer''s shape held as hashtables are the model itself (no rebuild: what PowerShell 7 gets from -AsHashtable)'
 
 # N1: the seed reads the probe file with Read-JsonFile
 Assert-True ((Get-Content -LiteralPath (Join-Path $root 'lib\job-needs.ps1') -Raw) -match 'Read-JsonFile \(Join-Path \$Dir "probe-\$Name\.json"\)') 'N1: Get-SeedMemGb reads the probe with Read-JsonFile'
