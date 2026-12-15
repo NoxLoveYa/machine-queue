@@ -41,15 +41,30 @@ function Import-Ranking([string]$Path = '', $Config = $null) {
     }
     $fileKeys = @($r.Keys | ForEach-Object { "$_" })      # what the file itself holds (Get-RankingWarnings names the unknown ones)
     $def = Get-RankingDefaults
+    # the shape of the tables the queue reads by name: a Needs entry or a class's machine entry that is no table (`Needs = @{ unit = 6 }`) would throw in every poll of every waiting job, and a
+    # Free, Jobs or Limit that is no table (`Free = 8`), a Free.KeepFreeGb that is a number (`6`: it is a table by OS), a Jobs.Default or Jobs.Heavy that is a number or a Jobs.Learn that is `$false`
+    # would be ignored without a word; each is dropped here, with a warning (Get-RankingWarnings shows ShapeProblems)
+    $shape = @()
+    $tableHint = @{ Free = '@{ KeepFreeGb = @{ windows = 6 } }'; Jobs = '@{ HoldSeconds = 120 }'; Limit = '@{ Factor = 3 }' }
     foreach ($k in $def.Keys) {
         if (-not $r.ContainsKey($k)) { $r[$k] = $def[$k] }
-        elseif ($script:RankingTableKeys -contains $k -and $r[$k] -is [hashtable]) { foreach ($s in $def[$k].Keys) { if (-not $r[$k].ContainsKey($s)) { $r[$k][$s] = $def[$k][$s] } } }
+        elseif ($script:RankingTableKeys -contains $k) {
+            if ($r[$k] -isnot [hashtable]) { $shape += "ranking: $k is not a table ($($tableHint[$k])): ignored, the defaults apply"; $r[$k] = $def[$k]; continue }
+            $tbl = $r[$k]
+            if ($k -eq 'Free' -and $tbl.ContainsKey('KeepFreeGb') -and $tbl['KeepFreeGb'] -isnot [hashtable]) { $shape += "ranking: Free.KeepFreeGb is not a table by OS (@{ macos = 2; windows = 6 }): ignored, the defaults apply"; $tbl.Remove('KeepFreeGb') }
+            if ($k -eq 'Jobs') {
+                if ($tbl.ContainsKey('Default') -and $tbl['Default'] -isnot [hashtable]) { $shape += "ranking: Jobs.Default is not a table (@{ MemGb = 6; Threads = 2 }): ignored, the defaults apply"; $tbl.Remove('Default') }
+                if ($tbl.ContainsKey('Heavy') -and $tbl['Heavy'] -isnot [hashtable]) { $shape += "ranking: Jobs.Heavy is not a table (@{ MemGb = 8; Threads = 4 }): ignored"; $tbl.Remove('Heavy') }
+                if ($tbl.ContainsKey('Learn') -and $tbl['Learn'] -isnot [hashtable]) {
+                    $shape += $(if ($tbl['Learn'] -is [bool]) { "ranking: Jobs.Learn = `$$($tbl['Learn'].ToString().ToLowerInvariant()) is not a table: ignored, the learning stays as it was (to turn it off use Learn = @{ Enabled = `$false })" } else { "ranking: Jobs.Learn is not a table (@{ Enabled = `$false }): ignored" })
+                    $tbl.Remove('Learn')
+                }
+            }
+            foreach ($s in $def[$k].Keys) { if (-not $tbl.ContainsKey($s)) { $tbl[$s] = $def[$k][$s] } }
+        }
     }
     $r.First = @($r.First | Where-Object { $_ } | ForEach-Object { "$_" })
     $r.Unforced = @($r.Unforced | Where-Object { $_ } | ForEach-Object { "$_" })
-    # the shape of the tables the queue reads by name: a Needs entry or a class's machine entry that is no table (`Needs = @{ unit = 6 }`) would throw in every poll of every waiting job;
-    # it is dropped here, with a warning (Get-RankingWarnings shows ShapeProblems)
-    $shape = @()
     if ($r.Needs -isnot [hashtable]) { $shape += "ranking: Needs is not a table (@{ unit = @{ MemGb = 6 } }): ignored"; $r.Needs = @{} }
     else { foreach ($cn in @($r.Needs.Keys | Sort-Object { "$_" })) { if ($r.Needs[$cn] -isnot [hashtable]) { $shape += "ranking: Needs.$cn is not a table (@{ MemGb = 6 }): ignored"; $r.Needs.Remove($cn) } } }
     if ($r.Classes -isnot [hashtable]) { $shape += "ranking: Classes is not a table (@{ unit = @{ builder = @{ MemGb = 6 } } }): ignored"; $r.Classes = @{} }
@@ -209,7 +224,7 @@ function Get-RankingNumberWarnings($Ranking) {
         foreach ($cn in ($Ranking.Needs.Keys | Sort-Object { "$_" })) {
             if ($Ranking.Needs[$cn] -is [hashtable]) {
                 foreach ($k in 'MemGb', 'MaxWaitSeconds') { $w += @(& $bad "Needs.$cn.$k" $Ranking.Needs[$cn][$k] $(if ($k -eq 'MemGb') { 'Jobs.Default.MemGb' } else { 'Jobs.MaxWaitSeconds' })) }
-                if ($Ranking.Needs[$cn].ContainsKey('Exclusive') -and $null -ne $Ranking.Needs[$cn].Exclusive -and $Ranking.Needs[$cn].Exclusive -isnot [bool]) { $w += "ranking: Needs.$cn.Exclusive = '$($Ranking.Needs[$cn].Exclusive)' is not `$true or `$false: it counts as false" }
+                if ($Ranking.Needs[$cn].ContainsKey('Exclusive')) { $fw = Get-RankingFlagWarning "Needs.$cn.Exclusive" $Ranking.Needs[$cn].Exclusive; if ($fw) { $w += $fw } }
             }
         }
     }
@@ -220,7 +235,7 @@ function Get-RankingNumberWarnings($Ranking) {
             foreach ($mk in ($tbl.Keys | Sort-Object { "$_" })) {
                 if ($tbl[$mk] -isnot [hashtable]) { continue }
                 foreach ($k in @(@('Run', '300'), @('Sync', '0'), @('Cold', '0'), @('MemGb', 'the class need'), @('NoProgress', '0, the runner''s 300 s'), @('Lost', '0, the runner''s 60 s'))) { $w += @(& $bad "Classes.$cn.$mk.$($k[0])" $tbl[$mk][$k[0]] $k[1]) }
-                foreach ($k in 'Interactive', 'Split', 'Fallback') { if ($tbl[$mk].ContainsKey($k) -and $null -ne $tbl[$mk][$k] -and $tbl[$mk][$k] -isnot [bool]) { $w += "ranking: Classes.$cn.$mk.$k = '$($tbl[$mk][$k])' is not `$true or `$false: it counts as false" } }
+                foreach ($k in 'Interactive', 'Split', 'Fallback') { if ($tbl[$mk].ContainsKey($k)) { $fw = Get-RankingFlagWarning "Classes.$cn.$mk.$k" $tbl[$mk][$k]; if ($fw) { $w += $fw } } }
             }
         }
     }
@@ -635,9 +650,20 @@ function ConvertTo-NumberOrDefault($v, [double]$default) {
     if ($null -eq $d -or [double]::IsNaN($d) -or [double]::IsInfinity($d)) { return $default }
     $d
 }
-# A ranking flag (Interactive, Split, Fallback, Needs.Exclusive): true only for the boolean $true. Text ('false', 'no', '0') or a number is no boolean and reads as false (Get-RankingNumberWarnings names it),
-# so a flag written as text never turns a feature on by accident (a non-empty string is $true in PowerShell).
-function ConvertTo-RankingFlag($v) { $v -is [bool] -and [bool]$v }
+# A ranking flag (Interactive, Split, Fallback, Needs.Exclusive): true for the boolean $true and for the text 'true' (any case); the text 'false', any other text ('no', '0') or a number is false.
+# Every flag written as text gets a warning that names the key and says to write $true / $false (Get-RankingFlagWarning), so a text never turns a feature on by accident (a non-empty string is $true in PowerShell).
+function ConvertTo-RankingFlag($v) {
+    if ($v -is [bool]) { return [bool]$v }
+    if ($v -is [string] -and $v.Trim() -ieq 'true') { return $true }
+    $false
+}
+# The warning for a flag that is not a boolean ($null: none, or a boolean). The text 'true' / 'false' is understood; the warning still says to write it as a boolean.
+function Get-RankingFlagWarning([string]$path, $v) {
+    if ($null -eq $v -or $v -is [bool]) { return $null }
+    $reads = if (ConvertTo-RankingFlag $v) { 'true' } else { 'false' }
+    $hint = if ($v -is [string] -and $v.Trim() -imatch '^(true|false)$') { " (write `$$($v.Trim().ToLowerInvariant()), without quotes)" } else { '' }
+    "ranking: $path = '$v' is not `$true or `$false: it counts as $reads$hint"
+}
 function ConvertTo-OptionalTicks($v) { if ($null -ne $v -and "$v" -match '^\d{1,18}$') { [long]"$v" } else { [long]0 } }      # (18 digits: a 19-digit number may be over a long's range)
 # A ticket's `Time` (UTC ticks): a number (a double from arithmetic with 1e7 as well as a long), or text of up to 18 digits; anything else reads as 0, so no order or age ever throws on it.
 function ConvertTo-TicketTime($v) {
@@ -694,9 +720,9 @@ function Read-LearnConfig($Ranking) {
             if (-not $l.ContainsKey($k) -or $null -eq $l[$k]) { continue }
             $v = $l[$k]; $ok = $false
             if ($c[$k] -is [bool]) {
-                # one rule for every flag of the ranking (ConvertTo-RankingFlag): only the boolean $true is true; any other value counts as false, with a warning
+                # one rule for every flag of the ranking (ConvertTo-RankingFlag): $true or the text 'true' is true; any other value counts as false; a value that is not a boolean gets a warning
                 $c[$k] = ConvertTo-RankingFlag $v
-                if ($v -isnot [bool]) { $bad += "ranking: Jobs.Learn.$k = '$v' is not `$true or `$false: it counts as false" }
+                if ($v -isnot [bool]) { $bad += (Get-RankingFlagWarning "Jobs.Learn.$k" $v) }
                 continue
             } else {
                 $d = 0.0
@@ -749,8 +775,8 @@ function Get-MachineCapacity($probe, $m, $Ranking) {
     if ($null -ne $cpu -and $cpu -lt 1) { $cpu = $null }
     $keep = ConvertTo-BoundedNumber (Get-MachineProp $m 'KeepFreeGb') 0 1e6
     if ($null -eq $keep) {
-        $byOs = $Ranking.Free.KeepFreeGb; $os = "$(Get-MachineProp $m 'Os')"
-        $keep = if ($byOs -and $os -and $byOs.ContainsKey($os)) { ConvertTo-NumberOrDefault $byOs[$os] 6 } else { ConvertTo-NumberOrDefault $Ranking.Free.MinFreeMemGb 8 }
+        $byOs = $Ranking.Free.KeepFreeGb; $os = "$(Get-MachineProp $m 'Os')"      # (a number is no table by OS: Import-Ranking drops it with a warning; a hand-made ranking is guarded here)
+        $keep = if ($byOs -is [hashtable] -and $os -and $byOs.ContainsKey($os)) { ConvertTo-NumberOrDefault $byOs[$os] 6 } else { ConvertTo-NumberOrDefault $Ranking.Free.MinFreeMemGb 8 }
     }
     @{ MemGb = $mem; Cpus = $(if ($null -ne $cpu) { [int]$cpu } else { $null }); KeepFreeGb = [double]$keep }
 }

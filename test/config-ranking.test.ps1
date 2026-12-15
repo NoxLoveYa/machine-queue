@@ -138,4 +138,42 @@ $rh = Import-Ranking ''; $rh.Needs = @{ unit = 6 }; $rh.Classes = @{ unit = @{ b
 $thr = ''; try { $nh = Get-JobNeed 'unit' $mR $rh; $te = Get-NeedTableEntry 'unit' $mR $rh } catch { $thr = "$($_.Exception.Message)" }
 Assert-True ($thr -eq '' -and $nh.From -eq 'default' -and $te.Default) "ranking shape: a hand-made ranking with the same shapes does not throw either ($thr)"
 
+# ---- round 5 (M2, L3): a section or a value that should be a table and is a number: no throw anywhere, one warning, the default applies ----
+$probe5 = [pscustomobject]@{ MemTotalGb = 32; Cpus = 16; MemFreeGb = 20; CpuPct = 5 }
+$m5 = [pscustomobject]@{ Name = 'builder'; Os = 'windows'; Transport = 'fake'; MemGb = 32; Threads = 16; MaxJobs = 4 }
+$tail5 = "; Needs = @{ unit = @{ MemGb = 4 } }; Classes = @{ unit = @{ builder = @{ Run = 60 } } } }"
+foreach ($case in @(
+        @('Free.KeepFreeGb = 6', '@{ Free = @{ KeepFreeGb = 6 }', 'ranking: Free\.KeepFreeGb is not a table by OS'),
+        @('Free = 8', '@{ Free = 8', 'ranking: Free is not a table'),
+        @('Jobs = 5', '@{ Jobs = 5', 'ranking: Jobs is not a table'),
+        @('Limit = 3', '@{ Limit = 3', 'ranking: Limit is not a table'),
+        @('Jobs.Default = 6', '@{ Jobs = @{ Default = 6 }', 'ranking: Jobs\.Default is not a table'),
+        @('Jobs.Heavy = 8', '@{ Jobs = @{ Heavy = 8 }', 'ranking: Jobs\.Heavy is not a table'),
+        @('Jobs.Learn = $false', '@{ Jobs = @{ Learn = $false }', 'ranking: Jobs\.Learn = \$false is not a table.*Learn = @\{ Enabled = \$false \}'))) {
+    $rf = Join-Path (New-TestRoot) 'ranking.psd1'; Write-TestFile $rf ($case[1] + $tail5)
+    $out = @(); $threw = ''
+    try {
+        $r5 = Import-Ranking $rf; $w5 = @(Get-RankingWarnings $r5 @($m5)); $cap5 = Get-MachineCapacity $probe5 $m5 $r5
+        $x5 = Expand-RankingForMachines $r5 @($m5)
+        $n5 = Get-JobNeed 'unit' $m5 $x5; $t5 = Get-TicketNeed ([pscustomobject]@{ Class = 'unit'; Command = 'cargo test -p a' }) $m5 $x5; $l5 = Get-LearnConfig $r5; $h5 = Get-HeavyReserve $r5 $null $m5
+    } catch { $threw = "$($_.Exception.Message)" }
+    Assert-True ($threw -eq '' -and (Count-Match $w5 $case[2]) -eq 1 -and (Count-Match $w5 'is not a table') -eq 1) "ranking shape ($($case[0])): no throw ($threw), one warning that names it"
+    Assert-True ($threw -eq '' -and $cap5.KeepFreeGb -eq 6 -and $n5.MemGb -eq 4 -and $l5.Enabled -and $h5.MemGb -eq 8) "ranking shape ($($case[0])): the default applies (keep free 6 GB on Windows, the class's 4 GB, learning on, heavy 8 GB)"
+}
+# a hand-made ranking whose Free.KeepFreeGb is a number never throws in Get-MachineCapacity either
+$rh5 = Import-Ranking ''; $rh5.Free = @{ KeepFreeGb = 6; MinFreeMemGb = 8 }
+$cap5h = $null; $thr5 = ''; try { $cap5h = Get-MachineCapacity $probe5 $m5 $rh5 } catch { $thr5 = "$($_.Exception.Message)" }
+Assert-True ($thr5 -eq '' -and $cap5h.KeepFreeGb -eq 8) "ranking shape: a hand-made Free.KeepFreeGb = 6 gives Free.MinFreeMemGb (8), no throw ($thr5)"
+$rok = Join-Path (New-TestRoot) 'ranking.psd1'; Write-TestFile $rok '@{ Free = @{ KeepFreeGb = @{ windows = 3 } }; Jobs = @{ Learn = @{ Enabled = $false } } }'
+$rr5 = Import-Ranking $rok
+Assert-True ((Get-MachineCapacity $probe5 $m5 $rr5).KeepFreeGb -eq 3 -and -not (Get-LearnConfig $rr5).Enabled -and (Count-Match @(Get-RankingWarnings $rr5 @($m5)) 'is not a table') -eq 0) 'ranking shape: the right shapes (KeepFreeGb by OS, Learn = @{ Enabled = $false }) say nothing and work'
+
+# ---- round 5: the flags accept the text true / false (any case), with a warning that names the key and says to write the boolean ----
+Assert-True ((ConvertTo-RankingFlag $true) -and (ConvertTo-RankingFlag 'true') -and (ConvertTo-RankingFlag 'TRUE') -and (ConvertTo-RankingFlag ' True ') -and -not (ConvertTo-RankingFlag $false) -and -not (ConvertTo-RankingFlag 'false') -and -not (ConvertTo-RankingFlag 'no') -and -not (ConvertTo-RankingFlag 1) -and -not (ConvertTo-RankingFlag 'yes') -and -not (ConvertTo-RankingFlag $null)) 'flag: $true and the text true (any case) are true; false, no, yes, numbers and nothing are false'
+$w = Get-Warn "@{ Needs = @{ a = @{ Exclusive = 'true' }; b = @{ Exclusive = 'false' }; c = @{ Exclusive = 'no' } }; Classes = @{ t = @{ builder = @{ Run = 1; Split = 'true'; Fallback = 'yes' } } } }" @($builder)
+Assert-True ((Count-Match $w "Needs\.a\.Exclusive = 'true' is not \`$true or \`$false: it counts as true \(write \`$true, without quotes\)") -eq 1 -and (Count-Match $w "Needs\.b\.Exclusive = 'false' is not \`$true or \`$false: it counts as false \(write \`$false") -eq 1 -and (Count-Match $w "Needs\.c\.Exclusive = 'no' is not \`$true or \`$false: it counts as false$") -eq 1 -and (Count-Match $w "Classes\.t\.builder\.Split = 'true' .* counts as true") -eq 1 -and (Count-Match $w "Classes\.t\.builder\.Fallback = 'yes' .* counts as false") -eq 1) 'flag: each text flag gets one warning that names the key, what it counts as and (for true / false) to write the boolean'
+$rt = Join-Path (New-TestRoot) 'ranking.psd1'; Write-TestFile $rt "@{ Needs = @{ unit = @{ MemGb = 4; Exclusive = 'TRUE' } }; Classes = @{ unit = @{ builder = @{ Run = 60; Split = 'true'; Interactive = 'false' } } } }"
+$rtr = Import-Ranking $rt
+Assert-True ((Get-JobNeed 'unit' $m5 (Expand-RankingForMachines $rtr @($m5))).Exclusive -and (Test-SplitEntry 'unit' 'builder' $rtr) -and -not (Get-AttemptInteractive 'unit' 'builder' $rtr)) 'flag: Exclusive = ''TRUE'' and Split = ''true'' act as true, Interactive = ''false'' as false'
+
 Complete-Tests

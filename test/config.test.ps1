@@ -232,7 +232,8 @@ $m3e = Test-ProjectConfig @{ Cargo = @{ Cross = 'xwin' } }
 Assert-True (@($m3e.Warnings).Count -eq 1 -and "$($m3e.Warnings)" -match 'Cargo\.Cross must be a hashtable') 'M3: a Cross that is no table warns'
 
 # ---- NeedKey caps: a value past them (or past Int32) is an error, not a throw later (Low 7) ----
-foreach ($cap in @(@('Window', 1000), @('MaxAgeDays', 3650), @('MaxEntries', 100000))) {
+# (Window 100, round 5: an entry of more samples than that cannot keep the 16 KB the store allows it)
+foreach ($cap in @(@('Window', 100), @('MaxAgeDays', 3650), @('MaxEntries', 100000))) {
     $k = $cap[0]; $max = [int]$cap[1]
     Assert-Equal @((Test-ProjectConfig @{ NeedKey = @{ $k = $max } }).Errors).Count 0 "NeedKey.$k = $max (the cap) is fine"
     foreach ($bad in ($max + 1), 3000000000) {

@@ -9,7 +9,10 @@ function ConvertTo-MqArgvPack([string[]]$Argv) {
 # The arguments bin/mq.ps1 got when it was called from a PowerShell SESSION (`& bin\mq.ps1 job -Machine a,b -- cargo test -p x,y`), as the text the person typed. A script with no param block
 # gets `a,b` as ONE array argument (a process started with -File gets the text `a,b`) and loses a bare `--`, so: an array argument is its items joined with ",", and a `--` is put back at its
 # place, found by parsing the line of the call ($MyInvocation.Line, with $Offset = OffsetInLine) for the command that calls this script ($ScriptPath). Returns @{ Args = [string[]]; Lost = $bool };
-# Lost: the line has a `--` that could not be placed (a splatted call, a call through a variable on a line with several): the caller refuses and points to bin\mq.cmd.
+# Lost: the line has a `--` that could not be placed (a call with a splatted variable, or one that cannot be told from another on the line): the caller refuses and points to bin\mq.cmd.
+# The command is the one that starts at the column PowerShell reports ($Offset) when exactly one does (a call through a variable or an alias has no name to look for, and another call of this script
+# on the line must not be taken for it); only then the one named like the script, else the one command of the line that has a `--`. PowerShell removes only the FIRST bare `--` of a call
+# (a later one reaches the script as an argument), so only that one is put back.
 function Get-MqSessionArgv([object[]]$ArgList, [string]$Line, [int]$Offset, [string]$ScriptPath) {
     $flat = New-Object Collections.Generic.List[string]
     foreach ($a in $ArgList) { if ($a -is [Collections.IList] -and $a -isnot [string]) { $flat.Add((@($a | ForEach-Object { "$_" }) -join ',')) } else { $flat.Add("$a") } }
@@ -24,14 +27,16 @@ function Get-MqSessionArgv([object[]]$ArgList, [string]$Line, [int]$Offset, [str
     $byCol = @($cmds | Where-Object { $_.Extent.StartColumnNumber -eq $Offset })
     $both = @($byName | Where-Object { $byCol -contains $_ })
     $byDash = @($cmds | Where-Object { @($_.CommandElements | Select-Object -Skip 1 | Where-Object { $_.Extent.Text -ceq '--' }).Count -gt 0 })      # (a call through a variable: the one command of the line that has a `--`)
-    $c = if ($both.Count -eq 1) { $both[0] } elseif ($byName.Count -eq 1) { $byName[0] } elseif ($byDash.Count -eq 1) { $byDash[0] } elseif ($byCol.Count -eq 1) { $byCol[0] } else { $null }
+    $c = if ($byCol.Count -eq 1) { $byCol[0] } elseif ($both.Count -eq 1) { $both[0] } elseif ($byName.Count -eq 1) { $byName[0] } elseif ($byDash.Count -eq 1) { $byDash[0] } else { $null }
     if (-not $c) { $result.Lost = $true; return $result }
     $els = @($c.CommandElements | Select-Object -Skip 1)
-    $marks = @($els | ForEach-Object { $_.Extent.Text -ceq '--' })
-    if (-not ($marks -contains $true)) { return $result }      # (this call has no `--`: the one on the line belongs to another command)
-    if (@($marks | Where-Object { -not $_ }).Count -ne $flat.Count) { $result.Lost = $true; return $result }      # (a splat or an expression that is more than one argument: the places cannot be told)
+    $first = -1; for ($k = 0; $k -lt $els.Count; $k++) { if ($els[$k].Extent.Text -ceq '--') { $first = $k; break } }
+    if ($first -lt 0) { return $result }      # (this call has no `--`: the one on the line belongs to another command)
+    # a splatted variable is any number of arguments: the place of the `--` among them cannot be told
+    if (@($els | Where-Object { $_ -is [Management.Automation.Language.VariableExpressionAst] -and $_.Splatted }).Count) { $result.Lost = $true; return $result }
+    if ($els.Count - 1 -ne $flat.Count) { $result.Lost = $true; return $result }      # (an expression that is more than one argument: the places cannot be told)
     $out = New-Object Collections.Generic.List[string]; $i = 0
-    foreach ($m in $marks) { if ($m) { $out.Add('--') } else { $out.Add($flat[$i]); $i++ } }
+    for ($k = 0; $k -lt $els.Count; $k++) { if ($k -eq $first) { $out.Add('--') } else { $out.Add($flat[$i]); $i++ } }
     $result.Args = [string[]]$out.ToArray()
     $result
 }
