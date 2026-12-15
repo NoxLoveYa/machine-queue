@@ -2212,14 +2212,42 @@ CheckTry 'exclusive CPU: Free.ExclusiveCpuIdle moves the limit (50 lets 40 % in;
     $p40 = & $lp @{ CpuPct = 40 }; $p97 = & $lp @{ CpuPct = 97 }; $p30 = & $lp @{ CpuPct = 30 }; $p29 = & $lp @{ CpuPct = 29 }
     (Test-JobFits $nTim (Get-MachineRoom $p40 @() $lapM $rk50)).Fits -and (Test-JobFits $nTim (Get-MachineRoom $p97 @() $lapM $rkOff)).Fits -and -not (Test-JobFits $nTim (Get-MachineRoom $p40 @() $lapM $rkBad)).Fits -and
         -not (Test-JobFits $nTim (Get-MachineRoom $p30 @() $lapM $ranking)).Fits -and (Test-JobFits $nTim (Get-MachineRoom $p29 @() $lapM $ranking)).Fits -and (Get-RankingDefaults).Free.ExclusiveCpuIdle -eq 30 }
-CheckTry 'exclusive CPU: a held timing job on a machine with none of our jobs at 40 % holds nothing (our jobs cannot end the load) and its wait is unbounded; with a lease there the hold stands and the wait is a number' {
+CheckTry 'exclusive CPU: a held timing job on a machine with none of our jobs at 40 % holds nothing (our jobs cannot end the load) and its wait is unbounded; admitted at 5 %' {
     $tk = @(& $tkAt 't1' 0 'wt' 'timing')
     $cold = & $stateOf $lapM (& $lp @{ CpuPct = 40 })
-    $busy = & $stateOf $lapM (& $lp @{ CpuPct = 40; Runners = 1 }) @(& $ll 6 16 $old200 'r1')
     $ok = & $stateOf $lapM (& $lp @{ CpuPct = 5 })
-    $aCold = Get-Assignments $tk @($cold) $ranking $null (& $nowAt 300); $aBusy = Get-Assignments $tk @($busy) $ranking $null (& $nowAt 300); $aOk = Get-Assignments $tk @($ok) $ranking $null (& $nowAt 300)
+    $aCold = Get-Assignments $tk @($cold) $ranking $null (& $nowAt 300); $aOk = Get-Assignments $tk @($ok) $ranking $null (& $nowAt 300)
     $wCold = Get-MachineWaitSeconds $tk[0] $cold @() $ranking $null (& $nowAt 300); $wOk = Get-MachineWaitSeconds $tk[0] $ok @() $ranking $null (& $nowAt 300)
-    $aCold.Hold.Count -eq 0 -and -not $aCold.Assign.ContainsKey('t1') -and $aCold.Why['t1']['builder'] -eq 'cpu 40 % (exclusive needs under 30)' -and $aBusy.Hold.ContainsKey('builder') -and $aOk.Assign['t1'] -eq 'builder' -and [double]::IsInfinity($wCold) -and $wOk -eq 0 }
+    $aCold.Hold.Count -eq 0 -and -not $aCold.Assign.ContainsKey('t1') -and $aCold.Why['t1']['builder'] -eq 'cpu 40 % (exclusive needs under 30)' -and $aOk.Assign['t1'] -eq 'builder' -and [double]::IsInfinity($wCold) -and $wOk -eq 0 }
+# the foreign CPU: the probe's CPU less what our own leases explain (ForeignCpuPct). A 2-thread job of ours on the 32-thread builder is 6.25 points of the probe's CPU
+CheckTry 'exclusive CPU: 40 % foreign load beside a small job of ours: no hold for the timing job (our job cannot end the load), its wait is unbounded, the other jobs keep being placed, the reason is the CPU' {
+    $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $pr = & $lp @{ CpuPct = (40 + 6.25); Runners = 1 }
+    $busy = & $stateOf $lapM $pr @(& $ll 2 2 $old200 'r1')
+    $a = Get-Assignments $tk @($busy) $ranking $null (& $nowAt 300)
+    $w = Get-MachineWaitSeconds $tk[0] $busy @() $ranking $null (& $nowAt 300)
+    $busy.Room.ForeignCpuPct -eq 40 -and $a.Hold.Count -eq 0 -and -not $a.Assign.ContainsKey('t1') -and $a.Assign['t2'] -eq 'builder' -and $a.Why['t1']['builder'] -eq 'cpu 40 % (exclusive needs under 30)' -and [double]::IsInfinity($w) }
+CheckTry 'exclusive CPU: 20 % foreign load beside a small job of ours: the timing job holds the machine (our job ends, then the machine is free for it); once the job has ended it is admitted' {
+    $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $busy = & $stateOf $lapM (& $lp @{ CpuPct = (20 + 6.25); Runners = 1 }) @(& $ll 2 2 $old200 'r1')
+    $a = Get-Assignments $tk @($busy) $ranking $null (& $nowAt 300)
+    $gone = & $ll 2 2 $old200 'r1'; $gone | Add-Member -NotePropertyName closed -NotePropertyValue ($T0 + 10 * $S10)
+    $free = & $stateOf $lapM (& $lp @{ CpuPct = (20 + 6.25); Runners = 1 }) @()
+    $freeRoom = Get-MachineRoom (& $lp @{ CpuPct = (20 + 6.25); Runners = 1 }) @() $lapM $ranking @($gone)
+    $free.Room = $freeRoom
+    $a2 = Get-Assignments $tk @($free) $ranking $null (& $nowAt 300)
+    $parts = @{ hold = ($a.Hold.ContainsKey('builder') -and $a.Hold['builder'].Id -eq 't1'); busyFor = ([Math]::Abs($busy.Room.ForeignCpuPct - 20) -lt 1e-6); freeFor = ([Math]::Abs($freeRoom.ForeignCpuPct - 20) -lt 1e-6); admitted = ($a2.Assign['t1'] -eq 'builder') }
+    if ($parts.Values -contains $false) { Write-Host "  parts: $(($parts.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '); busy $($busy.Room.ForeignCpuPct) free $($freeRoom.ForeignCpuPct) holds $(@($a.Hold.Keys) -join ',') assign $(@($a2.Assign.Keys) -join ',') why $($a2.Why['t1']['builder'])" }
+    -not ($parts.Values -contains $false) }
+CheckTry 'exclusive CPU: our own CPU in a probe does not refuse the timing job: no foreign load, a 16-thread job of ours at 50 % that closed after the probe started is the probe''s CPU, not the machine''s' {
+    $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $gone = & $ll 6 16 $old200 'r1'; $gone | Add-Member -NotePropertyName closed -NotePropertyValue ($T0 + 10 * $S10)
+    $pr = & $lp @{ CpuPct = 50; Runners = 1 }
+    $room = Get-MachineRoom $pr @() $lapM $ranking @($gone)
+    $st = & $stateOf $lapM $pr @(); $st.Room = $room
+    $a = Get-Assignments $tk @($st) $ranking $null (& $nowAt 300)
+    $live = & $stateOf $lapM $pr @(& $ll 6 16 $old200 'r1')
+    $room.CpuPct -eq 50 -and $room.ForeignCpuPct -eq 0 -and $a.Assign['t1'] -eq 'builder' -and $live.Room.ForeignCpuPct -eq 0 -and (Get-MachineRoom (& $lp @{ CpuPct = 50 }) @() $lapM $ranking).ForeignCpuPct -eq 50 }      # (no lease and no runner: the whole 50 % is foreign)
 CheckTry 'gate memory pressure: macOS mem_pressure 2 or more: the machine is not free for any job, even one that needs it whole; 1, or no figure, is fine' {
     $p2 = Get-MachineRoom (& $lp @{ MemPressure = 2 }) @() $lapM $ranking; $p1 = Get-MachineRoom (& $lp @{ MemPressure = 1 }) @() $lapM $ranking; $p0 = Get-MachineRoom (& $lp @{ MemPressure = '' }) @() $lapM $ranking
     (Test-JobFits $needS $p2).Why -eq 'memory pressure' -and (Test-JobFits $nGate $p2).Why -eq 'memory pressure' -and (Test-JobFits $needS $p1).Fits -and (Test-JobFits $needS $p0).Fits }

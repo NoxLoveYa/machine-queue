@@ -35,9 +35,10 @@ $newLearn = {
 }
 # The builder's probe: CPU %, the runs it counts (`Runners`) and the lines of the runs that have a usage file (`Runs`, text of JSON objects). Written whole, then renamed.
 $setProbe = {
-    param([string]$r, $cpu = 0, [int]$runners = 0, [string]$runs = '')
+    param([string]$r, $cpu = 0, [int]$runners = 0, [string]$runs = '', [long]$startTicks = 0)
     # (PrevCpuPct: the CPU of the probe before; the CPU gate wants two probes in a row, and the fake probe is a file that stays the same, so both are the same figure)
-    $j = '{"Rustc":"FAKE","FreeGb":100,"CpuPct":' + $cpu + ',"PrevCpuPct":' + $cpu + ',"Ac":"yes","MemFreeGb":16,"ProbeEvery":1,"Runners":' + $runners + $(if ($runs) { ',"Runs":[' + $runs + ']' } else { '' }) + '}'
+    # (startTicks: one probe that never refreshes, started at that time, instead of the one-second periods)
+    $j = '{"Rustc":"FAKE","FreeGb":100,"CpuPct":' + $cpu + ',"PrevCpuPct":' + $cpu + ',"Ac":"yes","MemFreeGb":16,"ProbeEvery":1,"Runners":' + $runners + $(if ($startTicks) { ',"ProbeStartTicks":' + $startTicks } else { '' }) + $(if ($runs) { ',"Runs":[' + $runs + ']' } else { '' }) + '}'
     [IO.File]::WriteAllText("$r\probe\builder.tmp", $j); Move-Item -LiteralPath "$r\probe\builder.tmp" -Destination "$r\probe\builder.json" -Force
 }
 $runLine = { param($id, $memMb, $peakMb, $cores, $sec = 150) '{"Id":"' + $id + '","MemMb":' + $memMb + ',"PeakMb":' + $peakMb + ',"Cores30":' + $cores + ',"RunSec":' + $sec + '}' }
@@ -61,7 +62,7 @@ $learnOnce = {
 # 1. an unseen command reserves the class value; its next run the learned one
 $rL1 = & $newLearn 'l1'
 $a1 = & $session 'L1A' 'L1A' 'test' (& $gateOf $rL1 'g1') @() (& $usage 500) $rL1
-Check 'learned 1: an unseen command reserves the class value (6 GB, 16 threads, from class, no runs) and the lease carries the run id' ((& $haveLease $rL1 'L1A') -and (& $leaseIs $rL1 { param($l) $l.memGb -eq 6 -and $l.threads -eq 16 -and $l.grant -eq 16 -and $l.from -eq 'class' -and $l.runs -eq 0 -and "$($l.run)" -match '^\d{8}-\d{6}-[0-9a-f]{4}$' }))
+Check 'learned 1: an unseen command reserves the class value (6 GB, 16 threads, from class, no runs) and the lease carries the run id' ((& $haveLease $rL1 'L1A') -and (& $leaseIs $rL1 { param($l) $l.memGb -eq 6 -and $l.threads -eq 16 -and $l.grant -eq 16 -and $l.from -eq 'class' -and $l.runs -eq 0 -and "$($l.run)" -match '^\d{8}-\d{6}-[0-9a-f]{8}$' }))
 New-Item "$rL1\g1" -ItemType File | Out-Null
 $c1a = & $finish $a1
 $st1 = Read-NeedStore "$rL1\state"
@@ -81,16 +82,18 @@ $rL2off = & $newLearn 'l2off' 'Learn = @{ Enabled = $false }'
 foreach ($tag in 'S2a', 'S2b', 'S2c') { [void](& $learnOnce $rL2 $tag 'g2' 'test' 200) }
 [void](& $learnOnce $rL2off 'S2a' 'g2' 'test' 200)
 foreach ($rr in $rL2, $rL2off) { New-Item "$rr\busy\builder" -ItemType File -Force | Out-Null }
+# one probe that never refreshes, started now: the six leases below are all admitted after it, so only the per-probe limit could hold any of them back
+$probeAt2 = [DateTime]::UtcNow.Ticks
+& $setProbe $rL2 0 0 '' $probeAt2
 $s2 = @(1..6 | ForEach-Object { & $session "L2$_" "L2$_" 'test' (& $gateOf $rL2 'g2') @() @{} $rL2 })
 [void](& $until { @(Get-Tickets "$rL2\state").Count -ge 6 })
 Remove-Item "$rL2\busy\builder"
 $all6 = & $until { @(& $heldOf $rL2).Count -eq 6 } 60
 $l2 = @(& $heldOf $rL2)
 # AdmitPerProbe does not count a job of known size (history of 3 runs or more, docs/scheduler.md "Admission gates"): six such leases are not held to two per probe, so all six are held at once.
-# A fake probe period is one second of the leases' own `admitted` clock (ProbeEvery = 1), so the admission times say whether the limit held them: at two per probe six leases would
-# take three periods at least. (At most two periods here, not one: the six may straddle a second's edge; the pairs of unknown jobs are tested in test/job.test.ps1, "admit (MA 3)".)
-$perProbe = @($l2 | Group-Object { [long]$_.admitted - ([long]$_.admitted % 10000000) })
-Check "learned 2: six tickets of a command known from 3 runs (0.6 GB, 2 threads) all run at once, within at most two probe periods ($($perProbe.Count))" ($all6 -and $perProbe.Count -le 2 -and @($l2 | Where-Object { $_.from -eq 'history' -and $_.runs -ge 3 -and $_.memGb -le 1 }).Count -eq 6)
+# The probe is one that never refreshes (set above): at two per probe only two of the six leases could ever be held, so six held leases in this one probe period are the proof.
+# (The pairs of unknown jobs are tested in test/job.test.ps1, "admit (MA 3)".)
+Check "learned 2: six tickets of a command known from 3 runs (0.6 GB, 2 threads) all run in one probe period ($($l2.Count) leases)" ($all6 -and @($l2 | Where-Object { [long]$_.admitted -ge $probeAt2 }).Count -eq 6 -and @($l2 | Where-Object { $_.from -eq 'history' -and $_.runs -ge 3 -and $_.memGb -le 1 }).Count -eq 6)
 New-Item "$rL2\g2" -ItemType File | Out-Null
 $c2 = @($s2 | ForEach-Object { & $finish $_ })
 Check 'learned 2: all six end with exit 0' (($c2 | Where-Object { $_ -ne 0 }).Count -eq 0)

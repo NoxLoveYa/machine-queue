@@ -20,7 +20,7 @@
 
     # "Free" = a probe says the machine is reachable, has disk, is not flagged busy and is on AC power. There is no CPU rule for jobs that share a machine (the old `CpuIdle` key is read and ignored):
     # a load that is not ours comes off the thread room, and Jobs.Learn.CpuFullPct stops a saturated machine. ExclusiveCpuIdle (default 30; 101 = off): a job that needs the whole machine
-    # (an Exclusive class) does not start while the CPU is at or over this percent, because a foreign load would spoil what it measures.
+    # (an Exclusive class) does not start while the foreign CPU (the probe's less what our own jobs use) is at or over this percent, because a foreign load would spoil what it measures.
     # KeepFreeGb = the memory left for the OS and the user, by the machine's Os; a machine file's KeepFreeGb wins. Whether one more job FITS is not part of "free".
     Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; ExclusiveCpuIdle = 30; ProbeSeconds = 30 }
 
