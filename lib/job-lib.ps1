@@ -1020,15 +1020,18 @@ function Test-JobFits($need, $room) {
     $whole = $need.Exclusive -or $need.Whole
     if ($whole) {
         # a job of an exclusive class measures the machine (a timing run's limits are 10-15 ms), so it starts only on an EMPTY machine (none of our jobs, no heavy run) whose probe reads a CPU under
-        # Free.ExclusiveCpuIdle: no guess whose CPU it is. While the duty cycle backs off (the CPU has not read quiet for Free.ExclusiveQuietSeconds on the empty machine: Update-ExclusiveDuty) it waits,
-        # and other jobs run. A need that is only clamped to the whole machine (a learned size above an empty machine's room) takes all its memory but measures nothing: no CPU gate (the memory,
-        # the machine's emptiness and a heavy run still apply).
-        if ($need.Exclusive -and (Test-RoomExclusiveBackoff $room $need)) { return (& $no (Get-ExclusiveBackoffWhy $room $need)) }
-        if ([int]$room.Jobs -gt 0) { return (& $no 'waits for the machine to empty') }
+        # Free.ExclusiveCpuIdle: no guess whose CPU it is. A need that is only clamped to the whole machine (a learned size above an empty machine's room) takes all its memory but measures nothing: no CPU
+        # gate (the memory, the machine's emptiness and a heavy run still apply). While the duty cycle backs off (the CPU has not read quiet for Free.ExclusiveQuietSeconds on the empty machine:
+        # Update-ExclusiveDuty) the back-off only lets the hold go (Test-NeedHeldByForeignLoad): the same gates apply, so an empty machine whose probe reads quiet still takes the job; the reasons name the back-off.
+        $off = $need.Exclusive -and (Test-RoomExclusiveBackoff $room $need)
+        if ([int]$room.Jobs -gt 0) { return (& $no $(if ($off) { Get-ExclusiveBackoffWhy $room $need } else { 'waits for the machine to empty' })) }
         if ($room.Heavy) { return (& $no 'a heavy run is there') }      # only a job that needs the whole machine waits for the heavy run
         # a lease of ours closed after this probe started: the CPU it shows may be its: wait for a probe that started after (at most ProbeSeconds), the hold stays
         if ([int](Get-Field $room 'ClosedAfterProbe') -gt 0) { return (& $no 'waits for a fresh probe') }
-        if ($need.Exclusive -and (Test-RoomExclusiveCpu $room)) { return (& $no ("cpu {0} % (exclusive needs under {1})" -f [int][Math]::Round([double](Get-Field $room 'CpuPct'), [MidpointRounding]::AwayFromZero), [int][Math]::Round([double](Get-Field $room 'ExclusiveCpuIdle'), [MidpointRounding]::AwayFromZero))) }
+        if ($need.Exclusive -and (Test-RoomExclusiveCpu $room)) {
+            if ($off) { return (& $no (Get-ExclusiveBackoffWhy $room $need)) }
+            return (& $no ("cpu {0} % (exclusive needs under {1})" -f [int][Math]::Round([double](Get-Field $room 'CpuPct'), [MidpointRounding]::AwayFromZero), [int][Math]::Round([double](Get-Field $room 'ExclusiveCpuIdle'), [MidpointRounding]::AwayFromZero)))
+        }
     }
     elseif ($room.Exclusive) { return (& $no 'exclusive job there') }
     # macOS memory pressure (the probe's mem_pressure, 2 = warning, 4 = critical): the machine is not free, whatever the ledger says
@@ -1080,8 +1083,8 @@ function Get-ExclusiveBackoffWhy($room, $need) {
     "cpu {0} % on the empty machine for {1} min: other jobs run for {2} min, then it holds again" -f [int][Math]::Round([double]$d.Cpu, [MidpointRounding]::AwayFromZero), [int][Math]::Round([double]$d.Quiet / 60.0, [MidpointRounding]::AwayFromZero), [int][Math]::Round([double]$d.Backoff / 60.0, [MidpointRounding]::AwayFromZero)
 }
 # Is the start of $need held by a load that is not ours? $ours = how many of our leases are on the machine. A gate of the machine's own load (Test-RoomForeignGate: CPU full, memory
-# pressure) may be ours while a lease of ours runs, so it counts only with none there. An exclusive class is held while its duty cycle backs off (Test-RoomExclusiveBackoff). Where this is true no
-# hold is worth keeping (a hold would only idle the machine).
+# pressure) may be ours while a lease of ours runs, so it counts only with none there. An exclusive class is held while its duty cycle backs off (Test-RoomExclusiveBackoff: the back-off only
+# lets the hold go, Test-JobFits still takes the job when the empty machine reads quiet). Where this is true no hold is worth keeping (a hold would only idle the machine).
 function Test-NeedHeldByForeignLoad($need, $room, [int]$ours) {
     if (-not $room) { return $false }
     if ($ours -eq 0 -and (Test-RoomForeignGate $room)) { return $true }
@@ -1374,7 +1377,7 @@ function Test-JobBesideHolder($need, $room, $holder, $m, $Ranking) {
 # May a SHORT job go onto machine state $s although it is held for $holder (@{ Id; Class })? A job that has waited holds a machine, and with several
 # exclusive jobs queued the holds chain, so a 30 s job waited behind all of them. So when the machine has room (the caller's fit
 # test follows), a non-exclusive job whose class median there is under Jobs.ShortJobSeconds (120) goes first, never an exclusive class, and only
-# before a holder that is an exclusive class, and only while the jumpers have added less than Jobs.JumpBudgetSeconds (300) of expected run time (their p90, not the
+# before a holder that is an exclusive class, only while a job of ours is still on the machine (the drain: never into its empty quiet time), and only while the jumpers have added less than Jobs.JumpBudgetSeconds (300) of expected run time (their p90, not the
 # median) to the holder's wait (`$s.Jumps` = @{ Id; Seconds }, the queue's lease\<machine>.jumps file, counted for this holder only): then the holder runs and no new
 # short job jumps it, so a holder waits at most the budget longer. Pure.
 # @{ Allowed; Seconds (this job's p90: what it adds to the holder's wait); Total (the holder's jump seconds with this job) }.
@@ -1389,9 +1392,10 @@ function Test-ShortJobMayJump([string]$class, $s, $holder, $Ranking, $Durations 
     $cap1 = $(if ($room) { $room.Capacity } else { $null })
     $need = if ($ticket) { Get-TicketNeed $ticket $m $Ranking $cap1 } else { Get-JobNeed $class $m $Ranking $cap1 }
     if ($need.Exclusive -or $need.Whole) { return $no }
-    # the holder waits for a fresh probe (nothing of ours there, a lease closed after this probe started): a jump now would put a job there that the fresh probe has to see leave again, one more
-    # ~ProbeSeconds wait per jump, and the budget does not count it: no jump until the holder has had that probe
-    if ($room -and [int](Get-Field $room 'Jobs') -eq 0 -and [int](Get-Field $room 'ClosedAfterProbe') -gt 0) { return $no }
+    # the machine is already empty (nothing of ours there; the holder waits for a fresh probe, for the CPU to read quiet, or for the back-off): jumps fill the DRAIN, not the quiet time. A jump now would
+    # put a job there that ends the empty time (the quiet window of the duty cycle starts over, and the holder never reaches its back-off) or that a fresh probe has to see leave again, and the
+    # budget does not count that: the holder goes first once it fits, and a back-off lets every job run
+    if ($room -and $null -ne (Get-Field $room 'Jobs') -and [int](Get-Field $room 'Jobs') -eq 0) { return $no }
     $short = 120.0; $budget = 300.0
     if ($Ranking.Jobs) { $short = ConvertTo-NumberOrDefault $Ranking.Jobs.ShortJobSeconds 120.0 }
     if ("$env:MQ_SHORT_SECONDS" -match '^\d+(\.\d+)?$') { $short = [double]$env:MQ_SHORT_SECONDS }      # (the self test's knob: 0 = no job is short, the strict hold)
@@ -1510,12 +1514,13 @@ function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durati
     # when the first of them ends.
     $gate = [bool]($room -and (Test-RoomForeignGate $room))
     if ($gate -and $leases.Count -eq 0) { return [double]::PositiveInfinity }
-    # an exclusive class whose duty cycle backs off (Test-RoomExclusiveBackoff): the wait is the rest of the back-off; on the empty machine whose CPU is not quiet yet, the rest of the quiet time
-    # (then the back-off starts: the wait is longer, but that is not known yet)
+    # an exclusive class whose duty cycle backs off (Test-RoomExclusiveBackoff): the empty machine read loud for a whole quiet time, so the machine goes to other jobs and the wait for it is no wait
+    # that a cycle of 30 minutes ends (the hold may come back to a CPU that is loud again): infinite, as a foreign load that never ends was (the dispatcher may take the job); the Split entry opens
+    # at the first back-off. On the empty machine whose CPU is not quiet yet, the rest of the quiet time (then the back-off starts: the wait is longer, but that is not known yet)
     $tn = & $needOf "$($ticket.Class)" $ticket
     if ($room -and $tn.Exclusive) {
         $dty = Get-RoomExclusiveDuty $room $tn
-        if ($dty -and [long]$dty.Until -gt 0) { return [Math]::Max(0.0, ([long]$dty.Until - $nowT) / 1e7) }
+        if ($dty -and [long]$dty.Until -gt 0) { return [double]::PositiveInfinity }
         if ($leases.Count -eq 0 -and [int]$room.Jobs -eq 0 -and -not $room.Heavy -and [int](Get-Field $room 'ClosedAfterProbe') -eq 0 -and (Test-RoomExclusiveCpu $room)) {
             if ($dty -and [long]$dty.WindowEnd -gt 0) { return [Math]::Max(0.0, ([long]$dty.WindowEnd - $nowT) / 1e7) }
             return (Get-ExclusiveQuietSeconds $Ranking)      # (no duty record: the whole quiet time)

@@ -315,14 +315,14 @@ function Get-Assignments { $script:asgCalls++; $script:asgStop += "$($args[8])";
 $script:probeRounds = 0; $script:asgCalls = 0; $script:asgStop = @(); $script:calls = @()
 $pBusyThenUp = { $script:probeRounds++; $r = & $pUp; if ($script:probeRounds -le 10) { $r.Busy = 'drain until=2099-01-01T00:00' }; $r }
 $code = & $runLoop 'f4-cache' 'prepared' @($mBuilder, $mDesk) $pBusyThenUp { param($m) $script:calls += $m.Name; @{ Code = 0; Abandoned = $false } } @{ PollMs = 5 }
-CheckTry "F4: ten rounds of a busy machine cost at most 2 assignments (not one per round), the round that sees it free works it out again and the job runs; the round is worked out for the whole queue and shared in queue\assign.json (exit $code, $($script:probeRounds) rounds, $($script:asgCalls) assignments)" {
-    $code -eq 0 -and ($script:calls -join ',') -eq 'builder' -and $script:probeRounds -ge 11 -and $script:asgCalls -le 5 -and $script:asgCalls -ge 2 -and @($script:asgStop | Where-Object { -not $_ }).Count -ge 2 -and @($script:asgStop | Where-Object { $_ }).Count -le 1 -and (Test-Path (Join-Path $script:qDir 'queue\assign.json'))
+CheckTry "F4: ten rounds of a busy machine cost at most 2 assignments (not one per round), the round that sees it free works it out again and the job runs; the round is worked out for the whole queue and shared in queue\assign-<hash>.json (exit $code, $($script:probeRounds) rounds, $($script:asgCalls) assignments)" {
+    $code -eq 0 -and ($script:calls -join ',') -eq 'builder' -and $script:probeRounds -ge 11 -and $script:asgCalls -le 5 -and $script:asgCalls -ge 2 -and @($script:asgStop | Where-Object { -not $_ }).Count -ge 2 -and @($script:asgStop | Where-Object { $_ }).Count -le 1 -and @(Get-ChildItem (Join-Path $script:qDir 'queue') -Filter 'assign-*.json').Count -eq 1
 }
 Remove-Item Function:\Get-Assignments; Set-Item Function:\Get-Assignments $realAsg
 
 # ---- Q7 round 0, M7: a ticket that is torn or corrupt ----
 $script:corrupted = $false
-$pCorrupt = { if (-not $script:corrupted) { $script:corrupted = $true; $f = @(Get-ChildItem (Join-Path $script:qDir 'queue') -Filter '*.json' | Where-Object { $_.Name -ne 'assign.json' })[0]; [IO.File]::WriteAllText($f.FullName, '{"Id":') }; & $pUp }
+$pCorrupt = { if (-not $script:corrupted) { $script:corrupted = $true; $f = @(Get-ChildItem (Join-Path $script:qDir 'queue') -Filter '*.json' | Where-Object { $_.Name -notlike 'assign*.json' })[0]; [IO.File]::WriteAllText($f.FullName, '{"Id":') }; & $pUp }
 $script:calls = @()
 $code = & $runLoop 'm7-own' 'prepared' @($mBuilder, $mDesk) $pCorrupt $neverRuns $jx
 CheckTry "M7: the job's own ticket turning unreadable is written again at the next round: the job is placed and runs (exit $code, calls $($script:calls -join ','), $($script:qTurns) lines)" {

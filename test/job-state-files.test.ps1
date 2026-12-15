@@ -325,5 +325,32 @@ CheckTry 'M1 (round 3): the shared round is keyed by the ranking too: two rankin
     try { $env:MQ_HOLD_SECONDS = '5'; $sEnv = Get-RankingSignature $ka } finally { if ($null -eq $saved) { Remove-Item Env:MQ_HOLD_SECONDS -ErrorAction SilentlyContinue } else { $env:MQ_HOLD_SECONDS = $saved } }
     $sa -ne $sb -and $sa -ne $sc -and $gA -ne $gB -and (Get-RankingSignature (Import-Ranking $fx)) -eq $sa -and (Get-RankingSignature $ka2) -eq $sa -and $sEnv -ne $sa -and
         -not $ra.Shared -and -not $rb.Shared -and $n.A -eq 1 -and $n.B -eq 1 -and $rb.Res.Assign.ContainsKey('b1') -and -not $rb.Res.Assign.ContainsKey('a1') -and $rb2.Shared -and $rb2.Res.Assign.ContainsKey('b1') }
+CheckTry 'N2 (round 4): two rankings on one jobs folder keep their own shared answers: queue\assign-<hash8>.json per ranking, each read back by its own (a second look is shared), neither overwritten by the other; Get-Tickets reads past them; the file of a ranking nobody waits with for an hour goes' {
+    $fx = Join-Path $PSScriptRoot 'fixtures\ranking.psd1'
+    $ka = Import-Ranking $fx; $kb = Import-Ranking $fx; $kb.Free.MinFreeGb = 33
+    $ha = Get-RankingSignature $ka; $hb = Get-RankingSignature $kb
+    $d = New-Dir 'n2'; $n = @{ A = 0; B = 0 }
+    $ca = { param($est) $n.A++; @{ Assign = @{ a1 = 'builder' }; Why = @{}; Hold = @{}; Jumped = @{} } }.GetNewClosure()
+    $cb = { param($est) $n.B++; @{ Assign = @{ b1 = 'builder' }; Why = @{}; Hold = @{}; Jumped = @{} } }.GetNewClosure()
+    $a1 = Get-SharedRound $d 'same-sig' $ca $ha; $b1 = Get-SharedRound $d 'same-sig' $cb $hb
+    $a2 = Get-SharedRound $d 'same-sig' $ca $ha; $b2 = Get-SharedRound $d 'same-sig' $cb $hb
+    $files = @(Get-ChildItem (Join-Path $d 'queue') -Filter 'assign-*.json' | ForEach-Object { $_.Name })
+    $out = @(Get-Tickets $d 6>&1)
+    $old = Join-Path $d "queue\assign-$($hb.Substring(0, 8)).json"; (Get-Item $old).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-2)
+    $keep = Join-Path $d 'queue\assign.json'; [IO.File]::WriteAllText($keep, '{}'); (Get-Item $keep).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-2)
+    Remove-StaleTemp $d
+    $ha.Substring(0, 8) -ne $hb.Substring(0, 8) -and $files.Count -eq 2 -and $files -contains "assign-$($ha.Substring(0, 8)).json" -and $files -contains "assign-$($hb.Substring(0, 8)).json" -and
+        $n.A -eq 1 -and $n.B -eq 1 -and -not $a1.Shared -and -not $b1.Shared -and $a2.Shared -and $b2.Shared -and $a2.Res.Assign.ContainsKey('a1') -and $b2.Res.Assign.ContainsKey('b1') -and -not $b2.Res.Assign.ContainsKey('a1') -and
+        $out.Count -eq 0 -and -not (Test-Path $old) -and (Test-Path (Join-Path $d "queue\assign-$($ha.Substring(0, 8)).json")) -and (Test-Path $keep) }
+# M3 (round 4): the brief's suspected cause (a swap that meets readers) did not hold up: with 40 waiters the probe file was written in 15 ms on average, never failing. A write that does fail is said once.
+CheckTry 'M3: a probe file that cannot be written (Write-AtomicText throws) still returns the probe answer, and says so once per process (a warning line naming the machine and the cause), not at every probe' {
+    $d = New-Dir 'm3c'; $rk = @{ Free = @{ ProbeSeconds = 0 } }; $mm = [pscustomobject]@{ Name = 'builder' }
+    $probeFn = { param($m) [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = '28'; CpuPct = '5'; Runners = '0'; Heavy = ''; Runs = @(); Cpus = '32'; MemTotalGb = '32' } }
+    $realAtomic = ${function:Write-AtomicText}; $script:ProbeWriteWarned = $false
+    ${function:Write-AtomicText} = { param([string]$path, [string]$text, [int]$tries = 80) throw (New-Object IO.IOException 'The process cannot access the file because it is being used by another process.') }
+    try { $all = @(& { 1..3 | ForEach-Object { Get-ProbeCached $d $mm $rk $probeFn } } 6>&1) } finally { ${function:Write-AtomicText} = $realAtomic }
+    $says = @($all | Where-Object { $_ -is [Management.Automation.InformationRecord] } | ForEach-Object { "$_" })
+    $probes = @($all | Where-Object { $_ -isnot [Management.Automation.InformationRecord] })
+    $probes.Count -eq 3 -and $probes[0].Ok -and $probes[2].CpuPct -eq '5' -and $says.Count -eq 1 -and $says[0] -like '*WARNING*probe file of builder cannot be written*not shared*being used by another process*' }
 
 Complete-Tests
