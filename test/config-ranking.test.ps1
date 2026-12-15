@@ -80,9 +80,11 @@ Assert-Equal (Get-Warn "@{ Jobs = @{ Learn = @{ Window = 'abc' } } }" @($builder
 $w = Get-Warn "@{ Jobs = @{ Learn = @{ MaxAgeDays = 0 } } }"
 Assert-True ($w.Count -eq 1 -and $w[0] -match 'Jobs\.Learn\.MaxAgeDays = ''0'' is not a valid value') 'Jobs.Learn.MaxAgeDays = 0 is named (the minimum is 1), not accepted silently'
 
-# ---- every Free / Jobs / Limit key the code reads is a known key (Free.SettleSeconds was named as a typo) ----
+# ---- every Free / Jobs / Limit key the code reads is a known key (a key the code reads was named as a typo once) ----
+$w = Get-Warn "@{ Free = @{ ExclusiveQuietSeconds = 600; ExclusiveBackoffSeconds = 1800 } }"
+Assert-Equal (Count-Match $w 'not a known key') 0 'Free.ExclusiveQuietSeconds and Free.ExclusiveBackoffSeconds (the duty cycle) are no typos'
 $w = Get-Warn "@{ Free = @{ SettleSeconds = 60 } }"
-Assert-Equal (Count-Match $w 'SettleSeconds') 0 'Free.SettleSeconds (read by Get-SettleSeconds) is no typo'
+Assert-Equal (Count-Match $w 'not a known key') 0 'Free.SettleSeconds (gone) is no typo: it is named as ignored'
 $read = @{ Free = @(); Jobs = @(); Limit = @() }
 foreach ($f in Get-ChildItem -LiteralPath (Join-Path $repo 'lib') -Filter '*.ps1') {
     foreach ($m in [regex]::Matches([IO.File]::ReadAllText($f.FullName), '\$(?:Ranking|Rank|rk|r)\.(Free|Jobs|Limit)\.(\w+)')) {
@@ -93,7 +95,7 @@ foreach ($t in 'Free', 'Jobs', 'Limit') {
     $missing = @($read[$t] | Sort-Object -Unique | Where-Object { $script:RankingSubKeys[$t] -notcontains $_ })
     Assert-Equal ($missing -join ',') '' "every $t key the code reads is in RankingSubKeys"
 }
-Assert-True (@($read.Free | Where-Object { $_ -eq 'SettleSeconds' }).Count -gt 0 -and @($read.Jobs).Count -gt 5 -and @($read.Limit).Count -ge 3) 'the scan finds the keys it should (SettleSeconds, the Jobs keys, the Limit keys)'
+Assert-True (@($read.Free | Where-Object { $_ -eq 'ExclusiveCpuIdle' }).Count -gt 0 -and @($read.Jobs).Count -gt 5 -and @($read.Limit).Count -ge 3) 'the scan finds the keys it should (ExclusiveCpuIdle, the Jobs keys, the Limit keys)'
 
 # ---- the quick start's two example files work together (M2): the class a cargo command gets is in the ranking, and a worker can take it ----
 $qs = New-TestRoot

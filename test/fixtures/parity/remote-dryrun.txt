@@ -44,7 +44,7 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
   3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
      the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
   4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
-  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s"
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s mq-call"
   job file:
     JOB_RUN_ID='20260101-000000-0000'
     JOB_ROOT="$HOME"'/mq'
@@ -115,7 +115,7 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
   3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
      the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
   4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
-  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s"
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s mq-call"
   job file:
     JOB_RUN_ID='20260101-000000-0000'
     JOB_ROOT="$HOME"'/mq'
@@ -221,7 +221,7 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
   3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
      the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
   4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
-  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s"
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s mq-call"
   job file:
     JOB_RUN_ID='20260101-000000-0000'
     JOB_ROOT="$HOME"'/mq'
@@ -286,7 +286,7 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
   3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
      the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
   4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
-  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s"
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s mq-call"
   job file:
     JOB_RUN_ID='20260101-000000-0000'
     JOB_ROOT="$HOME"'/mq'
@@ -353,7 +353,7 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
   3. start     : run id 20260101-000000-0000, runner detached (nohup caffeinate -i bash), <n> script lines
      the runner: waits for slot 1..3, stops leftover processes under ~/mq/wt/app-<key>, fetch + checkout -f (input autocrlf), runs the command
   4. poll      : every 5 s, ~/mq/run/20260101-000000-0000/log|exit|heartbeat; exit 3 = infrastructure
-  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s"
+  ssh call     : ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 mini "bash -s mq-call"
   job file:
     JOB_RUN_ID='20260101-000000-0000'
     JOB_ROOT="$HOME"'/mq'
