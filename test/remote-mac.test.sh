@@ -1483,6 +1483,22 @@ pl_seed wip-run/20200101-000000-d2 "$PLK2"
 pl_prune > "$PL/p2.out"
 check "prune locks: a lock older than an hour is removed and all are deleted (REFS|2|deleted, BASES|2|deleted; left: '$(pl_left)')" bash -c "grep -qx 'REFS|2|deleted' '$PL/p2.out' && grep -qx 'BASES|2|deleted' '$PL/p2.out' && [ -z \"$(pl_left)\" ] && [ -z \"\$(find '$PLG/refs' -name '*.lock')\" ]"
 
+# QP: APPLY also runs `git gc --auto` in repo.git (bounded; a failure is a line, not an error); without APPLY no gc runs. The proof that git ran it is a pre-auto-gc hook (git calls it only when an
+# auto gc is needed: gc.auto = 1 and more than one loose object in objects/17, which 3000 blobs make certain): it writes a marker and refuses the gc, so the repository stays as it was.
+GC="$ROOT_TMP/prune-gc"; mkdir -p "$GC/root" "$GC/blobs"; git init -q --bare "$GC/root/repo.git"; GCG="$GC/root/repo.git"
+for gn in $(seq 1 3000); do echo "gc blob $gn" > "$GC/blobs/b$gn.txt"; done
+ls -d "$GC"/blobs/*.txt | git --git-dir "$GCG" hash-object -w --stdin-paths > /dev/null
+git --git-dir "$GCG" config gc.auto 1
+mkdir -p "$GCG/hooks"; printf '#!/bin/sh\necho ran > "%s"\nexit 1\n' "$GC/gc-ran" > "$GCG/hooks/pre-auto-gc"; chmod +x "$GCG/hooks/pre-auto-gc"
+gc_prune() { env ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY="$1" bash "$REMOTE_DIR/agent.sh" 2>&1; }
+gc_prune 0 > "$GC/p0.out"
+check "prune gc: without APPLY no git gc runs (no GC line, the hook did not run)" bash -c "! grep -q '^GC|' '$GC/p0.out' && [ ! -e '$GC/gc-ran' ] && grep -qx 'RC-OK pruned' '$GC/p0.out'"
+gc_prune 1 > "$GC/p1.out"
+check "prune gc: APPLY runs git gc --auto in repo.git (the pre-auto-gc hook ran) and reports GC|ok" bash -c "[ -e '$GC/gc-ran' ] && grep -qx 'GC|ok' '$GC/p1.out' && grep -qx 'RC-OK pruned' '$GC/p1.out'"
+git --git-dir "$GCG" config gc.auto notanumber
+gc_prune 1 > "$GC/p2.out"
+check "prune gc: a git gc that fails is a line (GC|failed|exit N) and the prune still ends RC-OK" bash -c "grep -qE '^GC\|failed\|exit [0-9]+\$' '$GC/p2.out' && grep -qx 'RC-OK pruned' '$GC/p2.out'"
+
 # ---- 14. Q7T: the final release audit of the transport (area 1): no stall, no crash path ----
 # 14a (1). A sync call that hangs (the hook's `sleep` of 60 s is a sync call: its own `sync` file and group) with nobody polling: the heartbeat loop ends it (the run used to sit in `syncing`
 # with its lock and slot held until the call ended by itself). The poll limit is 5 s; the run ends with exit 3 and the reason "no poller", far before the 60 s.

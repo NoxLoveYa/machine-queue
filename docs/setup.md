@@ -103,6 +103,12 @@ By hand: copy [`examples/machines/builder.psd1`](../examples/machines/builder.ps
 [config.md](config.md#machine-files). `--root` is the build root: the user must be able to create it, and it holds the
 bare `repo.git`, one folder per worktree, run folders and state. Give it enough disk (`BudgetGb`, `MinFreeGb`).
 
+**Disk.** Nobody has to run `mq job -Prune` by hand: after a job that ran on a worker, the queue prunes that worker in the background when its last prune is a day old, or when its free disk is
+within 10 GB of `MinFreeGb` (default 20 GB; below it the machine takes no job). The prune deletes the worktree folders whose worktree is gone, then the least recently used ones past `BudgetGb`
+(default 120 GB), the refs of dead runs, and runs `git gc --auto` in `repo.git`. A folder a run holds or a lease names is never touched. Set `Jobs.Prune` in the ranking to change the interval or turn it off
+([config.md](config.md#the-automatic-prune)). A class that builds nothing (script and unit tests) should use `Checkout = 'per-run'`, so the runs of one checkout go in parallel, each in a folder of its
+own that the prune removes with the rest ([scheduler.md](scheduler.md)).
+
 ## Check a worker
 
 1. `mq machine list` shows each machine `enabled` and not `invalid`.

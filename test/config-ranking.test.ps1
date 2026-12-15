@@ -176,4 +176,27 @@ $rt = Join-Path (New-TestRoot) 'ranking.psd1'; Write-TestFile $rt "@{ Needs = @{
 $rtr = Import-Ranking $rt
 Assert-True ((Get-JobNeed 'unit' $m5 (Expand-RankingForMachines $rtr @($m5))).Exclusive -and (Test-SplitEntry 'unit' 'builder' $rtr) -and -not (Get-AttemptInteractive 'unit' 'builder' $rtr)) 'flag: Exclusive = ''TRUE'' and Split = ''true'' act as true, Interactive = ''false'' as false'
 
+# ---- Jobs.Prune: the automatic prune after a job (QP, lib/job-prune.ps1) ----
+function Get-PruneRanking([string]$Text) { $pf = Join-Path (New-TestRoot) 'p.psd1'; Write-TestFile $pf $Text; Import-Ranking $pf }
+$pc = Get-PruneConfig (Import-Ranking)
+Assert-True ($pc.Auto -and $pc.EveryHours -eq 24) 'Jobs.Prune: no table = Auto on, every 24 h'
+$pc = Get-PruneConfig (Get-PruneRanking "@{ Jobs = @{ Prune = @{ Auto = `$false; EveryHours = 6 } } }")
+Assert-True (-not $pc.Auto -and $pc.EveryHours -eq 6) 'Jobs.Prune: Auto = $false turns it off, EveryHours = 6 is read'
+Assert-Equal (Get-Warn "@{ Jobs = @{ Prune = @{ Auto = `$true; EveryHours = 12 } } }").Count 0 'Jobs.Prune: a good table gives no warning'
+$w = Get-Warn "@{ Jobs = @{ Prune = 5 } }"
+Assert-True ($w.Count -eq 1 -and $w[0] -match 'Jobs\.Prune is not a table') 'Jobs.Prune: a number is no table: one shape warning'
+$rp = Get-PruneRanking "@{ Jobs = @{ Prune = 5 } }"
+$pc = Get-PruneConfig $rp
+Assert-True ($pc.Auto -and $pc.EveryHours -eq 24 -and -not $rp.Jobs.ContainsKey('Prune')) 'Jobs.Prune: a value that is no table is dropped, the defaults apply'
+foreach ($bad in "'x'", '0', '0.5', '-3') {
+    $text = "@{ Jobs = @{ Prune = @{ EveryHours = $bad } } }"
+    $w = Get-Warn $text
+    Assert-True ($w.Count -eq 1 -and $w[0] -match 'Jobs\.Prune\.EveryHours = .* is not a number of 1 or more' -and (Get-PruneConfig (Get-PruneRanking $text)).EveryHours -eq 24) "Jobs.Prune: EveryHours = $bad warns and the default (24) applies"
+}
+Assert-True ((Get-PruneConfig (Get-PruneRanking "@{ Jobs = @{ Prune = @{ EveryHours = '36' } } }")).EveryHours -eq 36) 'Jobs.Prune: EveryHours written as the text 36 is the number 36'
+$w = Get-Warn "@{ Jobs = @{ Prune = @{ Auto = 'true'; Every = 5 } } }"
+Assert-True ((Count-Match $w 'Jobs\.Prune\.Auto = .true. is not \$true or \$false') -eq 1 -and (Count-Match $w 'Jobs\.Prune\.Every is not a known key') -eq 1) 'Jobs.Prune: Auto as text and a misspelled key are named'
+Assert-True ((Get-PruneConfig (Get-PruneRanking "@{ Jobs = @{ Prune = @{ Auto = 'true' } } }")).Auto) 'Jobs.Prune: Auto = the text true reads as true (ConvertTo-RankingFlag)'
+Assert-True (-not (Get-PruneConfig (Get-PruneRanking "@{ Jobs = @{ Prune = @{ Auto = 'no' } } }")).Auto) 'Jobs.Prune: Auto = the text no reads as false'
+
 Complete-Tests
