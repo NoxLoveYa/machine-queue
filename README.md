@@ -26,7 +26,8 @@ New-Item -ItemType Directory .machine-queue | Out-Null
 Copy-Item tools/machine-queue/examples/ranking.example.psd1 .machine-queue/ranking.psd1
 # In machine-queue.psd1 delete the Hooks and Limits lines (or copy examples/hooks.example.ps1 and
 # examples/limits.example.psd1 into .machine-queue the same way); a Hooks path that does not exist is an error.
-# In ranking.psd1 change the class table to your classes and machines (docs/scheduler.md).
+# In ranking.psd1 change the class table to your classes and machines (docs/scheduler.md); the CargoClasses
+# in machine-queue.psd1 name the class each cargo command gets, so every one must exist in ranking.psd1.
 
 # 2. Each worker: OpenSSH server, git, key login; a Host entry per worker in ~/.ssh/config (examples/ssh-config.example)
 #    The steps per OS are in docs/setup.md.

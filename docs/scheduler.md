@@ -127,9 +127,11 @@ The class table is the **first-run guess**. After a command has run on a machine
   the window (10 runs, 30 days). A failed or limit run counts only when it raised the peak (the store keeps it only then). A sample dated more than a day ahead of now (a clock that stepped
   forward) and one with a field that is no number are skipped, here and by the writer. A writer whose own clock is more than a day behind the store (a sample of an entry it writes, or the sweep stamp,
   is further ahead) drops the samples dated past its day from the entries it writes (one warning names them and the clock: `the clock is behind the store`), stores its new sample and leaves every other
-  entry as it is: the store is never swept by a wrong clock, a key poisoned by a forward step that was corrected heals when it is written, and a sweep stamp more than a day ahead is brought down to this clock
-  (the sweep itself never drops a sample for its date, only by age and window).
-  `Window` is at most 1000 and `MaxAgeDays` at most 3650: a larger value is cut to that and learning stays on.
+  entry as it is: a key poisoned by a forward step that was corrected heals when it is written, and a sweep stamp more than a day ahead is brought down to this clock
+  (the sweep itself never drops a sample for its date, only by age and window). A writer whose clock is more than `MaxAgeDays` **ahead** of the newest sample of the store ages the store from that
+  sample, not from its own clock (a wrong clock drops no entry), and warns once (`the clock is ahead of the store`); a `used` stamp past the writer's day counts as now when the entries
+  are cut to `MaxEntries`, so entries written under a wrong clock do not push out the new keys.
+  `Window` is at most 1000 and `MaxAgeDays` between 1 and 3650: a larger value is cut to that and learning stays on; `0` or below is not valid (the default applies, `mq job -Status` says so).
 - Threads: `ceil(p75(avgCores) x (1 + CoresMarginPct))`, at least 1, over the samples that measured cores. The **grant** (what `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` are set to) is not learned: it
   stays the class's own setting (`Share` or `Threads`; a class with no `Needs` entry has `Jobs.Default`'s: **2 threads unless the ranking says otherwise, and that count is the grant as well as the
   reservation**). With the cargo preset `mq job -Status` warns for such a class: `class X has no Needs entry: it reserves and is granted Jobs.Default (2 threads)`; a class that lists only the dispatcher (no resource model, Grant 0) does not warn; give the class a `Needs` entry to

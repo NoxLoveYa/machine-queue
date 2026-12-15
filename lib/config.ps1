@@ -162,6 +162,8 @@ function Get-UserConfig([string]$MachinesPath = '') {
 # ---- the project config ----
 $script:ProjectKeys = @('Name', 'Ranking', 'Limits', 'Hooks', 'Presets', 'Classify', 'CargoClasses', 'Cargo', 'Toolchain', 'SyncDenyPath', 'SyncMaxMb', 'Prefix', 'Dispatcher', 'MachineDefaults', 'NeedKey')
 $script:NeedKeyKeys = @('Wrappers', 'Window', 'MaxAgeDays', 'MaxEntries')
+$script:NeedKeyCaps = @{ Window = 1000; MaxAgeDays = 3650; MaxEntries = 100000 }      # (a value past these would only make the store too big to keep; past Int32 it threw)
+$script:CargoClassKinds = @('build', 'release', 'test', 'portable', 'other')
 $script:ClassifyKeys = @('Match', 'Part', 'Position', 'Env', 'Class', 'Reason')
 
 # Validates a raw project config. A key of the wrong type is an error; an unknown key is a warning (typo guard).
@@ -199,6 +201,21 @@ function Test-ProjectConfig($Raw) {
     foreach ($k in 'CargoClasses', 'Cargo', 'MachineDefaults') {
         if ($Raw.ContainsKey($k) -and $Raw[$k] -isnot [hashtable]) { $err.Add("$k must be a hashtable") }
     }
+    # the cargo preset's tables: a typo in a key name turns the setting off without a word (Cross = @{ Tool; Taget } is no cross-compiling), so an unknown key is named
+    if ($Raw.ContainsKey('CargoClasses') -and $Raw.CargoClasses -is [hashtable]) {
+        foreach ($k in (Get-MqUnknownKeys $Raw.CargoClasses $script:CargoClassKinds)) { $warn.Add("CargoClasses.$k is not a known kind (one of $($script:CargoClassKinds -join ', '))") }
+    }
+    if ($Raw.ContainsKey('Cargo') -and $Raw.Cargo -is [hashtable]) {
+        foreach ($k in (Get-MqUnknownKeys $Raw.Cargo @('Portable', 'Cross'))) { $warn.Add("Cargo.$k is not a known key (Portable, Cross)") }
+        if ($Raw.Cargo.ContainsKey('Cross')) {
+            $x = $Raw.Cargo.Cross
+            if ($x -isnot [hashtable]) { $warn.Add('Cargo.Cross must be a hashtable (Tool, Target, Classes): it is ignored') }
+            else {
+                foreach ($k in (Get-MqUnknownKeys $x @('Tool', 'Target', 'Classes'))) { $warn.Add("Cargo.Cross.$k is not a known key (Tool, Target, Classes)") }
+                foreach ($k in 'Tool', 'Target') { if (-not $x.ContainsKey($k) -or "$($x[$k])" -notmatch '\S') { $warn.Add("Cargo.Cross has no ${k}: cross-compiling is off") } }
+            }
+        }
+    }
     # MachineDefaults fills the keys a machine file lacks (the values are checked with the machine rules when the machines load; a bad one names MachineDefaults there)
     if ($Raw.ContainsKey('MachineDefaults') -and $Raw.MachineDefaults -is [hashtable]) {
         foreach ($k in ($Raw.MachineDefaults.Keys | Sort-Object)) {
@@ -215,7 +232,8 @@ function Test-ProjectConfig($Raw) {
             foreach ($k in (Get-MqUnknownKeys $Raw.NeedKey $script:NeedKeyKeys)) { $warn.Add("NeedKey.$k is not a known key") }
             if ($Raw.NeedKey.ContainsKey('Wrappers') -and -not (Test-MqStringList $Raw.NeedKey.Wrappers)) { $err.Add('NeedKey.Wrappers must be a list of script names') }
             foreach ($k in 'Window', 'MaxAgeDays', 'MaxEntries') {
-                if ($Raw.NeedKey.ContainsKey($k) -and (-not (Test-MqInt $Raw.NeedKey[$k]) -or $Raw.NeedKey[$k] -lt 1)) { $err.Add("NeedKey.$k must be a whole number, 1 or more") }
+                $cap = $script:NeedKeyCaps[$k]
+                if ($Raw.NeedKey.ContainsKey($k) -and (-not (Test-MqInt $Raw.NeedKey[$k]) -or $Raw.NeedKey[$k] -lt 1 -or $Raw.NeedKey[$k] -gt $cap)) { $err.Add("NeedKey.$k must be a whole number, 1 to $cap") }
             }
         }
     }

@@ -461,6 +461,12 @@ function Invoke-MachineImport($o, [string]$Dir, [datetime]$Now) {
     $destNew = -not (Test-Path -LiteralPath $dest)
     try {
         [void](New-Item -ItemType Directory -Force $dest)
+        # the *.import.tmp files an import that was killed left behind (an hour old at least: another import may be running)
+        foreach ($sweepDir in $dest, (Join-Path $dest 'machines')) {
+            if (Test-Path -LiteralPath $sweepDir -PathType Container) {
+                foreach ($old in @(Get-ChildItem -LiteralPath $sweepDir -Filter '*.import.tmp' -File -Force -ErrorAction SilentlyContinue)) { if ($old.LastWriteTimeUtc -lt [datetime]::UtcNow.AddHours(-1)) { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue } }
+            }
+        }
         Write-MachineFile $legacyTmp $srcText
         try { $raw = Import-MqDataFile $legacyTmp } catch { throw $_.Exception.Message.Replace('legacy.psd1.import.tmp', (Split-Path -Leaf $src)) }
     } finally {
@@ -494,7 +500,15 @@ function Invoke-MachineImport($o, [string]$Dir, [datetime]$Now) {
                 default { $proj[$k] = $legacy[$k]; $notes += "${name}: $k moved to Project.$project" }
             }
         }
-        if ($proj.Count) { $m['Project'] = @{ $project = $proj } }
+        # a legacy Project table stays: the moved keys join Project.<project> (a copy, the parsed table is not changed); a key both have keeps the Project value, and the note says so
+        if ($proj.Count -and (-not $m.ContainsKey('Project') -or ($m['Project'] -is [hashtable] -and ($m['Project'][$project] -is [hashtable] -or -not $m['Project'].ContainsKey($project))))) {      # (anything else is no table: Test-MachineConfig below refuses it)
+            $pt = @{}; if ($m['Project'] -is [hashtable]) { foreach ($pk in $m['Project'].Keys) { $pt[$pk] = $m['Project'][$pk] } }
+            $pp = @{}; if ($pt[$project] -is [hashtable]) { foreach ($pk in $pt[$project].Keys) { $pp[$pk] = $pt[$project][$pk] } }
+            foreach ($pk in ($proj.Keys | Sort-Object)) {
+                if ($pp.ContainsKey($pk)) { $notes += "${name}: $pk is also in Project.${project}: the Project value is kept, the top-level one dropped" } else { $pp[$pk] = $proj[$pk] }
+            }
+            $pt[$project] = $pp; $m['Project'] = $pt
+        }
         $chk = Test-MachineConfig $name $m $dn
         if (-not $chk.Ok) { foreach ($e in $chk.Errors) { Write-Host "mq machine import: ${name}: $e" }; return 1 }
         foreach ($w in $chk.Warnings) { $notes += "${name}: warning: $w" }

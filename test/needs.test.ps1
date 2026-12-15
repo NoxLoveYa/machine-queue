@@ -200,6 +200,9 @@ Assert-Equal @(@((Get-Store $d4).entries | Where-Object kind -eq 'exact')[0].sam
 $d4b = New-TestRoot
 [void](Add-NeedSample $d4b (New-S @{ Now = $t0; Config = @{ Presets = @('cargo'); Window = 3; MaxAgeDays = 1 } }))
 [void](Add-NeedSample $d4b (New-S @{ Now = ($t0 + 2 * $day); Command = @('cargo', 'build'); Config = @{ Presets = @('cargo'); Window = 3; MaxAgeDays = 1 } }))
+# (the store was idle for more than MaxAgeDays: that is also what a clock that jumped ahead looks like, so the age is counted from the newest sample of the store, `clock ahead` below; the entry goes at the next write)
+Assert-True (@((Get-Store $d4b).entries | Where-Object { $_.key -eq 'cargo test -p core --lib' }).Count -ge 1) 'store: an idle store (older than MaxAgeDays at the writer''s clock) ages from its newest sample, so the old entry stays for this write'
+[void](Add-NeedSample $d4b (New-S @{ Now = ($t0 + 2 * $day + 2 * 3600000); Command = @('cargo', 'build'); Config = @{ Presets = @('cargo'); Window = 3; MaxAgeDays = 1 } }))
 Assert-True (@((Get-Store $d4b).entries | Where-Object { $_.key -eq 'cargo test -p core --lib' }).Count -eq 0) 'store: an entry whose samples all aged out is dropped, and Window / MaxAgeDays are the project''s when it sets them'
 
 # the least recently used entry goes at 1,000
@@ -937,5 +940,70 @@ Assert-True ($lcW.Window -eq 1000 -and $lcW.MaxAgeDays -eq 3650 -and $lcW.Enable
 Assert-True ((Get-LearnConfig @{ Jobs = @{ Learn = @{ Window = 20; MaxAgeDays = '45' } } }).Window -eq 20 -and (Get-LearnConfig @{ Jobs = @{ Learn = @{ MaxAgeDays = '45' } } }).MaxAgeDays -eq 45) 'learn config: values under the caps are kept'
 $estW = Get-NeedEstimate (New-EstStore (New-Series @(900, 1000, 800))) 'builder' $ek $lcW $nowE
 Assert-True ($estW -and $estW.Runs -eq 3 -and $estW.From -eq 'history') 'learn config: an estimate under the capped Window and MaxAgeDays works (3 runs)'
+
+# ---- R2 (the round-2 release audit): a clock ahead, the seed's memory guard, MaxAgeDays 0, NeedKey past Int32, the lock's clock ----
+$keyA = @{ Os = 'windows' }
+function New-SK([string]$cmd, [long]$now, [hashtable]$cfg = @{}, [int]$peak = 1000) { New-S @{ Command = @($cmd -split ' '); Class = 'test'; Config = $cfg; Now = $now; PeakMb = $peak } }
+function Get-KeyOf([string]$cmd) { Get-NeedKey @($cmd -split ' ') 'test' $null $keyA }
+
+# M1 (A1): a writer whose clock is 40 days AHEAD of the newest sample sweeps nothing away: A and B stay, and are still estimable once the clock is right again
+$dC1 = New-TestRoot
+foreach ($c in 'toola x', 'toolb x') { [void](Add-NeedSample $dC1 (New-SK $c ($t0 - $day))) }
+$script:NeedWarned = $false
+$wC1 = @(Add-NeedSample $dC1 (New-SK 'toolc x' ($t0 + 40 * $day)) 3>&1)
+$stC1 = Get-Store $dC1
+$keysC1 = @($stC1.entries | ForEach-Object { $_.key })
+Assert-True (@($wC1 | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wC1).Count -eq 1 -and "$(Get-Warnings $wC1)" -match 'clock is ahead of the store by 41 days') 'clock ahead (A1): a write 40 days ahead is stored, with one warning that names the clock'
+Assert-True (($keysC1 -contains 'toola x') -and ($keysC1 -contains 'toolb x') -and ($keysC1 -contains 'toolc x')) 'clock ahead (A1): ... A and B are still in the store (the sweep did not age them from the wrong clock)'
+$script:NeedWarned = $false
+[void](Add-NeedSample $dC1 (New-SK 'toold x' $t0))
+$stC1b = Read-NeedStore $dC1
+$eA = Get-NeedEstimate $stC1b 'builder' (Get-KeyOf 'toola x') $null $t0; $eB = Get-NeedEstimate $stC1b 'builder' (Get-KeyOf 'toolb x') $null $t0
+Assert-True ($null -ne $eA -and $null -ne $eB -and $eA.Runs -eq 1 -and $eB.Runs -eq 1) 'clock ahead (A1): ... and both are estimable at T once the clock is corrected'
+# an ordinary write after an idle week is no "ahead": no warning, and the old samples still age out by the writer's clock
+$dC1b = New-TestRoot
+[void](Add-NeedSample $dC1b (New-SK 'toole x' ($t0 - 20 * $day)))
+$script:NeedWarned = $false
+$wC1b = @(Add-NeedSample $dC1b (New-SK 'toolf x' $t0) 3>&1)
+Assert-True ((Get-Warnings $wC1b).Count -eq 0 -and @((Get-Store $dC1b).entries | Where-Object { $_.key -eq 'toole x' }).Count -ge 1) 'clock ahead (A1): a store idle for 20 days (inside MaxAgeDays) is no clock jump: no warning'
+# M1 (A2): entries written while the clock was a year ahead keep a future `used`; after the correction a full store still takes the new key
+$dC2 = New-TestRoot; $cfgC2 = @{ MaxEntries = 6 }
+foreach ($c in 'toolf1 x', 'toolf2 x', 'toolf3 x') { [void](Add-NeedSample $dC2 (New-SK $c ($t0 + 365 * $day) $cfgC2)) }
+$stored = @(1..3 | ForEach-Object { Add-NeedSample $dC2 (New-SK 'toolg x' ($t0 + $_ * 1000) $cfgC2) })
+$keysC2 = @((Get-Store $dC2).entries | ForEach-Object { $_.key })
+Assert-True ($keysC2 -contains 'toolg x' -and $stored[0] -eq $true -and $stored[2] -eq $true) 'clock ahead (A2): a new key written at T is stored although the store is full of entries with a `used` a year ahead'
+$gEntry = @((Get-Store $dC2).entries | Where-Object { $_.key -eq 'toolg x' })
+Assert-True ($gEntry.Count -ge 1 -and @($gEntry | ForEach-Object { @($_.samples).Count } | Measure-Object -Maximum).Maximum -eq 3) 'clock ahead (A2): ... and it keeps collecting samples (3 runs of G)'
+
+# Low 5: the seed's absurd-peak guard knows the machine by its cached probe when the machine file has no MemGb
+$dS5 = New-TestRoot
+[IO.File]::WriteAllText((Join-Path $dS5 'probe-builder.json'), (ConvertTo-Json @{ MemTotalGb = 16; Cpus = 8 }))
+$huge = [pscustomobject]@{ machine = 'builder'; started = $jt; ended = ($jt + 60000); outcome = 'ok'; peakMemMb = 65536 }
+$fine = [pscustomobject]@{ machine = 'builder'; started = ($jt + 200000); ended = ($jt + 260000); outcome = 'ok'; peakMemMb = 20000 }
+$seedE = { param($att) @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @($att) }) }
+$outS5 = @(Import-NeedSeed $dS5 (& $seedE $huge) @{ builder = $mNoMem } $seedCfg $seedNow 3>&1)
+Assert-True (@($outS5 | Where-Object { $_ -isnot [Management.Automation.WarningRecord] })[-1] -eq 0 -and (Get-Warnings $outS5).Count -eq 1 -and "$(Get-Warnings $outS5)" -match '65536 MB.*16 GB' -and -not (Test-Path -LiteralPath (Join-Path $dS5 'needs.json'))) 'seed guard: no MemGb in the machine file, the probe says 16 GB: a 64 GB attempt is not seeded, with one warning'
+Assert-Equal (Import-NeedSeed $dS5 (& $seedE $fine) @{ builder = $mNoMem } $seedCfg $seedNow) 1 'seed guard: a 20 GB attempt (under 2 x 16 GB) is seeded'
+$dS5b = New-TestRoot
+Assert-Equal (Import-NeedSeed $dS5b (& $seedE $huge) @{ builder = $mNoMem } $seedCfg $seedNow) 1 'seed guard: with no probe and no MemGb the machine is unknown: nothing is dropped'
+
+# Low 6: Jobs.Learn.MaxAgeDays = 0 is not valid (it would age every sample out at once)
+$rl0 = Read-LearnConfig @{ Jobs = @{ Learn = @{ MaxAgeDays = 0 } } }
+Assert-True ($rl0.Config.MaxAgeDays -eq 30 -and @($rl0.Problems).Count -eq 1 -and "$($rl0.Problems)" -match 'Jobs\.Learn\.MaxAgeDays') 'learn config: MaxAgeDays 0 is refused with a warning, the default (30) applies'
+Assert-True ((Get-LearnConfig @{ Jobs = @{ Learn = @{ MaxAgeDays = 1 } } }).MaxAgeDays -eq 1) 'learn config: MaxAgeDays 1 is fine'
+
+# Low 7: a NeedKey value past Int32 never throws in the key config (Test-ProjectConfig names it)
+$nkc = $null
+try { $nkc = Get-NeedKeyConfig @{ NeedKey = @{ Window = 3000000000; MaxAgeDays = 7 } } } catch { }
+Assert-True ($null -ne $nkc -and -not $nkc.ContainsKey('Window') -and $nkc.MaxAgeDays -eq 7) 'NeedKey: Get-NeedKeyConfig does not throw on a value past Int32 (the default stands)'
+
+# Low 8: the needs lock's deadline is a stopwatch, not the wall clock (a clock that steps must not cut the wait or stretch it)
+$lockAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'lib\job-needs.ps1'), [ref]$null, [ref]$null)
+$lockFn = $lockAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Enter-NeedLock' }, $true)
+Assert-True ($lockFn -and $lockFn.Extent.Text -match 'Stopwatch' -and $lockFn.Extent.Text -notmatch 'UtcNow|Get-Date|\[DateTime\]::Now') 'lock: Enter-NeedLock times its wait with a Stopwatch, never the wall clock'
+$dLk = New-TestRoot
+$held = New-Object IO.FileStream (Join-Path $dLk 'needs.lock'), 'OpenOrCreate', 'ReadWrite', 'None'
+try { $got = Enter-NeedLock $dLk 0.2 } finally { $held.Dispose() }
+Assert-True ($null -eq $got) 'lock: a held needs.lock is given up on after the wait'
 
 Complete-Tests
