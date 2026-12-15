@@ -229,14 +229,15 @@ try {
     Set-Content "$root\run\$fake\state" 'running'
     $s = Wait-Remote (Start-Remote @('-Stop', $fake))
     Check 'dead runner: -Stop kills nothing (the process with that pid is not the runner)' (-not $victim.HasExited)
-    Check 'dead runner: exit 3 and an infrastructure reason are written' ((Read-File "$root\run\$fake\exit") -eq '3' -and (Read-File "$root\run\$fake\infra") -ne '')
+    # (`mq remote -Stop` is a stop by hand: 130 with its reason, Q5T L1; a stop that is not by hand is 3, see 10g)
+    Check 'dead runner: exit 130 (stopped by hand) and a reason are written' ((Read-File "$root\run\$fake\exit") -eq '130' -and (Read-File "$root\run\$fake\infra") -ne '')
     Check 'dead runner: the message gives no kill advice' ($s.Out -notmatch '(?i)try -Stop')
     # the same with a pid file in the old format (the pid alone): no start recorded means it is not proven to be the runner
     $fake2 = '20260101-000001-abcd'
     New-Item -ItemType Directory -Force "$root\run\$fake2" | Out-Null
     Set-Content "$root\run\$fake2\pid" "$($victim.Id)"
     $s = Wait-Remote (Start-Remote @('-Stop', $fake2))
-    Check 'dead runner: a bare pid (no start time) is not killed either, exit 3 written' (-not $victim.HasExited -and (Read-File "$root\run\$fake2\exit") -eq '3')
+    Check 'dead runner: a bare pid (no start time) is not killed either, exit 130 (by hand) written' (-not $victim.HasExited -and (Read-File "$root\run\$fake2\exit") -eq '130')
     $victim.Kill()
 
     # 9. exit 3 of the command against exit 3 of the infrastructure: -ResultFile says which
@@ -1634,7 +1635,7 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     Check 'killed run (L2): the runner is gone and could not delete its ref' ((Wait-Until { -not (Alive $khPid) } 30) -and @(Get-RunRefs) -contains "refs/heads/$($kh.Job.ref)")
     [void](Wait-Remote (Start-Remote @('-Stop', $kh.Run)) 60)
     [void](Wait-Remote $kh.P 60)
-    Check "killed run (L2): `-Stop` closed the run as infrastructure and deleted its ref ($(Read-File "$($kh.Dir)\exit"))" ((Read-File "$($kh.Dir)\exit") -eq '3' -and @(Get-RunRefs) -notcontains "refs/heads/$($kh.Job.ref)")
+    Check "killed run (L2): `-Stop` (by hand) closed the run with 130 and deleted its ref ($(Read-File "$($kh.Dir)\exit"))" ((Read-File "$($kh.Dir)\exit") -eq '130' -and @(Get-RunRefs) -notcontains "refs/heads/$($kh.Job.ref)")
 
     # N1 / BASES: prune deletes the negotiation refs of a worktree that has no folder left (one `update-ref --stdin`), keeps those of a worktree that has one (a per-run folder `<key>@<n>` counts for `<key>`)
     # (a root of its own, `zp`: a prune -Apply of this test's main root would delete the folders of the cases above, whose worktrees are not this repository's)
@@ -1833,6 +1834,38 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     [IO.File]::WriteAllText("$slRd\stop", 'stop')
     Check 'limit then stop (Q4T L1): the run ends' (Wait-Until { Test-Path "$slRd\exit" } 60)
     Check "limit then stop (Q4T L1): a stop that is not by hand while limit stands: exit 124 'time limit 4 s', not 3 (exit $(Read-File "$slRd\exit"), infra: $(Read-File "$slRd\infra"))" ((Read-File "$slRd\exit") -eq '124' -and (Read-File "$slRd\infra") -eq 'time limit 4 s')
+
+    # 10g. (Q5T L1) a stop that is not by hand (no `Why`) reaches a runner that is still busy after its command (Stop-Leftovers, Remove-RunRefs: the hook holds it 40 s after its result): the agent waits
+    # 12 s, ends it by pid and closes the run with the runner's own result, not a fixed 3: a command that hit its limit stays 124 'time limit 4 s' (never run again), one that exited 0 stays 0.
+    foreach ($case in @(
+            @{ Name = 'a command that hit its limit'; Args = @('-Limit', '4', '-IdleLimit', '0', '-NoProgress', '0', '--', 'ping', '-n', '60', $marker, '127.0.0.1'); Code = '124'; Infra = 'time limit 4 s' }
+            @{ Name = 'a command that exited 0'; Args = @('-IdleLimit', '0', '-NoProgress', '0', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"'); Code = '0'; Infra = '' })) {
+        $watch = New-RunDirWatcher
+        $poller = Start-Remote $case.Args $repo @{ MQ_REMOTE_TEST_HOLD_AFTER_RESULT_MS = 40000 }
+        Check "runner busy after its result (Q5T L1, $($case.Name)): the run starts" (Wait-Until { & $watch } 60)
+        $hgRd = (& $watch).FullName
+        try { $poller.P.Kill() } catch { }
+        Check "runner busy after its result (Q5T L1, $($case.Name)): the runner wrote result '$($case.Code)' and no exit yet" (Wait-Until { (Read-File "$hgRd\result") -match "^$($case.Code)(\r?\n|$)" -and -not (Test-Path "$hgRd\exit") } 60)
+        $hgOut = Invoke-Agent $m 'stop' @{ RunId = (Split-Path $hgRd -Leaf) } 60
+        Check "runner busy after its result (Q5T L1, $($case.Name)): a stop that is not by hand ends the runner by pid and closes the run with its result: exit $($case.Code), not 3 (exit $(Read-File "$hgRd\exit"), infra: $(Read-File "$hgRd\infra"))" ($hgOut.Out -match 'RC-STOPPED' -and (Read-File "$hgRd\log") -match 'did not answer -Stop' -and (Read-File "$hgRd\exit") -eq $case.Code -and (Read-File "$hgRd\infra") -eq $case.Infra)
+    }
+    # the closers of a run whose runner is gone (`gone`, `prepare`), in the runner's order: hand 130, else result, else limit/hung 124, else 3; a torn result is ignored
+    $dr = @{}
+    $drIds = [ordered]@{ rl = '20261215-130040-ff01'; rh = '20261215-130041-ff02'; rn = '20261215-130042-ff03'; rt = '20261215-130043-ff04'; pr = '20261215-130044-ff05'; ph = '20261215-130045-ff06' }
+    foreach ($n in $drIds.Keys) { $dr[$n] = New-DeadRun $zr $drIds[$n] }
+    [IO.File]::WriteAllText("$($dr.rl)\result", "0`n"); [IO.File]::WriteAllText("$($dr.rl)\limit", 'time limit 4 s')
+    [IO.File]::WriteAllText("$($dr.rh)\result", "0`n")
+    [IO.File]::WriteAllText("$($dr.rt)\result", 'tor'); [IO.File]::WriteAllText("$($dr.rt)\limit", 'time limit 4 s')
+    foreach ($n in 'pr', 'ph') { [IO.File]::WriteAllText("$($dr[$n])\heartbeat", '1'); [IO.File]::SetLastWriteTimeUtc("$($dr[$n])\heartbeat", $old2h) }
+    [IO.File]::WriteAllText("$($dr.pr)\result", "7`nit said so"); [IO.File]::WriteAllText("$($dr.ph)\hung", 'no output for 9 s')
+    foreach ($n in 'rl', 'rn', 'rt') { [void](Invoke-Agent $mz 'stop' @{ RunId = (Split-Path $dr[$n] -Leaf) } 60) }
+    [void](Invoke-Agent $mz 'stop' @{ RunId = (Split-Path $dr.rh -Leaf); Why = 'hand' } 60)
+    Check "closer (Q5T L1): a stop (not by hand) of a dead run with result 0 and a standing limit: exit 0, the result wins (not 3, not 124)" ((Read-File "$($dr.rl)\exit") -eq '0')
+    Check "closer (Q5T L1): a hand stop of a dead run: 130, whatever its result says (infra: $(Read-File "$($dr.rh)\infra"))" ((Read-File "$($dr.rh)\exit") -eq '130' -and (Read-File "$($dr.rh)\infra") -match 'stopped by hand' -and (Read-File "$($dr.rh)\stop") -eq 'hand')
+    Check 'closer (Q5T L1): a stop of a dead run with no result and no limit: exit 3, as before' ((Read-File "$($dr.rn)\exit") -eq '3' -and (Read-File "$($dr.rn)\infra") -match 'the runner is gone')
+    Check 'closer (Q5T L1): a torn result is ignored: the standing limit decides (124 with its text)' ((Read-File "$($dr.rt)\exit") -eq '124' -and (Read-File "$($dr.rt)\infra") -eq 'time limit 4 s')
+    [void](Invoke-Agent $mz 'prepare' ([ordered]@{ Interactive = 0 }) 120)
+    Check 'closer (Q5T L1): prepare closes a dead run by its result (7, its reason) and one with only a hung file by 124' ((Read-File "$($dr.pr)\exit") -eq '7' -and (Read-File "$($dr.pr)\infra") -eq 'it said so' -and (Read-File "$($dr.ph)\exit") -eq '124' -and (Read-File "$($dr.ph)\infra") -eq 'no output for 9 s')
 
     # 12. a lock folder with no pid file dated in the future (the clock stepped back) is old: the grace of 10 s does not grow with the step, prune takes it over and deletes the stale folder
     New-Item -ItemType Directory -Force "$zr\wt\lg-stale", "$zr\lock\lg-stale" | Out-Null

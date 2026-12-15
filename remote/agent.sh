@@ -129,6 +129,17 @@ write_exit() {
   [ -n "$1" ] && printf %s "$1" > "$RD/infra"
   echo "${2:-3}" > "$RD/exit.tmp" && mv "$RD/exit.tmp" "$RD/exit"
 }
+# Closes the run $RD whose runner cannot write its own `exit` (killed by pid, gone, found dead by prepare). One order, the runner's own (and the watcher's in runner.sh): a stop
+# by hand (the `stop` file says `hand`) is 130; else the result the runner already classified (`result` = `<code>\n<infra>`; a file that does not parse is ignored); else a
+# standing `hung`/`limit` is 124 with that file's text; else 3, infrastructure, with $2. $1 = the reason a hand stop gives. (`result` before `limit`: a natural exit may be followed by one.)
+close_run() {
+  local c
+  if [ "$(small "$RD/stop")" = hand ]; then write_exit "$1" 130; return 0; fi
+  c="$(sed -n 1p "$RD/result" 2>/dev/null | tr -d '\r')"
+  if [[ $c =~ ^-?[0-9]{1,9}$ ]]; then write_exit "$(sed -n 2p "$RD/result" 2>/dev/null | tr -d '\r')" "$c"; return 0; fi
+  if [ -f "$RD/hung" ] || [ -f "$RD/limit" ]; then write_exit "$(cat "$RD/hung" "$RD/limit" 2>/dev/null | head -1)" 124; return 0; fi
+  write_exit "$2" 3
+}
 # The command of a run whose runner is gone. `child` holds `<pid> <start>` (the runner writes both): only a process that still has that start is ours (a reused pid is
 # a stranger; a start that was not recorded proves nothing). Its process group and its tree get TERM, and KILL after 5 s. $1 = the run folder.
 kill_child() {
@@ -369,7 +380,7 @@ prepare)
     kill_capped_of "$rd0"
     remove_run_locks "$pt0"
     echo 'remote: the runner is gone (machine restarted or runner killed); prepare closed the run' >> "$rd0/log"
-    write_exit 'runner gone (machine restarted or runner killed)' 3
+    close_run 'stopped by hand: -Stop (the runner is gone)' 'runner gone (machine restarted or runner killed)'
     remove_run_refs_of "$(basename "$rd0")"      # after the exit: the run is closed whatever the repository's hooks do (one that never ends is waited for once, REFS_HUNG)
   done
   RD="$ROOT/run/$RUN_ID"
@@ -506,7 +517,7 @@ stop)
       kill_capped_of "$RD"
       remove_run_locks "$pt"
       echo 'remote: the runner did not answer -Stop; killed by pid' >> "$RD/log"
-      if [ -n "$HAND" ]; then write_exit 'stopped by hand: -Stop (the runner was killed by pid)' 130; else write_exit 'stopped by -Stop (the runner was killed by pid)'; fi
+      close_run 'stopped by hand: -Stop (the runner was killed by pid)' 'stopped by -Stop (the runner was killed by pid)'
       remove_run_refs_of "$RUN_ID"      # after the exit: a hook that never ends (up to 50 s) holds up nothing the run's end waits for
     fi
     echo "RC-STOPPED $p"
@@ -518,7 +529,7 @@ stop)
     kill_capped_of "$RD"
     remove_run_locks "$pt"
     echo 'remote: -Stop found no live runner for this run (it died); only its command, if it still lived, was ended' >> "$RD/log"
-    write_exit 'the runner is gone (died without writing an exit)'
+    close_run 'stopped by hand: -Stop (the runner is gone)' 'the runner is gone (died without writing an exit)'
     remove_run_refs_of "$RUN_ID"      # after the exit (see above)
     echo "RC-STOPPED $p not a live runner"
   fi

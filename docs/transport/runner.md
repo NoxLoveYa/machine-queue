@@ -40,7 +40,7 @@ infrastructure at its `HEAD` check, never testing the wrong code. Test hook: `MQ
 ## Run folder
 
 **Run folder** `<root>/run/<id>/`: `job.json|job.sh`, `bin/runner.*`, `claim`, `pid` (`<pid> <start>`), `state`, `heartbeat`, `polled`, `log`, `exit`
-(written last, whole), `infra`, `peak`, `usage`, `held` (the locks the runner holds), `stop`, `hung`, `limit`, `preempted`, `nopoller`, `blind` (macOS). This layout is frozen:
+(written last, whole), `infra`, `result` (**PROTOCOL**, see below), `peak`, `usage`, `held` (the locks the runner holds), `stop`, `hung`, `limit`, `preempted`, `nopoller`, `blind` (macOS). This layout is frozen:
 controllers of different releases share workers. A new field is optional and a reader ignores what it does not know.
 
 **Exit codes of a run.** The command's own; 124: the time limit or the hang rule ended it (reason in `infra`); 130: stopped by hand (`stop` holds
@@ -52,6 +52,13 @@ limit is never run again, whatever stop lands after the watchdog wrote its file.
 `KilledWhileRunning` is false; macOS: `on_stop` finishes with the code the runner recorded after `wait`, `CMD_CODE`, set only when no `stop`, `preempted`, `hung`, `limit`, `nopoller` or `blind` file stood then); a `limit` / `hung`
 that stands still gives 124 in `on_stop`. Test hook `JOB_TEST_DELAY_AFTER_RUN_MS` (macOS; Windows: `testDelayAfterRunMs`) holds the runner after the command.
 
+**`result`** (**PROTOCOL**; an older agent ignores it). The runner writes `<code>\n<infra>` (the second line may be empty), whole through a rename (`result.tmp`), as soon as it has classified, before the work
+that follows the command (Windows: `Stop-Leftovers`, then the refs' deletion, up to a minute; macOS: `stop_leftovers`, `finish`), and again in a catch / `on_stop`. It is what the runner's own `exit` and `infra` will say.
+A closer that cannot let the runner write its own `exit` (the agent's `stop` that ends a runner by pid after 12 s / the wait for the exit file, `stop` and `prepare` that find the runner gone, the macOS watcher
+after a `kill -9`) decides in one order: a stop by hand (`stop` holds `hand`) is 130; else a `result` whose first line is a whole integer, with its code and reason (a torn one is ignored); else a standing `hung` / `limit` is 124
+with that file's text; else 3, infrastructure. `result` comes before `limit` because the watchdog may write a `limit` / `hung` after a command that ended on its own while the state is still `running`. Test hook `testHoldAfterResultMs`
+(`MQ_REMOTE_TEST_HOLD_AFTER_RESULT_MS`, Windows) holds the runner after it wrote `result`.
+
 ## A runner that dies
 
 - **macOS.** `child` holds `<pid> <start>` of the command (the start is `ps lstart`, as in `pid`); the command writes it itself before it runs, so there is no gap between the fork and the record.
@@ -62,7 +69,7 @@ that stands still gives 124 in `on_stop`. Test hook `JOB_TEST_DELAY_AFTER_RUN_MS
   (`capped`: the run's refs, the base refs, the tracking ref; a `reference-transaction` hook that never ends) are recorded the same way in `capped`, and `on_stop` ends that group before it finishes. The heartbeat loop of the runner (a subshell that outlives a
   `kill -9` of the runner; the runner counts as gone when its pid is dead or has another start time) sees the runner go within 2 s: when there is no `exit`, it ends the command's process group
   and tree if `child` still names that process, ends the sync's git call if `sync` still names it, ends the git call on the refs if `capped` still names it, frees the locks the runner held, deletes the run's refs in `repo.git` (one git call, ended after 20 s), and writes `infra`
-  `runner died (killed or crashed)` plus `; its command was ended` and `; its git sync was ended` for what it really ended, and `exit` 3 (a `stop` file turns it into that stop's end: 130 for `hand`). `prepare` and `stop` do the same for a run folder whose
+  `runner died (killed or crashed)` plus `; its command was ended` and `; its git sync was ended` for what it really ended, and `exit` 3 (a `stop` file turns it into that stop's end: 130 for `hand`; a `result` or a standing `hung` / `limit` gives its code first, see `result` above). `prepare` and `stop` do the same for a run folder whose
   runner is gone (its command from `child`, its sync's git call from `sync` and its git call on the refs from `capped`, each only while it is still the process `<pid> <start>` names) (`runner_state` says so) and whose heartbeat is older than twice its poll limit (`prepare`, `runner gone (machine restarted or runner killed)`) or at once (`stop`); a
   runner that lives, or that `ps` cannot tell apart, is left alone. A `child` whose start differs (a reused pid) ends nothing.
 - **Windows.** The runner holds two Job Objects with `KILL_ON_JOB_CLOSE`: one for the command, one for the sync's calls (`git`, started through `MqJob.RunSync`, the command's
