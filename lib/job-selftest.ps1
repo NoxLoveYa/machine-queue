@@ -15,8 +15,10 @@ function Get-FakeProbe([string]$fake, $m) {
     $busy = 'none'; if (Test-Path "$fake\busy\$($m.Name)") { $busy = ([IO.File]::ReadAllText("$fake\busy\$($m.Name)")).Trim(); if (-not $busy) { $busy = 'drain' } }
     # MemTotalGb and Cpus: the capacity a real probe reports; ProbeStart = now, so every lease counts as seen by the probe. A file with `ProbeEvery` (seconds) probes on that clock
     # instead: ProbeStart is the start of the current period, so one "probe" holds for the period, as a real cached probe does (the per-probe admission gate counts leases after it).
+    # A file with `ProbeStartTicks` is one probe that never refreshes: ProbeStart stays at that time (every lease admitted after it is "unseen", and no later probe comes to see it).
     $ps = [DateTime]::UtcNow.Ticks
     if ($p -and "$($p.ProbeEvery)" -match '^\d+(\.\d+)?$' -and [double]$p.ProbeEvery -gt 0) { $per = [long]([double]$p.ProbeEvery * 1e7); $ps = $ps - ($ps % $per) }
+    if ($p -and "$($p.ProbeStartTicks)" -match '^\d+$') { $ps = [long]"$($p.ProbeStartTicks)" }
     # CommitFreeGb, MemPressure and Runs (the live runs' use: Id, MemMb, PeakMb, Cores30, RunSec) are the fields the learning briefs read: scripted by the file
     [pscustomobject]@{ Ok = $true; Rustc = "$($p.Rustc)"; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = $busy; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = $m.Name
         MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; PrevCpuPct = "$($p.PrevCpuPct)"; ProbeStart = $ps; CommitFreeGb = "$($p.CommitFreeGb)"; MemPressure = "$($p.MemPressure)"; Runs = @($p.Runs | Where-Object { $_ }) }

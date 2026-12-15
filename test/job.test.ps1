@@ -219,6 +219,38 @@ try {
         $d = Get-ProbeCached $pcd $pcm $rk $okCpu $clk
         "$($a.PrevCpuPct)" -eq '' -and "$($b.PrevCpuPct)" -eq '20' -and "$($c.PrevCpuPct)" -eq '97' -and "$($d.PrevCpuPct)" -eq '' -and "$((Read-JsonFile (Join-Path $pcd 'probe-prev.json')).PrevCpuPct)" -eq ''
     }
+    # the last clean CPU reading (IdleCpuPct, IdleCpuAt = the start of that probe): a probe that saw none of ours sets it, one that saw ours (a runner, a run line, a heavy run, a lease of ours held
+    # or closed since the probe started) or failed keeps the one before; the hold decision trusts it for a while (Test-RoomForeignHold)
+    $icd = Join-Path $td 'idlecpu'; Initialize-JobsDir $icd; $icm = [pscustomobject]@{ Name = 'idle' }
+    $icp = { param($cpu, $runners = '0', $heavy = '', $runs = @(), $then = $null) { param($m) if ($then) { & $then }; [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; CpuPct = $cpu; Runners = $runners; Heavy = $heavy; Runs = $runs } }.GetNewClosure() }
+    CheckTry 'probe cache: IdleCpuPct / IdleCpuAt are set by a clean probe and kept by a probe that saw ours (a runner, a run line, a heavy run, a lease held) or failed' {
+        $saveT = $fake.T; $t0 = $fake.T
+        $a = Get-ProbeCached $icd $icm $rk (& $icp '40') $clk; $fake.T += 31 * 10000000L
+        $b = Get-ProbeCached $icd $icm $rk (& $icp '60' '1') $clk; $fake.T += 31 * 10000000L
+        $c = Get-ProbeCached $icd $icm $rk (& $icp '61' '0' 'yes') $clk; $fake.T += 31 * 10000000L
+        $d = Get-ProbeCached $icd $icm $rk (& $icp '62' '0' '' @([pscustomobject]@{ Id = 'x'; MemMb = 1; MemMax60Mb = 1; PeakMb = 1; Cores30 = 1; RunSec = 1 })) $clk; $fake.T += 31 * 10000000L
+        $lease = Open-Lease $icd 'idle' 4 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); admitted = $fake.T })
+        try { $e = Get-ProbeCached $icd $icm $rk (& $icp '63') $clk } finally { Close-Lease $lease }
+        $fake.T += 31 * 10000000L
+        $f = Get-ProbeCached $icd $icm $rk { param($m) [pscustomobject]@{ Ok = $false; Error = 'down' } } $clk; $fake.T += 31 * 10000000L
+        $g = Get-ProbeCached $icd $icm $rk (& $icp '25') $clk
+        $kept = { param($x) "$($x.IdleCpuPct)" -eq '40' -and "$($x.IdleCpuAt)" -eq "$t0" }
+        $r = (& $kept $a) -and "$($a.CpuPct)" -eq '40' -and (& $kept $b) -and (& $kept $c) -and (& $kept $d) -and (& $kept $e) -and (& $kept $f) -and "$($g.IdleCpuPct)" -eq '25' -and [long]"$($g.IdleCpuAt)" -gt [long]$t0 -and "$((Read-JsonFile (Join-Path $icd 'probe-idle.json')).IdleCpuPct)" -eq '25'
+        $fake.T = $saveT; $r
+    }
+    CheckTry 'probe cache: a lease of ours closed after the probe started makes it unclean (a probe that ends first leaves the previous reading); one closed before it does not' {
+        $saveT = $fake.T; $dir = Join-Path $td 'idlecpu2'; Initialize-JobsDir $dir; $im2 = [pscustomobject]@{ Name = 'idle2' }
+        $fake.T = [DateTime]::UtcNow.Ticks - 60 * 10000000L
+        $a = Get-ProbeCached $dir $im2 $rk (& $icp '40') $clk
+        $lease = Open-Lease $dir 'idle2' 4 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); admitted = $fake.T })
+        $closeNow = { Close-Lease $lease }.GetNewClosure()
+        $fake.T = [DateTime]::UtcNow.Ticks - 5 * 10000000L
+        $b = Get-ProbeCached $dir $im2 $rk (& $icp '55' '0' '' @() $closeNow) $clk      # (the lease closes while this probe runs: its stamp is after the probe's start)
+        $fake.T = [DateTime]::UtcNow.Ticks + 40 * 10000000L
+        $c = Get-ProbeCached $dir $im2 $rk (& $icp '30') $clk      # (the lease closed before this probe started: nothing of ours is there)
+        $fake.T = $saveT
+        "$($b.IdleCpuPct)" -eq '40' -and "$($c.IdleCpuPct)" -eq '30' -and "$($a.IdleCpuPct)" -eq '40'
+    }
 
     # ---- re-audit: probe freshness (fake clock; a probe file is written by hand with `$wf`) ----
     $wf = { param($d, $time, $down, $extra = @{}) New-Item -ItemType Directory -Force $d | Out-Null; $o = @{ Time = $time; DownSince = $down; Ok = $false; Error = 'down' }; foreach ($k in $extra.Keys) { $o[$k] = $extra[$k] }; [IO.File]::WriteAllText((Join-Path $d 'probe-stalled.json'), ($o | ConvertTo-Json -Compress)) }
@@ -2212,14 +2244,156 @@ CheckTry 'exclusive CPU: Free.ExclusiveCpuIdle moves the limit (50 lets 40 % in;
     $p40 = & $lp @{ CpuPct = 40 }; $p97 = & $lp @{ CpuPct = 97 }; $p30 = & $lp @{ CpuPct = 30 }; $p29 = & $lp @{ CpuPct = 29 }
     (Test-JobFits $nTim (Get-MachineRoom $p40 @() $lapM $rk50)).Fits -and (Test-JobFits $nTim (Get-MachineRoom $p97 @() $lapM $rkOff)).Fits -and -not (Test-JobFits $nTim (Get-MachineRoom $p40 @() $lapM $rkBad)).Fits -and
         -not (Test-JobFits $nTim (Get-MachineRoom $p30 @() $lapM $ranking)).Fits -and (Test-JobFits $nTim (Get-MachineRoom $p29 @() $lapM $ranking)).Fits -and (Get-RankingDefaults).Free.ExclusiveCpuIdle -eq 30 }
-CheckTry 'exclusive CPU: a held timing job on a machine with none of our jobs at 40 % holds nothing (our jobs cannot end the load) and its wait is unbounded; with a lease there the hold stands and the wait is a number' {
+CheckTry 'exclusive CPU: a held timing job on a machine with none of our jobs at 40 % holds nothing (our jobs cannot end the load) and its wait is unbounded; admitted at 5 %' {
     $tk = @(& $tkAt 't1' 0 'wt' 'timing')
     $cold = & $stateOf $lapM (& $lp @{ CpuPct = 40 })
-    $busy = & $stateOf $lapM (& $lp @{ CpuPct = 40; Runners = 1 }) @(& $ll 6 16 $old200 'r1')
     $ok = & $stateOf $lapM (& $lp @{ CpuPct = 5 })
-    $aCold = Get-Assignments $tk @($cold) $ranking $null (& $nowAt 300); $aBusy = Get-Assignments $tk @($busy) $ranking $null (& $nowAt 300); $aOk = Get-Assignments $tk @($ok) $ranking $null (& $nowAt 300)
+    $aCold = Get-Assignments $tk @($cold) $ranking $null (& $nowAt 300); $aOk = Get-Assignments $tk @($ok) $ranking $null (& $nowAt 300)
     $wCold = Get-MachineWaitSeconds $tk[0] $cold @() $ranking $null (& $nowAt 300); $wOk = Get-MachineWaitSeconds $tk[0] $ok @() $ranking $null (& $nowAt 300)
-    $aCold.Hold.Count -eq 0 -and -not $aCold.Assign.ContainsKey('t1') -and $aCold.Why['t1']['builder'] -eq 'cpu 40 % (exclusive needs under 30)' -and $aBusy.Hold.ContainsKey('builder') -and $aOk.Assign['t1'] -eq 'builder' -and [double]::IsInfinity($wCold) -and $wOk -eq 0 }
+    $aCold.Hold.Count -eq 0 -and -not $aCold.Assign.ContainsKey('t1') -and $aCold.Why['t1']['builder'] -eq 'cpu 40 % (exclusive needs under 30)' -and $aOk.Assign['t1'] -eq 'builder' -and [double]::IsInfinity($wCold) -and $wOk -eq 0 }
+# the foreign CPU: the probe's CPU less what our own leases explain (ForeignCpuPct). A 2-thread job of ours on the 32-thread builder is 6.25 points of the probe's CPU
+CheckTry 'exclusive CPU: 40 % foreign load beside a small job of ours: no hold for the timing job (our job cannot end the load), its wait is unbounded, the other jobs keep being placed, the reason is the CPU' {
+    $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $pr = & $lp @{ CpuPct = (40 + 6.25); Runners = 1 }
+    $busy = & $stateOf $lapM $pr @(& $ll 2 2 $old200 'r1')
+    $a = Get-Assignments $tk @($busy) $ranking $null (& $nowAt 300)
+    $w = Get-MachineWaitSeconds $tk[0] $busy @() $ranking $null (& $nowAt 300)
+    $busy.Room.ForeignCpuPct -eq 40 -and $a.Hold.Count -eq 0 -and -not $a.Assign.ContainsKey('t1') -and $a.Assign['t2'] -eq 'builder' -and $a.Why['t1']['builder'] -eq 'cpu 40 % (exclusive needs under 30)' -and [double]::IsInfinity($w) }
+CheckTry 'exclusive CPU: 20 % foreign load beside a small job of ours: the timing job holds the machine (our job ends, then the machine is free for it); once the job has ended it is admitted' {
+    $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $busy = & $stateOf $lapM (& $lp @{ CpuPct = (20 + 6.25); Runners = 1 }) @(& $ll 2 2 $old200 'r1')
+    $a = Get-Assignments $tk @($busy) $ranking $null (& $nowAt 300)
+    $gone = & $ll 2 2 $old200 'r1'; $gone | Add-Member -NotePropertyName closed -NotePropertyValue ($T0 + 10 * $S10)
+    $free = & $stateOf $lapM (& $lp @{ CpuPct = (20 + 6.25); Runners = 1 }) @()
+    $freeRoom = Get-MachineRoom (& $lp @{ CpuPct = (20 + 6.25); Runners = 1 }) @() $lapM $ranking @($gone)
+    $free.Room = $freeRoom
+    $aSame = Get-Assignments $tk @($free) $ranking $null (& $nowAt 300)      # (the probe that started before the job closed: the job waits for the next probe, the hold stays)
+    $freeRoom = Get-MachineRoom (& $lp @{ CpuPct = 20; ProbeStart = ($T0 + 20 * $S10) }) @() $lapM $ranking @($gone); $free.Room = $freeRoom      # (the next probe: 20 % foreign, none of ours)
+    $a2 = Get-Assignments $tk @($free) $ranking $null (& $nowAt 300)
+    # t2 (class test, a 100 s median) is a short job: it jumps the hold of an exclusive holder (Test-ShortJobMayJump)
+    $parts = @{ sameProbe = ($aSame.Why['t1']['builder'] -eq 'waits for a fresh probe' -and $aSame.Hold['builder'].Id -eq 't1'); hold = ($a.Hold.ContainsKey('builder') -and $a.Hold['builder'].Id -eq 't1'); t2Jumped = ($a.Jumped['t2'].Holder -eq 't1' -and $a.Assign['t2'] -eq 'builder'); busyFor = ([Math]::Abs($busy.Room.ForeignCpuPct - 20) -lt 1e-6); freeFor = ([Math]::Abs($freeRoom.ForeignCpuPct - 20) -lt 1e-6); admitted = ($a2.Assign['t1'] -eq 'builder') }
+    if ($parts.Values -contains $false) { Write-Host "  parts: $(($parts.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '); busy $($busy.Room.ForeignCpuPct) free $($freeRoom.ForeignCpuPct) holds $(@($a.Hold.Keys) -join ',') assign $(@($a2.Assign.Keys) -join ',') why $($a2.Why['t1']['builder'])" }
+    -not ($parts.Values -contains $false) }
+CheckTry 'exclusive CPU: 20 % foreign load beside a small job of ours, no job is short (MQ_SHORT_SECONDS 0): the timing job holds the machine strictly, the later job waits behind the hold' {
+    $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $busy = & $stateOf $lapM (& $lp @{ CpuPct = (20 + 6.25); Runners = 1 }) @(& $ll 2 2 $old200 'r1')
+    $saved = $env:MQ_SHORT_SECONDS
+    try { $env:MQ_SHORT_SECONDS = '0'; $a = Get-Assignments $tk @($busy) $ranking $null (& $nowAt 300) } finally { if ($null -eq $saved) { Remove-Item Env:MQ_SHORT_SECONDS -ErrorAction SilentlyContinue } else { $env:MQ_SHORT_SECONDS = $saved } }
+    $a.Hold['builder'].Id -eq 't1' -and -not $a.Assign.ContainsKey('t2') -and $a.Why['t2']['builder'] -eq 'held for timing' }
+CheckTry 'exclusive CPU: our own CPU in a probe is not foreign: a 16-thread job of ours at 50 % that closed after the probe started shows no foreign load (A2), but the timing job waits for a fresh probe and keeps its hold; a lease that closed before the probe started leaves nothing to wait for (F1)' {
+    $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $gone = & $ll 6 16 $old200 'r1'; $gone | Add-Member -NotePropertyName closed -NotePropertyValue ($T0 + 10 * $S10)
+    $pr = & $lp @{ CpuPct = 50; Runners = 1 }
+    $room = Get-MachineRoom $pr @() $lapM $ranking @($gone)
+    $st = & $stateOf $lapM $pr @(); $st.Room = $room
+    $a = Get-Assignments $tk @($st) $ranking $null (& $nowAt 300)
+    $w = Get-MachineWaitSeconds $tk[0] $st @() $ranking $null (& $nowAt 300)
+    $live = & $stateOf $lapM $pr @(& $ll 6 16 $old200 'r1')
+    $before = & $ll 6 16 $old200 'r1'; $before | Add-Member -NotePropertyName closed -NotePropertyValue ($T0 - 10 * $S10)
+    $f1 = & $stateOf $lapM (& $lp @{ CpuPct = 50 }) @(); $f1.Room = Get-MachineRoom (& $lp @{ CpuPct = 50 }) @() $lapM $ranking @($before)
+    $room.CpuPct -eq 50 -and $room.ForeignCpuPct -eq 0 -and -not $a.Assign.ContainsKey('t1') -and $a.Why['t1']['builder'] -eq 'waits for a fresh probe' -and $a.Hold['builder'].Id -eq 't1' -and $w -eq 30 -and $live.Room.ForeignCpuPct -eq 0 -and
+        (Get-MachineRoom (& $lp @{ CpuPct = 50 }) @() $lapM $ranking).ForeignCpuPct -eq 50 -and $f1.Room.ClosedAfterProbe -eq 0 }      # (no lease and no runner: the whole 50 % is foreign; F1: the lease closed before the probe started, so the probe's 50 % is foreign, not ours)
+# a lease that closed after the probe started explains its whole reservation, but may have used far less: the CPU left over is real foreign load that would read as none (G1, G2)
+$closedAt = { param($thr, $run, [double]$sec) $c = & $ll 2 $thr $old200 $run; $c | Add-Member -NotePropertyName closed -NotePropertyValue ([long]($T0 + $sec * $S10)); $c }
+$fresh = { param($pr, $gone, $tk) $st = & $stateOf $lapM $pr @(); $st.Room = Get-MachineRoom $pr @() $lapM $ranking @($gone); [pscustomobject]@{ St = $st; A = (Get-Assignments $tk @($st) $ranking $null (& $nowAt 300)) } }
+CheckTry 'exclusive CPU: a 16-thread job of ours (it used 2 cores) closed after the probe, real foreign load 40 %: the timing job is not admitted: it waits for a fresh probe and keeps its hold; that probe refuses it with the CPU and drops the hold; at 0 % foreign it is admitted (G1)' {
+    $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $gone = & $closedAt 16 'r16' 10
+    $r = & $fresh (& $lp @{ CpuPct = 46.25; Runners = 1; Runs = @(& $ru 'r16' 1000 1000 2 300) }) $gone $tk
+    $cpu = & $fresh (& $lp @{ CpuPct = 40; ProbeStart = ($T0 + 20 * $S10) }) $gone $tk
+    $ok = & $fresh (& $lp @{ CpuPct = 0; ProbeStart = ($T0 + 20 * $S10) }) $gone $tk
+    $r.St.Room.ClosedAfterProbe -eq 1 -and -not $r.A.Assign.ContainsKey('t1') -and $r.A.Why['t1']['builder'] -eq 'waits for a fresh probe' -and $r.A.Hold['builder'].Id -eq 't1' -and
+        $cpu.St.Room.ClosedAfterProbe -eq 0 -and [Math]::Abs($cpu.St.Room.ForeignCpuPct - 40) -lt 1e-6 -and -not $cpu.A.Assign.ContainsKey('t1') -and $cpu.A.Why['t1']['builder'] -eq 'cpu 40 % (exclusive needs under 30)' -and $cpu.A.Hold.Count -eq 0 -and
+        $ok.A.Assign['t1'] -eq 'builder' }
+CheckTry 'exclusive CPU: the same with no run line for the closed lease (G2)' {
+    $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $gone = & $closedAt 16 'r16' 10
+    $r = & $fresh (& $lp @{ CpuPct = 46.25; Runners = 1 }) $gone $tk
+    $cpu = & $fresh (& $lp @{ CpuPct = 40; ProbeStart = ($T0 + 20 * $S10) }) $gone $tk
+    -not $r.A.Assign.ContainsKey('t1') -and $r.A.Why['t1']['builder'] -eq 'waits for a fresh probe' -and $r.A.Hold['builder'].Id -eq 't1' -and $cpu.A.Why['t1']['builder'] -eq 'cpu 40 % (exclusive needs under 30)' -and $cpu.A.Hold.Count -eq 0 }
+# our own burst: a run line's Cores30 is a 30-s mean, the probe a 2-s sample; a seen lease is explained by the larger of the mean and its reservation (C2, H100)
+CheckTry 'exclusive CPU: our own bursts are not foreign: three 8-thread jobs of ours (30-s mean 4 cores each) at 75 %, or two 16-thread jobs (mean 10 each) at 100 %: foreign 0, the timing job holds the machine (C2, H100)' {
+    $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $three = @((& $ll 2 8 $old200 'ra'), (& $ll 2 8 $old200 'rb'), (& $ll 2 8 $old200 'rc'))
+    $c2 = & $stateOf $lapM (& $lp @{ CpuPct = 75; Runners = 3; Runs = @((& $ru 'ra' 1000 1000 4 300), (& $ru 'rb' 1000 1000 4 300), (& $ru 'rc' 1000 1000 4 300)) }) $three
+    $two = @((& $ll 2 16 $old200 'ra'), (& $ll 2 16 $old200 'rb'))
+    $h100 = & $stateOf $lapM (& $lp @{ CpuPct = 100; Runners = 2; Runs = @((& $ru 'ra' 1 1 10 300), (& $ru 'rb' 1 1 10 300)) }) $two
+    $ac = Get-Assignments $tk @($c2) $ranking $null (& $nowAt 300); $ah = Get-Assignments $tk @($h100) $ranking $null (& $nowAt 300)
+    $c2.Room.ForeignCpuPct -lt 1e-6 -and $h100.Room.ForeignCpuPct -lt 1e-6 -and $ac.Hold['builder'].Id -eq 't1' -and $ah.Hold['builder'].Id -eq 't1' }
+# a heavy run there (the probe's Heavy field): the whole-machine job waits for it and holds nothing (the room of the hold check has to carry Heavy), D1
+CheckTry 'exclusive CPU: a heavy run on a machine with none of our jobs: the timing job is refused with "a heavy run is there" and holds nothing (a hold would idle the machine for the whole run); a job that fits beside it is placed (D1)' {
+    $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $d1 = & $stateOf $lapM (& $lp @{ CpuPct = 50; Heavy = 'yes'; HeavyCpu = 16 }) @()
+    $a = Get-Assignments $tk @($d1) $ranking $null (& $nowAt 300)
+    $d1.Room.Heavy -and $d1.Room.ForeignCpuPct -lt 1e-6 -and -not $a.Assign.ContainsKey('t1') -and $a.Why['t1']['builder'] -eq 'a heavy run is there' -and $a.Hold.Count -eq 0 -and $a.Assign['t2'] -eq 'builder' }
+# no CPU count (neither Threads nor the probe's Cpus): our share of the CPU cannot be told, so with a lease of ours there the foreign CPU is unknown, not the total (E1); with none of ours the total is foreign
+CheckTry 'exclusive CPU: no CPU count, a 16-thread job of ours at 50 %: the foreign CPU is unknown (no cpu refusal), the timing job waits for the machine to empty and keeps its hold; with none of ours there the whole CPU is foreign (cpu refusal, no hold) (E1)' {
+    $unk = & $dyn 'builder' 32 '' 6 4 16
+    $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' 'test'))
+    $e1 = & $stateOf $unk (& $lp @{ CpuPct = 50; Runners = 1 }) @(& $ll 6 16 $old200 'r1')
+    $a = Get-Assignments $tk @($e1) $ranking $null (& $nowAt 300)
+    $e0 = & $stateOf $unk (& $lp @{ CpuPct = 50 }) @()
+    $a0 = Get-Assignments $tk @($e0) $ranking $null (& $nowAt 300)
+    $null -eq $e1.Room.ForeignCpuPct -and -not $a.Assign.ContainsKey('t1') -and $a.Why['t1']['builder'] -eq 'waits for the machine to empty' -and $a.Hold['builder'].Id -eq 't1' -and $e0.Room.ForeignCpuPct -eq 50 -and $a0.Why['t1']['builder'] -eq 'cpu 50 % (exclusive needs under 30)' -and $a0.Hold.Count -eq 0 }
+# the hold decision while our jobs run (Test-RoomForeignHold): the probe is a 2-s sample, a run line a 30-s mean, so our share is bracketed. ForeignCpuPct = low bound (every seen lease at
+# max(Cores30, reservation)), ForeignCpuHiPct = high bound (at Cores30): low >= limit no hold, high < limit hold, in between the last clean reading (IdleCpuPct, trusted 600 s before the probe)
+# Q2b: two 16-thread leases of ours that use 2 cores each, real foreign load F (probe = F + 12.5, the 4 cores of ours): the low bound is 0, the high bound F
+$twoRuns = @((& $ru 'ra' 1000 1000 2 300), (& $ru 'rb' 1000 1000 2 300))
+$q2b = { param([double]$foreign, $idle = $null, [double]$idleAgo = 100, [double]$at = 0)
+    $x = @{ CpuPct = [Math]::Min(100.0, $foreign + 12.5); Runners = 2; Runs = $twoRuns; ProbeStart = [long]($T0 + $at * $S10) }
+    if ($null -ne $idle) { $x.IdleCpuPct = "$idle"; $x.IdleCpuAt = "$([long]($T0 + ($at - $idleAgo) * $S10))" }
+    $st = & $stateOf $lapM (& $lp $x) @((& $ll 2 16 $old200 'ra'), (& $ll 2 16 $old200 'rb'))
+    $tk = @(& $tkAt 't1' 0 'wt' 'timing')
+    $a = Get-Assignments $tk @($st) $ranking $null (& $nowAt 300)
+    [pscustomobject]@{ St = $st; Hold = $a.Hold.ContainsKey('builder'); Assigned = $a.Assign.ContainsKey('t1'); Wait = (Get-MachineWaitSeconds $tk[0] $st @() $ranking $null (& $nowAt 300)) } }
+CheckTry 'exclusive CPU hold: our two overstated 16-thread leases (2 cores each) hide real foreign load of 40 % and of 87.5 %: with a trusted clean reading of 40 the timing job holds nothing and its wait is unbounded (Q2b); the bounds are 0 and F' {
+    $a = & $q2b 40 40; $b = & $q2b 87.5 40
+    $a.St.Room.ForeignCpuPct -lt 1e-6 -and [Math]::Abs($a.St.Room.ForeignCpuHiPct - 40) -lt 1e-6 -and [Math]::Abs($b.St.Room.ForeignCpuHiPct - 87.5) -lt 1e-6 -and
+        -not $a.Hold -and -not $a.Assigned -and [double]::IsInfinity($a.Wait) -and -not $b.Hold -and -not $b.Assigned -and [double]::IsInfinity($b.Wait) }
+CheckTry 'exclusive CPU hold: the same rows decided by the high bound alone when it is under the limit (0, 20, 29 %: hold kept, even with a clean reading of 40), and at 30 % (in between) by the clean reading' {
+    $low = @(0, 20, 29 | ForEach-Object { & $q2b $_ 40 })
+    $edge = & $q2b 30 40; $edgeLow = & $q2b 30 20
+    @($low | Where-Object { -not $_.Hold -or [double]::IsInfinity($_.Wait) }).Count -eq 0 -and -not $edge.Hold -and $edgeLow.Hold }
+CheckTry 'exclusive CPU hold: in between with a clean reading under the limit (20), with none, with one older than 600 s, and with one from the future: the hold is kept (the drain makes a clean reading); a reading exactly 600 s old still counts' {
+    $under = & $q2b 40 20; $none = & $q2b 40; $old = & $q2b 40 40 601; $edge = & $q2b 40 40 600; $future = & $q2b 40 40 -5
+    $under.Hold -and $none.Hold -and $old.Hold -and -not $edge.Hold -and $future.Hold -and -not [double]::IsInfinity($none.Wait) }
+CheckTry 'exclusive CPU hold: the low bound alone settles it: one 16-thread lease (it uses 10 cores) at 100 % leaves at least 16 cores (50 %) foreign: no hold, with a clean reading of 5 as well; two of them at 100 % (low bound 0, high bound 37.5) with no clean reading keep the hold (H100)' {
+    $tk = @(& $tkAt 't1' 0 'wt' 'timing')
+    $one = & $stateOf $lapM (& $lp @{ CpuPct = 100; Runners = 1; Runs = @((& $ru 'ra' 1 1 10 300)); IdleCpuPct = '5'; IdleCpuAt = "$($T0 - 10 * $S10)" }) @(& $ll 2 16 $old200 'ra')
+    $two = & $stateOf $lapM (& $lp @{ CpuPct = 100; Runners = 2; Runs = @((& $ru 'ra' 1 1 10 300), (& $ru 'rb' 1 1 10 300)) }) @((& $ll 2 16 $old200 'ra'), (& $ll 2 16 $old200 'rb'))
+    $a1 = Get-Assignments $tk @($one) $ranking $null (& $nowAt 300); $a2 = Get-Assignments $tk @($two) $ranking $null (& $nowAt 300)
+    $one.Room.ForeignCpuPct -gt 49 -and $one.Room.ForeignCpuHiPct -gt $one.Room.ForeignCpuPct -and $a1.Hold.Count -eq 0 -and $two.Room.ForeignCpuPct -lt 1e-6 -and [Math]::Abs($two.Room.ForeignCpuHiPct - 37.5) -lt 1e-6 -and $a2.Hold['builder'].Id -eq 't1' }
+CheckTry 'exclusive CPU hold: the cycle: a first probe that hides 40 % keeps the hold (one drain); the drained machine refuses (cpu 40 %) and gives the clean reading; the next probes with our jobs back, for 10 minutes, keep no hold; the reading then lapses, the hold may return once (one drain), and the next clean reading stops it again' {
+    $drain = { param([double]$at, $cpu = 40) $x = @{ CpuPct = $cpu; ProbeStart = [long]($T0 + $at * $S10); IdleCpuPct = "$cpu"; IdleCpuAt = "$([long]($T0 + $at * $S10))" }
+        $st = & $stateOf $lapM (& $lp $x) @(); $tk = @(& $tkAt 't1' 0 'wt' 'timing'); $a = Get-Assignments $tk @($st) $ranking $null (& $nowAt 300)
+        [pscustomobject]@{ Hold = $a.Hold.ContainsKey('builder'); Why = $a.Why['t1']['builder'] } }
+    $s0 = & $q2b 40; $d1 = & $drain 60; $s2 = & $q2b 40 40 30 90; $s3 = & $q2b 40 40 540 600; $s4 = & $q2b 40 40 601 661; $d5 = & $drain 700; $s6 = & $q2b 40 40 30 730
+    $s0.Hold -and -not $d1.Hold -and $d1.Why -eq 'cpu 40 % (exclusive needs under 30)' -and -not $s2.Hold -and -not $s3.Hold -and $s4.Hold -and -not $d5.Hold -and -not $s6.Hold }
+CheckTry 'exclusive CPU hold: Free.IdleCpuTrustSeconds moves the trust (60 s: a reading 100 s old lapses; junk or 0 is 600)' {
+    $r60 = @{} + $ranking; $r60.Free = @{} + $ranking.Free; $r60.Free.IdleCpuTrustSeconds = 60
+    $rBad = @{} + $ranking; $rBad.Free = @{} + $ranking.Free; $rBad.Free.IdleCpuTrustSeconds = 0
+    $pr = & $lp @{ CpuPct = 52.5; Runners = 2; Runs = $twoRuns; IdleCpuPct = '40'; IdleCpuAt = "$($T0 - 100 * $S10)" }; $ls = @((& $ll 2 16 $old200 'ra'), (& $ll 2 16 $old200 'rb'))
+    $null -eq (Get-MachineRoom $pr $ls $lapM $r60).IdleCpuPct -and (Get-MachineRoom $pr $ls $lapM $ranking).IdleCpuPct -eq 40 -and (Get-MachineRoom $pr $ls $lapM $rBad).IdleCpuPct -eq 40 -and (Get-IdleCpuTrustSeconds $ranking) -eq 600 }
+# Q2a: a lease of ours closed after the probe started and none left: the timing job waits for a fresh probe; a short job must not jump it meanwhile (each jump costs one more fresh-probe wait, uncounted by the budget)
+CheckTry 'jump: no short job jumps a held timing job while it waits for a fresh probe (none of ours there, a lease closed after the probe started): neither a short class nor a long one (Q2a-1, Q2a-2); one fresh probe later the jump rule is as before' {
+    $gone = & $closedAt 16 'r16' 10
+    $pr = & $lp @{ CpuPct = 50 }
+    $res = foreach ($cls in 'test', 'build') {
+        $tk = @((& $tkAt 't1' 0 'wt' 'timing'), (& $tkAt 't2' 10 'wt2' $cls))
+        $st = & $stateOf $lapM $pr @(); $st.Room = Get-MachineRoom $pr @() $lapM $ranking @($gone)
+        $a = Get-Assignments $tk @($st) $ranking $null (& $nowAt 300)
+        [pscustomobject]@{ Fresh = ($st.Room.ClosedAfterProbe -eq 1 -and $st.Room.Jobs -eq 0 -and $a.Why['t1']['builder'] -eq 'waits for a fresh probe'); Hold = ($a.Hold['builder'].Id -eq 't1'); Jumped = $a.Jumped.Count; T2 = $a.Assign.ContainsKey('t2'); Why = $a.Why['t2']['builder'] }
+    }
+    $d30 = @{ 'test|builder' = 30 }; $gateH = @{ Id = 'g'; Class = 'timing' }
+    $now = & $stateOf $lapM (& $lp @{ CpuPct = 0 }) @(); $stale = & $stateOf $lapM $pr @(); $stale.Room = Get-MachineRoom $pr @() $lapM $ranking @($gone)
+    @($res | Where-Object { -not $_.Fresh -or -not $_.Hold -or $_.Jumped -ne 0 -or $_.T2 -or $_.Why -ne 'held for timing' }).Count -eq 0 -and
+        -not (Test-ShortJobMayJump 'test' $stale $gateH $ranking $d30).Allowed -and (Test-ShortJobMayJump 'test' $now $gateH $ranking $d30).Allowed }
+CheckTry 'wait estimate: a timing job on a machine with none of ours and a lease closed after the probe started waits one ProbeSeconds for the fresh probe (not 0); 45 for ProbeSeconds 45; a room without such a lease stays 0' {
+    $gone = & $closedAt 16 'r16' 10; $tk = @(& $tkAt 't1' 0 'wt' 'timing'); $pr = & $lp @{ CpuPct = 0 }
+    $st = & $stateOf $lapM $pr @(); $st.Room = Get-MachineRoom $pr @() $lapM $ranking @($gone)
+    $r45 = @{} + $ranking; $r45.Free = @{} + $ranking.Free; $r45.Free.ProbeSeconds = 45
+    $plain = & $stateOf $lapM $pr @()
+    (Get-MachineWaitSeconds $tk[0] $st @() $ranking $null (& $nowAt 300)) -eq 30 -and (Get-MachineWaitSeconds $tk[0] $st @() $r45 $null (& $nowAt 300)) -eq 45 -and (Get-MachineWaitSeconds $tk[0] $plain @() $ranking $null (& $nowAt 300)) -eq 0 }
 CheckTry 'gate memory pressure: macOS mem_pressure 2 or more: the machine is not free for any job, even one that needs it whole; 1, or no figure, is fine' {
     $p2 = Get-MachineRoom (& $lp @{ MemPressure = 2 }) @() $lapM $ranking; $p1 = Get-MachineRoom (& $lp @{ MemPressure = 1 }) @() $lapM $ranking; $p0 = Get-MachineRoom (& $lp @{ MemPressure = '' }) @() $lapM $ranking
     (Test-JobFits $needS $p2).Why -eq 'memory pressure' -and (Test-JobFits $nGate $p2).Why -eq 'memory pressure' -and (Test-JobFits $needS $p1).Fits -and (Test-JobFits $needS $p0).Fits }

@@ -322,7 +322,9 @@ function Test-CorruptRunFiles {
 function Test-NothingLeft {
     Stop-AllStarted
     foreach ($w in $script:Worlds) { Stop-WorkerRuns $w }
-    $mine = { @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'fault-[a-z0-9]+-[0-9a-f]{8}' }) }
+    # only this suite's own worlds (the random id in each folder name): another fault suite running at the same time on this machine has folders of its own, and its processes are not ours to wait for
+    $roots = @($script:Worlds | ForEach-Object { $_.WRoot })
+    $mine = { @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $cl = "$($_.CommandLine)"; $_.ProcessId -ne $PID -and @($roots | Where-Object { $cl.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0 }) }
     $ok = Wait-Until { (& $mine).Count -eq 0 } 60
     $left = @(& $mine | ForEach-Object { "$($_.ProcessId) $($_.Name)" })
     Check 'F-end' "no command, runner or agent call of the suite is left running ($($left -join '; '))" $ok

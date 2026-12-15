@@ -415,7 +415,16 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
                     }
                 }
                 if ($channel -and $p.Ok) { $tcs[$channel] = "$($p.Rustc)"; $tts[$channel] = "$wroteAt" }
-                $o = [ordered]@{ Time = $wroteAt; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; PrevCpuPct = $prevCpu; Rustc = "$($p.Rustc)"; Toolchains = $tcs; ToolchainTimes = $tts; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)"
+                # IdleCpuPct / IdleCpuAt: the last CLEAN CPU reading, the probe's CPU from a probe that saw none of our jobs (no runner, no run line, no heavy run, no lease of ours held now or
+                # closed since the probe started): the whole of it is foreign. IdleCpuAt = that probe's start. A probe that saw ours (or failed) keeps the previous reading; Get-MachineRoom
+                # trusts it for Free.IdleCpuTrustSeconds. The hold decision for a job that needs the whole machine reads it when the probe cannot tell our CPU from the foreign (Test-RoomForeignHold).
+                $idleCpu = ''; $idleAt = ''
+                if ($old -and $old.PSObject.Properties['IdleCpuPct'] -and $old.PSObject.Properties['IdleCpuAt'] -and "$($old.IdleCpuPct)" -match '^\d+(\.\d+)?$' -and "$($old.IdleCpuAt)" -match '^[1-9]\d*$') { $idleCpu = "$($old.IdleCpuPct)"; $idleAt = "$($old.IdleCpuAt)" }
+                if ($p.Ok -and "$($p.CpuPct)" -match '^\d+(\.\d+)?$' -and "$($p.Runners)" -eq '0' -and -not (Test-HeavyProbe $p) -and @($p.Runs | Where-Object { $_ }).Count -eq 0) {
+                    $ours = @(Read-LeaseRecords $dir $m.Name | Where-Object { $_.PSObject.Properties['closed'] -and (ConvertTo-OptionalTicks $_.closed) -ge $probeStart }).Count + @(Get-HeldLeases $dir $m.Name).Count
+                    if ($ours -eq 0) { $idleCpu = "$($p.CpuPct)"; $idleAt = "$probeStart" }
+                }
+                $o = [ordered]@{ Time = $wroteAt; ProbeStart = $probeStart; DownSince = $ds; Ok = [bool]$p.Ok; PrevCpuPct = $prevCpu; IdleCpuPct = $idleCpu; IdleCpuAt = $idleAt; Rustc = "$($p.Rustc)"; Toolchains = $tcs; ToolchainTimes = $tts; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = "$($p.Busy)"; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = "$($p.Host)"; MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; Error = "$($p.Error)"
                     # what the live runs there use (the probe's `run=` lines), the Windows commit headroom and the macOS memory pressure: measured, no decision reads them yet
                     CommitFreeGb = "$($p.CommitFreeGb)"; MemPressure = "$($p.MemPressure)"; Runs = @($p.Runs | Where-Object { $_ } | ForEach-Object { [ordered]@{ Id = "$($_.Id)"; MemMb = [double]$_.MemMb; MemMax60Mb = [double]$_.MemMax60Mb; PeakMb = [double]$_.PeakMb; Cores30 = [double]$_.Cores30; RunSec = [double]$_.RunSec } }) }
                 # a write that keeps failing (a reader holds the file ~2 s) must not end the job: the probe answer is still good, only not shared
