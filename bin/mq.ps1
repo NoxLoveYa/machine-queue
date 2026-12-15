@@ -12,17 +12,16 @@ $ProgressPreference = 'SilentlyContinue'      # (a progress record of the first 
 # `-Fake` or `-SelfTest` run sets environment variables, and they would stay in the caller's shell. So unless this is already a process of its own (started with `-File` on this
 # script, as bin\mq.cmd and the queue do) or a process mq started (MQ_LAUNCHED), it starts one: `powershell -NoProfile -ExecutionPolicy Bypass -File mq.ps1 ...`, with the same
 # arguments, and returns its exit code. (The execution policy does not reach this far: a policy that blocks scripts blocks `mq.ps1` itself; call bin\mq.cmd then.)
-# The arguments go to that process as base64 JSON in MQ_ARGV, not on its command line: Windows PowerShell 5.1 passes arguments to a native command by pasting them into one string, which
-# loses an embedded double quote and drops an empty argument. The child reads MQ_ARGV and removes it, and removes MQ_LAUNCHED too, so neither reaches the processes it starts.
+# The arguments go to that process in MQ_ARGV (lib/mq-argv.ps1: base64 of each, no JSON), not on its command line: Windows PowerShell 5.1 passes arguments to a native command by pasting
+# them into one string, which loses an embedded double quote and drops an empty argument. MQ_LAUNCHED holds a nonce, and the child gets it as its only command-line argument: MQ_ARGV is
+# read only then, so a sibling that inherits both while the parent waits (another thread, `bin\mq.cmd` with its own arguments) never runs another command's arguments. The child removes
+# both variables, so neither reaches the processes it starts.
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'lib\mq-argv.ps1')
 $own = [bool]$env:MQ_LAUNCHED
 if ($own) {
-    $packed = $env:MQ_ARGV
+    $nonce = $env:MQ_LAUNCHED; $packed = $env:MQ_ARGV
     Remove-Item -Path Env:MQ_LAUNCHED, Env:MQ_ARGV -ErrorAction SilentlyContinue
-    if ($packed) {
-        # (Windows PowerShell 5.1 gives the parsed list as one object, PowerShell 7 item by item: both are flattened to the strings)
-        $parsed = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($packed)))
-        $args = @(foreach ($a in @($parsed)) { if ($a -is [array]) { foreach ($b in $a) { "$b" } } else { "$a" } })
-    }
+    if ($args.Count -eq 1 -and "$($args[0])" -ceq $nonce) { $args = if ($packed) { @(ConvertFrom-MqArgvPack $packed) } else { @() } }
 }
 if (-not $own) {
     $cl = @([Environment]::GetCommandLineArgs())
@@ -31,14 +30,15 @@ if (-not $own) {
     }
 }
 if (-not $own) {
-    $env:MQ_LAUNCHED = '1'
-    $packed = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject ([string[]]@($args | ForEach-Object { "$_" })) -Compress)))
+    $nonce = [guid]::NewGuid().ToString('N')
+    $env:MQ_LAUNCHED = $nonce
+    $packed = ConvertTo-MqArgvPack ([string[]]@($args | ForEach-Object { "$_" }))
     $viaCommandLine = $packed.Length -gt 30000      # (an environment variable holds 32,767 characters: a command line that long goes the old way)
     if (-not $viaCommandLine) { $env:MQ_ARGV = $packed }
     $ErrorActionPreference = 'Continue'      # (a caller that redirects 2>&1 must not turn the child's stderr into a terminating error)
     try {
         if ($viaCommandLine) { & ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @args }
-        else { & ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath }
+        else { & ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath $nonce }
     }
     finally { Remove-Item -Path Env:MQ_LAUNCHED, Env:MQ_ARGV -ErrorAction SilentlyContinue }
     exit $LASTEXITCODE

@@ -77,15 +77,21 @@ the exact key with 1 usable sample, then the family with 2, then the class table
   out newer samples. A writer whose clock is more than a day behind the store (a sample of an entry it writes, or the `swept` stamp, is further ahead) never sweeps the store for it: in the entries it writes it drops the samples dated past its day
   (one warning names them and the clock), stores its new sample, and leaves every other entry as it is, so a key that a forward step of the clock poisoned heals when it is written and the loss is that one key's
   history. The `swept` stamp is brought down to the writer's clock when it is more than a day ahead; the sweep (once an hour) drops samples by age and window only, never for their date.
-  A writer whose clock is more than `MaxAgeDays` **ahead** of the newest sample of the store (read before the write adds its own) ages the store from that sample instead of its own clock, so no entry
-  is dropped for a wrong clock (readers filter by the real age anyway), and it warns once (`the clock is ahead of the store`). A `used` stamp past the writer's day (written under such a clock) counts as
-  now when the entries are cut to `MaxEntries`, and the sweep brings it down to now, so those entries do not push out the keys written with the right clock.
-  A lock that cannot be opened (no access) and any other failure of a write are warned once too: the sample is lost, the queue goes on.
+  A key written while the clock was more than `MaxAgeDays` **behind** keeps its new sample only until the clock is corrected: that sample is then older than `MaxAgeDays` and ages out, so
+  the key loses its history (the warning `the clock is behind the store` says so).
+  **The store has an age clock of its own: the `swept` stamp, which moves at most one day per sweep.** The age rules use `min(writer's clock, stamp + 1 day)` as "now", and a sweep (due once an hour
+  of the writer's clock; the file's `sweptAt` is the writer's clock at the last one) leaves that value as the stamp. So a clock that jumped ahead, by 25 days or by 40, ages the store one day
+  per hour of writes, never all at once, and a store idle for weeks catches up the same way; a stamp that is more than `MaxAgeDays` behind the writer's clock warns once (`the store is N days behind this clock`).
+  No sample is dropped for its age until its real age says so, and readers filter by the real age anyway; the cost of a wrong clock that stays wrong for days is that old samples stay in the file that long.
+  A `used` stamp past the writer's day (written under such a clock) counts as now when the entries are cut to `MaxEntries`, and the sweep brings it down to now; in that cut the entries of the write
+  come first, whatever their `used`, so a writer whose clock is a little behind does not lose its own new key to a full store.
+  A lock that cannot be opened (no access) and any other failure of a write are warned once too: the sample is lost, the queue goes on. So is a `needs.lock` that stays held for the whole wait
+  (`needs.lock busy for 2 s`: a process that hangs holds it): the sample is dropped, and learning waits until the lock is free.
   **The age limit is not a promise to readers.** The age of samples is checked for the entries a write touches, and over the whole store only once an hour (the sweep
   runs on a write, never on a read), so the file may hold samples older than `MaxAgeDays` (an entry nobody ran for weeks, until the next sweep): **a reader filters by
   age itself.**
 - **Cost.** One write reads and writes at most 256 KB (JSON through `System.Web.Extensions`' serializer on Windows PowerShell 5.1, `ConvertFrom-Json` elsewhere), trims
-  only the entries of its sample, and checks the age of every other entry once an hour (the `swept` stamp, epoch ms, in the file; a file without it is swept at its next
+  only the entries of its sample, and checks the age of every other entry once an hour (the `swept` and `sweptAt` stamps, epoch ms, in the file; a file without them is swept at its next
   write). **Measured in a fresh process per write, as a job's end runs it** (a Windows worker like `builder`, PS 5.1; `test/needs.test.ps1` prints them), 256 KB store, no sweep due: **87-108 ms
   under the lock** (200 KB: 87-90 ms; 256 KB, which also cuts the store to 80%: 98-108 ms), and 340-390 ms from the call to its return, because the first run of every
   step (loading the serializer's assembly, compiling the functions) is paid once per process, **before** the lock (`Initialize-NeedWriter`). Eight such processes released

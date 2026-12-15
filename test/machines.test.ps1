@@ -606,7 +606,7 @@ foreach ($v in 'MQ_MACHINES', 'MQ_JOBS_DIR', 'MQ_PROJECT_CONFIG') { Remove-Item 
 $stubRoot = New-TestRoot
 foreach ($sub in 'bin', 'lib') { New-Item -ItemType Directory -Force (Join-Path $stubRoot $sub) | Out-Null }
 Copy-Item -LiteralPath $mq -Destination (Join-Path $stubRoot 'bin\mq.ps1')
-foreach ($l in 'config', 'machines', 'machine-state', 'machine-commands') { Copy-Item -LiteralPath (Join-Path $repo "lib\$l.ps1") -Destination (Join-Path $stubRoot "lib\$l.ps1") }
+foreach ($l in 'config', 'machines', 'machine-state', 'machine-commands', 'mq-argv') { Copy-Item -LiteralPath (Join-Path $repo "lib\$l.ps1") -Destination (Join-Path $stubRoot "lib\$l.ps1") }
 Write-TestFile (Join-Path $stubRoot 'lib\job-main.ps1') @'
 function Invoke-JobMain([string[]]$a) {
     Write-Progress -Activity 'stub' -Status 'working'
@@ -639,5 +639,47 @@ Assert-Match $sr2.Out 'CODES:99\.97\.102\.233\.9731\r?\n' 'relaunch: a non-ASCII
 # a process started with -File on mq.ps1 (what mq.cmd and the queue do) takes its arguments from its own command line, and an MQ_ARGV left in its environment is not read
 $fr = Invoke-Session "`$env:MQ_ARGV = 'bm90IGpzb24='; & '$exe' -NoProfile -File '$stubMq' job one two; exit `$LASTEXITCODE"
 Assert-Match $fr.Out 'ARGS:\["one","two"\]' 'a -File run reads its own arguments, not a stray MQ_ARGV'
+
+# Low 3 (round 3): a process that inherits MQ_LAUNCHED and MQ_ARGV while a relaunch waits (a sibling thread; bin\mq.cmd with its own arguments) must run its own arguments. MQ_ARGV is read
+# only when the process's one argument is the nonce in MQ_LAUNCHED.
+. (Join-Path $repo 'lib\mq-argv.ps1')
+$stalePack = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('["stale","args"]'))      # (the pack of the older version too: a stale variable must not be read in any format)
+$sl = Invoke-Session "`$env:MQ_LAUNCHED = '1'; `$env:MQ_ARGV = '$stalePack'; & '$exe' -NoProfile -File '$stubMq' job one two; exit `$LASTEXITCODE"
+Assert-Match $sl.Out 'ARGS:\["one","two"\]' 'stale MQ_LAUNCHED + MQ_ARGV: a -File run with its own arguments runs them, not the stale ones'
+Assert-Match $sl.Out 'ENV:\[\]\[\]' 'stale MQ_LAUNCHED + MQ_ARGV: ... and both variables are gone for the processes it starts'
+$sl2 = Invoke-Session "`$env:MQ_LAUNCHED = 'abc123'; `$env:MQ_ARGV = '$(ConvertTo-MqArgvPack @('job', 'x', 'two words'))'; & '$exe' -NoProfile -File '$stubMq' abc123; exit `$LASTEXITCODE"
+Assert-Match $sl2.Out 'ARGS:\["x","two words"\]' 'MQ_LAUNCHED + MQ_ARGV with the nonce as the only argument: the packed arguments run (what the relaunch does)'
+$sl3 = Invoke-Session "`$env:MQ_LAUNCHED = 'abc123'; `$env:MQ_ARGV = '$(ConvertTo-MqArgvPack @('job', 'x'))'; & '$exe' -NoProfile -File '$stubMq' job abc123; exit `$LASTEXITCODE"
+Assert-Match $sl3.Out 'ARGS:\["abc123"\]' 'MQ_LAUNCHED + MQ_ARGV with the nonce as one of two arguments: the packed arguments do not run'
+
+# M2 (round 3): the arguments travel as plain text, no JSON: PowerShell 7's ConvertFrom-Json turns "2030-01-31T14:00:00+01:00" into a DateTime, and the command got another text.
+# Pure string work, so Windows PowerShell 5.1 (the only one on this machine) runs the same code as 7; the structural check below holds on either.
+$argvCases = @(
+    @('machine', 'disable', 'builder', '--until', '2030-01-31T14:00:00+01:00'),
+    @('job', '--', 'tool', '2030-01-31T14:00:00', '2030-01-31', '12:30', '1e3', '0x10', 'null', 'true', '[1,2]', '{"a":1}'),
+    @('one', '', 'three'),
+    @(''),
+    @('', ''),
+    @("say `"hi`" now", "it's", 'back\slash\', 'a,b', 'a:b', '=', '  spaced  '),
+    @("caf$([char]0xE9)", ([string][char]0x2603), ([char]::ConvertFromUtf32(0x1F600))),
+    @('line1' + [char]10 + 'line2'),
+    @('x' * 5000)
+)
+foreach ($c in $argvCases) {
+    $pk = ConvertTo-MqArgvPack ([string[]]$c); $back = @(ConvertFrom-MqArgvPack $pk)
+    Assert-True (($back.Count -eq $c.Count) -and (@(0..($c.Count - 1) | Where-Object { $back[$_] -cne $c[$_] }).Count -eq 0) -and $pk -notmatch '[\[\]{}" ]' ) "argv pack: $($c.Count) argument(s) starting '$("$($c[0])".Substring(0, [Math]::Min(12, "$($c[0])".Length)))' come back as they went in, as plain text"
+}
+$noArgs = ConvertTo-MqArgvPack ([string[]]@())
+Assert-True (@(ConvertFrom-MqArgvPack $noArgs).Count -eq 0 -and $noArgs -eq '0:') 'argv pack: no arguments is the marker 0:, and comes back as none'
+Assert-True ((ConvertTo-MqArgvPack ([string[]]@(''))) -eq '1:' -and @(ConvertFrom-MqArgvPack '1:').Count -eq 1 -and @(ConvertFrom-MqArgvPack '1:')[0] -ceq '') 'argv pack: one empty argument is not "no arguments"'
+Assert-True (@(ConvertFrom-MqArgvPack (ConvertTo-MqArgvPack ([string[]]@('2030-01-31T14:00:00+01:00'))))[0] -is [string]) 'argv pack: a date-like argument is a string, not a DateTime'
+foreach ($bad in '', 'abc', '-1:', '2:YQ==', '1:@@@@', 'x:YQ==') {
+    $threw = $false; try { [void]@(ConvertFrom-MqArgvPack $bad) } catch { $threw = $true }
+    Assert-True $threw "argv pack: the damaged text '$bad' is refused, never read as arguments"
+}
+$mqAst = [Management.Automation.Language.Parser]::ParseFile($mq, [ref]$null, [ref]$null)
+Assert-True (-not $mqAst.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -and "$($n.GetCommandName())" -match '^(ConvertFrom|ConvertTo)-Json$' }, $true).Count) 'argv pack: bin\mq.ps1 does no JSON on its arguments (PowerShell 7 turns date-like strings into DateTime)'
+$fx = Invoke-Session "& '$stubMq' job '2030-01-31T14:00:00+01:00' 2030-01-31 '12:30'; exit `$LASTEXITCODE"
+Assert-Match $fx.Out 'ARGS:\["2030-01-31T14:00:00\+01:00","2030-01-31","12:30"\]' 'relaunch: date-like arguments reach the command unchanged'
 
 Complete-Tests
