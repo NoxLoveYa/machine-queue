@@ -1472,6 +1472,16 @@ CheckTry 'os: a class entry that names a machine that is not configured is repor
     $w = @(Get-RankingWarnings $pr @($mBuilder))
     @($w | Where-Object { $_ -match 'class build names the machine mini' }).Count -eq 1 -and @(Get-RankingWarnings $pr @($mBuilder, $mMini, $mCi) | Where-Object { $_ -match 'names the machine' }).Count -eq 0
 }
+CheckTry 'round 2 numbers: a ranking number written as text (or no finite number) is named by Get-RankingWarnings with its key, value and default; a number as text that parses, and every number of the fixture, do not warn' {
+    $rk = Import-Ranking $rankingFile
+    $rk.Jobs.HoldSeconds = '2m'; $rk.Jobs.ThreadOvercommit = 'x'; $rk.Jobs.Default.MemGb = '6GB'; $rk.Jobs.BlockedSeconds = '30m'; $rk.Free.MinFreeGb = '20GB'; $rk.Free.ProbeSeconds = '30s'; $rk.Free.KeepFreeGb.windows = '6GB'
+    $rk.Free.SettleSeconds = 'long'; $rk.FallbackSeconds = '3m'; $rk.Needs.test.MemGb = '4GB'; $rk.Classes.test.builder.Run = '10s'; $rk.Jobs.RampSeconds = '90'
+    $w = @(Get-RankingWarnings $rk @($mBuilder) | Where-Object { $_ -match 'is not a number' })
+    $names = @('Jobs.HoldSeconds', 'Jobs.ThreadOvercommit', 'Jobs.Default.MemGb', 'Jobs.BlockedSeconds', 'Free.MinFreeGb', 'Free.ProbeSeconds', 'Free.KeepFreeGb.windows', 'Free.SettleSeconds', 'FallbackSeconds', 'Needs.test.MemGb', 'Classes.test.builder.Run')
+    $missing = @($names | Where-Object { $n = $_; -not @($w | Where-Object { $_ -like "ranking: $n = '*' is not a number: the default (*) applies" }).Count })
+    $clean = @(Get-RankingWarnings (Import-Ranking $rankingFile) @($mBuilder) | Where-Object { $_ -match 'is not a number' })
+    $missing.Count -eq 0 -and $w.Count -eq $names.Count -and $clean.Count -eq 0 -and ($w -join ' ') -match "Jobs.HoldSeconds = '2m' is not a number: the default \(120\)"
+}
 CheckTry 'env: a class entry whose Env names a JOB_ or MQ_ variable is named by Get-RankingWarnings (mq remote refuses every run of it); a clean Env does not warn' {
     $rk = $pr.Clone(); $rk.Classes = @{ build = @{ builder = @{ Env = @{ MQ_X = '1'; OK_VAR = '2' } } }; 'script-test' = @{ builder = @{ Env = @{ OK_VAR = '2' } } } }
     $w = @(Get-RankingWarnings $rk @($mBuilder) | Where-Object { $_ -match 'Env' })

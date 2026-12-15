@@ -154,11 +154,47 @@ function Get-LearnKnobWarnings($Ranking) {
     }
     $w
 }
+# A number of the ranking that is written as text or is no finite number (`'2m'`, `'6GB'`, `'x'`): the queue reads its default instead and never throws on it (ConvertTo-NumberOrDefault); the warning
+# names the key, the value and the default, so the typo is found. A number written as text that parses (`'30'`) is a number. (Jobs.Learn, Threads and Share have their own warnings.)
+function Get-RankingNumberWarnings($Ranking) {
+    $w = @()
+    if ($Ranking -isnot [hashtable]) { return $w }
+    $bad = { param($path, $v, $dflt) if ($null -ne $v) { $d = ConvertTo-OptionalNumber $v; if ($null -eq $d -or [double]::IsNaN($d) -or [double]::IsInfinity($d)) { "ranking: $path = '$v' is not a number: the default ($dflt) applies" } } }
+    foreach ($spec in @(@('Free', 'MinFreeGb', '20'), @('Free', 'MinFreeMemGb', '8'), @('Free', 'ProbeSeconds', '30'), @('Free', 'ExclusiveCpuIdle', '30'), @('Free', 'IdleCpuTrustSeconds', '600'), @('Free', 'SettleSeconds', '120'),
+            @('Jobs', 'HoldSeconds', '120'), @('Jobs', 'RampSeconds', '120'), @('Jobs', 'ThreadOvercommit', '1'), @('Jobs', 'ShortJobSeconds', '120'), @('Jobs', 'JumpBudgetSeconds', '300'), @('Jobs', 'BlockedSeconds', '1800'), @('Jobs', 'MaxWaitSeconds', '21600'),
+            @('Limit', 'Factor', '3'), @('Limit', 'PlusSeconds', '120'), @('Limit', 'ColdFactor', '2'))) {
+        $sec = $Ranking[$spec[0]]
+        if ($sec -is [hashtable]) { $w += @(& $bad "$($spec[0]).$($spec[1])" $sec[$spec[1]] $spec[2]) }
+    }
+    $w += @(& $bad 'FallbackSeconds' $Ranking.FallbackSeconds '180')
+    if ($Ranking.Free -is [hashtable] -and $Ranking.Free.KeepFreeGb -is [hashtable]) { foreach ($os in ($Ranking.Free.KeepFreeGb.Keys | Sort-Object { "$_" })) { $w += @(& $bad "Free.KeepFreeGb.$os" $Ranking.Free.KeepFreeGb[$os] 'Free.MinFreeMemGb') } }
+    if ($Ranking.Jobs -is [hashtable]) {
+        if ($Ranking.Jobs.Default -is [hashtable]) { $w += @(& $bad 'Jobs.Default.MemGb' $Ranking.Jobs.Default.MemGb '6') }
+        if ($Ranking.Jobs.Heavy -is [hashtable]) { foreach ($k in 'MemGb', 'Threads') { $w += @(& $bad "Jobs.Heavy.$k" $Ranking.Jobs.Heavy[$k] $(if ($k -eq 'MemGb') { '8' } else { '4' })) } }
+    }
+    if ($Ranking.Needs -is [hashtable]) {
+        foreach ($cn in ($Ranking.Needs.Keys | Sort-Object { "$_" })) {
+            if ($Ranking.Needs[$cn] -is [hashtable]) { foreach ($k in 'MemGb', 'MaxWaitSeconds') { $w += @(& $bad "Needs.$cn.$k" $Ranking.Needs[$cn][$k] $(if ($k -eq 'MemGb') { 'Jobs.Default.MemGb' } else { 'Jobs.MaxWaitSeconds' })) } }
+        }
+    }
+    if ($Ranking.Classes -is [hashtable]) {
+        foreach ($cn in ($Ranking.Classes.Keys | Sort-Object { "$_" })) {
+            $tbl = $Ranking.Classes[$cn]
+            if ($tbl -isnot [hashtable]) { continue }
+            foreach ($mk in ($tbl.Keys | Sort-Object { "$_" })) {
+                if ($tbl[$mk] -isnot [hashtable]) { continue }
+                foreach ($k in @(@('Run', '300'), @('Sync', '0'), @('Cold', '0'), @('MemGb', 'the class need'))) { $w += @(& $bad "Classes.$cn.$mk.$($k[0])" $tbl[$mk][$k[0]] $k[1]) }
+            }
+        }
+    }
+    $w
+}
 function Get-RankingWarnings($Ranking, [object[]]$Machines) {
     $known = @($Machines | Where-Object { $_ } | ForEach-Object { "$($_.Name)" }) + @(Get-DispatcherName $Ranking)
     $w = @((Read-LearnConfig $Ranking).Problems)
     $w += @(Get-LearnKnobWarnings $Ranking)
     $w += @(Get-RankingKeyWarnings $Ranking)
+    $w += @(Get-RankingNumberWarnings $Ranking)
     # a machine's Classes list names a class the ranking lacks (a typo takes the machine out of every class)
     if ($Ranking.Classes -is [hashtable] -and $Ranking.Classes.Count) { $w += @(Get-MachineClassWarnings $Machines @($Ranking.Classes.Keys | ForEach-Object { "$_" })) }
     # Free.CpuIdle was a gate that refused a machine whose CPU was over it while none of our jobs ran there; it is gone for jobs that share a machine (the thread room subtracts foreign load, CpuFullPct stops a saturated machine); a job that needs the whole machine has Free.ExclusiveCpuIdle
