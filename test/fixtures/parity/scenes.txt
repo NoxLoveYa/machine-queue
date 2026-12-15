@@ -1269,7 +1269,7 @@ threads:  env:
 == orphan-runs/gate ==
 capable: builder,desktop
 assign: none (waits)
-why: builder=waits for the machine to empty; desktop=builder wait ~9 min <= 60
+why: builder=a run no lease explains is there; desktop=builder wait ~10 min <= 60
 == orphan-runs/portable ==
 capable: builder,mini,desktop
 assign: mini
@@ -1305,7 +1305,7 @@ why: builder=full: 0 threads free, needs 16; desktop=builder wait ~2 min <= 60
 == orphan-runs/timing ==
 capable: builder,desktop
 assign: none (waits)
-why: builder=waits for the machine to empty; desktop=slot taken
+why: builder=a run no lease explains is there; desktop=slot taken
 == orphan-runs/unix-only ==
 capable: mini
 assign: mini
@@ -1315,7 +1315,7 @@ threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env:
 == orphan-runs/window ==
 capable: builder,desktop
 assign: none (waits)
-why: builder=waits for the machine to empty; desktop=slot taken
+why: builder=a run no lease explains is there; desktop=slot taken
 == foreign-cpu/machines ==
 builder: free=True reason=[] reachable=True worktrees=wt1 room: jobs=1/4 mem=18 threads=3/32 exclusive=False orphans=0 known=True memFree=24 emptyMem=22 emptyThreads=19
 mini: free=True reason=[] reachable=True worktrees= room: jobs=0/3 mem=18 threads=11/12 exclusive=False orphans=0 known=True memFree=20 emptyMem=18 emptyThreads=11
