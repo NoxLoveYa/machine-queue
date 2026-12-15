@@ -496,3 +496,4 @@ journal entry (volatile values replaced):
   exit: 124
   outcome: "limit"
   updated: "<ms>"
+  reason: "time limit 1 s"

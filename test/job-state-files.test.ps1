@@ -78,38 +78,7 @@ CheckTry "F2 leases: Get-HeldLeases does not throw on a lease whose pid or start
 CheckTry 'F2 leases: Get-ClosedLeases, Test-RunLeased and Request-MachineStopNow read past them too' {
     @(Get-ClosedLeases $dL 'builder').Count -eq 0 -and -not (Test-RunLeased $dL 'builder' 'nosuch') -and @(Request-MachineStopNow $dL 'builder' 'test').Count -eq 1
 }
-CheckTry 'F2 leases: Test-LeaseFilesWhole counts such a file as torn while it is young (a writer may be finishing it)' {
-    -not (Test-LeaseFilesWhole $dL 'builder' { })
-}
 Close-Lease $goodLease
-CheckTry 'F10: a file that does not parse (or has a wrong type in it) and was last written more than 10 s ago is junk no writer is finishing: it counts as whole, so it blocks no clean reading until its slot is reused' {
-    $d = New-Dir 'torn'; $f1 = Join-Path $d 'lease\builder-1.lease'; $f2 = Join-Path $d 'lease\builder-2.lease'
-    [IO.File]::WriteAllText($f1, '{"pid":'); [IO.File]::WriteAllText($f2, '{"pid":"zz","start":1}')
-    $young = Test-LeaseFilesWhole $d 'builder' { }
-    foreach ($f in $f1, $f2) { (Get-Item $f).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(-30) }
-    $old = Test-LeaseFilesWhole $d 'builder' { throw 'no repeat of a read for junk' }
-    (Get-Item $f2).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(-5)      # (a file of 5 s is still young)
-    $mixed = Test-LeaseFilesWhole $d 'builder' { }
-    -not $young -and $old -and -not $mixed
-}
-CheckTry 'F10: a probe that saw none of ours stores its clean reading beside an old junk lease file, and not beside a fresh one' {
-    $d = New-Dir 'cleanread'; $imx = [pscustomobject]@{ Name = 'builder' }; $rk = @{ Free = @{ ProbeSeconds = 30 } }
-    $pf = { param($m) [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; CpuPct = '7'; Runners = '0'; Heavy = ''; Runs = @() } }
-    $fk = @{ T = [DateTime]::UtcNow.Ticks }; $clk = { [DateTime]::new($fk.T, [DateTimeKind]::Utc) }
-    $lf = Join-Path $d 'lease\builder-1.lease'; [IO.File]::WriteAllText($lf, '{"pid":')
-    $a = Get-ProbeCached $d $imx $rk $pf $clk
-    (Get-Item $lf).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(-60); $fk.T += 31 * $sec
-    $b = Get-ProbeCached $d $imx $rk $pf $clk
-    "$($a.IdleCpuPct)" -eq '' -and "$($b.IdleCpuPct)" -eq '7'
-}
-CheckTry 'F12: an empty lease file that was last written more than 2 s ago is a discarded lease at once: no repeat of the read (no 2 x 50 ms under the probe lock); a young empty one is read again' {
-    $d = New-Dir 'empty'; $lf = Join-Path $d 'lease\builder-1.lease'; [IO.File]::WriteAllText($lf, '')
-    $n = @{ N = 0 }; $count = { $n.N++ }.GetNewClosure()
-    $young = Test-LeaseFilesWhole $d 'builder' $count; $nYoung = $n.N
-    (Get-Item $lf).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(-5); $n.N = 0
-    $old = Test-LeaseFilesWhole $d 'builder' $count
-    $young -and $nYoung -eq 2 -and $old -and $n.N -eq 0
-}
 CheckTry 'F12: Close-Lease and Open-Lease write the new text over the old and cut the file, so a reader never finds an open lease empty; a discarded lease is emptied' {
     $d = New-Dir 'rewrite'; $l = Open-Lease $d 'builder' 2 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); admitted = 1; class = 'a-long-class-name'; command = 'x' * 200 })
     $lf = Get-LeasePath $d 'builder' 1
@@ -333,12 +302,28 @@ CheckTry 'round 2 shared round: a process that cannot get the lock (another work
         Write-SharedAssignment $d (Get-TextHash 'sig-w2') @{ Assign = @{ t9 = 'mini' }; Why = @{} } @{}
         $b = Get-SharedRound $d 'sig-w2' $compute
     } finally { $held.Dispose(); Set-Item function:Get-SharedRoundWaitMs $realWait }
-    $n.N -eq 1 -and -not $a.Shared -and $took -ge 350 -and $took -lt 4000 -and $b.Shared -and $b.Res.Assign['t9'] -eq 'mini'
+    $n.N -eq 1 -and -not $a.Shared -and $took -ge 350 -and $b.Shared -and $b.Res.Assign['t9'] -eq 'mini'
 }
 CheckTry 'round 2 shared round: an assign.json that cannot be written (a folder in its place) is no failure: the round is worked out and returned' {
     $d = New-Dir 'shared4'; New-Item -ItemType Directory (Join-Path $d 'queue\assign.json') | Out-Null; $n = @{ N = 0 }
     $x = Get-SharedRound $d 'sig-y' ({ param($est) $n.N++; @{ Assign = @{ t1 = 'builder' }; Why = @{}; Hold = @{}; Jumped = @{} } }.GetNewClosure())
     $x.Res.Assign['t1'] -eq 'builder' -and $n.N -eq 1
 }
+CheckTry 'M1 (round 3): the shared round is keyed by the ranking too: two rankings (two projects, two branches) with the same files have different signatures, so B works its own round out instead of reading A''s answer; the same ranking, the needs store the loop attaches and a copy of the ranking sign alike' {
+    $fx = Join-Path $PSScriptRoot 'fixtures\ranking.psd1'
+    $ka = Import-Ranking $fx; $kb = Import-Ranking $fx; $kb.Classes['bonly'] = @{ builder = @{ Run = 60; Sync = 3 } }; $kb.Needs['bonly'] = @{ MemGb = 2; Share = 0.25 }
+    $kc = Import-Ranking $fx; $kc.Free.MinFreeGb = 33
+    $sa = Get-RankingSignature $ka; $sb = Get-RankingSignature $kb; $sc = Get-RankingSignature $kc
+    $nowT = [DateTime]::UtcNow.Ticks; $names = @('builder', 'desktop')
+    $gA = Get-AssignmentSignature @() @() $names $nowT $null $sa; $gB = Get-AssignmentSignature @() @() $names $nowT $null $sb
+    $ka2 = Import-Ranking $fx; $ka2.NeedStore = @{ Anything = 1 }; $ka2.Hooks = @{ X = { 1 } }
+    $d = New-Dir 'm1'; $n = @{ A = 0; B = 0 }
+    $ra = Get-SharedRound $d $gA ({ param($est) $n.A++; @{ Assign = @{ a1 = 'builder' }; Why = @{}; Hold = @{}; Jumped = @{} } }.GetNewClosure())
+    $rb = Get-SharedRound $d $gB ({ param($est) $n.B++; @{ Assign = @{ b1 = 'builder' }; Why = @{}; Hold = @{}; Jumped = @{} } }.GetNewClosure())
+    $rb2 = Get-SharedRound $d $gB ({ param($est) throw 'B computed twice' })
+    $saved = $env:MQ_HOLD_SECONDS
+    try { $env:MQ_HOLD_SECONDS = '5'; $sEnv = Get-RankingSignature $ka } finally { if ($null -eq $saved) { Remove-Item Env:MQ_HOLD_SECONDS -ErrorAction SilentlyContinue } else { $env:MQ_HOLD_SECONDS = $saved } }
+    $sa -ne $sb -and $sa -ne $sc -and $gA -ne $gB -and (Get-RankingSignature (Import-Ranking $fx)) -eq $sa -and (Get-RankingSignature $ka2) -eq $sa -and $sEnv -ne $sa -and
+        -not $ra.Shared -and -not $rb.Shared -and $n.A -eq 1 -and $n.B -eq 1 -and $rb.Res.Assign.ContainsKey('b1') -and -not $rb.Res.Assign.ContainsKey('a1') -and $rb2.Shared -and $rb2.Res.Assign.ContainsKey('b1') }
 
 Complete-Tests

@@ -90,6 +90,12 @@ try {
     Check 'placement: the desktop taking a job while the builder is free but over the hour away is `split`: "builder wait ~75 min > 60: desktop", the builder preferred and skipped with its reason' ($p10.kind -eq 'split' -and $p10.machine -eq 'desktop' -and $p10.preferred -eq 'builder' -and $p10.reason -eq 'builder wait ~75 min > 60: desktop' -and $p10.skipped[0].machine -eq 'builder' -and $p10.skipped[0].why -eq 'full: 4 of 4 jobs')
     $p11 = Get-PlacementReason 'test' 'desktop' (& $all $true $true) @{ builder = 'full: 4 of 4 jobs' } $ranking
     Check 'placement: a split with no estimate text names the machines that were full ("builder full: 4 of 4 jobs"); the offline fallback keeps `fallback` and its own reason' ($p11.kind -eq 'split' -and $p11.reason -eq 'builder full: 4 of 4 jobs' -and $p5.kind -eq 'fallback')
+    CheckTry 'L1 (round 3): a split admitted from the shared assignment round keeps its reason: assign.json keeps `_split` (and no other internal key), so Get-PlacementReason says "builder wait ~75 min > 60: desktop" and not the generic "builder full: ..."' {
+        $d = Join-Path $td 'jobs-l1'; Initialize-JobsDir $d; $h = Get-TextHash 'l1-sig'
+        Write-SharedAssignment $d $h @{ Assign = @{ s1 = 'desktop' }; Why = @{ s1 = @{ builder = 'full: 4 of 4 jobs'; _split = 'builder wait ~75 min > 60'; _jump = @{ Holder = 'x'; Seconds = 1.0 } } } } @{}
+        $r = Read-SharedAssignment $d $h; $w = $r.Res.Why['s1']
+        $p = Get-PlacementReason 'test' 'desktop' (& $all $true $true) $w $ranking
+        $w.ContainsKey('_split') -and -not $w.ContainsKey('_jump') -and $w['builder'] -eq 'full: 4 of 4 jobs' -and $p.kind -eq 'split' -and $p.reason -match 'wait ~75 min > 60: desktop$' }
     CheckTry 'run stats (the wait estimate''s history): per class and machine, the median and p90 seconds of the last attempt of ALL finished runs (ok, failed and limit); infra, stopped, groups and live jobs count for nothing' {
         $mk = { param($cls, $m, [long]$ms, $outcome = 'ok', $kind = 'job', $state = 'done') $st = if ($state -eq 'done' -and $outcome -ne 'ok') { 'failed' } else { $state }; [pscustomobject]@{ kind = $kind; class = $cls; outcome = $outcome; state = $st; attempts = @([pscustomobject]@{ machine = 'x'; started = 1; ended = 5; outcome = 'infra' }, [pscustomobject]@{ machine = $m; started = 1000; ended = (1000 + $ms); outcome = $outcome }) } }
         $win = @(1..9 | ForEach-Object { & $mk 'test' 'builder' ($_ * 100000) }) + @((& $mk 'test' 'builder' 2000000 'limit'), (& $mk 'test' 'builder' 900000 'infra'), (& $mk 'test' 'builder' 900000 'ok' 'group'), (& $mk 'test' 'builder' 900000 'ok' 'job' 'running'), (& $mk 'gate' 'builder' 600000), (& $mk 'gate' 'builder' 1800000 'failed'), (& $mk 'gate' 'desktop' 1200000))
@@ -372,6 +378,29 @@ try {
         Reset-Journal
         [void](Invoke-TestJob 'ff-ticket-2' $ranking 1 '')
         CheckTry 'fail-first: a job with an empty Expect writes no field' { $null -eq (Read-Entry 'ff-ticket-2').PSObject.Properties['expect'] }
+        Reset-Journal
+        # M2 (round 3): the cause of a job that ends with no attempt running (waited too long, no machine can take it, the queue state cannot be written, an error escaped) is the entry's own `reason`
+        CheckTry 'M2: Complete-JournalEntry with no attempt keeps the reason on the entry (200 characters at most); a job with an attempt has it on the entry and on the attempt; no reason, no field' {
+            $e = New-JournalEntry @{ Id = 'm2-a'; Class = 'x'; Command = @('x') }; Save-JournalEntry $e
+            Complete-JournalEntry $e 3 'infra' ('waited 21600 s without a turn (limit 21600 s): builder: cpu 40 % on the empty machine ' + ('x' * 300))
+            $e2 = New-JournalEntry @{ Id = 'm2-b'; Class = 'x'; Command = @('x') }; Save-JournalEntry $e2; Add-JournalAttempt $e2 'builder'; Complete-JournalEntry $e2 124 'limit' 'time limit 300 s'
+            $e3 = New-JournalEntry @{ Id = 'm2-c'; Class = 'x'; Command = @('x') }; Save-JournalEntry $e3; Complete-JournalEntry $e3 0 'ok'
+            $a = Read-Entry 'm2-a'; $b = Read-Entry 'm2-b'; $c = Read-Entry 'm2-c'
+            @($a.attempts).Count -eq 0 -and $a.outcome -eq 'infra' -and $a.reason -like 'waited 21600 s without a turn*' -and $a.reason.Length -le 200 -and $b.reason -eq 'time limit 300 s' -and $b.attempts[0].reason -eq 'time limit 300 s' -and $null -eq $c.PSObject.Properties['reason'] }
+        CheckTry 'M2: Invoke-JobQueue with the real journal, the only slot taken and a 2 s max wait: exit 3, the entry has no attempt and its reason starts with "waited" and names the machine''s reason' {
+            $jd = Join-Path $td 'jobs-m2'; Initialize-JobsDir $jd
+            $hold = Open-Lease $jd 'mini' 1 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); admitted = [DateTime]::UtcNow.Ticks; class = 'x'; worktree = 'other'; memGb = 1; threads = 1; exclusive = $false })
+            ${function:New-TicketId} = [scriptblock]::Create("'m2-ticket'")
+            try {
+                $ctx = @{ Dir = $jd; Worktree = 'jt'; Class = 'build'; Command = @('cargo', 'test'); Machines = @($mini); Ranking = $ranking; Toolchain = 'R'; MaxWaitSeconds = 2
+                    Now = { Get-Date }; Probe = { param($m) [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 32; CpuPct = 5; Busy = 'none'; Ac = 'yes'; Runners = ''; Heavy = ''; Host = 'mini' } }
+                    Attempt = { param($m, $cmd, $ticket, $rid) @{ Code = 0; Abandoned = $false } }
+                    Say = { param($t) }; PollMs = 50; Group = ''; Only = ''; IdleMs = 30000; Journal = $true; Parent = ''; Pinned = @(); Project = 'app' }
+                $script:JournalWarned = $false; $script:JournalOff = $false; $script:JournalFailStreak = 0
+                $code = @(& { Invoke-JobQueue $ctx } 6>&1 | Where-Object { $_ -is [int] })[-1]
+            } finally { ${function:New-TicketId} = $origTicketId; Close-Lease $hold }
+            $m2 = Read-Entry 'm2-ticket'
+            $code -eq 3 -and $m2.outcome -eq 'infra' -and @($m2.attempts).Count -eq 0 -and $m2.reason -like 'waited * s without a turn (limit 2 s)*' }
         Reset-Journal
         # (2) a placement that Get-PlacementReason cannot work out (it throws: replaced here; a Run that is no number no longer does, the table reads it as the default): the job still runs
         Reset-Journal

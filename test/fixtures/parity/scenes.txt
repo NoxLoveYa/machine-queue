@@ -340,10 +340,8 @@ attempt: limit=300 lost=0 interactive=False fallback=False
 threads:  env: 
 == cpu-busy/gate ==
 capable: builder,desktop
-assign: desktop
-placement: {"kind":"split","machine":"desktop","preferred":"builder","reason":"builder wait ~999+ min > 60: desktop","skipped":[{"machine":"builder","why":"cpu 40 %"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
-attempt: limit=2820 lost=0 interactive=False fallback=True
-threads:  env: 
+assign: none (waits)
+why: builder=cpu 40 %; desktop=builder wait ~10 min <= 60
 == cpu-busy/portable ==
 capable: builder,mini,desktop
 assign: builder
@@ -1336,10 +1334,8 @@ attempt: limit=300 lost=0 interactive=False fallback=False
 threads:  env: 
 == foreign-cpu/gate ==
 capable: builder,desktop
-assign: desktop
-placement: {"kind":"split","machine":"desktop","preferred":"builder","reason":"builder wait ~999+ min > 60: desktop","skipped":[{"machine":"builder","why":"cpu 40 %"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
-attempt: limit=2820 lost=0 interactive=False fallback=True
-threads:  env: 
+assign: none (waits)
+why: builder=waits for the machine to empty; desktop=builder wait ~9 min <= 60
 == foreign-cpu/portable ==
 capable: builder,mini,desktop
 assign: mini
@@ -1377,7 +1373,7 @@ why: builder=full: 3 threads free, needs 16; desktop=builder wait ~2 min <= 60
 == foreign-cpu/timing ==
 capable: builder,desktop
 assign: none (waits)
-why: builder=cpu 40 %; desktop=slot taken
+why: builder=waits for the machine to empty; desktop=slot taken
 == foreign-cpu/unix-only ==
 capable: mini
 assign: mini
@@ -1387,7 +1383,7 @@ threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env:
 == foreign-cpu/window ==
 capable: builder,desktop
 assign: none (waits)
-why: builder=cpu 40 %; desktop=slot taken
+why: builder=waits for the machine to empty; desktop=slot taken
 == same-worktree/machines ==
 builder: free=True reason=[] reachable=True worktrees= room: jobs=0/4 mem=20 threads=30/32 exclusive=False orphans=0 known=True memFree=26 emptyMem=20 emptyThreads=30
 mini: free=True reason=[] reachable=True worktrees=wtA room: jobs=1/3 mem=18 threads=6/12 exclusive=False orphans=0 known=True memFree=20 emptyMem=21 emptyThreads=12

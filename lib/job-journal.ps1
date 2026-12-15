@@ -223,6 +223,8 @@ function Complete-JournalEntry($e, $exit, [string]$outcome, [string]$reason = ''
         $e['times']['ended'] = Get-JournalNowMs
         $e['exit'] = $(if ($null -ne $exit) { [int]$exit } else { $null })
         $e['outcome'] = $outcome
+        # the cause of a job that ended with no attempt running (no machine can take it, it waited too long, the queue state cannot be written, an error escaped the loop) is the entry's own
+        if ($reason) { $e['reason'] = Limit-JournalText $reason 200 }
         $e['state'] = switch ($outcome) { 'ok' { 'done' } 'stopped' { 'stopped' } default { 'failed' } }
         $e['wait'] = $null
         Save-JournalEntry $e
