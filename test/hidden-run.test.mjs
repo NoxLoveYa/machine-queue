@@ -118,3 +118,27 @@ test('a command that starts a script that journals itself writes no entry of its
     } finally { rmSync(scripts, { recursive: true, force: true }); }
   } finally { t.done(); }
 });
+
+test('a .cmd / .bat command runs through cmd.exe (Node >= 18.20.2 refuses to spawn it directly): arguments and exit code pass; one cmd.exe cannot pass unchanged is refused with 127', { skip: process.platform !== 'win32' }, () => {
+  const t = setup();
+  try {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'mq-hidden cmd-'));      // (a space in the folder: the command's own path is quoted)
+    try {
+      const echo = path.join(dir, 'echo args.cmd'), bat = path.join(dir, 'fail.bat'), mark = path.join(dir, 'ran.txt');
+      writeFileSync(echo, '@echo off\r\nsetlocal enabledelayedexpansion\r\nset "a=%~1"\r\nset "b=%~2"\r\necho [!a!][!b!]\r\nexit /b 0\r\n');
+      writeFileSync(bat, '@echo off\r\necho x> "' + mark + '"\r\nexit /b 7\r\n');
+      const r = t.run([echo, 'a b', 'c&d']);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim(), '[a b][c&d]');
+      assert.equal(t.run([bat]).status, 7, 'the batch file\'s exit code passes through');
+      const before = t.entries().length;
+      for (const bad of ['50%PATH%', 'say "hi"']) {
+        const o = t.run([echo, bad]);
+        assert.equal(o.status, 127, bad);
+        assert.match(o.stderr, /cannot start .*cmd\/\.bat command cannot be given an argument/, bad);
+        assert.doesNotMatch(o.stderr, /at .*\(.*\.js:\d+/, 'no stack trace');
+      }
+      assert.equal(t.entries().length, before + 2, 'the refused runs are journaled as failed');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { t.done(); }
+});

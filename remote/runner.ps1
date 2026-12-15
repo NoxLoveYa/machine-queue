@@ -591,10 +591,18 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
                 }
                 if ($why) { [MqJob]::Terminate() }
             } elseif ($st -eq 'syncing') {
-                # a git of the sync that hangs: a stop, the busy flag or nobody polling ends the sync job's calls (its process and children); the runner's next call
-                # starts with its own abort check (Test-Abort), which ends the run. Nothing is written here: the runner decides what the run says.
-                $abort = (Test-Path "$dir\stop") -or [bool](Get-BusyText $busy)
-                if (-not $abort) { $abort = (Get-PollAge) -gt $limit }
+                # a git of the sync that hangs: a stop, the busy flag or nobody polling ends the sync job's calls (its process and children). The busy flag and the missing poller
+                # leave `preempted` and `nopoller` as in `running` (sticky: the flag may be gone, the poller back, by the time the runner looks); the runner's abort check
+                # (Test-Abort, also after a call that failed) reads stop, then these two, and ends the run with that reason, not with the failed git call's.
+                $abort = Test-Path "$dir\stop"
+                if (-not $abort) {
+                    if ((Test-Path "$dir\preempted") -or (Test-Path "$dir\nopoller")) { $abort = $true }
+                    else {
+                        $t = Get-BusyText $busy
+                        if ($t) { [IO.File]::WriteAllText("$dir\preempted", $t); $abort = $true }
+                        else { $age = Get-PollAge; if ($age -gt $limit) { [IO.File]::WriteAllText("$dir\nopoller", "$([int]$age)"); $abort = $true } }
+                    }
+                }
                 if ($abort) { [MqJob]::TerminateSync() }
             }
         } catch {
@@ -678,6 +686,9 @@ function Get-PollAge {
 function Test-StopByHand { ((Get-Content -Raw -LiteralPath "$RunDir\stop" -ErrorAction SilentlyContinue) -replace '\s', '') -eq 'hand' }
 function Test-Abort {
     if (Test-Path "$RunDir\stop") { if (Test-StopByHand) { throw 'stopped by hand: -Stop' } else { throw 'stopped by -Stop' } }
+    # what the watchdog wrote (also while the sync's call hung): the flag may be gone and the poller back by now, the reason stays
+    if (Test-Path "$RunDir\preempted") { throw "preempted: the busy flag says '$("$(Get-Content -Raw -LiteralPath "$RunDir\preempted" -ErrorAction SilentlyContinue)".Trim())'" }
+    if (Test-Path "$RunDir\nopoller") { throw "no poller for $("$(Get-Content -Raw -LiteralPath "$RunDir\nopoller" -ErrorAction SilentlyContinue)".Trim()) s (nobody follows this run)" }
     $bn = Get-BusyNow
     if ($bn) { throw "preempted: the busy flag says '$bn'" }
     $age = Get-PollAge
@@ -726,7 +737,10 @@ function Invoke-Logged([string]$exe, [string[]]$a) {
     Test-Abort
     $app = Get-Command $exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $app) { throw "cannot run ${exe}: not found" }
-    [MqJob]::RunSync($app.Source, $a, [IO.Directory]::GetCurrentDirectory(), $log.BaseStream, 5000)
+    $c = [MqJob]::RunSync($app.Source, $a, [IO.Directory]::GetCurrentDirectory(), $log.BaseStream, 5000)
+    # a call that failed may have been ended by the watchdog (stop, busy flag, no poller): the run then says that reason, not the call's ("git fetch failed")
+    if ($c -ne 0) { Test-Abort }
+    $c
 }
 # The same for a call whose stdout the runner reads (git ls-files, rev-parse): in the sync job too, so a hang of it is ended by the stop. Returns the stdout text ('' when the call
 # fails: its stderr is in the log).
@@ -736,7 +750,7 @@ function Invoke-Captured([string]$exe, [string[]]$a) {
     if (-not $app) { throw "cannot run ${exe}: not found" }
     $ms = New-Object IO.MemoryStream
     $c = [MqJob]::RunSyncCapture($app.Source, $a, [IO.Directory]::GetCurrentDirectory(), $log.BaseStream, $ms, 5000)
-    if ($c -ne 0) { return '' }
+    if ($c -ne 0) { Test-Abort; return '' }      # (as in Invoke-Logged)
     (New-Object Text.UTF8Encoding $false).GetString($ms.ToArray())
 }
 # An `index.lock` that a killed git left behind (the worktree is ours alone: its lock is held, so no other run of it exists) fails every later sync of it. It goes only when nothing
@@ -1023,8 +1037,11 @@ try {
     $m = $_.Exception.Message
     if ($m -like 'preempted:*') { Log "stopped: $m; the job moves to another machine"; Set-Infra $m; $code = 3 }
     elseif ($m -like 'stopped by hand*') { Log $m; Set-Infra $m; $code = 130 }
+    elseif ($m -like 'no poller for*') { Log "stopped: $m"; Set-Infra $m; $code = 3 }
     else { Log "runner error: $m"; Set-Infra "runner error: $m"; $code = 3 }
 } finally {
+    # (`ending`: the watchdog's sync branch must not end the ref deletion's calls with TerminateSync: they are the run's way out, bounded by their own 20 s)
+    try { Set-State 'ending' } catch { }
     Remove-RunRefs
     foreach ($d in $held) { if ((Get-Content "$d\pid" -ErrorAction SilentlyContinue) -eq $me) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue } }
 }

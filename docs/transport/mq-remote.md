@@ -20,6 +20,7 @@ Runs a command with no console window, at below-normal priority and half the thr
 queue and a `Dispatcher.Wrapper` use it for a job on the controller. `--local "<reason>"` and `--journal <id>` in front are removed; without
 `--journal` it writes a journal entry of its own, unless the command starts a script that journals itself (`mq`, `mq.ps1`, `job.ps1`, `remote.ps1`, and
 the names in `MQ_JOURNALING_SCRIPTS`). Environment: `MQ_JOURNAL_DIR`, `MQ_JOBS_DIR`, `MQ_PROJECT`, `MQ_DISPATCHER`, `MQ_JOURNAL_ID` (tests).
+A command that cannot be started ends with exit 127 and one line `hidden-run: cannot start <command>: <why>` (never a stack trace), and its journal entry says failed. A `.cmd` / `.bat` command (`npm.cmd`, `gradlew.bat`) is run through `cmd.exe /d /s /c` with every word in double quotes (Node refuses to spawn it directly); an argument holding a double quote, a percent sign or a line break is refused with 127, because `cmd.exe` would change it.
 
 ## Environment
 

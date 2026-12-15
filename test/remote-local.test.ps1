@@ -639,12 +639,54 @@ try {
     $syb = Wait-Until { @(Get-Pings $mk10).Count -ge 1 } 30
     $t0 = Get-Date
     Set-Content "$root\busy" 'now'
+    # (the flag goes the moment the watchdog has ended the hung call, before the runner's next look: `preempted` is sticky, a run it ended is not given back to a flag that is gone)
+    $gone10 = Wait-Until { (Get-Pings $mk10).Count -eq 0 } 40
+    Remove-Item "$root\busy" -ErrorAction SilentlyContinue
     $r = Wait-Remote $poller 60
     $secs = ((Get-Date) - $t0).TotalSeconds
-    Remove-Item "$root\busy" -ErrorAction SilentlyContinue
     $srd = & $watch
-    Check ("busy while syncing: the watchdog ended the hung call, the run ends with exit 3 (infrastructure, preempted) in {0:N1} s, the command never ran (hung call seen $syb, exit $($r.Code))" -f $secs) ($syb -and $r.Code -eq 3 -and $secs -lt 40 -and $srd -and (Read-File "$($srd.FullName)\infra") -match 'preempted' -and (Get-Pings $mk9).Count -eq 0)
-    Check 'busy while syncing: the hung call is gone' ((Wait-Until { (Get-Pings $mk10).Count -eq 0 } 15))
+    Check ("busy while syncing: the watchdog ended the hung call, the run ends with exit 3 (infrastructure, preempted) in {0:N1} s, the command never ran (hung call seen $syb, exit $($r.Code))" -f $secs) ($syb -and $r.Code -eq 3 -and $secs -lt 40 -and $srd -and (Read-File "$($srd.FullName)\infra") -match 'preempted' -and (Test-Path "$($srd.FullName)\preempted") -and (Get-Pings $mk9).Count -eq 0)
+    Check 'busy while syncing: the hung call is gone' ($gone10 -and (Wait-Until { (Get-Pings $mk10).Count -eq 0 } 15))
+
+    # M1 (round 2): the sync's own git call hangs (a `reference-transaction` hook that never ends, in the worktree's folder) and the watchdog ends it for a hand -Stop, the busy flag or nobody
+    # polling. The call then fails; the run says WHY it was ended (130 stopped by hand, preempted, no poller), never "runner error: git fetch failed" (exit 3: a hand stop was retried elsewhere).
+    $hz = 600 + (Get-Random -Maximum 300); $hookF = "$root\wt\$wtName\.git\hooks\reference-transaction"; $hookMark = Join-Path $work 'sync-hook-ran'; $ranMark = Join-Path $work 'sync-hook-command-ran'
+    function Get-HookSleeps { @(Get-CimInstance Win32_Process -Filter "Name='sleep.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match "\b$hz\b" }) }
+    function Start-HungSync([hashtable]$vars = @{}) {
+        Remove-Item $hookMark, $ranMark -ErrorAction SilentlyContinue
+        $w = New-RunDirWatcher
+        $p = Start-Remote @('-IdleLimit', '0', '--', 'powershell', '-NoProfile', '-Command', "`"Set-Content '$ranMark' x`"") $repo $vars
+        [pscustomobject]@{ P = $p; Hung = (Wait-Until { Test-Path $hookMark } 60); Dir = (& $w) }
+    }
+    New-Item -ItemType Directory -Force (Split-Path $hookF) | Out-Null
+    [IO.File]::WriteAllText($hookF, "#!/bin/sh`ntouch '$($hookMark.Replace('\', '/'))'`nexec sleep $hz`n")
+    try {
+        $hs = Start-HungSync
+        $st = Wait-Remote (Start-Remote @('-Stop', "$($hs.Dir.Name)")) 60
+        $r = Wait-Remote $hs.P 90
+        $hd = $hs.Dir.FullName
+        Check "hand stop while syncing: the hook hung the fetch ($($hs.Hung)), -Stop ends the run with exit 130 (follower $($r.Code), -Stop $($st.Code)), infra 'stopped by hand', never 'runner error'" ($hs.Hung -and $r.Code -eq 130 -and $st.Code -eq 0 -and (Read-File "$hd\exit") -eq '130' -and (Read-File "$hd\infra") -match '^stopped by hand' -and (Read-File "$hd\log") -notmatch 'runner error' -and -not (Test-Path $ranMark))
+        Check 'hand stop while syncing: the hung hook is gone' (Wait-Until { (Get-HookSleeps).Count -eq 0 } 15)
+
+        $hs = Start-HungSync
+        Set-Content "$root\busy" 'now'
+        $gone = Wait-Until { (Get-HookSleeps).Count -eq 0 } 40
+        Remove-Item "$root\busy" -ErrorAction SilentlyContinue
+        $r = Wait-Remote $hs.P 90
+        $hd = $hs.Dir.FullName
+        Check "busy while the fetch hangs: exit $($r.Code) (3), infra 'preempted', not 'runner error: git fetch failed' (hook ended: $gone)" ($hs.Hung -and $gone -and $r.Code -eq 3 -and (Read-File "$hd\infra") -match '^preempted' -and (Read-File "$hd\log") -notmatch 'runner error' -and -not (Test-Path $ranMark))
+
+        $hs = Start-HungSync @{ MQ_REMOTE_POLL_LIMIT = 6 }
+        try { $hs.P.P.Kill() } catch { }
+        [void]$hs.P.P.WaitForExit(5000)
+        $hd = $hs.Dir.FullName
+        $ended = Wait-Until { Test-Path "$hd\exit" } 60
+        Check "no poller while the fetch hangs: the run ends (exit 3) with 'no poller', not 'runner error: git fetch failed' ($ended)" ($hs.Hung -and $ended -and (Read-File "$hd\exit") -eq '3' -and (Read-File "$hd\infra") -match '^no poller' -and (Read-File "$hd\log") -notmatch 'runner error' -and -not (Test-Path $ranMark))
+        Check 'no poller while the fetch hangs: the hung hook is gone' (Wait-Until { (Get-HookSleeps).Count -eq 0 } 15)
+    } finally {
+        Remove-Item $hookF -Force -ErrorAction SilentlyContinue
+        Remove-Item "$root\busy" -ErrorAction SilentlyContinue
+    }
 
     # The runner's watchdog health: an error inside one pass of the watchdog loop is one WARNING line in the run's log and the thread goes on (the run is fine); a thread that
     # ENDS is not the run's good result: before the command starts the command does not start, and during it the result is given up (exit 3, infrastructure) with a loud line.
@@ -1729,6 +1771,19 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     $tornOut2 = (Wait-Remote (Start-Ps $agentStart "`"$tornVars`"" $repo @{ MQ_TEST_REPO = $repo }) 90).Out
     $tornEnded = Wait-Until { Test-Path "$tornRd\exit" } 90
     Check "torn job file (Q7T 10): the retried start answers RC-STARTED, writes the whole job file (no temp left) and the run ends with exit 0 ($($tornOut2.Trim()))" ($tornOut2 -match 'RC-STARTED \d+' -and (Test-Path "$tornRd\job.json") -and -not (Test-Path "$tornRd\job.json.tmp") -and $tornEnded -and (Read-File "$tornRd\exit") -eq '0')
+
+    # 10b. (Q2T 3) the claim names its owner, the claiming call (`<pid> <start>`): the killed start's claim holds a pid that is gone, and a claim whose owner LIVES is not taken over however old it is
+    # (a start slowed down by a stalled disk is not a dead one). The `stop` file ends the refused start's wait at once.
+    Check "claim owner (Q2T 3): the killed start's claim holds the call's pid and start ($((Read-File "$tornRd\claim")))" ((Read-File "$tornRd\claim") -match '^\d+ \d+$' -and -not (Alive ([int]((Read-File "$tornRd\claim") -split ' ')[0])))
+    $ownHolder = Start-Ping 120 "-l $mk8"
+    $liveId = New-RunId; $liveRd = "$root\run\$liveId"
+    New-Item -ItemType Directory -Force $liveRd | Out-Null
+    [IO.File]::WriteAllText("$liveRd\claim", "$($ownHolder.Id) $(Get-StartTicks $ownHolder.Id)"); [IO.File]::WriteAllText("$liveRd\stop", 'stop')
+    (Get-Item "$liveRd\claim").CreationTimeUtc = [DateTime]::UtcNow.AddMinutes(-2)
+    $liveVars = New-StartVars $liveId $false 'wip/two-starts' $seedSha
+    $liveOut = (Wait-Remote (Start-Ps $agentStart "`"$liveVars`"" $repo @{ MQ_TEST_REPO = $repo }) 90).Out
+    Check "claim owner (Q2T 3): a claim over 30 s old whose owner lives is not taken over: RC-FAIL 'claimed by an earlier start', no job file, the claim as it was ($($liveOut.Trim()))" ($liveOut -match 'RC-FAIL this run id was claimed' -and $liveOut -notmatch 'RC-STARTED' -and -not (Test-Path "$liveRd\job.json") -and (Read-File "$liveRd\claim") -eq "$($ownHolder.Id) $(Get-StartTicks $ownHolder.Id)")
+    $ownHolder.Kill(); [void]$ownHolder.WaitForExit(5000)
 
     # 12. a lock folder with no pid file dated in the future (the clock stepped back) is old: the grace of 10 s does not grow with the step, prune takes it over and deletes the stale folder
     New-Item -ItemType Directory -Force "$zr\wt\lg-stale", "$zr\lock\lg-stale" | Out-Null

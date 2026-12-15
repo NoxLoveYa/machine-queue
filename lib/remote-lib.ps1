@@ -172,8 +172,9 @@ function Get-AgentScript($m, [string]$action, [System.Collections.IDictionary]$v
         $tb = Get-TestHook 'BOOT_B64'; if ($tb) { $v['BootShort'] = $tb; $v['BootLong'] = '' }
         $tl = Get-TestHook 'BOOT_LONG_B64'; if ($tl) { $v['BootLong'] = $tl }
     }
-    # macOS: every call is `bash -s` (nothing tells a short call from a long one), so all are judged by the long limit
-    if ($m.Os -eq 'macos' -and $action -in 'prepare', 'probe') { $v['BootCmd'] = 'bash -s'; $v['StaleLongSec'] = $script:StaleLongSec }
+    # macOS: every call is `bash -s mq-call` (nothing tells a short call from a long one), so all are judged by the long limit; the agent knows the exact command line itself
+    # (UNREG_CMD: a call that never reached its script, so is not on record, is ended by it too), a user's own `bash -s` is neither
+    if ($m.Os -eq 'macos' -and $action -in 'prepare', 'probe') { $v['BootCmd'] = $script:MacCallCommand; $v['StaleLongSec'] = $script:StaleLongSec }
     foreach ($k in $script:AgentHooks.Keys) { $h = Get-TestHook $script:AgentHooks[$k]; if ($h) { $v[$k] = $h } }
     $file = Join-Path $script:RemoteDir $(if ($m.Os -eq 'windows') { 'agent.ps1' } else { 'agent.sh' })
     $text = (New-Prelude $m.Os $v) + [IO.File]::ReadAllText($file)
@@ -290,8 +291,10 @@ function Get-BootText([bool]$long = $false, [int]$readMs = $script:BootReadMs, [
     'Invoke-Expression ([Text.Encoding]::UTF8.GetString($rcA,0,$rcL))' + $(if ($long) { ';#long' } else { '' })
 }
 function Get-BootB64([bool]$long = $false, [int]$readMs = $script:BootReadMs, [bool]$legacy = $false) { [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-BootText $long $readMs $legacy))) }
+# The macOS call's command line: `mq-call` (the script's first argument, which nothing reads) makes it recognisable by its command line alone, before its script arrived
+$script:MacCallCommand = 'bash -s mq-call'
 function Get-RemoteCommand($m, [bool]$long = $false) {
-    if ($m.Os -ne 'windows') { return 'bash -s' }
+    if ($m.Os -ne 'windows') { return $script:MacCallCommand }
     'powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ' + (Get-BootB64 $long)
 }
 # Program and argument string of one call to a machine. Transport 'local' runs the Windows bootstrap on this machine (tests).
