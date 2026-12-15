@@ -6,7 +6,7 @@
 #   dispatcher-busy   the dispatcher's admission says no          dispatcher-busy-after-read   becomes dispatcher-busy at the next admission (once)
 #   dispatcher-real   the dispatcher (named desktop here) runs through the real `self` transport and its Dispatcher.Wrapper; without the file it is a fake machine too
 # The self test needs only this repo and a PowerShell: its sessions are `bin\mq.ps1 job -Fake <dir>` processes. It starts real processes and is refused on the dispatcher machine
-# (Test-SelfTestAllowed): run it on a worker, `mq job -Machine <worker> -- powershell -NoProfile -File bin\mq.ps1 job -SelfTest`, or with -Local.
+# (Test-SelfTestAllowed): run it on a worker, `mq job -Machine <worker> -- bin\mq.cmd job -SelfTest`, or with -Local.
 # Needs job-lib.ps1, job-queue.ps1 and job-journal.ps1 (loaded by job-main.ps1).
 
 function Get-FakeProbe([string]$fake, $m) {
@@ -569,7 +569,7 @@ function Invoke-JobSelfTest {
         $waitOf = { param($r, $wt, $pat) & $until { & $waitingNow $r $wt $pat } 60 }
 
         # 5. two dispatchers race for a worker with room for one job (12 GB, 6 kept free, a test job takes 6): the lock makes the second one see the first one's lease
-        & $newRoot 'race' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 12; Threads = 32; TestThreads = 16' 12 | Out-Null
+        & $newRoot 'race' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 12; Threads = 16; TestThreads = 8' 12 | Out-Null
         $rD = "$root-race"
         $hook = @{ MQ_ADMIT_DELAY_MS = 1500 }
         $sa = & $session 'RA' 'RA' 'test' (& $gateOf $rD 'go5') @() $hook $rD
@@ -583,7 +583,7 @@ function Invoke-JobSelfTest {
         Check "admission lock: runs.log shows the second start after the first exit ($($l5 -join ', '))" (($codes5 -join ',') -eq '0,0' -and $l5.Count -eq 4 -and $l5[0] -match '\|builder\|start$' -and $l5[1] -match '\|builder\|exit 0$' -and $l5[2] -match '\|builder\|start$' -and $l5[3] -match '\|builder\|exit 0$' -and $l5[0].Split('|')[0] -ne $l5[2].Split('|')[0])
 
         # 6. exclusive drain: a gate waits for the running job, the hold (1 s here) keeps a later small job out, then the gate runs alone and the small job after it
-        & $newRoot 'drain' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 32; Threads = 32; TestThreads = 16' 27 | Out-Null
+        & $newRoot 'drain' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 32; Threads = 16; TestThreads = 8' 28 | Out-Null
         $rT = "$root-drain"
         $h1 = @{ MQ_HOLD_SECONDS = 1; MQ_SHORT_SECONDS = 0 }      # (no job is "short": the strict hold; the jump of a short job is section 6b)
         $dA = & $session 'DA' 'DA' 'test' (& $gateOf $rT 'go6a') @() $h1 $rT
@@ -601,7 +601,7 @@ function Invoke-JobSelfTest {
         Check "exclusive drain: A, then the gate alone, then the small job ($($l6 -join ', '))" (($codes6 -join ',') -eq '0,0,0' -and ($l6 -join ',') -eq 'DA|builder|start,DA|builder|exit 0,DG|builder|start,DG|builder|exit 0,DS|builder|start,DS|builder|exit 0')
 
         # 6b. a short job goes before a held gate: the same line-up with the default short-job limit, the small job (median under 120 s) runs first, inside the gate's budget
-        & $newRoot 'jump' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 32; Threads = 32; TestThreads = 16' 27 | Out-Null
+        & $newRoot 'jump' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 32; Threads = 16; TestThreads = 8' 28 | Out-Null
         $rU = "$root-jump"
         $h2 = @{ MQ_HOLD_SECONDS = 1; MQ_SHORT_SECONDS = 100000 }      # (every job is "short" here, whatever the journal's measured times say: the jump itself is under test)
         $uA = & $session 'UA' 'UA' 'test' (& $gateOf $rU 'go6ua') @() $h2 $rU
@@ -615,7 +615,7 @@ function Invoke-JobSelfTest {
         Check 'short jump: then the first job ends and the gate runs (exit 0)' (((& $finish $uA) -eq 0) -and ((& $finish $uG) -eq 0) -and (& $logOf $rU) -contains 'UG|builder|exit 0')
 
         # 7. a session killed by pid mid-run frees its reservation: the waiting session starts
-        & $newRoot 'kill' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 12; Threads = 32; TestThreads = 16' 12 | Out-Null
+        & $newRoot 'kill' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 12; Threads = 16; TestThreads = 8' 12 | Out-Null
         $rK = "$root-kill"
         $kA = & $session 'KA' 'KA' 'test' (& $gateOf $rK 'never') @() @{} $rK
         Check 'killed holder: the first session runs' (& $until { (& $logOf $rK) -contains 'KA|builder|start' })
@@ -625,25 +625,25 @@ function Invoke-JobSelfTest {
         Check 'killed holder: the first session killed by pid, the OS frees its lease, the waiting session starts and ends' ((& $until { (& $logOf $rK) -contains 'KB|builder|exit 0' } 60) -and (& $finish $kB) -eq 0)
 
         # 8. thread caps: the attempt gets its thread share, the machine's TestThreads caps the test threads; the journal keeps the need, the room and the threads
-        & $newRoot 'th16' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 32; Threads = 32; TestThreads = 16' 27 | Out-Null
-        & $newRoot 'th8' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 32; Threads = 32; TestThreads = 8' 27 | Out-Null
-        $rT16 = "$root-th16"; $rT8 = "$root-th8"
+        & $newRoot 'cap8' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 32; Threads = 16; TestThreads = 8' 28 | Out-Null
+        & $newRoot 'cap4' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 32; Threads = 16; TestThreads = 4' 28 | Out-Null
+        $rTc8 = "$root-cap8"; $rTc4 = "$root-cap4"
         $envCmd = { param($f) @('powershell.exe', '-NoProfile', '-Command', "[IO.File]::WriteAllText('$f', `$env:CARGO_BUILD_JOBS + '/' + `$env:RUST_TEST_THREADS)") }
-        $t1 = & $session 'TH1' 'TH1' 'test' (& $envCmd "$rT16\env1.txt") @() @{} $rT16
-        $t2 = & $session 'TH2' 'TH2' 'test' (& $envCmd "$rT8\env2.txt") @() @{} $rT8
-        $t3 = & $session 'TH3' 'TH3' 'gate' (& $envCmd "$rT16\env3.txt") @() @{} $rT16
+        $t1 = & $session 'TH1' 'TH1' 'test' (& $envCmd "$rTc8\env1.txt") @() @{} $rTc8
+        $t2 = & $session 'TH2' 'TH2' 'test' (& $envCmd "$rTc4\env2.txt") @() @{} $rTc4
+        $t3 = & $session 'TH3' 'TH3' 'gate' (& $envCmd "$rTc8\env3.txt") @() @{} $rTc8
         $tc = @((& $finish $t1), (& $finish $t2), (& $finish $t3))
-        $tv = @("$rT16\env1.txt", "$rT8\env2.txt", "$rT16\env3.txt" | ForEach-Object { if (Test-Path $_) { ([IO.File]::ReadAllText($_)).Trim() } else { '' } })
-        Check "thread caps: a test job on the 32-CPU fake worker gets CARGO_BUILD_JOBS/RUST_TEST_THREADS 16/16, with TestThreads = 8 it gets 16/8, the gate gets 32/16 ($($tv -join ' '))" (($tc -join ',') -eq '0,0,0' -and ($tv -join ' ') -eq '16/16 16/8 32/16')
-        $j1 = & $jrn 'TH1' "$rT16\state"
-        Check 'journal: the job records its need (6 GB, 16 threads), the worker''s room before it (21 GB, 32 threads, 0 of 4 jobs, 27 GB free), the attempt''s threads; the schema is job-journal/1' ($j1.schema -eq 'job-journal/1' -and $j1.placement.need.memGb -eq 6 -and $j1.placement.need.threads -eq 16 -and $j1.placement.need.exclusive -eq $false -and $j1.placement.room.memGb -eq 21 -and $j1.placement.room.threads -eq 32 -and $j1.placement.room.jobs -eq 0 -and $j1.placement.room.cap -eq 4 -and $j1.placement.room.memFreeGb -eq 27 -and @($j1.attempts)[0].threads -eq 16)
-        $j3 = & $jrn 'TH3' "$rT16\state"
-        Check 'journal: the gate''s need is exclusive, 32 threads' ($j3.placement.need.exclusive -eq $true -and $j3.placement.need.threads -eq 32 -and @($j3.attempts)[0].threads -eq 32)
+        $tv = @("$rTc8\env1.txt", "$rTc4\env2.txt", "$rTc8\env3.txt" | ForEach-Object { if (Test-Path $_) { ([IO.File]::ReadAllText($_)).Trim() } else { '' } })
+        Check "thread caps: a test job on the 16-CPU fake worker gets CARGO_BUILD_JOBS/RUST_TEST_THREADS 8/8, with TestThreads = 4 it gets 8/4, the gate gets 16/8 ($($tv -join ' '))" (($tc -join ',') -eq '0,0,0' -and ($tv -join ' ') -eq '8/8 8/4 16/8')
+        $j1 = & $jrn 'TH1' "$rTc8\state"
+        Check 'journal: the job records its need (6 GB, 8 threads), the worker''s room before it (22 GB, 16 threads, 0 of 4 jobs, 28 GB free), the attempt''s threads; the schema is job-journal/1' ($j1.schema -eq 'job-journal/1' -and $j1.placement.need.memGb -eq 6 -and $j1.placement.need.threads -eq 8 -and $j1.placement.need.exclusive -eq $false -and $j1.placement.room.memGb -eq 22 -and $j1.placement.room.threads -eq 16 -and $j1.placement.room.jobs -eq 0 -and $j1.placement.room.cap -eq 4 -and $j1.placement.room.memFreeGb -eq 28 -and @($j1.attempts)[0].threads -eq 8)
+        $j3 = & $jrn 'TH3' "$rTc8\state"
+        Check 'journal: the gate''s need is exclusive, 16 threads' ($j3.placement.need.exclusive -eq $true -and $j3.placement.need.threads -eq 16 -and @($j3.attempts)[0].threads -eq 16)
 
         # 9. -Status: the machines with their states and rooms
-        $st2 = & $session 'ST2' 'ST2' '' @() @('-Status') @{} $rT16
+        $st2 = & $session 'ST2' 'ST2' '' @() @('-Status') @{} $rTc8
         $stc = & $finish $st2; $so2 = $st2.Out.Result
-        Check 'status: -Status prints builder with jobs 0/4, the memory and thread room' ($stc -eq 0 -and $so2 -match 'builder\s+windows\s+jobs 0/4\s+mem 21 GB room\s+threads 32/32')
+        Check 'status: -Status prints builder with jobs 0/4, the memory and thread room' ($stc -eq 0 -and $so2 -match 'builder\s+windows\s+jobs 0/4\s+mem 22 GB room\s+threads 16/16')
         $st3 = & $session 'ST3' 'ST3' '' @() @('-Status') @{} "$root-off"
         $stc3 = & $finish $st3; $so3 = $st3.Out.Result
         Check 'status: a disabled machine is listed as ABSENT with its reason, an invalid one with its errors (and neither is probed)' ($stc3 -eq 0 -and $so3 -match 'builder\s+windows\s+ABSENT disabled: moved to another desk' -and $so3 -match 'broken\s+.*ABSENT invalid config:')

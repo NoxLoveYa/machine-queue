@@ -588,7 +588,7 @@ Assert-True (-not [object]::ReferenceEquals($a, $c2) -and @(@($c2.entries)[0].sa
 
 # ---- the sample at the end of an attempt (Invoke-JobQueue) ----
 $rankingFile = Join-Path $PSScriptRoot 'fixtures\ranking.psd1'
-$mach = { param($name, $os) $r = @{ Transport = 'ssh'; Alias = $name; Os = $os; Root = $(if ($os -eq 'windows') { 'C:\mq' } else { '~/mq' }); MaxJobs = 4; MemGb = 32; Threads = 32 }; New-MachineObject $name $r (Test-MachineConfig $name $r) $false }
+$mach = { param($name, $os) $r = @{ Transport = 'ssh'; Alias = $name; Os = $os; Root = $(if ($os -eq 'windows') { 'C:\mq' } else { '~/mq' }); MaxJobs = 4; MemGb = 32; Threads = 16 }; New-MachineObject $name $r (Test-MachineConfig $name $r) $false }
 $mBuilder = & $mach 'builder' 'windows'
 $rk = Import-Ranking $rankingFile
 $rk.Presets = @('cargo'); $rk.NeedKey = @{ Wrappers = @('run-in-session.ps1') }
@@ -707,22 +707,22 @@ Assert-Equal (Gb (Get-NeedEstimate (Read-NeedStore $dE) 'builder' $ek $null $now
 # Get-JobNeed with an estimate: the cap, the floor, the grant
 $est = { param($gb, $cores = 2, $runs = 7) @{ From = 'history'; Match = 'exact'; Runs = $runs; MemGb = $gb; Cores = $cores } }
 $nClass = Get-JobNeed 'test' $mBuilder $rk
-Assert-True ($nClass.MemGb -eq 6 -and $nClass.Threads -eq 16 -and $nClass.Grant -eq 16 -and $nClass.From -eq 'class' -and $nClass.Runs -eq 0 -and -not $nClass.Whole) 'need: no estimate gives the class value (6 GB, 16 threads, the grant is the threads, from class)'
+Assert-True ($nClass.MemGb -eq 6 -and $nClass.Threads -eq 8 -and $nClass.Grant -eq 8 -and $nClass.From -eq 'class' -and $nClass.Runs -eq 0 -and -not $nClass.Whole) 'need: no estimate gives the class value (6 GB, 8 threads, the grant is the threads, from class)'
 Assert-True ((Get-JobNeed 'no-such-class' $mBuilder $rk).From -eq 'default') 'need: a class with no Needs entry is from default'
 $nL = Get-JobNeed 'test' $mBuilder $rk $null (& $est 1.8)
-Assert-True ($nL.MemGb -eq 1.8 -and $nL.MinMemGb -eq 1.8 -and $nL.Threads -eq 2 -and $nL.Grant -eq 16 -and $nL.From -eq 'history' -and $nL.Runs -eq 7 -and $nL.Match -eq 'exact' -and -not $nL.Whole -and -not $nL.Exclusive) 'need: an estimate reserves its memory and threads (1.8 GB, 2), the grant stays the class share (16), from history, 7 runs, match exact'
+Assert-True ($nL.MemGb -eq 1.8 -and $nL.MinMemGb -eq 1.8 -and $nL.Threads -eq 2 -and $nL.Grant -eq 8 -and $nL.From -eq 'history' -and $nL.Runs -eq 7 -and $nL.Match -eq 'exact' -and -not $nL.Whole -and -not $nL.Exclusive) 'need: an estimate reserves its memory and threads (1.8 GB, 2), the grant stays the class share (8), from history, 7 runs, match exact'
 Assert-Equal (Get-JobNeed 'test' $mBuilder $rk $null (& $est 9.0)).MemGb 9 'need: a learned value may exceed the class table (reserving less than a job has used is how a machine runs out of memory)'
 $nCap = Get-JobNeed 'test' $mBuilder $rk $null (& $est 40.0)
 Assert-True ($nCap.MemGb -eq 26 -and $nCap.Whole -and $nCap.MinMemGb -eq 6 -and $nCap.From -eq 'history') 'need cap: an estimate above an empty machine''s room (32 - 6 = 26 GB) is clamped and becomes Whole, with the class Default as its start floor'
-Assert-Equal (Get-JobNeed 'test' $mBuilder $rk $null (& $est 1.8 0)).Threads 16 'need: no cores in the estimate (a seeded history): the grant is the reservation'
-Assert-Equal (Get-JobNeed 'test' $mBuilder $rk $null (& $est 1.8 40)).Threads 16 'need: cores above the grant are clamped to it'
+Assert-Equal (Get-JobNeed 'test' $mBuilder $rk $null (& $est 1.8 0)).Threads 8 'need: no cores in the estimate (a seeded history): the grant is the reservation'
+Assert-Equal (Get-JobNeed 'test' $mBuilder $rk $null (& $est 1.8 40)).Threads 8 'need: cores above the grant are clamped to it'
 $nGateE = Get-JobNeed 'gate' $mBuilder $rk $null (& $est 1.0)
-Assert-True ($nGateE.Exclusive -and $nGateE.MemGb -eq 32 -and $nGateE.Threads -eq 32 -and $nGateE.Grant -eq 32 -and $nGateE.From -eq 'class' -and $nGateE.MinMemGb -eq 12) 'need: an exclusive class ignores the estimate (the whole machine, the table''s start floor of 12 GB)'
+Assert-True ($nGateE.Exclusive -and $nGateE.MemGb -eq 32 -and $nGateE.Threads -eq 16 -and $nGateE.Grant -eq 16 -and $nGateE.From -eq 'class' -and $nGateE.MinMemGb -eq 12) 'need: an exclusive class ignores the estimate (the whole machine, the table''s start floor of 12 GB)'
 $rkOff = @{} + $rk; $rkOff.Jobs = @{} + $rk.Jobs; $rkOff.Jobs.Learn = @{ Enabled = $false }
 Assert-True ((Get-JobNeed 'test' $mBuilder $rkOff $null (& $est 1.8)).From -eq 'class' -and (Get-JobNeed 'test' $mBuilder $rkOff $null (& $est 1.8)).MemGb -eq 6) 'need: Jobs.Learn.Enabled = $false gives the class table, the estimate is not read'
-Assert-True ($nL.Grant -eq 16 -and (Get-NeedGrant $nL) -eq 16 -and (Get-NeedGrant @{ Threads = 8 }) -eq 8 -and (Get-NeedGrant $null) -eq 0) 'grant: Get-NeedGrant reads Grant, else Threads'
+Assert-True ($nL.Grant -eq 8 -and (Get-NeedGrant $nL) -eq 8 -and (Get-NeedGrant @{ Threads = 8 }) -eq 8 -and (Get-NeedGrant $null) -eq 0) 'grant: Get-NeedGrant reads Grant, else Threads'
 $thE = Get-JobThreadEnv $nL $mBuilder $rk
-Assert-True ($thE['CARGO_BUILD_JOBS'] -eq '16' -and $thE['RUST_TEST_THREADS'] -eq '16') 'grant left alone: CARGO_BUILD_JOBS and RUST_TEST_THREADS are the class share (16), not the learned 2 threads'
+Assert-True ($thE['CARGO_BUILD_JOBS'] -eq '8' -and $thE['RUST_TEST_THREADS'] -eq '8') 'grant left alone: CARGO_BUILD_JOBS and RUST_TEST_THREADS are the class share (8), not the learned 2 threads'
 # the ticket's key against the store
 $kmap = Get-TicketNeedKeys @('powershell', '-File', 'Test\Q.ps1') 'test' @{ Presets = @('cargo'); Wrappers = @() }
 Assert-True ($kmap.Exact -ceq 'powershell -File Test/Q.ps1' -and $kmap.Windows.Exact -ceq 'powershell -File test/q.ps1' -and $kmap.Family -ceq 'powershell Test/Q.ps1' -and $kmap.Windows.Family -ceq 'powershell test/q.ps1') 'ticket key: the keys of a Windows worker (script paths lower case) and of the others, both stored'
@@ -731,9 +731,9 @@ $dT = New-TestRoot
 $rkS = @{} + $rk; $rkS.NeedStore = Read-NeedStore $dT
 $tkN = [pscustomobject]@{ Id = 't1'; Class = 'test'; Command = 'powershell -File Test\Q.ps1'; NeedKey = $kmap }
 $tkOld = [pscustomobject]@{ Id = 't2'; Class = 'test'; Command = 'powershell -File Test\Q.ps1' }
-$mMini = [pscustomobject]@{ Name = 'mini'; Os = 'macos'; MemGb = '16'; Threads = '12'; KeepFreeGb = '2'; MaxJobs = 3; Transport = 'ssh' }
+$mMini = [pscustomobject]@{ Name = 'mini'; Os = 'macos'; MemGb = '16'; Threads = '8'; KeepFreeGb = '2'; MaxJobs = 3; Transport = 'ssh' }
 $tnW = Get-TicketNeed $tkN $mBuilder $rkS; $tnO = Get-TicketNeed $tkOld $mBuilder $rkS; $tnM = Get-TicketNeed $tkN $mMini $rkS
-Assert-True ($tnW.From -eq 'history' -and $tnW.Runs -eq 1 -and $tnW.MemGb -eq 1 -and $tnW.Threads -eq 2 -and $tnW.Grant -eq 16) 'ticket need: the stored key finds the Windows worker''s history (1 run of 500 MB: 1 GB, 2 threads, grant 16)'
+Assert-True ($tnW.From -eq 'history' -and $tnW.Runs -eq 1 -and $tnW.MemGb -eq 1 -and $tnW.Threads -eq 2 -and $tnW.Grant -eq 8) 'ticket need: the stored key finds the Windows worker''s history (1 run of 500 MB: 1 GB, 2 threads, grant 8)'
 Assert-True ($tnO.From -eq 'history' -and $tnO.MemGb -eq 1) 'ticket need: a ticket from older code (no NeedKey) is keyed by its Command'
 Assert-True ($tnM.From -eq 'class' -and $tnM.MemGb -eq 6) 'ticket need: another machine has no history of it: the class table'
 Assert-True ((Get-TicketNeed $tkN $mBuilder $rk).From -eq 'class') 'ticket need: no store in the ranking gives the class table'
@@ -755,23 +755,23 @@ Assert-True ($null -eq $rkQ.NeedStore) 'queue: no store file: none'
 $eF1 = Est @(New-Smp 50 1.0 ($t0 + 1000) 'failed' 3)
 Assert-True ($eF1.Runs -eq 1 -and $eF1.OkRuns -eq 0 -and (Est (New-Series @(900))).OkRuns -eq 1 -and (Est @((New-Smp 900 1.0 ($t0 + 1000) 'ok'), (New-Smp 2000 1.0 ($t0 + 2000) 'failed' 20))).OkRuns -eq 1) 'estimate: OkRuns counts the usable samples whose outcome is ok'
 $nF1 = Get-JobNeed 'test' $mBuilder $rk $null $eF1
-Assert-True ($nF1.MemGb -eq 6 -and $nF1.MinMemGb -eq 6 -and $nF1.Threads -eq 16 -and $nF1.Grant -eq 16 -and $nF1.From -eq 'class' -and -not $nF1.Whole) 'need: a failed 3 s / 50 MB first sample leaves the reservation at the class table (6 GB, 16 threads, from class), not the 0.5 GB the sample alone gives'
+Assert-True ($nF1.MemGb -eq 6 -and $nF1.MinMemGb -eq 6 -and $nF1.Threads -eq 8 -and $nF1.Grant -eq 8 -and $nF1.From -eq 'class' -and -not $nF1.Whole) 'need: a failed 3 s / 50 MB first sample leaves the reservation at the class table (6 GB, 8 threads, from class), not the 0.5 GB the sample alone gives'
 $nF2 = Get-JobNeed 'test' $mBuilder $rk $null (Est @(New-Smp 9000 1.0 ($t0 + 1000) 'failed' 20))
-Assert-True ($nF2.MemGb -eq 12.6 -and $nF2.Threads -eq 16 -and $nF2.From -eq 'history') 'need: a failed sample heavier than the table still raises it (9000 / 1024 x 1.4 + 0.25 = 12.55, up to 12.6 GB); the threads stay the table''s'
+Assert-True ($nF2.MemGb -eq 12.6 -and $nF2.Threads -eq 8 -and $nF2.From -eq 'history') 'need: a failed sample heavier than the table still raises it (9000 / 1024 x 1.4 + 0.25 = 12.55, up to 12.6 GB); the threads stay the table''s'
 $nF3 = Get-JobNeed 'test' $mBuilder $rk $null (Est @((New-Smp 300 1.0 ($t0 + 1000) 'ok'), (New-Smp 50 1.0 ($t0 + 2000) 'failed' 3)))
 Assert-True ($nF3.MemGb -lt 6 -and $nF3.From -eq 'history') 'need: one ok run among the samples is a history: it replaces the table as before'
 $dF = New-TestRoot
 [void](Add-NeedSample $dF (New-S @{ Machine = 'builder'; Os = 'windows'; Command = @('powershell', '-File', 'Test\Q.ps1'); Config = @{}; Outcome = 'failed'; Sec = 3; PeakMb = 50; Now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }))
 $rkF = @{} + $rk; $rkF.NeedStore = Read-NeedStore $dF
 $tnF = Get-TicketNeed $tkN $mBuilder $rkF
-Assert-True ($tnF.MemGb -eq 6 -and $tnF.Threads -eq 16 -and $tnF.From -eq 'class') 'ticket need: a store whose only sample is a failed 3 s / 50 MB run gives the class table'
+Assert-True ($tnF.MemGb -eq 6 -and $tnF.Threads -eq 8 -and $tnF.From -eq 'class') 'ticket need: a store whose only sample is a failed 3 s / 50 MB run gives the class table'
 
 # a peak above twice the machine's memory is a measuring error: never stored, one warning
 $dA = New-TestRoot
-$wa = @(Add-NeedSample $dA (New-S @{ PeakMb = 65536; MemGb = 27 }) 3>&1)
-Assert-True (-not ($wa | Where-Object { $_ -is [bool] -and $_ }) -and -not (Test-Path -LiteralPath (Join-Path $dA 'needs.json')) -and @($wa | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 1 -and "$($wa | Where-Object { $_ -is [Management.Automation.WarningRecord] })" -match '65536 MB.*27 GB') 'absurd peak: 64 GB on a 27 GB machine is not stored, and says so in one warning line'
-Assert-True (Add-NeedSample $dA (New-S @{ PeakMb = 40000; MemGb = 27 })) 'absurd peak: 40000 MB on a 27 GB machine (under 2 x) is stored'
-Assert-True (-not (Add-NeedSample $dA (New-S @{ Now = ($t0 + 1000); PeakMb = 55297; MemGb = 27 }) 3>$null)) 'absurd peak: one MB over 2 x 27 GB is dropped'
+$wa = @(Add-NeedSample $dA (New-S @{ PeakMb = 65536; MemGb = 30 }) 3>&1)
+Assert-True (-not ($wa | Where-Object { $_ -is [bool] -and $_ }) -and -not (Test-Path -LiteralPath (Join-Path $dA 'needs.json')) -and @($wa | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 1 -and "$($wa | Where-Object { $_ -is [Management.Automation.WarningRecord] })" -match '65536 MB.*30 GB') 'absurd peak: 64 GB on a 30 GB machine is not stored, and says so in one warning line'
+Assert-True (Add-NeedSample $dA (New-S @{ PeakMb = 40000; MemGb = 30 })) 'absurd peak: 40000 MB on a 30 GB machine (under 2 x) is stored'
+Assert-True (-not (Add-NeedSample $dA (New-S @{ Now = ($t0 + 1000); PeakMb = 61441; MemGb = 30 }) 3>$null)) 'absurd peak: one MB over 2 x 30 GB is dropped'
 $dA2 = New-TestRoot
 Assert-True (Add-NeedSample $dA2 (New-S @{ PeakMb = 65536 })) 'absurd peak: a sample that carries no MemGb has no bound (nothing to compare with; the queue and mq remote pass the machines file''s MemGb, else the probe''s MemTotalGb: see the probe case below)'
 
@@ -912,7 +912,7 @@ $wL2 = @(Add-NeedSample $dL2 (New-S) 3>&1)
 Assert-True (@($wL2 | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $wL2).Count -eq 1) 'lock: a jobs folder that is a file ends in one warning, never a throw'
 
 # 4: the queue passes the machine's memory from the probe when the machines file has none
-$mNoMem = & { $r = @{ Transport = 'ssh'; Alias = 'builder'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; Threads = 32 }; New-MachineObject 'builder' $r (Test-MachineConfig 'builder' $r) $false }
+$mNoMem = & { $r = @{ Transport = 'ssh'; Alias = 'builder'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; Threads = 16 }; New-MachineObject 'builder' $r (Test-MachineConfig 'builder' $r) $false }
 $pUp16 = { $n = [DateTime]::UtcNow.Ticks; [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 16; MemTotalGb = 16; CpuPct = 5; Busy = 'none'; Ac = 'yes'; Runners = 0; Time = $n; DownSince = 0 } }
 Assert-True ($null -eq $mNoMem.PSObject.Properties['MemGb'] -or $null -eq $mNoMem.MemGb) 'absurd peak (probe): the test machine has no MemGb in its file'
 $script:NeedWarned = $false

@@ -9,10 +9,12 @@ $scratch = New-TestRoot
 
 # the two functions of the runner, taken from its text (the runner is one script that cannot be dot-sourced)
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repo 'remote\runner.ps1'), [ref]$null, [ref]$null)
-foreach ($n in 'Test-GitMayHoldLock', 'Remove-StaleIndexLock') {
+foreach ($n in 'Test-GitMayHoldLock', 'Remove-StaleIndexLock', 'Get-CimBounded') {
     $fn = $ast.Find({ param($x) $x -is [Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)
     if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) } elseif ($n -eq 'Remove-StaleIndexLock') { throw "remote\runner.ps1 has no $n" }
+    if ($n -eq 'Get-CimBounded' -and $fn) { $realCimBounded = $fn.Extent.Text }
 }
+$script:cimHung = $false
 $script:logged = New-Object Collections.ArrayList
 function Log([string]$m) { [void]$script:logged.Add($m) }
 
@@ -21,7 +23,7 @@ $wt = Join-Path $scratch 'wt'
 New-Item -ItemType Directory -Force "$wt\.git" | Out-Null
 function New-Lock { Set-Content "$wt\.git\index.lock" 'left'; $script:logged.Clear() }
 function Set-Processes([string[]]$lines) { $script:fakeGits = @($lines | ForEach-Object { [pscustomobject]@{ ProcessId = 4242; CommandLine = $_ } }) }
-function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) $script:fakeGits }
+function Get-CimBounded([string]$class, [string]$filter = '') { , @($script:fakeGits) }      # (the runner's bounded process-list query, answered by the test)
 $git = '"C:\Program Files\Git\cmd\git.exe"'
 $cases = @(
     @{ N = 'no git runs: the lock goes'; P = @(); Keep = $false }
@@ -43,7 +45,8 @@ foreach ($c in $cases) {
 }
 New-Lock; Set-Processes @("$git commit -a"); Remove-StaleIndexLock $wt
 Assert-True (($script:logged -join ' ') -match 'stays: git pid 4242: it has no -C') 'a kept lock is logged with the pid and the reason'
-Remove-Item Function:\Get-CimInstance
+Remove-Item Function:\Get-CimBounded
+if ($realCimBounded) { . ([scriptblock]::Create($realCimBounded)) }
 # the rule on its own: `wt\k` is not named by a git working in `wt\k@1` (L1 of the audit of M-B)
 Assert-True (-not (Test-GitMayHoldLock 'C:\r\wt\k' '"C:\Program Files\Git\cmd\git.exe" -C C:\r\wt\k@1 status')) 'Test-GitMayHoldLock: wt\k is not matched by -C C:\r\wt\k@1'
 Assert-True ([bool](Test-GitMayHoldLock 'C:\r\wt\k' 'git -C C:\r\wt\k status') -and [bool](Test-GitMayHoldLock 'C:\r\wt\k' 'git -C C:\r\wt\k') -and [bool](Test-GitMayHoldLock 'C:\r\wt\k' 'git -C "C:\r\WT\K\lib" status')) 'Test-GitMayHoldLock: wt\k is matched by -C C:\r\wt\k (followed by a space, the end, a quote or a backslash; any case)'
@@ -74,9 +77,9 @@ try {
 # the git is gone and left its lock (killed): now it is stale and goes
 [IO.File]::WriteAllText("$real\.git\index.lock", 'left by a killed git')
 $script:logged.Clear()
-function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) @() }
+function Get-CimBounded([string]$class, [string]$filter = '') { , @() }
 Remove-StaleIndexLock $real
-Remove-Item Function:\Get-CimInstance
+Remove-Item Function:\Get-CimBounded
 Assert-True (-not [IO.File]::Exists("$real\.git\index.lock")) 'case A, after the git was killed: the lock it left goes'
 
 Complete-Tests

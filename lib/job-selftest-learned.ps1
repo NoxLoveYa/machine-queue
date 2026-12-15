@@ -1,5 +1,5 @@
 # The self test of the learned reservations (docs/scheduler.md, "Learned reservations"): nine scenarios with real `mq job -Fake` processes and a fake worker `builder`
-# (32 threads, 16 GB of which 10 GB are room for jobs, MaxJobs 6; the class `test` reserves 6 GB and 16 threads). Its probe is a file the scenarios write (one probe = 1 s:
+# (16 threads, 16 GB of which 10 GB are room for jobs, MaxJobs 6; the class `test` reserves 6 GB and 8 threads). Its probe is a file the scenarios write (one probe = 1 s:
 # ProbeEvery), and so are the live runs it reports (`Runs`); a run's measured use is scripted by MQ_FAKE_USAGE. It is dot-sourced by Invoke-JobSelfTest (job-selftest.ps1)
 # inside its try block, in its scope: $root, $session, $until, $finish, $gate, $gateOf, $logOf, $jrn, $waitOf, $newRoot, $dynRoots, $quick and Check are its.
 
@@ -24,7 +24,7 @@ $env:MQ_FAKE_LEASE_RUN = '1'
 # A fake root for the learning scenarios: the builder with room for 10 GB of jobs, a class `mid` (5 GB, 8 threads), and optional Jobs keys of the ranking (text).
 $newLearn = {
     param([string]$tag, [string]$jobsKeys = '')
-    $r = & $newRoot $tag 'MaxJobs = 6; KeepFreeGb = 6; MemGb = 16; Threads = 32; TestThreads = 16' 16
+    $r = & $newRoot $tag 'MaxJobs = 6; KeepFreeGb = 6; MemGb = 16; Threads = 16; TestThreads = 8' 16
     $rk = [IO.File]::ReadAllText("$r\ranking.psd1")
     $rk = $rk.Replace("'portable' = @{ MemGb = 2; Share = 0.25 }", "'portable' = @{ MemGb = 2; Share = 0.25 }; 'mid' = @{ MemGb = 5; Share = 0.25 }; 'tiny' = @{ MemGb = 1; Share = 0.03 }")
     $rk = $rk.Replace("'desktop-only' = @{ desktop", "'mid' = @{ builder = @{ Run = 100; Sync = 3; Cold = 360 } }`r`n        'tiny' = @{ builder = @{ Run = 100; Sync = 3; Cold = 360 } }`r`n        'desktop-only' = @{ desktop")
@@ -62,17 +62,17 @@ $learnOnce = {
 # 1. an unseen command reserves the class value; its next run the learned one
 $rL1 = & $newLearn 'l1'
 $a1 = & $session 'L1A' 'L1A' 'test' (& $gateOf $rL1 'g1') @() (& $usage 500) $rL1
-Check 'learned 1: an unseen command reserves the class value (6 GB, 16 threads, from class, no runs) and the lease carries the run id' ((& $haveLease $rL1 'L1A') -and (& $leaseIs $rL1 { param($l) $l.memGb -eq 6 -and $l.threads -eq 16 -and $l.grant -eq 16 -and $l.from -eq 'class' -and $l.runs -eq 0 -and "$($l.run)" -match '^\d{8}-\d{6}-[0-9a-f]{8}$' }))
+Check 'learned 1: an unseen command reserves the class value (6 GB, 8 threads, from class, no runs) and the lease carries the run id' ((& $haveLease $rL1 'L1A') -and (& $leaseIs $rL1 { param($l) $l.memGb -eq 6 -and $l.threads -eq 8 -and $l.grant -eq 8 -and $l.from -eq 'class' -and $l.runs -eq 0 -and "$($l.run)" -match '^\d{8}-\d{6}-[0-9a-f]{8}$' }))
 New-Item "$rL1\g1" -ItemType File | Out-Null
 $c1a = & $finish $a1
 $st1 = Read-NeedStore "$rL1\state"
 Check 'learned 1: the run left a sample in the store (exact key, 500 MB)' ($c1a -eq 0 -and $st1 -and @($st1.entries | Where-Object { $_.kind -eq 'exact' -and @($_.samples)[0].peakMemMb -eq 500 }).Count -eq 1)
 Remove-Item "$rL1\g1"
 $b1 = & $session 'L1B' 'L1B' 'test' (& $gateOf $rL1 'g1') @() (& $usage 500) $rL1
-Check 'learned 1: its next run reserves the learned value: 1 GB and 2 threads, from history, 1 run; the grant stays 16' ((& $haveLease $rL1 'L1B') -and (& $leaseIs $rL1 { param($l) $l.memGb -eq 1 -and $l.threads -eq 2 -and $l.grant -eq 16 -and $l.from -eq 'history' -and $l.runs -eq 1 }))
+Check 'learned 1: its next run reserves the learned value: 1 GB and 2 threads, from history, 1 run; the grant stays 8' ((& $haveLease $rL1 'L1B') -and (& $leaseIs $rL1 { param($l) $l.memGb -eq 1 -and $l.threads -eq 2 -and $l.grant -eq 8 -and $l.from -eq 'history' -and $l.runs -eq 1 }))
 [void](& $until { $e = & $jrn 'L1B' "$rL1\state"; [bool]($e -and $e.placement -and @($e.attempts).Count -ge 1) } 30)      # (the lease comes first; the loop then writes the placement and the attempt)
 $jb1 = & $jrn 'L1B' "$rL1\state"
-Check 'learned 1: the journal keeps the reservation in placement.need (1 GB, 2 threads) and the grant in the attempt (16)' ($jb1.placement.need.memGb -eq 1 -and $jb1.placement.need.threads -eq 2 -and @($jb1.attempts)[0].threads -eq 16)
+Check 'learned 1: the journal keeps the reservation in placement.need (1 GB, 2 threads) and the grant in the attempt (8)' ($jb1.placement.need.memGb -eq 1 -and $jb1.placement.need.threads -eq 2 -and @($jb1.attempts)[0].threads -eq 8)
 New-Item "$rL1\g1" -ItemType File | Out-Null
 [void](& $finish $b1)
 
@@ -160,7 +160,7 @@ $g7 = & $session 'L7G' 'L7G' 'gate' (& $gateOf $rL7 'g7g') @() @{} $rL7
 Check 'learned 7: a gate with a sample of 200 MB in the store still waits for the machine to empty' (& $waitOf $rL7 'L7G' 'waits for the machine to empty')
 New-Item "$rL7\g7a" -ItemType File | Out-Null
 [void](& $finish $a7)
-Check 'learned 7: it then runs alone with the whole machine (16 GB, 32 threads, exclusive, from class)' ((& $haveLease $rL7 'L7G' { @(& $heldOf $rL7)[0].exclusive -eq $true }) -and (& $leaseIs $rL7 { param($l) $l.memGb -eq 16 -and $l.threads -eq 32 -and $l.from -eq 'class' }))
+Check 'learned 7: it then runs alone with the whole machine (16 GB, 16 threads, exclusive, from class)' ((& $haveLease $rL7 'L7G' { @(& $heldOf $rL7)[0].exclusive -eq $true }) -and (& $leaseIs $rL7 { param($l) $l.memGb -eq 16 -and $l.threads -eq 16 -and $l.from -eq 'class' }))
 New-Item "$rL7\g7g" -ItemType File | Out-Null
 [void](& $finish $g7)
 
@@ -176,13 +176,13 @@ Check 'learned 8: at 20 % it starts' ((& $until { (& $logOf $rL8) -contains 'L8B
 New-Item "$rL8\g8a" -ItemType File | Out-Null
 [void](& $finish $a8)
 
-# 9. two orphan runs (past their ramp) the probe has lines for (0.5 GB, 1 core each) leave room for four 2-thread jobs; unsampled they hold Default (6 GB, 16 threads each)
+# 9. two orphan runs (past their ramp) the probe has lines for (0.5 GB, 1 core each) leave room for four 2-thread jobs; unsampled they hold Default (6 GB, 8 threads each)
 $rL9 = & $newLearn 'l9'
 [void](& $learnOnce $rL9 'S9' 'g9' 'test' 500)
 Remove-Item "$rL9\g9" -ErrorAction SilentlyContinue
 & $setProbe $rL9 0 2
 $s9 = @(1..4 | ForEach-Object { & $session "L9$_" "L9$_" 'test' (& $gateOf $rL9 'g9') @() @{} $rL9 })
-Check 'learned 9: two orphan runs with no sample yet hold Default (2 x 6 GB, 2 x 16 threads): the four learned jobs wait with "full: 0 GB free, needs 1"' (& $waitOf $rL9 'L91' 'full: 0 GB free, needs 1')
+Check 'learned 9: two orphan runs with no sample yet hold Default (2 x 6 GB, 2 x 8 threads): the four learned jobs wait with "full: 0 GB free, needs 1"' (& $waitOf $rL9 'L91' 'full: 0 GB free, needs 1')
 & $setProbe $rL9 0 2 ((& $runLine 'orphan-a' 512 512 1 200) + ',' + (& $runLine 'orphan-b' 512 512 1 200))
 $all9 = & $until { @(& $heldOf $rL9).Count -eq 4 } 60
 Check 'learned 9: once the probe has a line for each orphan (peak x 1.15 = 0.6 GB, ceil(1 core x 1.15) = 2 threads) all four 2-thread jobs run beside them' ($all9 -and @(& $heldOf $rL9 | Where-Object { $_.from -eq 'history' -and $_.threads -eq 2 }).Count -eq 4)

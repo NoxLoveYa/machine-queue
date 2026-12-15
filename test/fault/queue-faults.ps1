@@ -184,7 +184,7 @@ function Test-CorruptFilesQueue {
 
 # the in-process cases: the queue's libraries are loaded by test/fault.test.ps1
 function New-FaultMachine([string]$name, [string]$os = 'windows', [hashtable]$extra = @{}) {
-    $r = @{ Transport = 'ssh'; Alias = $name; Os = $os; Root = $(if ($os -eq 'windows') { 'C:\mq' } else { '~/mq' }); MaxJobs = 2; MemGb = 32; Threads = 32 }
+    $r = @{ Transport = 'ssh'; Alias = $name; Os = $os; Root = $(if ($os -eq 'windows') { 'C:\mq' } else { '~/mq' }); MaxJobs = 2; MemGb = 32; Threads = 16 }
     foreach ($k in $extra.Keys) { $r[$k] = $extra[$k] }
     New-MachineObject $name $r (Test-MachineConfig $name $r) $false
 }

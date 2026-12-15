@@ -24,7 +24,7 @@ $rankingFile = Join-Path $PSScriptRoot 'fixtures\ranking.psd1'
 function Check([string]$what, $cond) { Assert-True ($cond -eq $true) $what }
 function CheckTry([string]$what, [scriptblock]$body) { try { Check $what (& $body) } catch { Assert-True $false "$what (threw: $($_.Exception.Message))" } }
 # the machines of the fixture ranking (builder: Windows, mini: macOS) and its class table, os: entries expanded
-$mach = { param($name, $os, $extra = @{}) $r = @{ Transport = 'ssh'; Alias = $name; Os = $os; Root = $(if ($os -eq 'windows') { 'C:\mq' } else { '~/mq' }); MaxJobs = 4; MemGb = 32; Threads = 32 }; foreach ($k in $extra.Keys) { $r[$k] = $extra[$k] }; New-MachineObject $name $r (Test-MachineConfig $name $r) $false }
+$mach = { param($name, $os, $extra = @{}) $r = @{ Transport = 'ssh'; Alias = $name; Os = $os; Root = $(if ($os -eq 'windows') { 'C:\mq' } else { '~/mq' }); MaxJobs = 4; MemGb = 32; Threads = 16 }; foreach ($k in $extra.Keys) { $r[$k] = $extra[$k] }; New-MachineObject $name $r (Test-MachineConfig $name $r) $false }
 $mBuilder = & $mach 'builder' 'windows'; $mMini = & $mach 'mini' 'macos'
 $ranking = Expand-RankingForMachines (Import-Ranking $rankingFile) @($mBuilder, $mMini)
 $td = New-TestRoot
@@ -492,27 +492,27 @@ Write-Host "writer $Name done"
 
     # ---- dynamic jobs (dynamic-jobs.md section 5, check 10): placement.need, placement.room and attempts[].threads are optional fields of job-journal/1 ----
     Reset-Journal
-    $dynMachine = [pscustomobject]@{ Name = 'builder'; MaxJobs = 4; Slots = 4; KeepFreeGb = '6'; MemGb = '32'; Threads = '32'; CargoBuildJobs = ''; TestThreads = '16'; Transport = 'fake'; Os = 'windows' }
+    $dynMachine = [pscustomobject]@{ Name = 'builder'; MaxJobs = 4; Slots = 4; KeepFreeGb = '6'; MemGb = '32'; Threads = '16'; CargoBuildJobs = ''; TestThreads = '8'; Transport = 'fake'; Os = 'windows' }
     $script:dynNeed = $null
     $dynCtx = @{ Dir = (Join-Path $td 'jobs-dyn'); Worktree = 'dyn'; Class = 'test'; Command = @('cargo', 'test', '-p', 'core'); Machines = @($dynMachine); Ranking = $ranking; Toolchain = 'R'
-        Now = { Get-Date }; Probe = { param($m) [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 27; CpuPct = 0; Busy = 'none'; Ac = 'yes'; Runners = ''; Heavy = ''; Host = 'builder' } }
+        Now = { Get-Date }; Probe = { param($m) [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 28; CpuPct = 0; Busy = 'none'; Ac = 'yes'; Runners = ''; Heavy = ''; Host = 'builder' } }
         Attempt = { param($m, $cmd, $ticket, $rid, $need) $script:dynNeed = $need; @{ Code = 0; Abandoned = $false } }
         Say = { param($t) }; PollMs = 20; Group = ''; Only = ''; IdleMs = 30000; Journal = $true; Parent = ''; Pinned = @(); Project = 'app' }
     $script:JournalWarned = $false; $script:JournalOff = $false
     $dynCode = [int]@(Invoke-JobQueue $dynCtx)[-1]
     $dynFile = @(Get-ChildItem (Get-JournalDir) -Filter '*.json')
     $dynE = if ($dynFile.Count -eq 1) { Read-JsonFile $dynFile[0].FullName } else { $null }
-    CheckTry 'journal need and room: a test job on a 32-thread, 32 GB builder records need 6 GB / 16 threads and the room before it (21 GB: the probe term, 32 threads, 0 of 4 jobs, 27 GB free)' {
-        $dynCode -eq 0 -and $dynE.placement.need.memGb -eq 6 -and $dynE.placement.need.threads -eq 16 -and $dynE.placement.need.exclusive -eq $false -and
-        $dynE.placement.room.memGb -eq 21 -and $dynE.placement.room.threads -eq 32 -and $dynE.placement.room.jobs -eq 0 -and $dynE.placement.room.cap -eq 4 -and $dynE.placement.room.memFreeGb -eq 27
+    CheckTry 'journal need and room: a test job on a 16-thread, 32 GB builder records need 6 GB / 8 threads and the room before it (22 GB: the probe term, 16 threads, 0 of 4 jobs, 28 GB free)' {
+        $dynCode -eq 0 -and $dynE.placement.need.memGb -eq 6 -and $dynE.placement.need.threads -eq 8 -and $dynE.placement.need.exclusive -eq $false -and
+        $dynE.placement.room.memGb -eq 22 -and $dynE.placement.room.threads -eq 16 -and $dynE.placement.room.jobs -eq 0 -and $dynE.placement.room.cap -eq 4 -and $dynE.placement.room.memFreeGb -eq 28
     }
-    CheckTry 'journal need and room: the attempt records its threads, the attempt hook got the need, and the schema is still job-journal/1' { @($dynE.attempts)[0].threads -eq 16 -and $script:dynNeed.Threads -eq 16 -and $dynE.schema -eq 'job-journal/1' }
+    CheckTry 'journal need and room: the attempt records its threads, the attempt hook got the need, and the schema is still job-journal/1' { @($dynE.attempts)[0].threads -eq 8 -and $script:dynNeed.Threads -eq 8 -and $dynE.schema -eq 'job-journal/1' }
     # the fixture with those optional fields on every entry: -History and the split are the same, number for number
     $fixPlus = Join-Path $td 'fixture-optional'; New-Item -ItemType Directory $fixPlus | Out-Null
     foreach ($ff in Get-ChildItem $fix -Filter '2026*.json') {
         $o = Get-Content $ff.FullName -Raw | ConvertFrom-Json
-        if ($o.placement) { $o.placement | Add-Member need ([pscustomobject]@{ memGb = 6; threads = 16; exclusive = $false }) -Force; $o.placement | Add-Member room ([pscustomobject]@{ memGb = 18.5; threads = 32; jobs = 1; cap = 4; memFreeGb = 24.5 }) -Force }
-        foreach ($at in @($o.attempts)) { $at | Add-Member threads 16 -Force }
+        if ($o.placement) { $o.placement | Add-Member need ([pscustomobject]@{ memGb = 6; threads = 8; exclusive = $false }) -Force; $o.placement | Add-Member room ([pscustomobject]@{ memGb = 18.5; threads = 16; jobs = 1; cap = 4; memFreeGb = 24.5 }) -Force }
+        foreach ($at in @($o.attempts)) { $at | Add-Member threads 8 -Force }
         [IO.File]::WriteAllText((Join-Path $fixPlus $ff.Name), (ConvertTo-Json $o -Depth 8 -Compress), $utf8)
     }
     Copy-Item (Join-Path $fix 'expected.json') $fixPlus
@@ -584,8 +584,8 @@ Write-Host "writer $Name done"
     }
     # the machines and the ranking of the needs table: builder (Windows, commit) and mini (macOS, rss), the class table of the fixture ranking
 $needHome = Join-Path $td 'needs-home'
-Write-TestFile (Join-Path $needHome 'machines\builder.psd1') "@{ Alias = 'builder'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; MemGb = 32; Threads = 32; KeepFreeGb = 6 }"
-Write-TestFile (Join-Path $needHome 'machines\mini.psd1') "@{ Alias = 'mini'; Os = 'macos'; Root = '~/mq'; MemGb = 24; Threads = 12; KeepFreeGb = 2 }"
+Write-TestFile (Join-Path $needHome 'machines\builder.psd1') "@{ Alias = 'builder'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; MemGb = 32; Threads = 16; KeepFreeGb = 6 }"
+Write-TestFile (Join-Path $needHome 'machines\mini.psd1') "@{ Alias = 'mini'; Os = 'macos'; Root = '~/mq'; MemGb = 24; Threads = 8; KeepFreeGb = 2 }"
 $needProject = Join-Path $td 'needs-project.psd1'; Write-TestFile $needProject "@{ Name = 'app'; Ranking = '$($rankingFile.Replace("'", "''"))' }"
 $needEnv = @{ MQ_JOURNAL_DIR = $needDir; MQ_MACHINES = $needHome; MQ_PROJECT_CONFIG = $needProject; MQ_JOBS_DIR = (Join-Path $td 'jobs-needs') }
     $rankFile = $rankingFile; $rankBefore = (Get-FileHash $rankFile).Hash
@@ -596,7 +596,7 @@ $needEnv = @{ MQ_JOURNAL_DIR = $needDir; MQ_MACHINES = $needHome; MQ_PROJECT_CON
     Check 'mq job -History -Needs: test on the builder: 10 runs, metric commit, max 9.2 GB over the table''s 6 GB (Needs.test.MemGb): "raise Needs.test.MemGb to 10 GB" (the suggestion follows the max, not the p90 of 8.9)' ($hn.P.ExitCode -eq 0 -and $no -match '(?m)^test\s+builder\s+commit\s+10\s+4\.6\s+8\.9\s+9\.2\s+6\s+Needs\.test\.MemGb\s+raise Needs\.test\.MemGb to 10 GB\s*$')
     Check 'mq job -History -Needs: build on the mini: metric rss, p90 2.0 GB under its 3 GB machine entry (Classes.build.mini.MemGb): ok; a machine the config does not know has no table value' ($no -match '(?m)^build\s+mini\s+rss\s+5\s+1\.5\s+2\.0\s+2\.0\s+3\s+Classes\.build\.mini\.MemGb\s+ok\s*$' -and $no -match '(?m)^portable\s+ghost\s+-\s+1\s.*-\s+-\s+machine not in the machines config: no table value\s*$')
     # the table value is the RAW one with its key: an override of the machine, a clamped class (more than the machine has), an Exclusive class (whole machine), a class with no entry
-    $fxM = @{ mini = (& $mach 'mini' 'macos' @{ MemGb = 24; Threads = 12; KeepFreeGb = 2 }); builder = (& $mach 'builder' 'windows' @{ MemGb = 32; Threads = 32; KeepFreeGb = 6 }) }
+    $fxM = @{ mini = (& $mach 'mini' 'macos' @{ MemGb = 24; Threads = 8; KeepFreeGb = 2 }); builder = (& $mach 'builder' 'windows' @{ MemGb = 32; Threads = 16; KeepFreeGb = 6 }) }
     $fxRank = @{ Jobs = @{ Default = @{ MemGb = 6; Share = 0.5 } }; Free = @{ MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 } }
         Needs = @{ 'c-over' = @{ MemGb = 4 }; 'c-excl' = @{ Exclusive = $true; MemGb = 12 }; 'c-big' = @{ MemGb = 40 }; 'c-bare' = @{ Share = 0.5 } }
         Classes = @{ 'c-over' = @{ mini = @{ MemGb = 2 } }; 'c-excl' = @{}; 'c-big' = @{}; 'c-bare' = @{} } }

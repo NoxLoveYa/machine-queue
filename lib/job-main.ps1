@@ -7,7 +7,7 @@
 #   mq job -Status                                # machines (state, probe, busy flag, jobs and room, a hold), the leases held, the queue
 #   mq job -Prune [-Apply]                        # remote worktree folders of worktrees that are gone, and the disk budget (lists first)
 #   mq job -SelfTest                              # a queue with fake machines, no network (refused on the dispatcher machine without -Local; a worker runs it:
-#                                                 #   mq job -Machine <worker> -- powershell -NoProfile -File bin\mq.ps1 job -SelfTest)
+#                                                 #   mq job -Machine <worker> -- bin\mq.cmd job -SelfTest)
 #   mq job -History [-Machine m] [-Class c]       # where the last 100 finished jobs ran (the job journal: jobs, busy time, fallbacks, failures per machine and class)
 #   mq job -History -Needs [-Machine m] [-Class c] [-Seed]  # the peak memory per class and machine (p90) against the Needs table, "raise to N GB" where needed; writes nothing
 #                                                           # except with -Seed: the journal's peaks become samples of the needs store (memory only)
