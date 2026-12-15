@@ -324,12 +324,15 @@ public static class MqJob {
     // A sync call whose stdout the runner reads (git ls-files, rev-parse): in the same sync job, so a hang of it is taken by the stop too. Its stdout goes to `capture` (a second pipe,
     // never the log), its stderr to the log. Returns the exit code.
     public static int RunSyncCapture(string file, string[] args, string dir, Stream log, Stream capture, int graceMs) { return Exec(true, file, args, dir, log, capture, graceMs); }
+    // A sync call that is ended with its children when it is still there after limitMs (a git whose hook never ends): returns 124 then, else the exit code.
+    public static int RunSyncLimited(string file, string[] args, string dir, Stream log, int graceMs, int limitMs) { return Exec(true, file, args, dir, log, null, graceMs, limitMs); }
     // Ends every process in the sync job now (the watchdog, while the run is still syncing: a stop, the busy flag, nobody polling). The job stays usable: the runner's next call
     // starts with its own abort check.
     public static void TerminateSync() { lock (jobLock) { if (syncJob != IntPtr.Zero) TerminateJobObject(syncJob, 3); } }
     // The sync is over: whatever is left in the sync job (a detached git gc, a child that left its parent) ends, and its handle is closed.
     public static void EndSync() { lock (jobLock) { if (syncJob != IntPtr.Zero) { TerminateJobObject(syncJob, 3); CloseHandle(syncJob); syncJob = IntPtr.Zero; } } }
-    static int Exec(bool sync, string file, string[] args, string dir, Stream log, Stream capture, int graceMs) {
+    static int Exec(bool sync, string file, string[] args, string dir, Stream log, Stream capture, int graceMs) { return Exec(sync, file, args, dir, log, capture, graceMs, 0); }
+    static int Exec(bool sync, string file, string[] args, string dir, Stream log, Stream capture, int graceMs, int limitMs) {
         if (!sync) KilledWhileRunning = false;
         if (sync) CreateSync(); else Create();
         IntPtr jb = sync ? syncJob : job;
@@ -397,9 +400,15 @@ public static class MqJob {
         if (TestDelayAfterStartMs > 0) Thread.Sleep(TestDelayAfterStartMs);
         Thread t1 = Pump(new FileStream(new SafeFileHandle(read, true), FileAccess.Read, 4096, false), log);
         Thread t2 = capture != null ? Pump(new FileStream(new SafeFileHandle(read2, true), FileAccess.Read, 4096, false), capture) : null;
-        WaitForSingleObject(pi.Process, 0xFFFFFFFF);
+        bool limited = false;
+        if (limitMs > 0 && WaitForSingleObject(pi.Process, (uint)limitMs) == 0x102) {       // WAIT_TIMEOUT: the call and what it started end now
+            limited = true;
+            lock (jobLock) { TerminateJobObject(jb, 3); }
+        }
+        WaitForSingleObject(pi.Process, limited ? 5000u : 0xFFFFFFFF);
         if (!sync) KilledWhileRunning = killed;                      // the state at the end of the command, not after
         uint code = 0; GetExitCodeProcess(pi.Process, out code); CloseHandle(pi.Process);
+        if (limited) code = 124;
         bool drained = t1.Join(graceMs);
         if (t2 != null && !t2.Join(graceMs)) drained = false;
         // the command: also a grandchild that does not hold the pipe; a sync call: only what holds the pipe (a detached git gc it left may go on)
@@ -718,9 +727,28 @@ if ($job.subs) { foreach ($sp in $job.subs.PSObject.Properties) { $subsListed["$
 # The negotiation refs (docs/transport/sync.md, "The negotiation refs"): per worktree, in repo.git `refs/mq-base/<key of the worktree>` (and `<key>-<key of the submodule>`), in each folder
 # `refs/mq/base`: the commit of the last verified checkout. They are never checked out by name: only what the next push and fetch say they already have, so a run sends the new objects,
 # not the whole history. A hint: the HEAD check stays the guard. A failure here never fails the run.
+# A lock file an hour old or more (a killed `update-ref` left it: no live git holds a ref lock that long) is removed first, or the ref stays where it is for ever. Both calls trigger the
+# repository's `reference-transaction` hook, so each is ended with what it started after 20 s (MqJob.RunSyncLimited); the first one that is ended stops the rest of this run's updates.
+$script:baseRefsHung = $false
+function Remove-OldRefLock([string]$lock) {
+    try {
+        if ([IO.File]::Exists($lock) -and ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($lock)).TotalHours -ge 1) { [IO.File]::Delete($lock); Log "removed a stale $lock (older than 1 h)" }
+    } catch { Log "$lock not removed: $($_.Exception.Message)" }
+}
 function Set-BaseRefs([string]$dir, [string]$sha, [string]$repoRefName) {
-    [void](Invoke-Logged git @('-C', $dir, 'update-ref', 'refs/mq/base', $sha))
-    [void](Invoke-Logged git @('--git-dir', $repo, 'update-ref', "refs/mq-base/$repoRefName", $sha))
+    if ($script:baseRefsHung) { return }
+    Remove-OldRefLock "$dir\.git\refs\mq\base.lock"
+    Remove-OldRefLock "$repo\refs\mq-base\$repoRefName.lock"
+    $app = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $app) { return }
+    foreach ($a in @(@('-C', $dir, 'update-ref', 'refs/mq/base', $sha), @('--git-dir', $repo, 'update-ref', "refs/mq-base/$repoRefName", $sha))) {
+        Test-Abort
+        if ([MqJob]::RunSyncLimited($app.Source, $a, [IO.Directory]::GetCurrentDirectory(), $log.BaseStream, 5000, 20000) -eq 124) {
+            $script:baseRefsHung = $true
+            Log 'updating the base refs did not end in 20 s: ended, the refs stay as they were (the next run sends more)'
+            return
+        }
+    }
 }
 # A per-run folder is reused by the next run that takes its number: what the last run left untracked (or ignored) is not in the commit this run was given. The owner marker stays.
 function Clear-Leftovers([string]$dir) {

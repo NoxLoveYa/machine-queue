@@ -1250,6 +1250,36 @@ rm -f "$N/root/repo.git/hooks/reference-transaction"
 check "bounded refs (N1): the run ends with exit 0 although deleting its refs hangs; the log says the deletion was ended after 20 s" bash -c "grep -qx 0 '$N/root/run/20261214-130005-aa000005/exit' && grep -q 'deleting the run.s refs did not end in 20 s' '$N/root/run/20261214-130005-aa000005/log'"
 rm -f "$N"/root/repo.git/refs/heads/wip-run/*.lock; git --git-dir "$N/root/repo.git" for-each-ref --format='%(refname)' refs/heads/wip-run | while read -r rf; do git --git-dir "$N/root/repo.git" update-ref -d "$rf"; done
 
+# MBF2 (nice 1): a base ref that a killed `update-ref` left a lock on (older than 1 h) is updated by the next run all the same; a fresh lock is not touched.
+# (the lock's mtime is 2 h ago: `touch -t` in local time)
+OLD_STAMP="$(date -v-2H +%Y%m%d%H%M)"
+RB_BEFORE="$(git --git-dir "$N/root/repo.git" rev-parse "refs/mq-base/$NK")"
+: > "$N/root/repo.git/refs/mq-base/$NK.lock"; : > "$N/root/wt/n/.git/refs/mq/base.lock"
+touch -t "$OLD_STAMP" "$N/root/repo.git/refs/mq-base/$NK.lock" "$N/root/wt/n/.git/refs/mq/base.lock"
+n_run 20261214-130006-aa000006 f6.txt shared true
+RB_HEAD="$(git -C "$N/root/wt/n" rev-parse HEAD)"
+check "stale base lock (nice 1): the run ends with exit 0 and moves refs/mq-base/<key> and refs/mq/base to its HEAD ($RB_HEAD, was $RB_BEFORE); both old locks are gone" bash -c "grep -qx 0 '$N/root/run/20261214-130006-aa000006/exit' && [ '$RB_HEAD' != '$RB_BEFORE' ] && [ \"\$(git --git-dir '$N/root/repo.git' rev-parse refs/mq-base/$NK)\" = '$RB_HEAD' ] && [ \"\$(git -C '$N/root/wt/n' rev-parse refs/mq/base)\" = '$RB_HEAD' ] && [ ! -e '$N/root/repo.git/refs/mq-base/$NK.lock' ] && [ ! -e '$N/root/wt/n/.git/refs/mq/base.lock' ] && grep -q 'removed a stale' '$N/root/run/20261214-130006-aa000006/log'"
+: > "$N/root/repo.git/refs/mq-base/$NK.lock"
+n_run 20261214-130007-aa000007 f7.txt shared true
+check "stale base lock (nice 1): a lock of the last minutes stays (a live git may hold it): the base keeps the earlier commit, the run ends with exit 0 all the same" bash -c "grep -qx 0 '$N/root/run/20261214-130007-aa000007/exit' && [ \"\$(git --git-dir '$N/root/repo.git' rev-parse refs/mq-base/$NK)\" = '$RB_HEAD' ] && [ -e '$N/root/repo.git/refs/mq-base/$NK.lock' ]"
+rm -f "$N/root/repo.git/refs/mq-base/$NK.lock"
+
+# MBF2 (nice 2): a `reference-transaction` hook that never ends for the base refs: the run's command still starts, the update is ended after 20 s together with the hook, the run ends with exit 0
+HSL=$((600 + RANDOM % 300))
+cat > "$N/root/repo.git/hooks/reference-transaction" <<EOS
+#!/bin/bash
+[ "\$1" = prepared ] || exit 0
+if grep -q ' refs/mq-base/'; then exec sleep $HSL; fi
+exit 0
+EOS
+chmod +x "$N/root/repo.git/hooks/reference-transaction"
+rm -f "$N/ran-hook"
+N_WAIT=900 n_run 20261214-130008-aa000008 f8.txt shared "bash -c 'echo ran > $N/ran-hook'"
+rm -f "$N/root/repo.git/hooks/reference-transaction"
+check "bounded base refs (nice 2): the command ran and the run ends with exit 0 although updating the base refs hangs; the log says it was ended after 20 s" bash -c "grep -qx 0 '$N/root/run/20261214-130008-aa000008/exit' && [ -f '$N/ran-hook' ] && grep -q 'updating the base refs did not end in 20 s' '$N/root/run/20261214-130008-aa000008/log'"
+check "bounded base refs (nice 2): no hook process (sleep $HSL) is left" bash -c "! pgrep -f 'sleep $HSL'"
+rm -f "$N/root/repo.git/refs/mq-base/$NK.lock" "$N/root/wt/n/.git/refs/mq/base.lock"
+
 # M1: two controllers drew one run id. The agent: a second `start` of the id with ANOTHER job is refused and never answers the first run's pid; the same job again answers that pid.
 RBN="$(base64 < "$REMOTE_DIR/runner.sh" | tr -d '\n')"
 a_job() {     # run id, commit: the job file text (the Q repo's worktree 't', a command that waits for its go file)
@@ -1351,6 +1381,25 @@ check "prune bases: APPLY deletes the 2 orphans (BASES|2|deleted), keeps those o
 rm -rf "$B/root/lock/perrun-wt-z@1"
 prune_bases 1 > "$B/p2.out"
 check "prune bases: without the lock the per-run folder is stale and goes, and its base ref goes with it in the same prune; the foreign folder's base stays" bash -c "grep -qE '^WT\|perrun-wt-z@1\|[0-9]+\|[0-9]+\|stale\|1\$' '$B/p2.out' && grep -qx 'BASES|1|deleted' '$B/p2.out' && [ \"\$(git --git-dir '$B/root/repo.git' for-each-ref --format='%(refname)' refs/mq-base)\" = 'refs/mq-base/$(sub_key_of kept-wt-z)' ]"
+
+# MBF2 (should fix): one ref that cannot be locked must not keep the others. A fresh `.lock` on one of two dead run refs and on one of two orphan bases: the other two are deleted and the
+# report counts the refs gone (1 each, not the 2 listed); a `.lock` older than an hour (a killed `update-ref` left it) is removed and everything is deleted.
+PL="$ROOT_TMP/prune-locks"; mkdir -p "$PL/root"; git init -q --bare "$PL/root/repo.git"
+PLK1="$(sub_key_of pl-gone-1)"; PLK2="$(sub_key_of pl-gone-2)"; PLG="$PL/root/repo.git"
+pl_seed() {     # the two dead run refs (a commit from 2020) and the two orphan bases
+  local r
+  for r in "$@"; do case "$r" in wip-run/*) git -C "$Q/src" push -q -f "$PLG" "$OLD_SHA:refs/heads/$r" ;; *) git --git-dir "$PLG" update-ref "refs/mq-base/$r" "$OLD_SHA" ;; esac; done
+}
+pl_prune() { env ACTION=prune ROOT="$PL/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" 2>&1; }
+pl_left() { git --git-dir "$PLG" for-each-ref --format='%(refname)' refs/heads/wip-run refs/mq-base | sed 's|refs/heads/wip-run/||; s|refs/mq-base/||' | sort | tr '\n' ' '; }
+pl_seed wip-run/20200101-000000-d1 wip-run/20200101-000000-d2 "$PLK1" "$PLK2"
+: > "$PLG/refs/heads/wip-run/20200101-000000-d1.lock"; : > "$PLG/refs/mq-base/$PLK1.lock"
+pl_prune > "$PL/p1.out"
+check "prune locks: a fresh lock on one of two dead run refs and on one of two orphan bases: the others are deleted and the report counts them (REFS|1|deleted, BASES|1|deleted; left: $(pl_left))" bash -c "grep -qx 'REFS|1|deleted' '$PL/p1.out' && grep -qx 'BASES|1|deleted' '$PL/p1.out' && [ \"\$(echo $(pl_left) | wc -w | tr -d ' ')\" = 2 ] && echo '$(pl_left)' | grep -q 20200101-000000-d1 && echo '$(pl_left)' | grep -q $PLK1 && [ -e '$PLG/refs/heads/wip-run/20200101-000000-d1.lock' ]"
+touch -t "$(date -v-2H +%Y%m%d%H%M)" "$PLG/refs/heads/wip-run/20200101-000000-d1.lock" "$PLG/refs/mq-base/$PLK1.lock"
+pl_seed wip-run/20200101-000000-d2 "$PLK2"
+pl_prune > "$PL/p2.out"
+check "prune locks: a lock older than an hour is removed and all are deleted (REFS|2|deleted, BASES|2|deleted; left: '$(pl_left)')" bash -c "grep -qx 'REFS|2|deleted' '$PL/p2.out' && grep -qx 'BASES|2|deleted' '$PL/p2.out' && [ -z \"$(pl_left)\" ] && [ -z \"\$(find '$PLG/refs' -name '*.lock')\" ]"
 
 # ---- the end: nothing this test started outlives it ----
 # every tracked process is ended (TERM, a bounded wait, KILL), then: no tracked pid lives, no process of this test's own process group is left (its descendants and orphans: a `sleep 300`

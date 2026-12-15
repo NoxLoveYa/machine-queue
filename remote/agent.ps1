@@ -143,27 +143,49 @@ function Lock-Dir([string]$dir) {
 }
 # The first 8 bytes (16 hex) of the SHA-1 of $text: the key of a worktree (of a submodule's path), as the controller and the runner compute it.
 function Get-SubKey([string]$text) { (([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($text)) | Select-Object -First 8 | ForEach-Object { '{0:x2}' -f $_ }) -join '') }
-# `git update-ref --stdin` with one `delete <ref>` line per name: ONE git call for all of them, ended after 30 s. The lines are written as bytes with LF (a PowerShell pipe to a native
-# program ends its lines with CR LF, and git would read the CR as part of the name). A failure never fails the caller.
+# One git call with $text on its stdin (bytes, LF lines: a PowerShell pipe to a native program ends its lines with CR LF, and git would read the CR as part of a name), ended with what
+# it started (a hook) after $ms milliseconds. Returns its exit code, -1 when it was ended.
+function Invoke-GitBounded([string[]]$a, [string]$text, [int]$ms) {
+    $git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $git.Source; $psi.Arguments = (($a | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_.Replace('"', '\"') + '"' } else { $_ } }) -join ' ')
+    $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+    if ($text) { $bytes = (New-Object Text.UTF8Encoding $false).GetBytes($text); $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length) }
+    $p.StandardInput.Close()
+    if ($p.WaitForExit($ms)) { return $p.ExitCode }
+    & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null      # the git and what it started (a hook)
+    try { $p.Kill() } catch { }
+    -1
+}
+# Deletes the refs $names from repo.git with `git update-ref --stdin`, one `delete <ref>` line per name, and returns how many are gone. A failure never fails the caller.
+# One `update-ref --stdin` is all or nothing: one ref that cannot be locked keeps every other one. So (1) a `.lock` file older than an hour under the ref folders of the names (and
+# refs\mq-base) goes first (no live git holds a ref lock that long: the one a killed `update-ref` left would stop every later prune), (2) when the batch (30 s) fails each name is
+# deleted alone (20 s each; the first one that is ended stops the rest), (3) the count is what a new listing no longer shows.
 function Remove-Refs([string[]]$names) {
+    $names = @($names)
     try {
-        if (-not $names.Count) { return }
-        $git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
-        $psi = New-Object Diagnostics.ProcessStartInfo
-        $psi.FileName = $git.Source; $psi.Arguments = "--git-dir `"$Root\repo.git`" update-ref --stdin"
-        $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
-        $p = [Diagnostics.Process]::Start($psi)
-        $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
-        $bytes = (New-Object Text.UTF8Encoding $false).GetBytes((($names | ForEach-Object { "delete $_" }) -join "`n") + "`n")
-        $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length); $p.StandardInput.Close()
-        if (-not $p.WaitForExit(30000)) { try { $p.Kill() } catch { } }
-    } catch { }
+        if (-not $names.Count) { return 0 }
+        $gd = "$Root\repo.git"; $cut = [DateTime]::UtcNow.AddHours(-1)
+        $under = @(@($names | ForEach-Object { $_ -replace '^(refs/(?:heads/)?[^/]+)/.*$', '$1' }) + 'refs/mq-base' | Select-Object -Unique)
+        foreach ($sub in $under) {
+            foreach ($f in @(Get-ChildItem "$gd\$($sub -replace '/', '\')" -Recurse -Force -File -Filter '*.lock' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -lt $cut })) {
+                try { [IO.File]::Delete($f.FullName) } catch { }
+            }
+        }
+        if ((Invoke-GitBounded @('--git-dir', $gd, 'update-ref', '--stdin') ((($names | ForEach-Object { "delete $_" }) -join "`n") + "`n") 30000) -ne 0) {
+            foreach ($n in $names) { if ((Invoke-GitBounded @('--git-dir', $gd, 'update-ref', '-d', $n) '' 20000) -eq -1) { break } }
+        }
+        $left = @(& git --git-dir $gd for-each-ref '--format=%(refname)' $under 2>$null)
+        return @($names | Where-Object { $left -notcontains $_ }).Count
+    } catch { 0 }
 }
 # The refs a run pushed to repo.git (wip-run/<run id>, wipsub-run/<run id>/<key>) when its runner was ended without its own cleanup (killed by pid: a `finally` does not run, or gone).
 function Remove-RunRefsOf([string]$id) {
     try {
         if (-not (Test-Path "$Root\repo.git\HEAD")) { return }
-        Remove-Refs @(& git --git-dir "$Root\repo.git" for-each-ref '--format=%(refname)' "refs/heads/wip-run/$id" "refs/heads/wipsub-run/$id" 2>$null | Where-Object { $_ })
+        [void](Remove-Refs @(& git --git-dir "$Root\repo.git" for-each-ref '--format=%(refname)' "refs/heads/wip-run/$id" "refs/heads/wipsub-run/$id" 2>$null | Where-Object { $_ }))
     } catch { }
 }
 # The refs a run pushed to repo.git (wip-run/<run id>, wipsub-run/<run id>/<key>) are deleted by its runner once it has checked out. The ones that stay are those of a run that died or
@@ -179,7 +201,7 @@ function Remove-OldRunRefs([bool]$apply, [int]$maxAgeHours = 24) {
             if ("$l" -notmatch '^(refs/heads/\S+) (\d+)$' -or [long]$Matches[2] -gt $cut) { continue }
             $old += $Matches[1]
         }
-        if ($apply) { Remove-Refs $old }
+        if ($apply) { return (Remove-Refs $old) }
     } catch { }
     $old.Count
 }
@@ -195,7 +217,7 @@ function Remove-OrphanBaseRefs([bool]$apply) {
             if ("$l" -notmatch '^refs/mq-base/([0-9a-f]{16})') { continue }
             if (-not $have.ContainsKey($Matches[1])) { $orphans += "$l" }
         }
-        if ($apply) { Remove-Refs $orphans }
+        if ($apply) { return (Remove-Refs $orphans) }
     } catch { }
     $orphans.Count
 }
