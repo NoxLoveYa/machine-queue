@@ -1245,7 +1245,9 @@ Start-Sleep -Seconds 600
     Check "disable --now: the run was stopped by the queue's own stop: exit 3 (infrastructure), a stop file that is not the by-hand one, state done" ((Read-File "$srun\exit") -eq '3' -and (Test-Path "$srun\stop") -and (Read-File "$srun\stop") -ne 'hand' -and (Wait-Until { (Read-File "$srun\state") -eq 'done' } 20))
     Check "disable --now: the queue read the marker and gave the job back (not a retry, not an abandon): its line says so (job exit $($jres.Code))" ($jres.Out -match 'job: attempt on local stopped after \d+ s \(machine disabled: moved desk\); the job goes back to placement' -and $jres.Out -notmatch 'abandoned|giving up')
     Check 'disable --now: the job ends because the disabled machine was the class''s only one: exit 3' ($jres.Code -eq 3 -and $jres.Out -match 'no machine can ever take class stoptest')
-    $sent = Get-ChildItem $sjn -Filter '*.json' | Sort-Object LastWriteTime | Select-Object -Last 1 | ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json }
+    # (the entry of THIS run's job, found by its run id: a direct run the same `--now` stopped can write a later file)
+    $sent = $null
+    foreach ($jf in @(Get-ChildItem $sjn -Filter '*.json')) { $je = [IO.File]::ReadAllText($jf.FullName) | ConvertFrom-Json; if (@($je.attempts)[0].runId -eq $script:leaseRun) { $sent = $je } }
     $sa = @($sent.attempts)[0]
     Check "disable --now: the journal's attempt is abandoned with the reason 'machine disabled: moved desk' (not 'requeued:'), linked to the run ($($sa.outcome): $($sa.reason))" ($sa.outcome -eq 'abandoned' -and "$($sa.reason)" -ceq 'machine disabled: moved desk' -and $sa.runId -eq $script:leaseRun)
     $smk = Read-File "$sj\stopnow\local.json"
@@ -1784,6 +1786,32 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     $liveOut = (Wait-Remote (Start-Ps $agentStart "`"$liveVars`"" $repo @{ MQ_TEST_REPO = $repo }) 90).Out
     Check "claim owner (Q2T 3): a claim over 30 s old whose owner lives is not taken over: RC-FAIL 'claimed by an earlier start', no job file, the claim as it was ($($liveOut.Trim()))" ($liveOut -match 'RC-FAIL this run id was claimed' -and $liveOut -notmatch 'RC-STARTED' -and -not (Test-Path "$liveRd\job.json") -and (Read-File "$liveRd\claim") -eq "$($ownHolder.Id) $(Get-StartTicks $ownHolder.Id)")
     $ownHolder.Kill(); [void]$ownHolder.WaitForExit(5000)
+
+    # 10c. (Q3T 5) a claim whose time lies in the future (the clock stepped back since it was made) with a dead owner is old: the start takes it over at once, it does not wait for the clock to catch up
+    $futId = New-RunId; $futRd = "$root\run\$futId"
+    New-Item -ItemType Directory -Force $futRd | Out-Null
+    [IO.File]::WriteAllText("$futRd\claim", '999999 123456789')
+    (Get-Item "$futRd\claim").CreationTimeUtc = [DateTime]::UtcNow.AddHours(3)
+    $futOut = (Wait-Remote (Start-Ps $agentStart "`"$(New-StartVars $futId $false 'wip/two-starts' $seedSha)`"" $repo @{ MQ_TEST_REPO = $repo }) 90).Out
+    $futEnded = Wait-Until { Test-Path "$futRd\exit" } 90
+    Check "claim age (Q3T 5): a claim dated 3 h ahead whose owner is dead is taken over: RC-STARTED, the job file is written, the run ends ($($futOut.Trim()))" ($futOut -match 'RC-STARTED \d+' -and (Test-Path "$futRd\job.json") -and $futEnded)
+    # 10d. (Q3T 6) a start whose own start time cannot be read writes an EMPTY claim (the age rule applies), not its pid alone (any process that holds the pid later would read as the owner)
+    $unId = New-RunId; $unRd = "$root\run\$unId"
+    [void](Wait-Remote (Start-Ps $agentStart "`"$(New-StartVars $unId $false 'wip/two-starts' $seedSha)`"" $repo @{ MQ_TEST_REPO = $repo; MQ_REMOTE_TEST_DIE_BEFORE_JOB_RENAME = '1'; MQ_REMOTE_TEST_CIM_UNREADABLE = '1' }) 90)
+    Check 'claim owner (Q3T 6): the killed start whose start time was unreadable left a claim with no text at all (no pid alone)' ((Test-Path "$unRd\claim") -and (Get-Item "$unRd\claim").Length -eq 0 -and -not (Test-Path "$unRd\job.json"))
+
+    # 10e. (Q3T 7) a hand -Stop that comes with the busy flag: the run was ended by the flag (`preempted`), and the stop comes while the runner is held after the command: 130 (not run again), not 3 (moved to
+    # another machine). The runner is held for 8 s after the command (hook), so the stop lands between the command's end and the result.
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('--', 'ping', '-n', '60', $marker, '127.0.0.1') $repo @{ MQ_REMOTE_TEST_DELAY_AFTER_RUN_MS = 8000 }
+    Check 'stop with busy (Q3T 7): the run is running' (Wait-Until { $d = & $watch; $d -and ((Get-Content "$($d.FullName)\state" -ErrorAction SilentlyContinue) -eq 'running') })
+    $sbRd = (& $watch).FullName
+    Set-Content "$root\busy" 'now'
+    Check 'stop with busy (Q3T 7): the watchdog saw the flag and ended the command (preempted file, command took)' (Wait-Until { (Test-Path "$sbRd\preempted") -and (Read-File "$sbRd\log") -match 'command took' } 30)
+    Remove-Item "$root\busy" -ErrorAction SilentlyContinue
+    [void](Wait-Remote (Start-Remote @('-Stop', (Split-Path $sbRd -Leaf))) 60)
+    $r = Wait-Remote $poller 60
+    Check "stop with busy (Q3T 7): the run ends with 130 (stopped by hand), not 3 (preempted) (exit $($r.Code), infra: $(Read-File "$sbRd\infra"))" ($r.Code -eq 130 -and (Read-File "$sbRd\infra") -match 'stopped by hand')
 
     # 12. a lock folder with no pid file dated in the future (the clock stepped back) is old: the grace of 10 s does not grow with the step, prune takes it over and deletes the stale folder
     New-Item -ItemType Directory -Force "$zr\wt\lg-stale", "$zr\lock\lg-stale" | Out-Null

@@ -143,17 +143,19 @@ kill_child() {
 # The git call of the sync (fetch, checkout) of a run whose runner is gone: `sync` holds `<pid> <start>` while the call runs (the runner writes it, as `child`), and the call is the
 # leader of a process group of its own. Ended only while it is still that process (a reused pid is a stranger), before the run's locks are freed (it writes into the worktree).
 # The file goes AFTER the kill (up to 5 s): a second caller that looks meanwhile (the runner's own watchdog, another -Stop) finds it and waits for the same end instead of freeing the lock early.
-# $1 = the run folder.
-kill_sync_of() {
+# $1 = the run folder. `capped` is the same for the runner's bounded git calls on the run's refs (a hook that never ends): $1/capped, ended the same way.
+kill_recorded_of() {
   local sf sp ss
-  sf="$(small "$1/sync")"; [ -n "$sf" ] || return 0
+  sf="$(small "$1/$2")"; [ -n "$sf" ] || return 0
   sp="${sf%% *}"; ss="${sf#* }"
   if [ "$sf" != "$sp" ] && [ -n "$sp" ] && [ "$(pstart "$sp")" = "$ss" ]; then
     kill_tree "$sp" "$ss"
-    echo "remote: the runner is gone: its git sync (pid $sp) was ended" >> "$1/log"
+    echo "remote: the runner is gone: its $3 (pid $sp) was ended" >> "$1/log"
   fi
-  rm -f "$1/sync"
+  rm -f "$1/$2"
 }
+kill_sync_of() { kill_recorded_of "$1" sync 'git sync'; }
+kill_capped_of() { kill_recorded_of "$1" capped 'git call on the refs'; }
 # Locks a dead or killed runner left (its `held` file): removed only while they still carry that runner's whole name, `<pid> <start>` as its `pid` file holds it ($1; a lock a stranger
 # took over with the same pid but another start is the stranger's). A `pid` file with no start names the pid alone.
 remove_run_locks() {
@@ -201,12 +203,13 @@ run_bounded() {
 # the repository's `packed-refs.lock`, go first (no live git holds a ref lock that long: the one a killed `update-ref` left, which would stop every later delete), (2) when the batch
 # fails each ref is deleted alone, (3) the count is what a new listing no longer shows. Each call is ended after 30 s / 20 s (a hook that never ends); the first one that is ended
 # stops the rest, also of later calls in this run of the agent (REFS_HUNG: `prepare` closing several dead runs waits for one hook, not for each).
-# The seconds a bounded step may take: $1 (its own bound), or what is left of this call before its own watchdog ends it (MQ_DOG_SEC, set by watchdog.sh; SECONDS counts from the start of
-# this shell) less 3 s, when that is less; 0 = nothing is left. The ref deletions after a `stop` must not be the thing that runs the call into its watchdog (the answer would be lost).
+# The seconds a bounded step may take: $1 (its own bound), or what is left of this call before the CALLER gives up on it (MQ_CALL_SEC, set by watchdog.sh: the caller's timeout, not the
+# watchdog's, which fires 20 s later; SECONDS counts from the start of this shell) less 3 s, when that is less; 0 = nothing is left. The ref deletions after a `stop` must not be the thing
+# that runs the call past its caller's timeout (the answer would be lost, the stop reported as failed though the run closed).
 time_left() {
   local l
-  [ -n "$MQ_DOG_SEC" ] || { echo "$1"; return 0; }
-  l=$(( MQ_DOG_SEC - SECONDS - 3 )); [ "$l" -gt 0 ] || l=0
+  [ -n "$MQ_CALL_SEC" ] || { echo "$1"; return 0; }
+  l=$(( MQ_CALL_SEC - SECONDS - 3 )); [ "$l" -gt 0 ] || l=0
   [ "$l" -lt "$1" ] && echo "$l" || echo "$1"
 }
 delete_refs() {
@@ -362,6 +365,7 @@ prepare)
     RD="$rd0"
     kill_child "$rd0"
     kill_sync_of "$rd0"
+    kill_capped_of "$rd0"
     remove_run_locks "$pt0"
     echo 'remote: the runner is gone (machine restarted or runner killed); prepare closed the run' >> "$rd0/log"
     write_exit 'runner gone (machine restarted or runner killed)' 3
@@ -402,7 +406,9 @@ start)
   # It goes with the half-written temp files, and this start takes the claim.
   if [ -d "$RD/claim" ] && [ ! -e "$RD/job.sh" ] && [ ! -e "$RD/pid" ] && [ ! -e "$RD/exit" ]; then
     cm="$(stat -f %m "$RD/claim" 2>/dev/null)"
-    if [ -n "$cm" ] && [ $(( $(date +%s) - cm )) -gt 30 ] && ! owner_alive "$(small "$RD/claim/owner")"; then
+    # (a negative age, the clock stepped back since the claim was made, is old: the age would never pass 30 s until the clock caught up; as take_lock)
+    age=; [ -n "$cm" ] && age=$(( $(date +%s) - cm ))
+    if [ -n "$age" ] && { [ "$age" -gt 30 ] || [ "$age" -lt 0 ]; } && ! owner_alive "$(small "$RD/claim/owner")"; then
       rm -f "$RD/job.sh.tmp" "$RD"/bin/runner.sh.* "$RD/claim/owner" 2>/dev/null; rmdir "$RD/claim" 2>/dev/null
     fi
   fi
@@ -425,8 +431,9 @@ start)
   # A runner text that does not decode, is empty or does not parse starts nothing.
   # (the claim goes too: a repeated start may try again; nothing of this run's remains but what another start made)
   fail_start() { rm -f "$RT" "$RD/bin/runner.sh" "$RD/job.sh" "$RD/claim/owner"; rmdir "$RD/claim" "$RD/bin" "$RD" 2>/dev/null; echo "RC-FAIL $1"; exit 3; }
-  # this call is the claim's owner (`<pid> <start>`): another start takes the claim over only when this call is gone (see above)
-  echo "$$ ${CALL_START:-$(pstart $$)}" > "$RD/claim/owner" 2>/dev/null
+  # this call is the claim's owner (`<pid> <start>`): another start takes the claim over only when this call is gone (see above). A start that cannot be read writes no owner (age alone).
+  cs0="${CALL_START:-$(pstart $$)}"
+  [ -z "$cs0" ] || echo "$$ $cs0" > "$RD/claim/owner" 2>/dev/null
   RT="$RD/bin/runner.sh.$$"
   mkdir -p "$RD/bin"
   { printf %s "$RUNNER_B64" | base64 -D > "$RT"; } 2>/dev/null && [ -s "$RT" ] && bash -n "$RT" 2>/dev/null || fail_start 'cannot write the runner'
@@ -494,6 +501,7 @@ stop)
         sleep 1
       fi
       kill_sync_of "$RD"
+      kill_capped_of "$RD"
       remove_run_locks "$pt"
       echo 'remote: the runner did not answer -Stop; killed by pid' >> "$RD/log"
       if [ -n "$HAND" ]; then write_exit 'stopped by hand: -Stop (the runner was killed by pid)' 130; else write_exit 'stopped by -Stop (the runner was killed by pid)'; fi
@@ -505,6 +513,7 @@ stop)
     # (kill_child: the same pid and start `child` names), and the run is closed as infrastructure.
     kill_child "$RD"
     kill_sync_of "$RD"
+    kill_capped_of "$RD"
     remove_run_locks "$pt"
     echo 'remote: -Stop found no live runner for this run (it died); only its command, if it still lived, was ended' >> "$RD/log"
     write_exit 'the runner is gone (died without writing an exit)'

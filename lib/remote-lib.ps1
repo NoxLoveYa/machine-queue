@@ -313,7 +313,8 @@ function Get-CallArgs($m, [bool]$long = $false) {
 # so it also covers a script that never finished arriving; it kills only a process with the start time it saw at the beginning (pid reuse).
 function Get-WatchdogText($m, [int]$sec) {
     $file = Join-Path $script:RemoteDir $(if ($m.Os -eq 'windows') { 'watchdog.ps1' } else { 'watchdog.sh' })
-    [IO.File]::ReadAllText($file).Replace('@@SEC@@', "$sec").Replace("`r`n", "`n")
+    # @@CALL@@ (watchdog.sh) = the caller's own timeout: the limit less the margin
+    [IO.File]::ReadAllText($file).Replace('@@SEC@@', "$sec").Replace('@@CALL@@', "$($sec - $script:WatchdogMarginSec)").Replace("`r`n", "`n")
 }
 # One call to a machine: the agent script on stdin, the answer on stdout. Code 255 = SSH failed or timed out. Lines the agent starts with
 # `<prefix>-cleanup:` (the leftovers it stopped) are shown.

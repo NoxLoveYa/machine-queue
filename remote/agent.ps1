@@ -383,7 +383,7 @@ switch ($Action) {
         # (a live start writes the job within a moment of its claim). The owner is the claiming call: the claim file holds its `<pid> <start>`; a claim whose owner still lives (a start slowed
         # down by a stalled disk, say) is never taken over, however old; an empty claim (the call died between creating and writing it, or an older agent made it) goes by age alone.
         # It goes with the half-written temp files, and this start takes the claim.
-        if ((Test-Path "$rd\claim") -and -not (Test-Path "$rd\job.json") -and -not (Test-Path "$rd\pid") -and -not (Test-Path "$rd\exit") -and ([DateTime]::UtcNow - (Get-Item -LiteralPath "$rd\claim").CreationTimeUtc).TotalSeconds -gt 30 -and -not (Test-Alive (Read-Small "$rd\claim"))) {
+        if ((Test-Path "$rd\claim") -and -not (Test-Path "$rd\job.json") -and -not (Test-Path "$rd\pid") -and -not (Test-Path "$rd\exit") -and (($claimAge = ([DateTime]::UtcNow - (Get-Item -LiteralPath "$rd\claim").CreationTimeUtc).TotalSeconds) -gt 30 -or $claimAge -lt 0) -and -not (Test-Alive (Read-Small "$rd\claim"))) {
             foreach ($rm in "$rd\job.json.tmp", "$rd\claim") { try { Remove-Item -LiteralPath $rm -Force -ErrorAction SilentlyContinue } catch { } }
         }
         # The claim: only the call that creates this file starts a runner. A second call with the same run id (the first one's answer was lost and
@@ -393,8 +393,9 @@ switch ($Action) {
         try {
             $cf = [IO.File]::Open("$rd\claim", [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
             try {
-                # this call is the claim's owner (`<pid> <start>`; the pid alone when its start cannot be read): another start takes the claim over only when this call is gone (see above)
-                try { $os = Get-StartTicks $PID; $ob = [Text.Encoding]::ASCII.GetBytes($(if ($os -gt 0) { "$PID $os" } else { "$PID" })); $cf.Write($ob, 0, $ob.Length) } catch { }
+                # this call is the claim's owner (`<pid> <start>`): another start takes the claim over only when this call is gone (see above). Its start that cannot be read leaves the claim empty
+                # (it goes by age alone): the pid alone would read as alive for any process that holds the pid later.
+                try { $os = Get-StartTicks $PID; if ($os -gt 0) { $ob = [Text.Encoding]::ASCII.GetBytes("$PID $os"); $cf.Write($ob, 0, $ob.Length) } } catch { }
             } finally { $cf.Dispose() }
             $claimed = $true
         } catch { $claimErr = $_.Exception.Message }
