@@ -16,7 +16,7 @@ $script:RankingFileKeys = @('Free', 'Jobs', 'Limit', 'Needs', 'Classes', 'First'
 # The keys Import-Ranking adds to the table from the project config (a ranking made by hand has them too).
 $script:RankingAddedKeys = @('Classify', 'Presets', 'CargoClasses', 'Cargo', 'Toolchain', 'Hooks', 'ProjectName', 'NeedKey', 'NeedStore', 'FileKeys')
 $script:RankingSubKeys = @{
-    'Free' = @('MinFreeGb', 'MinFreeMemGb', 'KeepFreeGb', 'ExclusiveCpuIdle', 'IdleCpuTrustSeconds', 'ProbeSeconds', 'CpuIdle')
+    'Free' = @('MinFreeGb', 'MinFreeMemGb', 'KeepFreeGb', 'ExclusiveCpuIdle', 'IdleCpuTrustSeconds', 'ProbeSeconds', 'SettleSeconds', 'CpuIdle')
     'Jobs' = @('BlockedSeconds', 'MaxWaitSeconds', 'HoldSeconds', 'ThreadOvercommit', 'RampSeconds', 'Default', 'ShortJobSeconds', 'JumpBudgetSeconds', 'Heavy', 'Learn')
     'Limit' = @('Factor', 'PlusSeconds', 'ColdFactor')
     'Jobs.Default' = @('MemGb', 'Threads', 'Share')
@@ -611,7 +611,7 @@ function Read-LearnConfig($Ranking) {
                 $d = 0.0
                 if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) { $d = [double]$v; $ok = $true }
                 elseif ($v -is [string]) { $ok = [double]::TryParse($v.Trim(), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) }
-                $min = if ($k -eq 'Window') { 1.0 } else { 0.0 }
+                $min = if ($k -eq 'Window' -or $k -eq 'MaxAgeDays') { 1.0 } else { 0.0 }      # (MaxAgeDays 0 would age every sample out at once: learning off without a word)
                 if ($ok -and ([double]::IsNaN($d) -or [double]::IsInfinity($d) -or $d -lt $min)) { $ok = $false }
                 # (a count too big for the store's arithmetic would turn the learning off silently: Window at most 1000, MaxAgeDays at most 10 years; the value is cut, learning stays on)
                 if ($ok -and $k -eq 'Window') { $d = [Math]::Min($d, 1000.0) } elseif ($ok -and $k -eq 'MaxAgeDays') { $d = [Math]::Min($d, 3650.0) }

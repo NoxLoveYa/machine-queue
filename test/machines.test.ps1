@@ -601,4 +601,43 @@ $r = Invoke-Mq 'machine', 'help'
 Assert-True ($r.Code -eq 0 -and $r.Text -match 'usage: mq machine') 'M3: a process started with -File on mq.ps1 (what mq.cmd and the queue do) runs it as it is (no second process needed)'
 foreach ($v in 'MQ_MACHINES', 'MQ_JOBS_DIR', 'MQ_PROJECT_CONFIG') { Remove-Item -Path "Env:$v" -ErrorAction SilentlyContinue }
 
+# Low 3 and 4: the relaunch hands the arguments over as they are (an embedded double quote, an empty argument, a space), the child clears MQ_LAUNCHED and MQ_ARGV, and a redirected stderr
+# holds no `#< CLIXML`. A copy of bin\mq.ps1 beside a stub `mq job` (it writes what it got), so the arguments and the environment the child saw are visible.
+$stubRoot = New-TestRoot
+foreach ($sub in 'bin', 'lib') { New-Item -ItemType Directory -Force (Join-Path $stubRoot $sub) | Out-Null }
+Copy-Item -LiteralPath $mq -Destination (Join-Path $stubRoot 'bin\mq.ps1')
+foreach ($l in 'config', 'machines', 'machine-state', 'machine-commands') { Copy-Item -LiteralPath (Join-Path $repo "lib\$l.ps1") -Destination (Join-Path $stubRoot "lib\$l.ps1") }
+Write-TestFile (Join-Path $stubRoot 'lib\job-main.ps1') @'
+function Invoke-JobMain([string[]]$a) {
+    Write-Progress -Activity 'stub' -Status 'working'
+    Write-Host ('ENV:[' + $env:MQ_LAUNCHED + '][' + $env:MQ_ARGV + ']')
+    Write-Host ('ARGS:' + (ConvertTo-Json -InputObject @($a) -Compress))
+    Write-Host ('CODES:' + ((@($a) | ForEach-Object { (($_.ToCharArray() | ForEach-Object { [int]$_ }) -join '.') }) -join '|'))
+    [Console]::Error.WriteLine('stub-stderr')
+    0
+}
+'@
+$stubMq = Join-Path $stubRoot 'bin\mq.ps1'
+function Invoke-Session([string]$Script) {
+    # a child process that runs $Script in its session (as a person at a prompt would), its stdout and stderr read apart; ended by its pid past 120 s
+    $psi = New-Object Diagnostics.ProcessStartInfo $exe, ('-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Script)))
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
+    foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ("$k" -like 'MQ_*') { $psi.EnvironmentVariables.Remove($k) } }
+    $p = [Diagnostics.Process]::Start($psi); $p.StandardInput.Close()
+    $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
+    $done = $p.WaitForExit(120000)
+    if (-not $done) { & taskkill.exe /PID $p.Id /T /F | Out-Null; [void]$p.WaitForExit(10000) }
+    @{ Done = $done; Code = $(if ($done) { $p.ExitCode } else { -1 }); Out = $(if ($so.Wait(5000)) { $so.Result } else { '' }); Err = $(if ($se.Wait(5000)) { $se.Result } else { '' }) }
+}
+$sr = Invoke-Session "& '$stubMq' job 'two words' '' 'say `"hi`" now' -p x; exit `$LASTEXITCODE"
+Add-Result ([bool]($sr.Done -and $sr.Code -eq 0)) 'relaunch: the stub command ran through the second process (exit 0)' "done=$($sr.Done) code=$($sr.Code) out=[$($sr.Out)] err=[$($sr.Err)]"
+Assert-Match $sr.Out 'ARGS:\["two words","","say \\"hi\\" now","-p","x"\]' 'relaunch: an embedded double quote, an empty argument and a space reach the command as they were typed'
+Assert-Match $sr.Out 'ENV:\[\]\[\]' 'relaunch: the child clears MQ_LAUNCHED and MQ_ARGV (the processes it starts do not see them)'
+Assert-NotMatch ($sr.Out + $sr.Err) '#< CLIXML' 'relaunch: no #< CLIXML on a redirected stream'
+$sr2 = Invoke-Session "& '$stubMq' job `"caf$([char]0xE9)$([char]0x2603)`"; exit `$LASTEXITCODE"
+Assert-Match $sr2.Out 'CODES:99\.97\.102\.233\.9731\r?\n' 'relaunch: a non-ASCII argument (an e-acute, a snowman) arrives whole'
+# a process started with -File on mq.ps1 (what mq.cmd and the queue do) takes its arguments from its own command line, and an MQ_ARGV left in its environment is not read
+$fr = Invoke-Session "`$env:MQ_ARGV = 'bm90IGpzb24='; & '$exe' -NoProfile -File '$stubMq' job one two; exit `$LASTEXITCODE"
+Assert-Match $fr.Out 'ARGS:\["one","two"\]' 'a -File run reads its own arguments, not a stray MQ_ARGV'
+
 Complete-Tests

@@ -77,5 +77,41 @@ Assert-Equal (Get-Warn "@{ Jobs = @{ Learn = @{ Window = 20; MaxAgeDays = 90 } }
 $w = Get-Warn "@{ Jobs = @{ Learn = @{ Window = 50 } } }" @($builder) $proj
 Assert-True ($w.Count -eq 1 -and $w[0] -match 'Window = 50 asks for more than the needs store keeps \(NeedKey\.Window = 40') 'and one above the project NeedKey still warns, with its value'
 Assert-Equal (Get-Warn "@{ Jobs = @{ Learn = @{ Window = 'abc' } } }" @($builder)).Count 1 'a Learn value that is no number is the existing warning only (no range warning on top)'
+$w = Get-Warn "@{ Jobs = @{ Learn = @{ MaxAgeDays = 0 } } }"
+Assert-True ($w.Count -eq 1 -and $w[0] -match 'Jobs\.Learn\.MaxAgeDays = ''0'' is not a valid value') 'Jobs.Learn.MaxAgeDays = 0 is named (the minimum is 1), not accepted silently'
+
+# ---- every Free / Jobs / Limit key the code reads is a known key (Free.SettleSeconds was named as a typo) ----
+$w = Get-Warn "@{ Free = @{ SettleSeconds = 60 } }"
+Assert-Equal (Count-Match $w 'SettleSeconds') 0 'Free.SettleSeconds (read by Get-SettleSeconds) is no typo'
+$read = @{ Free = @(); Jobs = @(); Limit = @() }
+foreach ($f in Get-ChildItem -LiteralPath (Join-Path $repo 'lib') -Filter '*.ps1') {
+    foreach ($m in [regex]::Matches([IO.File]::ReadAllText($f.FullName), '\$(?:Ranking|Rank|rk|r)\.(Free|Jobs|Limit)\.(\w+)')) {
+        if ($m.Groups[2].Value -notin 'ContainsKey', 'Keys', 'Count', 'Values') { $read[$m.Groups[1].Value] += $m.Groups[2].Value }
+    }
+}
+foreach ($t in 'Free', 'Jobs', 'Limit') {
+    $missing = @($read[$t] | Sort-Object -Unique | Where-Object { $script:RankingSubKeys[$t] -notcontains $_ })
+    Assert-Equal ($missing -join ',') '' "every $t key the code reads is in RankingSubKeys"
+}
+Assert-True (@($read.Free | Where-Object { $_ -eq 'SettleSeconds' }).Count -gt 0 -and @($read.Jobs).Count -gt 5 -and @($read.Limit).Count -ge 3) 'the scan finds the keys it should (SettleSeconds, the Jobs keys, the Limit keys)'
+
+# ---- the quick start's two example files work together (M2): the class a cargo command gets is in the ranking, and a worker can take it ----
+$qs = New-TestRoot
+New-Item -ItemType Directory -Force (Join-Path $qs '.machine-queue') | Out-Null
+Copy-Item (Join-Path $repo 'examples\ranking.example.psd1') (Join-Path $qs '.machine-queue\ranking.psd1')
+$pcText = @([IO.File]::ReadAllLines((Join-Path $repo 'examples\project.example.psd1')) | Where-Object { $_ -notmatch '^\s*(Hooks|Limits)\s*=' })
+[IO.File]::WriteAllLines((Join-Path $qs 'machine-queue.psd1'), $pcText)
+$qp = Get-ProjectConfig -Dir $qs
+$qr = Import-Ranking $qp.Ranking $qp
+$qb = [pscustomobject]@{ Name = 'builder'; Os = 'windows'; Classes = @(); Transport = 'ssh' }
+$qd = New-DispatcherMachine $qr $qs
+$qx = Expand-RankingForMachines $qr @($qb, $mini, $qd)
+$qc = Get-JobClass @('cargo', 'test', '-p', 'app') $qx
+Assert-True ($qx.Classes.ContainsKey($qc.Class) -and $qx.Classes[$qc.Class].ContainsKey('builder')) "quick start: cargo test -p app gets class '$($qc.Class)', which the example ranking has and the builder can take"
+foreach ($cmd in @('cargo', 'build'), @('cargo', 'build', '--release'), @('cargo', 'fmt'), @('cargo')) {
+    $cc = Get-JobClass $cmd $qx
+    Assert-True ($qx.Classes.ContainsKey($cc.Class)) "quick start: '$($cmd -join ' ')' gets class '$($cc.Class)', which the example ranking has"
+}
+Assert-Equal (Count-Match @(Get-RankingWarnings $qx @($qb, $mini, $qd)) 'no Needs entry|not a known key|entry key') 0 'quick start: the two example files together raise no Needs or key warning (the class prepared has a Needs entry)'
 
 Complete-Tests

@@ -516,6 +516,28 @@ Write-TestFile $lal2 "@{ Machines = @{ m1 = @{ Alias = 'same'; Os = 'windows'; R
 $r = Invoke-MM 'import', $lal2
 Assert-True ($r.Code -eq 1 -and $r.Text -match "m2: alias 'SAME' is already used by machine 'm1'" -and -not (Test-Path (Join-Path $mroot 'machines\m1.psd1'))) 'L5 import: two machines of the import with one alias are refused'
 
+# B2.13: a legacy machine that already has a Project table keeps it: the moved keys join Project.<project>, a key both have keeps the Project value
+$lpj = Join-Path (New-TestRoot) 'project.psd1'
+Write-TestFile $lpj "@{ Machines = @{ old1 = @{ Alias = 'old1'; Os = 'windows'; Root = 'C:\mq'; ToolPath = 'C:\t'; Both = 'top'; Project = @{ other = @{ K = 1 }; app = @{ Both = 'table'; Own = 2 } } } } }"
+$ihp = Join-Path (New-TestRoot) 'imp-project'; $env:MQ_MACHINES = $ihp
+$r = Invoke-MM 'import', $lpj
+$lpm = (Get-MachinesConfig -Path $ihp).Machines['old1']
+Assert-True ($r.Code -eq 0 -and @($lpm.Errors).Count -eq 0) 'B2.13 import: a legacy machine with a Project table and unknown top-level keys imports'
+Assert-True ((Get-MachineProjectKey $lpm 'other' 'K') -eq 1 -and (Get-MachineProjectKey $lpm 'app' 'Own') -eq 2) 'B2.13 import: the legacy Project table is kept (another project''s key, and the keys of Project.<this project>)'
+Assert-True ((Get-MachineProjectKey $lpm 'app' 'ToolPath') -eq 'C:\t' -and (Get-MachineProjectKey $lpm 'app' 'Both') -ceq 'table') 'B2.13 import: the moved key joins Project.app; a key both name keeps the Project value'
+Assert-True ($r.Text -match 'old1: ToolPath moved to Project\.app' -and $r.Text -match 'old1: Both is also in Project\.app') 'B2.13 import: the notes say what moved and what conflicted'
+$env:MQ_MACHINES = $mroot
+
+# N1: *.import.tmp files an import killed long ago left behind go; a young one (another import may be running) stays
+$ihn = Join-Path (New-TestRoot) 'imp-sweep'; New-Item -ItemType Directory -Force (Join-Path $ihn 'machines') | Out-Null
+$oldTmp = Join-Path $ihn 'machines\zz.psd1.import.tmp'; $oldTmp2 = Join-Path $ihn 'config.psd1.import.tmp'; $youngTmp = Join-Path $ihn 'machines\yy.psd1.import.tmp'
+foreach ($f in $oldTmp, $oldTmp2, $youngTmp) { [IO.File]::WriteAllText($f, 'x') }
+foreach ($f in $oldTmp, $oldTmp2) { [IO.File]::SetLastWriteTimeUtc($f, [datetime]::UtcNow.AddHours(-3)) }
+$env:MQ_MACHINES = $ihn
+$r = Invoke-MM 'import', $l2
+Assert-True ($r.Code -eq 0 -and -not (Test-Path $oldTmp) -and -not (Test-Path $oldTmp2) -and (Test-Path $youngTmp)) 'N1 import: an import.tmp older than an hour is removed (machines folder and root), a young one stays'
+$env:MQ_MACHINES = $mroot
+
 # nice to have: the time of a disable is read against the caller's clock; a stop with a bad run id is refused before a process starts
 $far = [datetime]'2030-01-01T10:00:00'
 Assert-True ((Format-MachineTime ([DateTimeOffset]$far.AddDays(2)) $far) -match '^[A-Z][a-z]{2} \d\d:\d\d$' -and (Format-MachineTime ([DateTimeOffset]$far.AddDays(20)) $far) -match '^2030-01-21 \d\d:\d\d$') 'nice: Format-MachineTime counts "this week" from the $Now it is given, not the real clock'

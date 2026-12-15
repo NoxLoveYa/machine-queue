@@ -52,6 +52,7 @@
         'test'        = @{ MemGb = 6; Share = 0.5 }
         'portable'    = @{ MemGb = 2; Share = 0.25 }
         'script-test' = @{ MemGb = 1.5; Share = 0.07 }
+        'prepared'    = @{ MemGb = 4; Share = 0.5 }
         'gate'        = @{ Exclusive = $true; MemGb = 12 }
         'timing'      = @{ Exclusive = $true }
     }

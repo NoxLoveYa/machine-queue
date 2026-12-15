@@ -217,6 +217,30 @@ $d8 = New-TestRoot
 Write-TestFile (Join-Path $d8 'machine-queue.psd1') "@{ Dispatcher = @{ Env = @{ MQ_JOBS_DIR = 'C:\x' } } }"
 Assert-Throws { Get-ProjectConfig -Dir $d8 } 'MQ_JOBS_DIR' 'L4 Dispatcher.Env: a project config with a runner name stops the command with a message that names it'
 
+# ---- the cargo preset's tables: a typo is named, never a silent "off" (M3) ----
+$cargoOk = Test-ProjectConfig @{ CargoClasses = @{ build = 'b'; release = 'b'; test = 't'; portable = 'p'; other = 'o' }; Cargo = @{ Portable = @{ app = @('lib') }; Cross = @{ Tool = 'xwin'; Target = 'x86_64-pc-windows-msvc'; Classes = @('b') } } }
+Assert-True (@($cargoOk.Errors).Count -eq 0 -and @($cargoOk.Warnings).Count -eq 0) 'M3: the documented CargoClasses, Cargo.Portable and Cargo.Cross keys give no warning'
+$m3a = Test-ProjectConfig @{ CargoClasses = @{ tset = 'x'; build = 'b' } }
+Assert-True (@($m3a.Warnings).Count -eq 1 -and "$($m3a.Warnings)" -match 'CargoClasses\.tset is not a known kind') 'M3: a CargoClasses key that is no kind (tset) is named'
+$m3b = Test-ProjectConfig @{ Cargo = @{ Crross = @{ Tool = 'x'; Target = 't' } } }
+Assert-True (@($m3b.Warnings).Count -eq 1 -and "$($m3b.Warnings)" -match 'Cargo\.Crross is not a known key') 'M3: a Cargo key that is neither Portable nor Cross (Crross) is named'
+$m3c = Test-ProjectConfig @{ Cargo = @{ Cross = @{ Tool = 'xwin'; Taget = 'x86_64-pc-windows-msvc' } } }
+Assert-True (@($m3c.Warnings).Count -eq 2 -and "$($m3c.Warnings)" -match 'Cargo\.Cross\.Taget is not a known key' -and "$($m3c.Warnings)" -match 'Cargo\.Cross has no Target: cross-compiling is off') 'M3: Cross = @{ Tool; Taget } names the typo and says cross-compiling is off'
+$m3d = Test-ProjectConfig @{ Cargo = @{ Cross = @{ Target = 'x86_64-pc-windows-msvc' } } }
+Assert-True (@($m3d.Warnings).Count -eq 1 -and "$($m3d.Warnings)" -match 'Cargo\.Cross has no Tool') 'M3: a Cross without Tool warns'
+$m3e = Test-ProjectConfig @{ Cargo = @{ Cross = 'xwin' } }
+Assert-True (@($m3e.Warnings).Count -eq 1 -and "$($m3e.Warnings)" -match 'Cargo\.Cross must be a hashtable') 'M3: a Cross that is no table warns'
+
+# ---- NeedKey caps: a value past them (or past Int32) is an error, not a throw later (Low 7) ----
+foreach ($cap in @(@('Window', 1000), @('MaxAgeDays', 3650), @('MaxEntries', 100000))) {
+    $k = $cap[0]; $max = [int]$cap[1]
+    Assert-Equal @((Test-ProjectConfig @{ NeedKey = @{ $k = $max } }).Errors).Count 0 "NeedKey.$k = $max (the cap) is fine"
+    foreach ($bad in ($max + 1), 3000000000) {
+        $e = @((Test-ProjectConfig @{ NeedKey = @{ $k = $bad } }).Errors)
+        Assert-True ($e.Count -eq 1 -and "$e" -match "NeedKey\.$k must be a whole number, 1 to $max") "NeedKey.$k = $bad is an error naming the range"
+    }
+}
+
 # ---- the cargo preset's default Toolchain: the channel of rust-toolchain.toml ----
 $d = New-TestRoot
 Write-TestFile (Join-Path $d 'machine-queue.psd1') "@{ Presets = @('cargo') }"

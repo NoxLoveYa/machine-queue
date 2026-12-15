@@ -66,7 +66,7 @@ the exact key with 1 usable sample, then the family with 2, then the class table
 - **Which samples count.** A measured peak, `sec` (the command's own seconds from the runner: a result with none, from an older worker, leaves no sample, because the
   attempt's stopwatch includes the sync and the wait for a slot) of 2 or more, and an outcome that counts: `ok` always;
   `failed` and `limit` only when their peak is above every one the entry holds (a test that fails in 6 s must not drag the figures of the 2-minute run down);
-  `infra` and `stopped` never. A peak above **2 x the machine's memory** (the machines file's `MemGb`, else the probe's `MemTotalGb`: the queue and `mq remote` pass `Get-MachineCapacity`'s) is a measuring error and is dropped with one warning
+  `infra` and `stopped` never. A peak above **2 x the machine's memory** (the machines file's `MemGb`, else the probe's `MemTotalGb`: the queue, `mq remote` and the seed (`-Seed`, from the cached `probe-<name>.json`) pass `Get-MachineCapacity`'s) is a measuring error and is dropped with one warning
   line, so a junk 64 GB cannot make a command wait for an empty machine. A stored sample whose fields are not numbers (`"peakMemMb":"abc"`) or that has no time or no peak is dropped when its entry is written or
   swept; it never stops a write.
 - **Limits.** An entry keeps at most `Window` (10) samples, none older than `MaxAgeDays` (30); an entry with none left goes. The store keeps at most `MaxEntries` (1000)
@@ -77,6 +77,9 @@ the exact key with 1 usable sample, then the family with 2, then the class table
   out newer samples. A writer whose clock is more than a day behind the store (a sample of an entry it writes, or the `swept` stamp, is further ahead) never sweeps the store for it: in the entries it writes it drops the samples dated past its day
   (one warning names them and the clock), stores its new sample, and leaves every other entry as it is, so a key that a forward step of the clock poisoned heals when it is written and the loss is that one key's
   history. The `swept` stamp is brought down to the writer's clock when it is more than a day ahead; the sweep (once an hour) drops samples by age and window only, never for their date.
+  A writer whose clock is more than `MaxAgeDays` **ahead** of the newest sample of the store (read before the write adds its own) ages the store from that sample instead of its own clock, so no entry
+  is dropped for a wrong clock (readers filter by the real age anyway), and it warns once (`the clock is ahead of the store`). A `used` stamp past the writer's day (written under such a clock) counts as
+  now when the entries are cut to `MaxEntries`, and the sweep brings it down to now, so those entries do not push out the keys written with the right clock.
   A lock that cannot be opened (no access) and any other failure of a write are warned once too: the sample is lost, the queue goes on.
   **The age limit is not a promise to readers.** The age of samples is checked for the entries a write touches, and over the whole store only once an hour (the sweep
   runs on a write, never on a read), so the file may hold samples older than `MaxAgeDays` (an entry nobody ran for weeks, until the next sweep): **a reader filters by

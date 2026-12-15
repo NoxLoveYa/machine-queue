@@ -13,6 +13,8 @@
 
     # Built-in presets (lib\presets\<name>.ps1).
     Presets = @('cargo')
+    # The class of each kind of cargo command (a kind without an entry gets cargo-<kind>, which the ranking must then have). These are classes of examples/ranking.example.psd1.
+    CargoClasses = @{ build = 'build'; release = 'build'; test = 'test'; portable = 'portable'; other = 'other' }
 
     # How a command gets a class, first match wins. Part: 'all' (the whole command) or 'head' (its first words).
     Classify = @(

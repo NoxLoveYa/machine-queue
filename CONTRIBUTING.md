@@ -40,8 +40,8 @@ of the suite next to it.
 workers set up ([docs/setup.md](docs/setup.md)), the suites go through the queue instead of the machine in front of you:
 
 ```powershell
-mq job -- powershell -NoProfile -File test\run.ps1    # class test: any Windows worker, else this controller
-mq job -- bash test/run.sh                             # class shell-test: a macOS worker
+mq.cmd job -- powershell -NoProfile -File test\run.ps1    # class test: any Windows worker, else this controller
+mq.cmd job -- bash test/run.sh                             # class shell-test: a macOS worker
 ```
 
 `mq job -Plan -- <command>` shows where a command would go. Either way the run copies your working tree (uncommitted
