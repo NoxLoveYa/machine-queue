@@ -438,30 +438,18 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
                     Write-NeedWarning "$path could not be read ($($st.Reason)); moved to needs.json.bad, the class table applies"
                 } else {
                     $model = ConvertTo-NeedEntries $doc
-                    $sw = ConvertTo-NeedNumber (Get-NeedValue $doc 'swept'); if ($null -ne $sw -and -not [double]::IsNaN($sw)) { $swept = [long]$sw }
+                    $sw = ConvertTo-NeedNumber (Get-NeedValue $doc 'swept'); if ($null -ne $sw -and -not [double]::IsNaN($sw)) { $swept = [long][Math]::Max(0.0, [Math]::Min(9e18, $sw)) }
                 }
             }
             $entries = $model.List; $index = $model.Index
             $touched = New-Object Collections.ArrayList
             $stored = 0
             $newest = $now + $script:NeedFutureMs      # (a sample further ahead than a day is from a clock that stepped forward: never kept, it would stay "the latest")
-            # A store that is ahead of this writer's clock by more than a day (the sweep stamp, or a sample of an entry this write touches) means THIS clock is wrong (stepped back): nothing is
-            # changed. The sweep and the trim would drop every sample "from the future" of the whole store; the readers skip those samples alone, and they count again when the clock is right.
-            $ahead = $swept -gt $newest
-            if (-not $ahead) {
-                foreach ($it in $items) {
-                    foreach ($kind in 'exact', 'family') {
-                        $kv = if ($kind -eq 'exact') { "$($it.Key.Exact)" } else { "$($it.Key.Family)" }
-                        if (-not $kv) { continue }
-                        $en = $index[$it.Machine + $script:NeedSep + $kind + $script:NeedSep + $kv]
-                        if (-not $en) { continue }
-                        foreach ($x in @($en['samples'])) { $xt = ConvertTo-NeedNumber (Get-NeedValue $x 't'); if ($null -ne $xt -and -not [double]::IsNaN($xt) -and $xt -gt $newest) { $ahead = $true; break } }
-                        if ($ahead) { break }
-                    }
-                    if ($ahead) { break }
-                }
-            }
-            if ($ahead) { Write-NeedWarning "the clock is behind the store (swept $swept, now $now): sample dropped"; return 0 }
+            # A store that is ahead of this writer's clock by more than a day (the sweep stamp, or a sample of an entry this write touches) is from a clock that stepped forward and was corrected,
+            # or this clock is wrong (stepped back). Either way the loss is bounded to the keys written: the samples dated past the writer's day in an entry THIS write touches are dropped (one
+            # warning names them, and the clock) and the new sample is stored, so a key that a forward step poisoned heals when it is written; every other entry stays exactly as it is, and the
+            # sweep below never drops a sample "from the future" (the readers skip those alone, and they count again when the clock is right).
+            $ahead = New-Object Collections.ArrayList; $aheadSamples = 0
             foreach ($it in $items) {
                 $key = $it.Key; $outcome = $it.Outcome; $peak = $it.Peak; $itAdded = $false
                 $targets = @(, @('exact', "$($key.Exact)")); if ("$($key.Family)") { $targets += , @('family', "$($key.Family)") }
@@ -471,6 +459,9 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
                     if (-not $entry) { $entry = ConvertTo-NeedDict ([ordered]@{ machine = $it.Machine; kind = $tg[0]; key = $tg[1]; class = ''; used = $it.Now; samples = (New-Object Collections.ArrayList) }); [void]$entries.Add($entry.PSObject.BaseObject); $index[$id] = $entry }
                     if (-not $touched.Contains($entry)) { [void]$touched.Add($entry) }
                     $entry['class'] = $it.Class; $entry['used'] = $it.Now
+                    # (the samples dated past the writer's day go, and are counted for the warning)
+                    $na = 0; foreach ($x0 in @($entry['samples'])) { $xt = ConvertTo-NeedNumber (Get-NeedValue $x0 't'); if ($null -ne $xt -and -not [double]::IsNaN($xt) -and $xt -gt $newest) { $na++ } }
+                    if ($na) { $aheadSamples += $na; $nm = "$($it.Machine)/$($tg[0])/$($tg[1])"; if ($ahead -notcontains $nm) { [void]$ahead.Add($nm) } }
                     $entry['samples'] = (Select-NeedSamples $entry['samples'] 0 ([int]::MaxValue) $newest).PSObject.BaseObject      # (the samples we are about to compare with must be usable ones)
                     $top = 0; foreach ($x in $entry['samples']) { if ($x['peakMemMb'] -gt $top) { $top = $x['peakMemMb'] } }
                     if ($outcome -ne 'ok' -and $entry['samples'].Count -gt 0 -and $peak -le $top) { continue }
@@ -479,6 +470,7 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
                 if ($itAdded) { $stored++ }
             }
             if (-not $stored) { return 0 }       # (nothing changed, nothing is written)
+            if ($ahead.Count) { Write-NeedWarning "the clock is behind the store (now $now): dropped $aheadSamples sample(s) dated more than a day ahead of it from $(($ahead | Select-Object -First 3) -join ', ')$(if ($ahead.Count -gt 3) { ' and ' + ($ahead.Count - 3) + ' more' }); the new sample is stored, every other entry is left as it is" }
             # trim the entries of these samples: samples older than MaxAgeDays go, then all but the newest Window
             $oldest = $now - [long]$lim.MaxAgeDays * 86400000
             foreach ($e in $touched) { $e['samples'] = (Select-NeedSamples $e['samples'] $oldest $lim.Window $newest).PSObject.BaseObject }
@@ -487,11 +479,14 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
             if ($entries.Count -gt $lim.MaxEntries) { Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]::MaxValue) }
             $utf8 = New-Object Text.UTF8Encoding $false
             if ($fileBytes -gt $lim.MaxBytes * 0.9) { Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]($lim.MaxBytes * 0.8)) }
-            # the other entries are aged out once an hour (the `swept` stamp), and every sample is checked then
-            if ($swept -le 0 -or $swept -gt $now -or ($now - $swept) -ge $script:NeedSweepMs) {
+            # the other entries are aged out once an hour (the `swept` stamp), and every sample is checked then: by age and window only, never by the date past the writer's day (that is the
+            # touched entries' rule above): a wrong clock would drop every sample "from the future" of the whole store. A stamp more than a day ahead is from a clock that stepped forward
+            # (or this one is wrong): no sweep, and the stamp comes down to this clock (min(stamp, now)), so the next sweep is an hour from now.
+            if ($swept -gt $newest) { $swept = [Math]::Min($swept, $now) }
+            elseif ($swept -le 0 -or $swept -gt $now -or ($now - $swept) -ge $script:NeedSweepMs) {
                 foreach ($e in @($entries)) {
                     if ($touched.Contains($e)) { continue }
-                    $e['samples'] = (Select-NeedSamples $e['samples'] $oldest $lim.Window $newest).PSObject.BaseObject
+                    $e['samples'] = (Select-NeedSamples $e['samples'] $oldest $lim.Window ([long]::MaxValue)).PSObject.BaseObject
                     if (-not $e['samples'].Count) { $entries.Remove($e) }
                 }
                 $swept = $now

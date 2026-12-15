@@ -284,6 +284,42 @@ CheckTry "M5: a ticket that cannot be saved after an attempt ends the job: exit 
 }
 Remove-Item Function:\Save-Ticket; Set-Item Function:\Save-Ticket $realSave
 
+# ---- F8: the admission cannot save the ticket (a read-only file, a full disk): no wait ends that, so the job ends as infrastructure in the same round, not after 6 h of "slot taken" ----
+function Save-Ticket([string]$dir, $t) {
+    if ($t.Running -and $script:admitSave -eq 'fail') { throw 'Access to the path is denied.' }
+    if ($t.Running -and $script:admitSave -eq 'busy' -and -not $script:busyOnce) { $script:busyOnce = $true; throw (New-Object IO.IOException ('sharing violation', [int]0x80070020)) }
+    & $realSave $dir $t
+}
+$script:admitSave = 'fail'; $script:calls = @()
+$f8 = [Diagnostics.Stopwatch]::StartNew()
+$code = & $runLoop 'f8-fail' 'prepared' @($mBuilder, $mDesk) $pUp { param($m) $script:calls += $m.Name; @{ Code = 0; Abandoned = $false } } $jx
+$f8s = $f8.Elapsed.TotalSeconds
+CheckTry "F8: a ticket that cannot be saved at the admission ends the job at once: exit 3, the line and the journal say `cannot write queue state: <why>`, the attempt never ran, no lease and no ticket is left (exit $code, $($script:qTurns) lines, $([int]$f8s) s)" {
+    $code -eq 3 -and $script:calls.Count -eq 0 -and $script:qTurns -lt 20 -and @($script:qLines | Where-Object { $_ -eq 'job: cannot write queue state: Access to the path is denied. (infrastructure, exit 3)' }).Count -eq 1 -and
+        $script:jlog[$script:jlog.Count - 1] -eq 'complete exit=3 outcome=infra reason=cannot write queue state: Access to the path is denied.' -and @(Get-HeldLeases $script:qDir 'builder').Count -eq 0 -and @(Get-Tickets $script:qDir).Count -eq 0
+}
+# a sharing violation (another process holds the ticket file for a moment) is contention: the lease is given back and the next poll tries again
+$script:admitSave = 'busy'; $script:busyOnce = $false; $script:calls = @()
+$code = & $runLoop 'f8-busy' 'prepared' @($mBuilder, $mDesk) $pUp { param($m) $script:calls += $m.Name; @{ Code = 0; Abandoned = $false } } $jx
+CheckTry "F8: a sharing violation on the ticket at the admission is no failure: the lease is given back, the next round admits it and the job runs (exit $code, calls $($script:calls -join ','))" {
+    $script:busyOnce -and $code -eq 0 -and ($script:calls -join ',') -eq 'builder' -and @($script:qLines | Where-Object { $_ -match 'cannot write' }).Count -eq 0
+}
+$script:admitSave = ''
+Remove-Item Function:\Save-Ticket; Set-Item Function:\Save-Ticket $realSave
+
+# ---- F4: a waiting job does not work the whole assignment out again every second ----
+# The loop passes its own ticket id (the later tickets cannot change its answer), and reuses the last round's assignment while nothing it depends on changed (the tickets, the machines' rooms and leases,
+# the toolchains, the run statistics, the same 5 s of the clock): 10 rounds of a machine that is busy cost one or two assignments (two when the 5-s step of the clock falls inside them), not ten.
+$realAsg = ${function:Get-Assignments}
+function Get-Assignments { $script:asgCalls++; $script:asgStop += "$($args[8])"; & $realAsg @args }
+$script:probeRounds = 0; $script:asgCalls = 0; $script:asgStop = @(); $script:calls = @()
+$pBusyThenUp = { $script:probeRounds++; $r = & $pUp; if ($script:probeRounds -le 10) { $r.Busy = 'drain until=2099-01-01T00:00' }; $r }
+$code = & $runLoop 'f4-cache' 'prepared' @($mBuilder, $mDesk) $pBusyThenUp { param($m) $script:calls += $m.Name; @{ Code = 0; Abandoned = $false } } @{ PollMs = 5 }
+CheckTry "F4: ten rounds of a busy machine cost at most 2 assignments (not one per round), the round that sees it free works it out again and the job runs; every call stops after the job's own ticket (exit $code, $($script:probeRounds) rounds, $($script:asgCalls) assignments)" {
+    $code -eq 0 -and ($script:calls -join ',') -eq 'builder' -and $script:probeRounds -ge 11 -and $script:asgCalls -le 5 -and $script:asgCalls -ge 2 -and @($script:asgStop | Where-Object { -not $_ }).Count -eq 0
+}
+Remove-Item Function:\Get-Assignments; Set-Item Function:\Get-Assignments $realAsg
+
 # ---- Q7 round 0, M7: a ticket that is torn or corrupt ----
 $script:corrupted = $false
 $pCorrupt = { if (-not $script:corrupted) { $script:corrupted = $true; $f = @(Get-ChildItem (Join-Path $script:qDir 'queue') -Filter '*.json')[0]; [IO.File]::WriteAllText($f.FullName, '{"Id":') }; & $pUp }
@@ -327,13 +363,10 @@ $mBuilderOff = & $mach 'builder' 'windows' @{ Enabled = $false; DisabledReason =
 $script:offNow = $false; $script:reloads = @()
 $machinesNowT = { param($now, $force = $false) $script:reloads += [bool]$force; if ($script:offNow) { @($mBuilderOff, $mDesk) } else { @($mBuilder, $mDesk) } }
 $stopNowAttempt = { param($m, $command, $ticket, $runId, $need, $placement)
-    $t0 = [DateTime]::UtcNow.Ticks      # (the lease was admitted at or before this tick)
     $script:calls += $m.Name; $script:seen += [pscustomobject]@{ Exclude = @($ticket.Exclude).Count; Retries = [bool]$ticket.PSObject.Properties['SameRetries'] }
     if ($m.Name -eq 'builder' -and $script:calls.Count -eq 1) {
-        # The marker counts only when it is NEWER than the lease's `admitted` (Get-StopNowAfter, strictly): on a clock whose tick is 15 ms an attempt that stops at once would write the very
-        # tick of the admission and the stop would read as an ordinary abandon (3 checks failed once in a full run). Wait on the clock itself, not on a pause: until it is past the entry tick.
-        $clk = [Diagnostics.Stopwatch]::StartNew()
-        while ([DateTime]::UtcNow.Ticks -le $t0 -and $clk.Elapsed.TotalSeconds -lt 5) { [Threading.Thread]::Yield() | Out-Null }
+        # The marker counts when it is written at or after the lease's `admitted` (Get-StopNowAfter): on a clock whose tick is 15 ms an attempt that stops at once writes the very tick of the
+        # admission, and that is a stop, not an ordinary abandon. No wait on the clock here.
         $script:offNow = $true
         [void](Request-MachineStopNow $script:qDir 'builder' 'moved desk')
         return @{ Code = 3; Abandoned = $true; Reason = 'stopped by the queue' }

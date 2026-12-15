@@ -10,7 +10,9 @@ them, `mq job` (`lib/job-main.ps1`), starts a job. The functions and their argum
   class never gets it.
 - A **ticket** is a waiting job (a file in `<jobs dir>/queue`). A **lease** is a running job's slot on a machine (a file `<jobs dir>/lease/<machine>-<n>.lease` held
   open by the job's process: the OS frees it when the process dies). There is no daemon: every waiting process reads the same files each second and works out the
-  same assignment (`Get-Assignments`), then takes its machine's admission lock and re-checks before it writes its lease.
+  same assignment (`Get-Assignments`), then takes its machine's admission lock and re-checks before it writes its lease. The assignment is worked out only as far as the process's own ticket
+  (`-StopAfter`: the tickets after it cannot change its answer), and only when something changed: the round's text (`Get-AssignmentSignature`: the tickets, each machine's room, leases, toolchain, the run
+  statistics, the clock in 5-s steps) is the same as the last round's, the last result is reused. 20 waiting jobs cost about 10 CPU-seconds a second when each worked out the whole assignment each second.
 - The **dispatcher** is this controller as a machine (`Dispatcher` in the project config: `Name`, `Penalty`, `SplitWaitMinutes`, `Wrapper`, `Required`). It has no
   resource model: one job at a time, run through the `self` transport.
 
@@ -91,16 +93,18 @@ no entry for any enabled machine fails at once with exit 3 ([Jobs that can never
   `Free.ProbeSeconds`; its wait estimate is `ProbeSeconds`, not 0) and keeps its hold, and no short job jumps it meanwhile (`Test-ShortJobMayJump`: each jump would cost one more fresh-probe wait that the jump budget
   does not count). Admission is the simple rule: a whole-machine job starts only when none of our jobs is there, and then the probe's whole CPU is foreign.
   While our jobs still run, the **hold** (the machine drains for the job) is decided by whether the foreign load is real, and the probe cannot tell exactly: it is a 2-s sample, our run lines are 30-s means.
-  So the room has two bounds (`Test-RoomForeignHold`): `ForeignCpuPct` (low: every seen lease explained by `max(Cores30, reservation)`) and `ForeignCpuHiPct` (high: every seen lease, and one closed after the probe started, by the least it can have used:
+  So the room has two bounds (`Test-RoomForeignHold`): `ForeignCpuPct` (low: every seen lease, and one closed after the probe started, explained by `max(Cores30, grant)`: a learned lease reserves fewer threads than the job is told to use, and a 2-s burst to the grant is the job's) and `ForeignCpuHiPct` (high: every seen lease, and one closed after the probe started, by the least it can have used:
   its run line's `Cores30`, **0** when the probe has no line for it; a lease that holds the whole machine keeps its reservation). Low at or over the limit: certainly foreign, no hold. High under the limit: the hold stays.
   In between, the **last clean reading** decides: the probe cache keeps
   `IdleCpuPct` and `IdleCpuAt` (the CPU and start of the last probe that saw none of ours: no runner, no run line, no heavy run, no lease of ours held or closed since the probe started; a probe that saw ours or failed keeps
   the previous reading). The room trusts it for `Free.IdleCpuTrustSeconds` (default 600) before the probe: a trusted reading at or over the limit means no hold, a lower one or none trusted keeps the hold (the drain it causes
-  makes a clean reading, so a hidden load costs one drain, and the next ten minutes are free of holds; after that one more drain at most). The reading takes **two probes** (like the CPU-full gate): the first probe that
-  saw none of ours after a lease of ours closed (in the last 120 s, after the last reading) may show only the tail of the job (a scan of fresh build output), so it is marked `Settling` and stores no reading; while a
-  `Settling` probe's CPU would refuse the job (`Test-RoomWaitsToSettle`) the job says `waits for the CPU to settle`, keeps its hold, no short job jumps it, and its wait estimate is `ProbeSeconds`; the next probe
-  stores the reading (a real foreign load then refuses the job with the CPU and drops the hold). The wait is one probe, at most `ProbeSeconds`; a probe that saw ours, or a torn lease file (`Test-LeaseFilesWhole`: a lease
-  being closed is read again, up to 3 times), starts over. A tail longer than one probe period can still be stored as a reading (it costs the same drain as no reading). When no hold is kept the job's wait estimate is unbounded, so a dispatcher may take the job (`Test-NeedHeldByForeignLoad`); the other jobs
+  makes a clean reading, so a hidden load costs one drain, and the next ten minutes are free of holds; after that one more drain at most). The reading is **settled by time**: a probe that started less than
+  `Free.SettleSeconds` (default 120, at most 3600) after a lease of ours closed may show only the tail of the job (a scan of fresh build output, a linker, a virus scan), so it is marked `Settling` and stores no reading, however
+  many probes that takes; the first clean probe past the window stores it. (Counting probes instead made a tail of two probe periods or more a "foreign load" for ever: the job was refused, its hold dropped, the shared jobs refilled
+  and the next drain made the same tail.) While a `Settling` probe's CPU would refuse the job (`Test-RoomWaitsToSettle`) the job says `waits for the CPU to settle`, keeps its hold, no short job jumps it, and its wait estimate is
+  `ProbeSeconds`; the first probe past the window stores the reading (a real foreign load then refuses the job with the CPU and drops the hold). A tail longer than the window is stored as a reading, as foreign load. A probe that saw ours,
+  or a torn lease file (`Test-LeaseFilesWhole`: a lease being closed is read again, up to 3 times; a file that does not parse or has a pid or start with the wrong type and was last written more than 10 s ago is junk and counts as whole,
+  an empty one older than 2 s is a discarded lease at once), stores no reading; a close stamp more than a minute ahead of the clock (a clock that stepped back) is ignored. When no hold is kept the job's wait estimate is unbounded, so a dispatcher may take the job (`Test-NeedHeldByForeignLoad`); the other jobs
   keep being placed. The CPU-full gate and memory pressure are held the same way only while none of our jobs is there (they may be ours). A heavy run there gives `a heavy run is there` and no hold.
 - `Get-MachineRoom` + `Test-JobFits`: memory and threads. A job's **need** (`Get-JobNeed`) is `Needs[class]` (or `Jobs.Default`), the class entry of the machine overriding `MemGb`, `Share` or `Threads`;
   `Exclusive` takes the whole machine. The threads are `Threads` (an absolute count, at most the machine's CPUs) or `Share` (`max(1, floor(Share x CPUs))`); `Threads` wins when both are given, and a later layer
@@ -121,8 +125,10 @@ The class table is the **first-run guess**. After a command has run on a machine
   would reserve for the cached one and let the cold one run out of memory.
   `MemGb = round_up_0.1(est x (1 + MemMarginPct) + MemPlusGb)`, the margin doubled below 3 samples, at least `MemMinGb`. A heavier run raises it at once; it falls only as the heavy run leaves
   the window (10 runs, 30 days). A failed or limit run counts only when it raised the peak (the store keeps it only then). A sample dated more than a day ahead of now (a clock that stepped
-  forward) and one with a field that is no number are skipped, here and by the writer. A writer whose own clock is more than a day behind the store (the sweep stamp or a sample of
-  the entries it writes is further ahead) writes nothing, warns once (`the clock is behind the store`) and loses only its sample: the store is never swept by a wrong clock.
+  forward) and one with a field that is no number are skipped, here and by the writer. A writer whose own clock is more than a day behind the store (a sample of an entry it writes, or the sweep stamp,
+  is further ahead) drops the samples dated past its day from the entries it writes (one warning names them and the clock: `the clock is behind the store`), stores its new sample and leaves every other
+  entry as it is: the store is never swept by a wrong clock, a key poisoned by a forward step that was corrected heals when it is written, and a sweep stamp more than a day ahead is brought down to this clock
+  (the sweep itself never drops a sample for its date, only by age and window).
   `Window` is at most 1000 and `MaxAgeDays` at most 3650: a larger value is cut to that and learning stays on.
 - Threads: `ceil(p75(avgCores) x (1 + CoresMarginPct))`, at least 1, over the samples that measured cores. The **grant** (what `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` are set to) is not learned: it
   stays the class's own setting (`Share` or `Threads`; a class with no `Needs` entry has `Jobs.Default`'s: **2 threads unless the ranking says otherwise, and that count is the grant as well as the
@@ -151,12 +157,12 @@ only the thread room.
 **The room** (`Get-MachineRoom`; without `Runs` every term is the one of the older queue):
 
 ```
-headroom(L) = U ? max(0, eff.mem - U.mem) : (L ramping ? R.mem : 0)
+headroom(L) = U ? max(0, eff.mem - U.mem) : ((L ramping or L has a run id) ? R.mem : 0)      (a lease has a run id from its admission, its `run=` line comes once the run is going: a run that syncs or waits for a slot is still to use R)
 ledger      = MemTotal   - KeepFree - sum eff.mem - the orphans' reservations
 probe       = MemFree    - KeepFree - sum unseen R.mem - sum seen headroom
 commit      = CommitFree - KeepFree - sum unseen R.mem - sum seen headroom      (Windows, when the probe has commit_free_gb)
 mem room    = min(ledger, probe, commit)
-explained   = sum over seen leases (U ? U.cores30 : R.thr) + closed-seen threads + the orphans'
+explained   = sum over seen leases (U ? U.cores30 : R.thr) + closed-seen threads + the orphans'      (the foreign CPU percent of the hold decision uses max(U.cores30, grant) for seen and closed-seen leases instead)
 foreign     = max(0, round(CpuPct / 100 x Cpus) - explained)
 thread room = floor(Cpus x ThreadOvercommit) - sum eff.thr - the orphans' threads - foreign
 ```
@@ -311,7 +317,8 @@ controller's. So the toolchain is not part of `Free`, and a ticket carries its o
 - **`Get-Assignments` skips a machine per ticket** (`Get-TicketToolchainRefusal`, which reads the id of the ticket's own `Channel`): a ticket with a rule skips a machine whose id differs (`toolchain differs from
   the controller`) or is missing (`toolchain missing`: an entry for the channel that is empty); a channel with no entry in the map is not compared; a no-rule ticket takes any machine. Skipped for one ticket, the
   machine stays free for the next: an older ticket whose toolchain does not fit never keeps the machine from a ticket that fits. A ticket skipped for its toolchain does not count as waiting on the machine
-  (`Test-TicketLeansOn`).
+  (`Test-TicketLeansOn`). The list of placement names (`$names`) is built from the shared view of the machines (no toolchain rule of one dispatcher), so a worker one ticket refuses stays there for the others; for the
+  refusing ticket a worker whose toolchain is missing or differs (not "not probed yet") is not reachable, so the class's Fallback or Split dispatcher entry takes over at once, the same from every dispatcher's view.
 - **No rule.** The cargo preset's default `Toolchain` is the channel of `rust-toolchain.toml`, else of the legacy file `rust-toolchain` (a bare channel name, or TOML; the `.toml` wins when both exist); a project with
   neither has no rule. A probe of a project with no rule sends no `Channel`, the agents (`agent.ps1`, `agent.sh`) then run no `rustc` and print no `rustc=` line, and `mq remote -Probe` says `toolchain not checked`.
 - **Two caches.** The controller's id is worked out once when `mq job` starts (a toolchain installed later is seen by the next job); a worker's ids are in the probe file `probe-<machine>.json`, shared by every
@@ -337,11 +344,11 @@ to place the next job within these bounds, with the cause in the job journal and
 | `git push` of the sync | 300 s per try (three tries) | `MQ_PUSH_LIMIT_SECONDS` |
 | a call to a machine | its timeout, the write of the script included | |
 | a project hook (`Get-ProjectJobClass`, `Convert-ProjectCommand`, `Test-DispatcherAdmission`) | 10 s in a runspace of its own; a timeout is an error (class, command) or a refusal (admission) with the reason `timed out after 10 s`; a call that cannot be stopped stays in its runspace, and until it ends the hook's calls answer `timed out` at once (one stuck runspace per hook, not one per call) | |
-| a ticket or lease whose holder cannot be read from the process list | a lease is judged by the hold on its file; a ticket lives 6 h after it was last written; a ticket file that is not valid JSON is named in one `WARNING` line, kept 60 s, then set aside as `<name>.bad` (kept a week); deleted when it is over 10 minutes old | |
+| a ticket or lease whose holder cannot be read from the process list | a lease is judged by the hold on its file; a ticket lives 6 h after it was last written; a ticket file that is not valid JSON, or has a field of the wrong type (an `Id` that is no name, a `Pid`, `Start`, `Time` or `Turn` that is no number), is named in one `WARNING` line with the cause, kept 60 s, then set aside as `<name>.bad` (kept a week); deleted when it is over 10 minutes old. A lease, probe, jumps or stop file with a wrong type in it is skipped (a lease file that does not parse and was last written over 10 s ago counts as whole), never an error of every `mq job` | |
 | `mq job` itself dying | the dispatcher's wrapper and the `mq remote` it started end with it (a Windows job object with `KILL_ON_JOB_CLOSE`) | |
 
 A duration inside one process is a Stopwatch and an age across processes is UTC against UTC (`Get-AgeSeconds`), so a step of the clock, the daylight-saving change included, moves neither.
-Queue state that cannot be written (the disk is full) ends the job with `cannot write queue state: <why>`; a lease (or its `<machine>.admit` lock) that cannot be written ends it with `cannot write the lease: <why>`
+Queue state that cannot be written (the disk is full, a read-only ticket file: also at the admission, where the lease is given back first; only a sharing violation is a wait there) ends the job with `cannot write queue state: <why>`; a lease (or its `<machine>.admit` lock) that cannot be written ends it with `cannot write the lease: <why>`
 (exit 3): only a sharing or lock violation, another process holding the file, is a wait. A closed lease stamped more than 60 s in the future (the clock stepped back) is no recent close. The workers' side is in [transport.md](transport.md#a-runner-that-dies).
 
 ## Limits, retries, state files
@@ -422,7 +429,7 @@ Convert-CommandForMachine command m class [owner] [fake] [ranking]              
 Get-DispatcherName ranking                       New-DispatcherMachine ranking [root]              Get-DispatcherRefusal ranking ticket [fresh]
 Get-MachineFree probe toolchain held ranking now [m]                                               Get-MachineRoom probe leases m ranking [closed]
 Get-JobNeed class m ranking [cap]                Test-JobFits need room                            Get-Placement class states ranking [exclude worktree only names held why ticketId pinned splitWait durations]
-Get-Assignments tickets states ranking [names now durations estCache freshFor]                     Get-PlacementReason class chosen states why ranking [only pinned down need room exclude]
+Get-Assignments tickets states ranking [names now durations estCache freshFor stopAfter]                     Get-PlacementReason class chosen states why ranking [only pinned down need room exclude]
 Get-PlacementNames machines [free now giveUp]    Get-JobBlockers class machines ranking [free exclude only pinned now giveUp]                    Get-MachineAbsence m [now giveUp]
 Get-AttemptLimit | NoProgress | Lost | Interactive | Env class machine ranking                       Get-RetryAfterAbandon transport isFallback realLeft fallbackLeft retriesDone
 Invoke-JobMain args                              Invoke-JobQueue ctx                              Invoke-Admission ctx ticket m probe states names now [afterRead lockWaitMs]

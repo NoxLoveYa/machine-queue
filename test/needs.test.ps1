@@ -653,8 +653,9 @@ $dFut = New-TestRoot
 Write-Fixture $dFut @((New-FixEntry 'cargo test -p core --lib' @((New-FixSample ($t0 + 365 * $day) 8000), (New-FixSample ($t0 - 6000) 400)) ($t0 - 1000)), (New-FixEntry 'cargo build' @((New-FixSample ($t0 + 365 * $day) 9000), (New-FixSample ($t0 - 2000) 700)) ($t0 - 2000)))
 $bytesFut = [IO.File]::ReadAllBytes((Join-Path $dFut 'needs.json')); $script:NeedWarned = $false
 $wFut = @(Add-NeedSample $dFut (New-S @{ Now = $t0 }) 3>&1)
-Assert-True (@($wFut | Where-Object { $_ -is [bool] })[0] -eq $false -and @($wFut | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 1) 'future samples (A4): a write whose touched entry holds a sample a year ahead is refused with one warning (the clock may be the wrong one), nothing is changed'
-Assert-True ([BitConverter]::ToString($bytesFut) -ceq [BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $dFut 'needs.json')))) 'future samples (A4): the store is byte-identical, the readers skip the samples a year ahead alone'
+$eFut = @((Get-Store $dFut).entries); $eFutA = @($eFut | Where-Object { $_.key -eq 'cargo test -p core --lib' }); $eFutB = @($eFut | Where-Object { $_.key -eq 'cargo build' })
+Assert-True (@($wFut | Where-Object { $_ -is [bool] })[0] -eq $true -and @($wFut | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 1) 'future samples (N1): a write whose touched entry holds a sample a year ahead drops it with one warning (the clock may be the wrong one) and stores the new sample'
+Assert-True (@($eFutA | Where-Object { @($_.samples).Count -eq 2 }).Count -ge 1 -and @($eFutA | ForEach-Object { @($_.samples) } | Where-Object { $_.t -gt ($t0 + 100 * $day) }).Count -eq 0 -and $eFutB.Count -ge 1 -and @($eFutB | Where-Object { @($_.samples).Count -eq 2 }).Count -eq $eFutB.Count) 'future samples (N1): the touched key keeps its usable sample and the new one; the other key keeps both of its samples, the one a year ahead too (the readers skip it alone)'
 # L4: a sample whose number is junk is skipped alone; the entry still gives an estimate and nothing throws
 $smpJ = New-Smp 5000 1.0 ($t0 + 9000); $smpJ.avgCores = 'abc'
 $smpJ2 = New-Smp 6000 1.0 ($t0 + 9500); $smpJ2.sec = 'x'
@@ -840,28 +841,46 @@ $kA1 = @{ Exact = 'cargo test -p core --lib'; Family = 'cargo test -p core --lib
 $cmdA2 = @('cargo', 'build', '-p', 'app'); $kA2 = @{ Exact = 'cargo build -p app'; Family = 'cargo build -p app' }
 function Get-Warnings($out) { @($out | Where-Object { $_ -is [Management.Automation.WarningRecord] }) }
 
-# 1: a writer whose clock is days behind the store changes nothing (the sweep used to drop every sample "from the future" of every entry)
+# 1: a writer whose clock is days behind the store loses at most the keys it writes (the sweep used to drop every sample "from the future" of every entry; N1: the write was refused instead, and
+# after a forward step that was corrected every write to those keys was refused until the date caught up): the touched entries drop the samples past its day (one warning), the new sample is stored
 $dB = New-TestRoot
 foreach ($i in 3, 2, 1) { [void](Add-NeedSample $dB (New-S @{ Now = ($t0 - $i * $hr); PeakMb = 3000 })) }
 [void](Add-NeedSample $dB (New-S @{ Now = ($t0 - $hr); PeakMb = 5000; Command = $cmdA2 }))
-$bytesB = [IO.File]::ReadAllBytes((Join-Path $dB 'needs.json'))
+$entryJson = { param($st, $key) ConvertTo-Json @($st.entries | Where-Object { $_.key -eq $key } | Sort-Object kind) -Depth 10 -Compress }
+$otherBefore = & $entryJson (Get-Store $dB) 'cargo build -p app'
 $script:NeedWarned = $false
-$wB = @(Add-NeedSample $dB (New-S @{ Now = ($t0 - 3 * $day); PeakMb = 700; Command = @('cargo', 'check') }) 3>&1)
-$afterB = [IO.File]::ReadAllBytes((Join-Path $dB 'needs.json'))
-Assert-True (@($wB | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $wB).Count -eq 1 -and "$(Get-Warnings $wB)" -match 'clock is behind the store') 'clock: a sample written 3 days behind the store is dropped with one warning naming the clock'
-Assert-True ($bytesB.Length -eq $afterB.Length -and ([BitConverter]::ToString($bytesB) -ceq [BitConverter]::ToString($afterB))) 'clock: ... and needs.json is byte-identical (4 entries kept, the other key and the estimate too)'
-Assert-Equal @((Get-Store $dB).entries).Count 4 'clock: the four entries of the store are all there'
+$wB = @(Add-NeedSample $dB (New-S @{ Now = ($t0 - 3 * $day); PeakMb = 700 }) 3>&1)
+$stB = Get-Store $dB
+$a1B = @($stB.entries | Where-Object { $_.key -eq 'cargo test -p core --lib' })
+Assert-True (@($wB | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wB).Count -eq 1 -and "$(Get-Warnings $wB)" -match 'clock is behind the store') 'clock: a sample written 3 days behind the store is stored, with one warning naming the clock'
+Assert-True ($a1B.Count -eq 2 -and @($a1B | Where-Object { @($_.samples).Count -eq 1 -and @($_.samples)[0].peakMemMb -eq 700 }).Count -eq 2) 'clock: ... the touched key keeps only the new sample (its three samples from the future are dropped)'
+Assert-True ((& $entryJson $stB 'cargo build -p app') -ceq $otherBefore -and @($stB.entries).Count -eq 4) 'clock: ... every other entry is exactly as it was (4 entries)'
+Assert-True ($stB.swept -le ($t0 - 3 * $day)) 'clock: ... the sweep stamp is not moved forward by the wrong clock (it comes down to it)'
+# a store poisoned by a clock that stepped a year forward and was corrected: the keys that are written heal, the others are left alone (no sweep of the whole store)
+$dP = New-TestRoot; $yr = 365 * $day
+foreach ($i in 3, 2, 1) { [void](Add-NeedSample $dP (New-S @{ Now = ($t0 + $yr - $i * $hr); PeakMb = 3000 })) }
+[void](Add-NeedSample $dP (New-S @{ Now = ($t0 + $yr - $hr); PeakMb = 5000; Command = $cmdA2 }))
+$stP0 = Get-Store $dP; $otherP = & $entryJson $stP0 'cargo build -p app'
+$script:NeedWarned = $false
+$wP = @(Add-NeedSample $dP (New-S @{ Now = $t0; PeakMb = 900 }) 3>&1)
+$stP = Get-Store $dP; $estP = Get-NeedEstimate (Read-NeedStore $dP) 'builder' $kA1 $null $t0
+Assert-True (@($wP | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wP).Count -eq 1 -and $stP0.swept -gt ($t0 + $yr - 4 * $hr)) 'clock: a store with a sweep stamp a year ahead takes the write of a corrected clock, with one warning'
+Assert-True ($null -ne $estP -and $estP.Runs -eq 1 -and $estP.PeakMb -eq 900) 'clock: ... the written key is healed: it learns from the new sample alone'
+Assert-True ((& $entryJson $stP 'cargo build -p app') -ceq $otherP -and @($stP.entries).Count -eq 4 -and $stP.swept -le $t0) 'clock: ... the other key is left exactly as it was (no sweep), and the stamp comes down to this clock'
+$wP2 = @(Add-NeedSample $dP (New-S @{ Now = ($t0 + 1000); PeakMb = 950 }) 3>&1)
+Assert-True (@($wP2 | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wP2).Count -eq 0 -and (Get-NeedEstimate (Read-NeedStore $dP) 'builder' $kA1 $null ($t0 + 1000)).Runs -eq 2) 'clock: ... and the next write of that key is an ordinary one: no warning, two runs'
 # a clock only 2 hours behind is fine (samples are within the day the writer allows)
 $dB2 = New-TestRoot
 [void](Add-NeedSample $dB2 (New-S @{ Now = $t0; PeakMb = 3000 }))
 Assert-True (Add-NeedSample $dB2 (New-S @{ Now = ($t0 - 2 * $hr); PeakMb = 3100 })) 'clock: a clock 2 hours behind the store still writes'
-# a sample of the touched entry past the writer's day, with a sweep stamp that looks fine
+# a sample of the touched entry past the writer's day, with a sweep stamp that looks fine: that entry heals (the sample from the future goes, the new one is stored)
 $dB3 = New-TestRoot
 [void](Add-NeedSample $dB3 (New-S @{ Now = ($t0 + 3 * $day); PeakMb = 3000 }))
 $pB3 = Join-Path $dB3 'needs.json'; [IO.File]::WriteAllText($pB3, ([regex]::Replace([IO.File]::ReadAllText($pB3), '"swept":\d+', '"swept":1')))
-$bytesB3 = [IO.File]::ReadAllBytes($pB3); $script:NeedWarned = $false
+$script:NeedWarned = $false
 $wB3 = @(Add-NeedSample $dB3 (New-S @{ Now = $t0; PeakMb = 800 }) 3>&1)
-Assert-True (@($wB3 | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $wB3).Count -eq 1 -and [BitConverter]::ToString($bytesB3) -ceq [BitConverter]::ToString([IO.File]::ReadAllBytes($pB3))) 'clock: a touched entry that holds a sample past the writer''s day refuses the write too, the file untouched'
+$eB3 = @((Get-Store $dB3).entries)
+Assert-True (@($wB3 | Where-Object { $_ -is [bool] })[0] -eq $true -and (Get-Warnings $wB3).Count -eq 1 -and $eB3.Count -eq 2 -and @($eB3 | Where-Object { @($_.samples).Count -eq 1 -and @($_.samples)[0].peakMemMb -eq 800 }).Count -eq 2) 'clock: a touched entry that holds a sample past the writer''s day drops it, with one warning, and stores the new sample'
 
 # 2: a seed writes with the real clock: an old attempt cannot age out newer live samples or lower an estimate
 $seedClock = $t0 + 12 * $hr

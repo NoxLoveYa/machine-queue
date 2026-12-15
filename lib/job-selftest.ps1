@@ -18,7 +18,7 @@ function Get-FakeProbe([string]$fake, $m) {
     # A file with `ProbeStartTicks` is one probe that never refreshes: ProbeStart stays at that time (every lease admitted after it is "unseen", and no later probe comes to see it).
     $ps = [DateTime]::UtcNow.Ticks
     if ($p -and "$($p.ProbeEvery)" -match '^\d+(\.\d+)?$' -and [double]$p.ProbeEvery -gt 0) { $per = [long]([double]$p.ProbeEvery * 1e7); $ps = $ps - ($ps % $per) }
-    if ($p -and "$($p.ProbeStartTicks)" -match '^\d+$') { $ps = [long]"$($p.ProbeStartTicks)" }
+    if ($p -and "$($p.ProbeStartTicks)" -match '^\d{1,18}$') { $ps = [long]"$($p.ProbeStartTicks)" }
     # CommitFreeGb, MemPressure and Runs (the live runs' use: Id, MemMb, PeakMb, Cores30, RunSec) are the fields the learning briefs read: scripted by the file
     [pscustomobject]@{ Ok = $true; Rustc = "$($p.Rustc)"; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = $busy; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = $m.Name
         MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; PrevCpuPct = "$($p.PrevCpuPct)"; ProbeStart = $ps; CommitFreeGb = "$($p.CommitFreeGb)"; MemPressure = "$($p.MemPressure)"; Runs = @($p.Runs | Where-Object { $_ }) }
@@ -177,11 +177,11 @@ function Invoke-JobSelfTest {
     $wb = "Os = 'windows'; Root = 'C:\mq'; MaxJobs = 1"
     New-SelfTestRoot $root @{ mini = $wk; builder = $wb }
     $gate = "$root\gate.ps1"
-    'param($f); $t = Get-Date; while (-not (Test-Path $f) -and ((Get-Date) - $t).TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }' | Set-Content $gate
+    'param($f); $t = [Diagnostics.Stopwatch]::StartNew(); while (-not (Test-Path $f) -and $t.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 100 }' | Set-Content $gate
     $started = New-Object Collections.ArrayList
     $dynRoots = New-Object Collections.ArrayList
     $log = { if (Test-Path "$root\runs.log") { @(Get-Content "$root\runs.log") } else { @() } }
-    $until = { param([scriptblock]$c, [int]$sec = 60) $t = Get-Date; while (((Get-Date) - $t).TotalSeconds -lt $sec) { if (& $c) { return $true }; Start-Sleep -Milliseconds 100 }; $false }
+    $until = { param([scriptblock]$c, [int]$sec = 60) $t = [Diagnostics.Stopwatch]::StartNew(); while ($t.Elapsed.TotalSeconds -lt $sec) { if (& $c) { return $true }; Start-Sleep -Milliseconds 100 }; $false }
     # a session = one `mq job` process (hidden, output kept)
     $session = {
         param([string]$name, [string]$wt, [string]$class, [string[]]$cmd, [string[]]$extra = @(), [hashtable]$vars = @{}, [string]$fakeDir = '', [bool]$noFake = $false)
@@ -256,9 +256,9 @@ function Invoke-JobSelfTest {
         # the attempt's time limit (3 x the class median + 120 s from the ranking; -Limit overrides it): completed and failed, 124, never retried
         Remove-Item "$root\runs.log"
         $s = & $session 'L' 'L' 'build' @('powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 200') @('-Limit', '4')
-        $t0 = Get-Date
+        $t0 = [Diagnostics.Stopwatch]::StartNew()
         $code = & $finish $s 60
-        Check ("limit: past its limit the job ends as a failure with 124, one attempt, no retry ({0:N0} s)" -f ((Get-Date) - $t0).TotalSeconds) ($code -eq 124 -and (@(& $log) -join ',') -eq 'L|mini|start,L|mini|timeout')
+        Check ("limit: past its limit the job ends as a failure with 124, one attempt, no retry ({0:N0} s)" -f $t0.Elapsed.TotalSeconds) ($code -eq 124 -and (@(& $log) -join ',') -eq 'L|mini|start,L|mini|timeout')
         Check 'journal: exit 124 is outcome limit, state failed, the attempt is `limit`' ((& $jrn 'L').outcome -eq 'limit' -and (& $jrn 'L').exit -eq 124 -and (& $jrn 'L').state -eq 'failed' -and @((& $jrn 'L').attempts)[0].outcome -eq 'limit')
 
         # the limit counts from the command's start: a run that waits 10 s for a slot, then runs 2 s, with -Limit 5, passes
@@ -355,10 +355,10 @@ function Invoke-JobSelfTest {
         Remove-Item "$root\runs.log"
         $s = & $session 'N' 'N' 'build' (& $waitGate 'go3')
         [void](& $until { (& $log) -contains 'N|mini|start' })
-        $t0 = Get-Date
+        $t0 = [Diagnostics.Stopwatch]::StartNew()
         Set-Content "$root\busy\mini" 'now until=2099-01-01T00:00'
         $stopped = & $until { (& $log) -contains 'N|mini|preempted' } 10
-        $secs = ((Get-Date) - $t0).TotalSeconds
+        $secs = $t0.Elapsed.TotalSeconds
         Check ("busy now: mini's job stopped within 10 s ({0:N1} s)" -f $secs) $stopped
         Check 'busy now: the job restarted whole on builder' (& $until { (& $log) -contains 'N|builder|start' })
         New-Item "$root\go3" -ItemType File | Out-Null

@@ -74,7 +74,9 @@ the exact key with 1 usable sample, then the family with 2, then the class table
   entry once and keeps the most recently used ones down to 80% of the limit (so the next writes do not measure again). An entry over 16 KB (a command line of that size) is
   never stored. About 150 entries of 10 samples fill it; a store of short jobs holds the full 1000.
   The age rules and the sweep run on the **writer's clock**, not the sample's time (`Clock` of the sample; the seed, whose attempts are old, passes the real one): an old seeded attempt cannot age
-  out newer samples. A writer whose clock is more than a day behind the store (the `swept` stamp, or a sample of an entry it writes, is further ahead) writes nothing and warns once.
+  out newer samples. A writer whose clock is more than a day behind the store (a sample of an entry it writes, or the `swept` stamp, is further ahead) never sweeps the store for it: in the entries it writes it drops the samples dated past its day
+  (one warning names them and the clock), stores its new sample, and leaves every other entry as it is, so a key that a forward step of the clock poisoned heals when it is written and the loss is that one key's
+  history. The `swept` stamp is brought down to the writer's clock when it is more than a day ahead; the sweep (once an hour) drops samples by age and window only, never for their date.
   A lock that cannot be opened (no access) and any other failure of a write are warned once too: the sample is lost, the queue goes on.
   **The age limit is not a promise to readers.** The age of samples is checked for the entries a write touches, and over the whole store only once an hour (the sweep
   runs on a write, never on a read), so the file may hold samples older than `MaxAgeDays` (an entry nobody ran for weeks, until the next sweep): **a reader filters by
