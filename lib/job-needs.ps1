@@ -340,7 +340,7 @@ function Enter-NeedLock([string]$Dir, [double]$Seconds = 2) {
     $until = [DateTime]::UtcNow.AddSeconds($Seconds); $waited = $false
     while ($true) {
         try { return (New-Object IO.FileStream (Join-Path $Dir 'needs.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
-        catch [IO.DirectoryNotFoundException], [UnauthorizedAccessException] { return $null }      # no folder, no access: lasting, not a lock held by somebody
+        catch [IO.DirectoryNotFoundException], [UnauthorizedAccessException] { Write-NeedWarning "cannot open $(Join-Path $Dir 'needs.lock') ($($_.Exception.Message)): the sample is dropped, learning stops until it can"; return $null }      # no folder, no access: lasting, not a lock held by somebody
         catch [IO.IOException] { if (-not $waited) { $waited = $true; Invoke-NeedHook 'lock-wait' $Dir } }
         if ([DateTime]::UtcNow -ge $until) { return $null }
         Start-Sleep -Milliseconds 50
@@ -379,7 +379,7 @@ function Initialize-NeedWriter($sample) {
 
 # Adds the sample of one attempt to the entry of its exact key and to the entry of its family key (docs/needs.md). $Sample: Machine (name), Os,
 # Class, Command, Worktree (the path), Config (Get-NeedKeyConfig; also Window, MaxAgeDays, MaxEntries, MaxBytes), Outcome (ok, failed, limit, infra, stopped), Sec (the
-# command's seconds), PeakMb, AvgCores, PeakCores, CpuSec; optional Key (@{ Exact; Family }, else computed), Now (epoch ms), LockSeconds, MemGb (the machine's memory: a peak
+# command's seconds), PeakMb, AvgCores, PeakCores, CpuSec; optional Key (@{ Exact; Family }, else computed), Now (epoch ms: the sample's time), Clock (the writer's clock for the age rules, default Now; the seed sets the real one), LockSeconds, MemGb (the machine's memory: a peak
 # above 2 x MemGb is dropped with one warning, it is a measuring error). Returns $true when it was stored.
 # It stores only a usable sample: a measured peak, 2 s or more, and an outcome that counts: `ok` always, `failed` and `limit` only when the peak is above every one
 # the entry holds (a test that fails in 6 s must not drag down the figures of the 2-minute run), `infra` and `stopped` never. It never throws: no lock in 2 s, a
@@ -408,13 +408,14 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
                 $lockSec = if ($s.LockSeconds) { [double]$s.LockSeconds } else { $lim.LockSeconds }
             }
             $now = if ($s.Now) { [long]$s.Now } else { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+            $clock = if ($s.Clock) { [long]$s.Clock } else { $now }      # (the writer's clock, apart from the sample's time: a seeded attempt is old, the clock is not)
             $sample = ConvertTo-NeedDict ([ordered]@{ t = $now; outcome = $outcome; sec = [int][Math]::Round($sec); peakMemMb = $peak
                 avgCores = [Math]::Round([Math]::Max(0.0, [double]$s.AvgCores), 2); peakCores = [Math]::Round([Math]::Max(0.0, [double]$s.PeakCores), 2); cpuSec = [Math]::Round([Math]::Max(0.0, [double]$s.CpuSec), 2) })
-            [void]$items.Add(@{ Machine = "$($s.Machine)"; Class = "$($s.Class)"; Key = $key; Now = $now; Outcome = $outcome; Peak = $peak; Sample = $sample })
+            [void]$items.Add(@{ Machine = "$($s.Machine)"; Class = "$($s.Class)"; Key = $key; Now = $now; Clock = $clock; Outcome = $outcome; Peak = $peak; Sample = $sample })
         }
         if ($absurd) { Write-Warning "needs: dropped $absurd sample(s) with a peak above 2 x the machine's memory (the largest: $absurdTop MB on a machine with $absurdCap GB)" }
         if (-not $items.Count) { return 0 }
-        $now = [long]($items | ForEach-Object { $_.Now } | Measure-Object -Maximum).Maximum      # (the clock of the age rules below: the newest sample's)
+        $now = [long]($items | ForEach-Object { $_.Clock } | Measure-Object -Maximum).Maximum      # (the clock of the age rules below: the writer's, else the newest sample's)
         Initialize-NeedWriter $items[0].Sample      # (what a fresh process pays once, before the lock: the assembly and the first run of each step)
         $lock = Enter-NeedLock $Dir $lockSec
         if (-not $lock) { return 0 }
@@ -444,6 +445,23 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
             $touched = New-Object Collections.ArrayList
             $stored = 0
             $newest = $now + $script:NeedFutureMs      # (a sample further ahead than a day is from a clock that stepped forward: never kept, it would stay "the latest")
+            # A store that is ahead of this writer's clock by more than a day (the sweep stamp, or a sample of an entry this write touches) means THIS clock is wrong (stepped back): nothing is
+            # changed. The sweep and the trim would drop every sample "from the future" of the whole store; the readers skip those samples alone, and they count again when the clock is right.
+            $ahead = $swept -gt $newest
+            if (-not $ahead) {
+                foreach ($it in $items) {
+                    foreach ($kind in 'exact', 'family') {
+                        $kv = if ($kind -eq 'exact') { "$($it.Key.Exact)" } else { "$($it.Key.Family)" }
+                        if (-not $kv) { continue }
+                        $en = $index[$it.Machine + $script:NeedSep + $kind + $script:NeedSep + $kv]
+                        if (-not $en) { continue }
+                        foreach ($x in @($en['samples'])) { $xt = ConvertTo-NeedNumber (Get-NeedValue $x 't'); if ($null -ne $xt -and -not [double]::IsNaN($xt) -and $xt -gt $newest) { $ahead = $true; break } }
+                        if ($ahead) { break }
+                    }
+                    if ($ahead) { break }
+                }
+            }
+            if ($ahead) { Write-NeedWarning "the clock is behind the store (swept $swept, now $now): sample dropped"; return 0 }
             foreach ($it in $items) {
                 $key = $it.Key; $outcome = $it.Outcome; $peak = $it.Peak; $itAdded = $false
                 $targets = @(, @('exact', "$($key.Exact)")); if ("$($key.Family)") { $targets += , @('family', "$($key.Family)") }
@@ -497,7 +515,11 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
             $hit = $script:NeedStoreCache[$path]; if ($hit) { $hit.Stamp = '' }      # (read again next time; the last store stays for a reader that finds the file busy)
             return $(if ($touched.Count -gt 0) { $stored } else { 0 })
         } finally { $lock.Dispose(); if ($tmp) { try { [IO.File]::Delete($tmp) } catch { } } }
-    } catch { $script:NeedLastError = "$($_.Exception.Message) at $($_.InvocationInfo.PositionMessage)"; return 0 }
+    } catch {
+        $script:NeedLastError = "$($_.Exception.Message) at $($_.InvocationInfo.PositionMessage)"
+        try { Write-NeedWarning "a sample could not be stored ($($_.Exception.Message)): learning is off until it can" } catch { }      # (never throws, but never silent: a full disk or a lock that cannot be made stops the learning)
+        return 0
+    }
 }
 
 # ---- the estimate: what a command will reserve, from what it used before (docs/scheduler.md, "Learned reservations") ----
@@ -606,7 +628,8 @@ function Get-NeedEstimate($Store, [string]$Machine, $Key, $Learn = $null, [long]
 # adds nothing the second time. An attempt the runner measured (it carries cpuSec / avgCores) was sampled live when it ended, so it is not imported; any other is skipped when its exact
 # entry in the STORE holds a sample with the same peak that ended within 5 s of it (one already imported, or a live one whose clock differs a little from the journal's). Attempts of the
 # same batch never count against each other: two runs with the same peak minutes apart are two runs. All the samples are written in one locked batch. Returns the number of samples added.
-function Import-NeedSeed([string]$Dir, [object[]]$Entries, $Machines, $Config) {
+function Import-NeedSeed([string]$Dir, [object[]]$Entries, $Machines, $Config, [long]$Now = 0) {
+    $clock = if ($Now -gt 0) { $Now } else { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }      # (the writer's clock for the age rules; $Now: the tests' fixed one)
     $have = @{}      # machine, exact key -> the samples (t, peak) the store holds, and the ones queued here
     $note = { param($id, $t, $p) if (-not $have.ContainsKey($id)) { $have[$id] = New-Object Collections.ArrayList }; [void]$have[$id].Add(@($t, $p)) }
     $store = Read-NeedStore $Dir
@@ -624,8 +647,9 @@ function Import-NeedSeed([string]$Dir, [object[]]$Entries, $Machines, $Config) {
         $words = @("$($e.command)" -split '\s+' | Where-Object { $_ })
         if (-not $words.Count) { continue }
         foreach ($a in @($e.attempts)) {
-            $ended = Get-NeedValue $a 'ended'; $started = Get-NeedValue $a 'started'; $peakMb = Get-NeedValue $a 'peakMemMb'
-            if (-not $ended -or -not $started -or -not $peakMb -or [long]$peakMb -le 0 -or "$(Get-NeedValue $a 'outcome')" -notin 'ok', 'failed', 'limit') { continue }
+            # (one attempt with a field that is no number, a hand-edited journal, is skipped alone: the rest of the seed counts)
+            $ended = ConvertTo-NeedNumber (Get-NeedValue $a 'ended'); $started = ConvertTo-NeedNumber (Get-NeedValue $a 'started'); $peakMb = ConvertTo-NeedNumber (Get-NeedValue $a 'peakMemMb')
+            if (-not $ended -or -not $started -or -not $peakMb -or [double]::IsNaN($ended) -or [double]::IsNaN($started) -or [double]::IsNaN($peakMb) -or [long]$peakMb -le 0 -or "$(Get-NeedValue $a 'outcome')" -notin 'ok', 'failed', 'limit') { continue }
             if ($null -ne (Get-NeedValue $a 'cpuSec') -or $null -ne (Get-NeedValue $a 'avgCores')) { continue }      # (measured: Add-NeedSample took it when the attempt ended)
             $mn = "$(Get-NeedValue $a 'machine')"
             $m = $null; if ($Machines -and $Machines.ContainsKey($mn)) { $m = $Machines[$mn] }
@@ -638,7 +662,7 @@ function Import-NeedSeed([string]$Dir, [object[]]$Entries, $Machines, $Config) {
             if ($have.ContainsKey($id)) { foreach ($h in $have[$id]) { if ([Math]::Abs([double]$h[0] - [double][long]$ended) -le 5000 -and [double]$h[1] -eq [double][long]$peakMb) { $dup = $true; break } } }
             if ($dup) { continue }
             [void]$batch.Add(@{ Machine = $mn; Os = $kc.Os; Class = "$($e.class)"; Command = $words; Config = $Config; Key = $key; Outcome = "$(Get-NeedValue $a 'outcome')"; MemGb = (Get-MachineProp $m 'MemGb')
-                Sec = ([long]$ended - [long]$started) / 1000.0; PeakMb = [long]$peakMb; AvgCores = 0.0; PeakCores = 0.0; CpuSec = 0.0; Now = [long]$ended })
+                Sec = ([long]$ended - [long]$started) / 1000.0; PeakMb = [long]$peakMb; AvgCores = 0.0; PeakCores = 0.0; CpuSec = 0.0; Now = [long]$ended; Clock = $clock })
             # (the batch is not noted: two runs of one command with the same peak a few minutes apart are two runs; only what the store held before can be the same attempt)
         }
     }

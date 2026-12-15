@@ -82,7 +82,7 @@ no entry for any enabled machine fails at once with exit 3 ([Jobs that can never
 - `Get-MachineFree`: reachable, a busy flag file (`drain` or `now`, optional `until=`; a flag with no `until=` has no end and is permanent, like a disable with no end), the toolchain (when the project sets `Toolchain`, the probe's must equal the controller's), disk, AC power,
   "Free" is binary. There is **no CPU rule for jobs that share a machine**: `Free.CpuIdle` (a machine over it with none of our jobs was not free) is gone, because what the CPU does beyond our jobs is already taken off the thread
   room (`foreign` below) and a saturated machine is stopped by the CPU-full gate (`CpuFullPct`, two probes in a row). A `CpuIdle` key in an old ranking file is read without error, ignored, and `mq job -Status` warns.
-  A job that needs the **whole machine** (an `Exclusive` class, or a clamped need) keeps one CPU rule: `Free.ExclusiveCpuIdle` (default 30; 101 or more = off). It does not start while the **foreign** CPU is at
+  A job of an **`Exclusive` class** (the whole machine, its timings stay as measured) keeps one CPU rule: `Free.ExclusiveCpuIdle` (default 30; 101 or more = off). A learned need that is only clamped to the whole machine (above an empty machine's room) takes all the memory, waits for the machine to be free of our jobs and for a heavy run to end, but has **no CPU rule**: it measures nothing. An exclusive job does not start while the **foreign** CPU is at
   or over it (`cpu 40 % (exclusive needs under 30)`), because it measures the machine (a timing run's limits are 10-15 ms) and a foreign load makes that wrong. The foreign CPU is the room's `ForeignCpuPct`:
   the probe's CPU less what the seen leases, the leases closed after the probe started, the orphans and a heavy run explain (the `foreign` term below, as a percent of the CPUs). A seen lease is
   explained by the larger of its run line's 30-s mean (`Cores30`) and its reservation (the probe is a 2-s sample: our own burst is not foreign). With **no CPU count** (neither `Threads` nor the
@@ -121,12 +121,15 @@ The class table is the **first-run guess**. After a command has run on a machine
   would reserve for the cached one and let the cold one run out of memory.
   `MemGb = round_up_0.1(est x (1 + MemMarginPct) + MemPlusGb)`, the margin doubled below 3 samples, at least `MemMinGb`. A heavier run raises it at once; it falls only as the heavy run leaves
   the window (10 runs, 30 days). A failed or limit run counts only when it raised the peak (the store keeps it only then). A sample dated more than a day ahead of now (a clock that stepped
-  forward) and one with a field that is no number are skipped, here and by the writer.
+  forward) and one with a field that is no number are skipped, here and by the writer. A writer whose own clock is more than a day behind the store (the sweep stamp or a sample of
+  the entries it writes is further ahead) writes nothing, warns once (`the clock is behind the store`) and loses only its sample: the store is never swept by a wrong clock.
+  `Window` is at most 1000 and `MaxAgeDays` at most 3650: a larger value is cut to that and learning stays on.
 - Threads: `ceil(p75(avgCores) x (1 + CoresMarginPct))`, at least 1, over the samples that measured cores. The **grant** (what `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` are set to) is not learned: it
   stays the class's own setting (`Share` or `Threads`; a class with no `Needs` entry has `Jobs.Default`'s: **2 threads unless the ranking says otherwise, and that count is the grant as well as the
   reservation**). With the cargo preset `mq job -Status` warns for such a class: `class X has no Needs entry: it reserves and is granted Jobs.Default (2 threads)`; a class that lists only the dispatcher (no resource model, Grant 0) does not warn; give the class a `Needs` entry to
   size it. The lease's `threads` is the reservation; `grant` is the grant (a lease without it, an older queue version's, grants its `threads`).
-- A learned value may exceed the class table. A need above what an empty machine has room for is clamped to it and becomes `Whole`, as before. An exclusive class skips all of this: the whole
+- A learned value may exceed the class table. A need above what an empty machine has room for is clamped to it and becomes `Whole`, as before (it waits for an empty machine, but only an
+  `Exclusive` class also waits for a CPU under `Free.ExclusiveCpuIdle`). An exclusive class skips all of this: the whole
   machine, and its start floor (`MinMemGb`) stays the table's.
 - The ticket carries the learning key (`NeedKey`, `Get-TicketNeedKeys`), so every dispatcher that reads it looks the same history up; `Get-TicketNeed` is `Get-JobNeed` with the estimate of that key
   from `Ranking.NeedStore` (the store, read once per poll and again under the admission lock).

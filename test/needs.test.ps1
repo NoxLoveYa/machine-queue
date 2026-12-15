@@ -595,12 +595,12 @@ $rk.Presets = @('cargo'); $rk.NeedKey = @{ Wrappers = @('run-in-session.ps1') }
 $mDesk = New-DispatcherMachine $rk 'C:\work\app'
 $exr = Expand-RankingForMachines $rk @($mBuilder)
 $pUp = { $n = [DateTime]::UtcNow.Ticks; [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 32; CpuPct = 5; Busy = 'none'; Ac = 'yes'; Runners = 0; Time = $n; DownSince = 0 } }
-function Invoke-Loop([string]$name, [object]$result, [string[]]$command = @('cargo', 'test', '-p', 'core', '--lib')) {
+function Invoke-Loop([string]$name, [object]$result, [string[]]$command = @('cargo', 'test', '-p', 'core', '--lib'), $builder = $mBuilder, $probe = $pUp) {
     $qd = Join-Path (New-TestRoot) "q-$name"
     $say = { param($s) }
     $att = { param($m, $cmd, $ticket, $runId, $need, $placement) $result }.GetNewClosure()
-    $ctx = @{ Dir = $qd; Worktree = "w-$name"; WorktreePath = 'E:\proj\app-wt-a'; Class = 'prepared'; Command = $command; Machines = @($mBuilder, $mDesk); Ranking = $exr; Toolchain = 'R'; Now = { Get-Date }
-        Probe = $pUp; Attempt = $att; Say = $say; PollMs = 20; Group = ''; Only = ''; IdleMs = 0; RetryPauseMs = 0; Pinned = @() }
+    $ctx = @{ Dir = $qd; Worktree = "w-$name"; WorktreePath = 'E:\proj\app-wt-a'; Class = 'prepared'; Command = $command; Machines = @($builder, $mDesk); Ranking = $exr; Toolchain = 'R'; Now = { Get-Date }
+        Probe = $probe; Attempt = $att; Say = $say; PollMs = 20; Group = ''; Only = ''; IdleMs = 0; RetryPauseMs = 0; Pinned = @() }
     $code = [int]@(Invoke-JobQueue $ctx)[-1]
     @{ Code = $code; Dir = $qd }
 }
@@ -651,9 +651,10 @@ Assert-Equal (Gb (Est $serF)) 0.7 'estimate: a sample dated a year ahead is not 
 Assert-Equal (Gb (Est @((New-Smp 900 1.0 ($t0 + 5000)), (New-Smp 5000 1.0 ($nowE + 2 * $day))))) 1.5 'estimate: a sample two days ahead of now is dropped, one inside the day is kept'
 $dFut = New-TestRoot
 Write-Fixture $dFut @((New-FixEntry 'cargo test -p core --lib' @((New-FixSample ($t0 + 365 * $day) 8000), (New-FixSample ($t0 - 6000) 400)) ($t0 - 1000)), (New-FixEntry 'cargo build' @((New-FixSample ($t0 + 365 * $day) 9000), (New-FixSample ($t0 - 2000) 700)) ($t0 - 2000)))
-Assert-True (Add-NeedSample $dFut (New-S @{ Now = $t0 })) 'future samples: the write succeeds'
-$fe = @((Get-Store $dFut).entries)
-Assert-True ((@(@($fe | Where-Object { $_.key -eq 'cargo test -p core --lib' -and $_.kind -eq 'exact' }).samples | ForEach-Object { $_.peakMemMb }) -join ',') -eq '400,800' -and (@(@($fe | Where-Object { $_.key -eq 'cargo build' }).samples | ForEach-Object { $_.peakMemMb }) -join ',') -eq '700') 'future samples: the writer drops them from the entry it touched and, in the first sweep, from the one it did not'
+$bytesFut = [IO.File]::ReadAllBytes((Join-Path $dFut 'needs.json')); $script:NeedWarned = $false
+$wFut = @(Add-NeedSample $dFut (New-S @{ Now = $t0 }) 3>&1)
+Assert-True (@($wFut | Where-Object { $_ -is [bool] })[0] -eq $false -and @($wFut | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 1) 'future samples (A4): a write whose touched entry holds a sample a year ahead is refused with one warning (the clock may be the wrong one), nothing is changed'
+Assert-True ([BitConverter]::ToString($bytesFut) -ceq [BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $dFut 'needs.json')))) 'future samples (A4): the store is byte-identical, the readers skip the samples a year ahead alone'
 # L4: a sample whose number is junk is skipped alone; the entry still gives an estimate and nothing throws
 $smpJ = New-Smp 5000 1.0 ($t0 + 9000); $smpJ.avgCores = 'abc'
 $smpJ2 = New-Smp 6000 1.0 ($t0 + 9500); $smpJ2.sec = 'x'
@@ -771,7 +772,7 @@ Assert-True (-not ($wa | Where-Object { $_ -is [bool] -and $_ }) -and -not (Test
 Assert-True (Add-NeedSample $dA (New-S @{ PeakMb = 40000; MemGb = 27 })) 'absurd peak: 40000 MB on a 27 GB machine (under 2 x) is stored'
 Assert-True (-not (Add-NeedSample $dA (New-S @{ Now = ($t0 + 1000); PeakMb = 55297; MemGb = 27 }) 3>$null)) 'absurd peak: one MB over 2 x 27 GB is dropped'
 $dA2 = New-TestRoot
-Assert-True (Add-NeedSample $dA2 (New-S @{ PeakMb = 65536 })) 'absurd peak: a machine with no known memory has no bound (nothing to compare with)'
+Assert-True (Add-NeedSample $dA2 (New-S @{ PeakMb = 65536 })) 'absurd peak: a sample that carries no MemGb has no bound (nothing to compare with; the queue and mq remote pass the machines file''s MemGb, else the probe''s MemTotalGb: see the probe case below)'
 
 # -Seed: the journal's peaks become samples (memory only), once
 $dS = New-TestRoot
@@ -782,11 +783,12 @@ $jEntries = @(
     [pscustomobject]@{ kind = 'group'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @() },
     [pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @((& $jAtt 'desktop' 'ok' 700), (& $jAtt 'gone' 'ok' 700), (& $jAtt 'builder' 'ok' 0)) })
 $seedCfg = @{ Presets = @('cargo') }
+$seedNow = $t0 + 12 * 3600000      # (the seed's writer clock, fixed: the samples here are dated near $t0)
 $seedMachines = @{ builder = $mBuilder; desktop = $mDesk }
-Assert-Equal (Import-NeedSeed $dS $jEntries $seedMachines $seedCfg) 1 'seed: one sample: the finished attempt with a peak on a measured machine (infra, no peak, the dispatcher, an unknown machine and a group are not)'
+Assert-Equal (Import-NeedSeed $dS $jEntries $seedMachines $seedCfg $seedNow) 1 'seed: one sample: the finished attempt with a peak on a measured machine (infra, no peak, the dispatcher, an unknown machine and a group are not)'
 $sd = Get-Store $dS; $sdx = @($sd.entries | Where-Object kind -eq 'exact')[0]
 Assert-True ($sdx.key -ceq 'cargo test -p core --lib' -and @($sdx.samples)[0].peakMemMb -eq 900 -and @($sdx.samples)[0].sec -eq 60 -and @($sdx.samples)[0].avgCores -eq 0 -and @($sdx.samples)[0].t -eq ($jt + 60000)) 'seed: under the command''s key, 900 MB, 60 s, no cores, at the time the attempt ended'
-Assert-Equal (Import-NeedSeed $dS $jEntries $seedMachines $seedCfg) 0 'seed: a second import adds nothing'
+Assert-Equal (Import-NeedSeed $dS $jEntries $seedMachines $seedCfg $seedNow) 0 'seed: a second import adds nothing'
 $eSeed = Get-NeedEstimate (Read-NeedStore $dS) 'builder' $ek $null ($jt + 120000)
 Assert-True ($eSeed.Runs -eq 1 -and $eSeed.Cores -eq 0 -and (Gb $eSeed) -eq 1.5) 'seed: the estimate counts it on day one (900 MB: 1.5 GB), with no cores (the grant stands)'
 
@@ -796,32 +798,32 @@ $jOne = { param($att) @([pscustomobject]@{ kind = 'test'; class = 'unit'; comman
 $attS = { param($peak = 900, $extra = @{}) $o = [ordered]@{ machine = 'builder'; started = ($endS - 60000); ended = $endS; outcome = 'ok'; peakMemMb = $peak }; foreach ($k in $extra.Keys) { $o[$k] = $extra[$k] }; [pscustomobject]$o }
 $dM3 = New-TestRoot
 [void](Add-NeedSample $dM3 (New-S @{ Now = ($endS + 1500); PeakMb = 900; Sec = 58; CpuSec = 58 }))
-Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 900)) $seedMachines $seedCfg) 0 'seed: a live sample 1.5 s after the attempt''s end, the same peak: the attempt is that run, nothing is added'
-Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 900 @{ cpuSec = 58; avgCores = 1 })) $seedMachines $seedCfg) 0 'seed: an attempt that carries cpuSec / avgCores was sampled live by the runner: not imported'
+Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 900)) $seedMachines $seedCfg $seedNow) 0 'seed: a live sample 1.5 s after the attempt''s end, the same peak: the attempt is that run, nothing is added'
+Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 900 @{ cpuSec = 58; avgCores = 1 })) $seedMachines $seedCfg $seedNow) 0 'seed: an attempt that carries cpuSec / avgCores was sampled live by the runner: not imported'
 $dM3b = New-TestRoot
-Assert-Equal (Import-NeedSeed $dM3b (& $jOne (& $attS 900 @{ cpuSec = 58; avgCores = 1 })) $seedMachines $seedCfg) 0 'seed: a measured attempt is skipped even when the store has nothing of it'
-Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 1500)) $seedMachines $seedCfg) 1 'seed: another peak at the same time is another run: it is added'
+Assert-Equal (Import-NeedSeed $dM3b (& $jOne (& $attS 900 @{ cpuSec = 58; avgCores = 1 })) $seedMachines $seedCfg $seedNow) 0 'seed: a measured attempt is skipped even when the store has nothing of it'
+Assert-Equal (Import-NeedSeed $dM3 (& $jOne (& $attS 1500)) $seedMachines $seedCfg $seedNow) 1 'seed: another peak at the same time is another run: it is added'
 $dM3c = New-TestRoot
 [void](Add-NeedSample $dM3c (New-S @{ Now = ($endS + 11 * 60000); PeakMb = 900; Sec = 58 }))
-Assert-Equal (Import-NeedSeed $dM3c (& $jOne (& $attS 900)) $seedMachines $seedCfg) 1 'seed: a sample of the same peak 11 minutes away is another run'
+Assert-Equal (Import-NeedSeed $dM3c (& $jOne (& $attS 900)) $seedMachines $seedCfg $seedNow) 1 'seed: a sample of the same peak 11 minutes away is another run'
 # N2: all the samples of a seed are written under one lock
 $dN2 = New-TestRoot
 $jMany = @(1..5 | ForEach-Object { [pscustomobject]@{ kind = 'test'; class = 'unit'; command = "cargo test -p crate$_ --lib"; attempts = @([pscustomobject]@{ machine = 'builder'; started = ($endS - 60000); ended = ($endS + $_); outcome = 'ok'; peakMemMb = (500 + $_) }, [pscustomobject]@{ machine = 'builder'; started = ($endS - 60000); ended = ($endS + 3600000 + $_); outcome = 'ok'; peakMemMb = (700 + $_) }) } })
 $script:locks = 0; $script:NeedHook = { param($n, $a) if ($n -eq 'locked') { $script:locks++ } }
-$gotN2 = Import-NeedSeed $dN2 $jMany $seedMachines $seedCfg
+$gotN2 = Import-NeedSeed $dN2 $jMany $seedMachines $seedCfg $seedNow
 $script:NeedHook = $null
 Assert-True ($gotN2 -eq 10 -and $script:locks -eq 1 -and @((Get-Store $dN2).entries | Where-Object kind -eq 'exact').Count -eq 5) 'seed: ten attempts of five commands are stored in one locked write (one lock, ten samples)'
-Assert-Equal (Import-NeedSeed $dN2 $jMany $seedMachines $seedCfg) 0 'seed: and a second import still adds nothing'
+Assert-Equal (Import-NeedSeed $dN2 $jMany $seedMachines $seedCfg $seedNow) 0 'seed: and a second import still adds nothing'
 # runs of one command with the same peak minutes apart are different runs: the batch never dedupes against itself (only the store's samples count)
 $dSame = New-TestRoot
 $jSame = @(1..10 | ForEach-Object { [pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @([pscustomobject]@{ machine = 'builder'; started = ($endS + $_ * 120000 - 60000); ended = ($endS + $_ * 120000); outcome = 'ok'; peakMemMb = 900 }) } })
-Assert-Equal (Import-NeedSeed $dSame $jSame $seedMachines $seedCfg) 10 'seed: ten runs with the same peak 2 min apart import ten samples (a 10 min window gave 6)'
+Assert-Equal (Import-NeedSeed $dSame $jSame $seedMachines $seedCfg $seedNow) 10 'seed: ten runs with the same peak 2 min apart import ten samples (a 10 min window gave 6)'
 Assert-Equal @(@((Get-Store $dSame).entries | Where-Object kind -eq 'exact')[0].samples).Count 10 'seed: and all ten are in the store'
-Assert-Equal (Import-NeedSeed $dSame $jSame $seedMachines $seedCfg) 0 'seed: a second import of the ten adds nothing'
+Assert-Equal (Import-NeedSeed $dSame $jSame $seedMachines $seedCfg $seedNow) 0 'seed: a second import of the ten adds nothing'
 # a seeded attempt of a machine with a known memory: a junk peak (64 GB on a 32 GB builder) is dropped by the writer
 $dJunk = New-TestRoot
 $jJunk = & $jOne ([pscustomobject]@{ machine = 'builder'; started = ($endS - 60000); ended = $endS; outcome = 'ok'; peakMemMb = 70000 })
-Assert-Equal (Import-NeedSeed $dJunk $jJunk $seedMachines $seedCfg 3>$null) 0 'seed: a peak above 2 x the machine''s memory (70000 MB on 32 GB) is not imported'
+Assert-Equal (Import-NeedSeed $dJunk $jJunk $seedMachines $seedCfg $seedNow 3>$null) 0 'seed: a peak above 2 x the machine''s memory (70000 MB on 32 GB) is not imported'
 
 # N1: the estimate cache is keyed by the knobs too
 $dN1 = New-TestRoot
@@ -831,5 +833,90 @@ $gb1 = (Get-TicketEstimate $tkN $mBuilder $rkK).MemGb
 $rkK2 = @{} + $rkK; $rkK2.Jobs = @{} + $rk.Jobs; $rkK2.Jobs.Learn = @{ MemPlusGb = 4 }
 $gb2 = (Get-TicketEstimate $tkN $mBuilder $rkK2).MemGb
 Assert-True ($gb2 -gt $gb1 + 3.5 -and (Get-TicketEstimate $tkN $mBuilder $rkK).MemGb -eq $gb1) 'estimate cache: the same store and key under other Learn knobs (MemPlusGb 4) is a new answer, and the first ranking still gets its own'
+
+# ---- A4: the release audit of the needs and the learned sizing ----
+$hr = 3600000L
+$kA1 = @{ Exact = 'cargo test -p core --lib'; Family = 'cargo test -p core --lib' }
+$cmdA2 = @('cargo', 'build', '-p', 'app'); $kA2 = @{ Exact = 'cargo build -p app'; Family = 'cargo build -p app' }
+function Get-Warnings($out) { @($out | Where-Object { $_ -is [Management.Automation.WarningRecord] }) }
+
+# 1: a writer whose clock is days behind the store changes nothing (the sweep used to drop every sample "from the future" of every entry)
+$dB = New-TestRoot
+foreach ($i in 3, 2, 1) { [void](Add-NeedSample $dB (New-S @{ Now = ($t0 - $i * $hr); PeakMb = 3000 })) }
+[void](Add-NeedSample $dB (New-S @{ Now = ($t0 - $hr); PeakMb = 5000; Command = $cmdA2 }))
+$bytesB = [IO.File]::ReadAllBytes((Join-Path $dB 'needs.json'))
+$script:NeedWarned = $false
+$wB = @(Add-NeedSample $dB (New-S @{ Now = ($t0 - 3 * $day); PeakMb = 700; Command = @('cargo', 'check') }) 3>&1)
+$afterB = [IO.File]::ReadAllBytes((Join-Path $dB 'needs.json'))
+Assert-True (@($wB | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $wB).Count -eq 1 -and "$(Get-Warnings $wB)" -match 'clock is behind the store') 'clock: a sample written 3 days behind the store is dropped with one warning naming the clock'
+Assert-True ($bytesB.Length -eq $afterB.Length -and ([BitConverter]::ToString($bytesB) -ceq [BitConverter]::ToString($afterB))) 'clock: ... and needs.json is byte-identical (4 entries kept, the other key and the estimate too)'
+Assert-Equal @((Get-Store $dB).entries).Count 4 'clock: the four entries of the store are all there'
+# a clock only 2 hours behind is fine (samples are within the day the writer allows)
+$dB2 = New-TestRoot
+[void](Add-NeedSample $dB2 (New-S @{ Now = $t0; PeakMb = 3000 }))
+Assert-True (Add-NeedSample $dB2 (New-S @{ Now = ($t0 - 2 * $hr); PeakMb = 3100 })) 'clock: a clock 2 hours behind the store still writes'
+# a sample of the touched entry past the writer's day, with a sweep stamp that looks fine
+$dB3 = New-TestRoot
+[void](Add-NeedSample $dB3 (New-S @{ Now = ($t0 + 3 * $day); PeakMb = 3000 }))
+$pB3 = Join-Path $dB3 'needs.json'; [IO.File]::WriteAllText($pB3, ([regex]::Replace([IO.File]::ReadAllText($pB3), '"swept":\d+', '"swept":1')))
+$bytesB3 = [IO.File]::ReadAllBytes($pB3); $script:NeedWarned = $false
+$wB3 = @(Add-NeedSample $dB3 (New-S @{ Now = $t0; PeakMb = 800 }) 3>&1)
+Assert-True (@($wB3 | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $wB3).Count -eq 1 -and [BitConverter]::ToString($bytesB3) -ceq [BitConverter]::ToString([IO.File]::ReadAllBytes($pB3))) 'clock: a touched entry that holds a sample past the writer''s day refuses the write too, the file untouched'
+
+# 2: a seed writes with the real clock: an old attempt cannot age out newer live samples or lower an estimate
+$seedClock = $t0 + 12 * $hr
+$dA = New-TestRoot
+foreach ($i in 3, 2, 1) { [void](Add-NeedSample $dA (New-S @{ Now = ($seedClock - $i * $hr); PeakMb = 3000 })) }
+[void](Add-NeedSample $dA (New-S @{ Now = ($seedClock - $hr); PeakMb = 5000; Command = $cmdA2 }))
+$estA0 = Get-NeedEstimate (Read-NeedStore $dA) 'builder' $kA1 $null $seedClock
+$oldAtt = [pscustomobject]@{ machine = 'builder'; started = ($seedClock - 10 * $day - 60000); ended = ($seedClock - 10 * $day); outcome = 'ok'; peakMemMb = 900 }
+$gotA = Import-NeedSeed $dA @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @($oldAtt) }) $seedMachines $seedCfg $seedClock
+$stA = Read-NeedStore $dA
+$estA1 = Get-NeedEstimate $stA 'builder' $kA1 $null $seedClock; $estA2 = Get-NeedEstimate $stA 'builder' $kA2 $null $seedClock
+Assert-True ($gotA -eq 1 -and $estA0.MemGb -eq 3.8 -and $estA1.MemGb -eq 3.8 -and $estA1.Runs -eq 4 -and $null -ne $estA2 -and $estA2.PeakMb -eq 5000) 'seed: one 10-day-old attempt beside 3 live runs of 3000 MB: the live samples stay, the estimate stays 3.8 GB (4 runs), the other key is still there'
+Assert-Equal @((Get-Store $dA).entries).Count 4 'seed: no entry of the store was swept away'
+# a seed older than MaxAgeDays (by the writer's clock) is not stored at all
+$dA2 = New-TestRoot
+$ancient = [pscustomobject]@{ machine = 'builder'; started = ($seedClock - 40 * $day - 60000); ended = ($seedClock - 40 * $day); outcome = 'ok'; peakMemMb = 900 }
+Assert-Equal (Import-NeedSeed $dA2 @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @($ancient) }) $seedMachines $seedCfg $seedClock) 0 'seed: an attempt older than MaxAgeDays at the writer''s clock is no sample'
+
+# 3: a lock that cannot be opened is said once, not silent
+$dL = New-TestRoot
+$lockFile = Join-Path $dL 'needs.lock'; [IO.File]::WriteAllText($lockFile, ''); [IO.File]::SetAttributes($lockFile, [IO.FileAttributes]::ReadOnly)
+$script:NeedWarned = $false
+$wL = @(Add-NeedSample $dL (New-S) 3>&1)
+[IO.File]::SetAttributes($lockFile, [IO.FileAttributes]::Normal)
+Assert-True (@($wL | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $wL).Count -eq 1 -and "$(Get-Warnings $wL)" -match 'needs\.lock' -and -not (Test-Path -LiteralPath (Join-Path $dL 'needs.json'))) 'lock: a needs.lock that cannot be opened (read-only) drops the sample with one warning naming the lock'
+# an error elsewhere in the write is said too (the folder is a file: the lock cannot be made)
+$dL2 = Join-Path (New-TestRoot) 'asfile'; [IO.File]::WriteAllText($dL2, 'x'); $script:NeedWarned = $false
+$wL2 = @(Add-NeedSample $dL2 (New-S) 3>&1)
+Assert-True (@($wL2 | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $wL2).Count -eq 1) 'lock: a jobs folder that is a file ends in one warning, never a throw'
+
+# 4: the queue passes the machine's memory from the probe when the machines file has none
+$mNoMem = & { $r = @{ Transport = 'ssh'; Alias = 'builder'; Os = 'windows'; Root = 'C:\mq'; MaxJobs = 4; Threads = 32 }; New-MachineObject 'builder' $r (Test-MachineConfig 'builder' $r) $false }
+$pUp16 = { $n = [DateTime]::UtcNow.Ticks; [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 16; MemTotalGb = 16; CpuPct = 5; Busy = 'none'; Ac = 'yes'; Runners = 0; Time = $n; DownSince = 0 } }
+Assert-True ($null -eq $mNoMem.PSObject.Properties['MemGb'] -or $null -eq $mNoMem.MemGb) 'absurd peak (probe): the test machine has no MemGb in its file'
+$script:NeedWarned = $false
+$abs = @(Invoke-Loop 'absurd-probe' @{ Code = 0; Abandoned = $false; PeakMb = 40000; PeakCores = 1.4; AvgCores = 1.0; CpuSec = 171.2; RunSec = 184 } @('cargo', 'test', '-p', 'core', '--lib') $mNoMem $pUp16 3>&1)
+$absR = @($abs | Where-Object { $_ -is [hashtable] })[-1]
+Assert-True ($absR.Code -eq 0 -and $null -eq (Get-Store $absR.Dir) -and (Get-Warnings $abs).Count -ge 1 -and "$(Get-Warnings $abs | Select-Object -First 1)" -match '40000 MB.*16 GB') 'absurd peak (probe): 40000 MB on a machine whose file has no MemGb but whose probe says 16 GB is dropped with a warning (it was stored)'
+$okP = Invoke-Loop 'absurd-probe-ok' @{ Code = 0; Abandoned = $false; PeakMb = 20000; PeakCores = 1.4; AvgCores = 1.0; CpuSec = 171.2; RunSec = 184 } @('cargo', 'test', '-p', 'core', '--lib') $mNoMem $pUp16
+Assert-True ($okP.Code -eq 0 -and $null -ne (Get-Store $okP.Dir)) 'absurd peak (probe): 20000 MB on the same machine (under 2 x 16 GB) is stored'
+
+# 5: one bad attempt in the journal does not abort the seed
+$dJ = New-TestRoot
+$goodAtt = [pscustomobject]@{ machine = 'builder'; started = $jt; ended = ($jt + 60000); outcome = 'ok'; peakMemMb = 900 }
+$badEnd = [pscustomobject]@{ machine = 'builder'; started = $jt; ended = 'abc'; outcome = 'ok'; peakMemMb = 700 }
+$badPeak = [pscustomobject]@{ machine = 'builder'; started = $jt; ended = ($jt + 90000); outcome = 'ok'; peakMemMb = 'lots' }
+$badStart = [pscustomobject]@{ machine = 'builder'; started = [pscustomobject]@{}; ended = ($jt + 90000); outcome = 'ok'; peakMemMb = 800 }
+Assert-Equal (Import-NeedSeed $dJ @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p core --lib'; attempts = @($badEnd, $badPeak, $badStart, $goodAtt) }) $seedMachines $seedCfg $seedNow) 1 'seed: attempts with an ended, a started or a peak that is no number are skipped alone; the good one is imported'
+
+# 7: Learn.Window and MaxAgeDays are capped, not turned into a silent "learning off"
+$rkW = @{ Jobs = @{ Learn = @{ Window = 1e10; MaxAgeDays = 1e10 } } }
+$lcW = Get-LearnConfig $rkW
+Assert-True ($lcW.Window -eq 1000 -and $lcW.MaxAgeDays -eq 3650 -and $lcW.Enabled) 'learn config: Window 1e10 is cut to 1000 and MaxAgeDays 1e10 to 3650, learning stays on'
+Assert-True ((Get-LearnConfig @{ Jobs = @{ Learn = @{ Window = 20; MaxAgeDays = '45' } } }).Window -eq 20 -and (Get-LearnConfig @{ Jobs = @{ Learn = @{ MaxAgeDays = '45' } } }).MaxAgeDays -eq 45) 'learn config: values under the caps are kept'
+$estW = Get-NeedEstimate (New-EstStore (New-Series @(900, 1000, 800))) 'builder' $ek $lcW $nowE
+Assert-True ($estW -and $estW.Runs -eq 3 -and $estW.From -eq 'history') 'learn config: an estimate under the capped Window and MaxAgeDays works (3 runs)'
 
 Complete-Tests

@@ -535,6 +535,8 @@ function Read-LearnConfig($Ranking) {
                 elseif ($v -is [string]) { $ok = [double]::TryParse($v.Trim(), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) }
                 $min = if ($k -eq 'Window') { 1.0 } else { 0.0 }
                 if ($ok -and ([double]::IsNaN($d) -or [double]::IsInfinity($d) -or $d -lt $min)) { $ok = $false }
+                # (a count too big for the store's arithmetic would turn the learning off silently: Window at most 1000, MaxAgeDays at most 10 years; the value is cut, learning stays on)
+                if ($ok -and $k -eq 'Window') { $d = [Math]::Min($d, 1000.0) } elseif ($ok -and $k -eq 'MaxAgeDays') { $d = [Math]::Min($d, 3650.0) }
                 if ($ok) { $c[$k] = $d }
             }
             if (-not $ok) { $bad += "ranking: Jobs.Learn.$k = '$v' is not a valid value: the default ($($c[$k])) applies" }
@@ -871,10 +873,11 @@ function Test-JobFits($need, $room) {
     $no = { param($w) @{ Fits = $false; Why = $w } }
     $whole = $need.Exclusive -or $need.Whole
     if ($whole) {
-        # a job that needs the whole machine measures it (a timing run's limits are 10-15 ms): foreign load on the CPU (the probe's, less what our own leases explain) refuses it, whether our jobs run there or not
-        # (the first probe that saw none of ours after ours ran may show only the tail of our jobs: one more probe says, at most ProbeSeconds, and the hold stays)
-        if (Test-RoomWaitsToSettle $room) { return (& $no 'waits for the CPU to settle') }
-        if (Test-RoomExclusiveCpu $room) { return (& $no ("cpu {0} % (exclusive needs under {1})" -f [int][Math]::Round([double](Get-Field $room 'ForeignCpuPct'), [MidpointRounding]::AwayFromZero), [int][Math]::Round([double](Get-Field $room 'ExclusiveCpuIdle'), [MidpointRounding]::AwayFromZero))) }
+        # a job of an exclusive class measures the machine (a timing run's limits are 10-15 ms): foreign load on the CPU (the probe's, less what our own leases explain) refuses it, whether our jobs run there or not
+        # (the first probe that saw none of ours after ours ran may show only the tail of our jobs: one more probe says, at most ProbeSeconds, and the hold stays). A need that is only clamped to the
+        # whole machine (a learned size above an empty machine's room) takes all its memory but measures nothing: no CPU gate (the memory, the machine's emptiness and a heavy run still apply).
+        if ($need.Exclusive -and (Test-RoomWaitsToSettle $room)) { return (& $no 'waits for the CPU to settle') }
+        if ($need.Exclusive -and (Test-RoomExclusiveCpu $room)) { return (& $no ("cpu {0} % (exclusive needs under {1})" -f [int][Math]::Round([double](Get-Field $room 'ForeignCpuPct'), [MidpointRounding]::AwayFromZero), [int][Math]::Round([double](Get-Field $room 'ExclusiveCpuIdle'), [MidpointRounding]::AwayFromZero))) }
         if ([int]$room.Jobs -gt 0) { return (& $no 'waits for the machine to empty') }
         if ($room.Heavy) { return (& $no 'a heavy run is there') }      # only a job that needs the whole machine waits for the heavy run
         # a lease of ours closed after this probe started: the CPU it shows may be its, and the foreign figure cannot tell how much: wait for a probe that started after (at most ProbeSeconds), the hold stays
@@ -912,7 +915,7 @@ function Test-RoomCpuFull($room) {
 }
 function Test-RoomForeignGate($room) { (Test-RoomMemPressure $room) -or (Test-RoomCpuFull $room) }
 # The foreign CPU (ForeignCpuPct: the probe's CPU less what our leases, the leases just closed, the orphans and the heavy runs explain) at or over Free.ExclusiveCpuIdle: a job that needs the
-# whole machine does not start. Our own CPU never counts (it ends with our jobs, and a probe still shows it after the last job closed).
+# whole machine for its timings (an exclusive class, not a need that is only clamped to the whole machine) does not start. Our own CPU never counts (it ends with our jobs, and a probe still shows it after the last job closed).
 function Test-RoomExclusiveCpu($room) {
     $lim = Get-Field $room 'ExclusiveCpuIdle'; $cpu = Get-Field $room 'ForeignCpuPct'
     $null -ne $lim -and $null -ne $cpu -and [double]$cpu -ge [double]$lim
@@ -939,7 +942,7 @@ function Test-RoomForeignHold($room) {
 function Test-NeedHeldByForeignLoad($need, $room, [int]$ours) {
     if (-not $room) { return $false }
     if ($ours -eq 0 -and (Test-RoomForeignGate $room)) { return $true }
-    [bool]($need -and ($need.Exclusive -or $need.Whole) -and (Test-RoomForeignHold $room))
+    [bool]($need -and $need.Exclusive -and (Test-RoomForeignHold $room))
 }
 # The variables that carry an attempt's thread grant, from the presets the project lists (cargo: CARGO_BUILD_JOBS and RUST_TEST_THREADS, at most the machine's own
 # CargoBuildJobs / TestThreads when set). No grant (0: unknown capacity, the dispatcher): the machine's own values; none: no key. Without a ranking there are no presets.
@@ -1385,7 +1388,7 @@ function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durati
             if ((Test-JobFits $need (& $roomAt)).Fits) {
                 if ("$($q.Id)" -eq "$($ticket.Id)") {
                     # a job that needs the whole machine waits for a probe that started after a lease of ours closed (Test-JobFits, 'waits for a fresh probe'): at most ProbeSeconds
-                    if (($need.Exclusive -or $need.Whole) -and $room -and ([int](Get-Field $room 'ClosedAfterProbe') -gt 0 -or (Test-RoomWaitsToSettle $room))) { $pw = 30.0; if ($Ranking.Free -is [hashtable] -and $null -ne (ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds)) { $pw = [double](ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds) }; return [Math]::Max($t, $pw) }
+                    if (($need.Exclusive -or $need.Whole) -and $room -and ([int](Get-Field $room 'ClosedAfterProbe') -gt 0 -or ($need.Exclusive -and (Test-RoomWaitsToSettle $room)))) { $pw = 30.0; if ($Ranking.Free -is [hashtable] -and $null -ne (ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds)) { $pw = [double](ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds) }; return [Math]::Max($t, $pw) }
                     return $t
                 }
                 [void]$run.Add(@{ End = $t + [double](& $statsOf "$($q.Class)").Median; Need = $need })
