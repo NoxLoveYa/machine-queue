@@ -8,8 +8,8 @@ after Close-Lease (adds closed): {"pid":"<pid>","start":"<ticks>","ticket":"<id>
 files in lease\: builder-1.lease
 == probe-cache ==
 probe-<machine>.json with a fixed clock (2026-06-01T12:00:00Z), verbatim:
-  reachable: {"Time":639159120000000000,"ProbeStart":639159120000000000,"DownSince":0,"Ok":true,"PrevCpuPct":"","IdleCpuPct":"","IdleCpuAt":"","Rustc":"R","Toolchains":{},"ToolchainTimes":{},"FreeGb":"100","MemFreeGb":"26","CpuPct":"5","Busy":"none","Ac":"yes","Runners":"1","Heavy":"","HeavyHeap":"","HeavyCpu":"","Host":"builder","MemTotalGb":"32","Cpus":"32","Error":"","CommitFreeGb":"","MemPressure":"","Runs":[]}
-  failed   : {"Time":639159120000000000,"ProbeStart":639159120000000000,"DownSince":639159120000000000,"Ok":false,"PrevCpuPct":"","IdleCpuPct":"","IdleCpuAt":"","Rustc":"","Toolchains":{},"ToolchainTimes":{},"FreeGb":"","MemFreeGb":"","CpuPct":"","Busy":"","Ac":"","Runners":"","Heavy":"","HeavyHeap":"","HeavyCpu":"","Host":"","MemTotalGb":"","Cpus":"","Error":"exit 255 timed out","CommitFreeGb":"","MemPressure":"","Runs":[]}
+  reachable: {"Time":639159120000000000,"ProbeStart":639159120000000000,"DownSince":0,"Ok":true,"PrevCpuPct":"","IdleCpuPct":"","IdleCpuAt":"","Settling":"","Rustc":"R","Toolchains":{},"ToolchainTimes":{},"FreeGb":"100","MemFreeGb":"26","CpuPct":"5","Busy":"none","Ac":"yes","Runners":"1","Heavy":"","HeavyHeap":"","HeavyCpu":"","Host":"builder","MemTotalGb":"32","Cpus":"32","Error":"","CommitFreeGb":"","MemPressure":"","Runs":[]}
+  failed   : {"Time":639159120000000000,"ProbeStart":639159120000000000,"DownSince":639159120000000000,"Ok":false,"PrevCpuPct":"","IdleCpuPct":"","IdleCpuAt":"","Settling":"","Rustc":"","Toolchains":{},"ToolchainTimes":{},"FreeGb":"","MemFreeGb":"","CpuPct":"","Busy":"","Ac":"","Runners":"","Heavy":"","HeavyHeap":"","HeavyCpu":"","Host":"","MemTotalGb":"","Cpus":"","Error":"exit 255 timed out","CommitFreeGb":"","MemPressure":"","Runs":[]}
 == journal-entry ==
 queued (New-JournalEntry, Expect fail):
   schema: "job-journal/1"
