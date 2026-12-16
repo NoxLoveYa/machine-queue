@@ -2518,7 +2518,42 @@ CheckTry 'N4: a back-off cut to its length because the clock stepped back is not
     $d = & $dutyDir; & $dutyToBackoff $d
     [void](& $dutyLook $d 40 500); $r1 = (Read-ExclusiveDuty $d).Backoff['builder']
     [void](& $dutyLook $d 40 300); $r2 = (Read-ExclusiveDuty $d).Backoff['builder']
-    $r1.Until -eq ($T0 + 2300 * $S10) -and $r1.Clamped -eq ($T0 + 500 * $S10) -and $r2.Until -eq ($T0 + 2300 * $S10) -and $r2.Clamped -eq ($T0 + 500 * $S10) }
+    # (a second step back, 200 s: the back-off and its stamp move back by it; it is not renewed, and not longer than the first cut left it)
+    $r1.Until -eq ($T0 + 2300 * $S10) -and $r1.Clamped -eq ($T0 + 500 * $S10) -and $r2.Until -eq ($T0 + 2100 * $S10) -and $r2.Clamped -eq ($T0 + 300 * $S10) }
+CheckTry 'M1 (Q7e): a back-off cut once, then the clock steps back again by a day: back-off and stamp move back by the step, the back-off is on for at most one of the next 20 hourly rounds (it was on in all of them: for as long as the step)' {
+    $rk = @{} + $ranking; $real = [long]$T0; $day = [long](86400 * $S10)
+    $pairs = @([pscustomobject]@{ Machine = 'builder'; Class = 'timing' })
+    $st = & $stateOf $bldM (& $lp @{ CpuPct = 80; ProbeStart = 0 })
+    $rec = @{ Empty = @{ builder = @{ Since = $real - 100 * $S10; Seen = $real } }; Backoff = @{ builder = @{ Until = $real + $day + 1800 * $S10; Cpu = 80.0; Len = 1800.0; Orphan = $false; Clamped = [long]0 } } }
+    [void](Step-ExclusiveDuty $rec @($st) $pairs $rk $real)
+    $cut = $rec.Backoff.builder.Until -eq $real + 1800 * $S10 -and $rec.Backoff.builder.Clamped -eq $real
+    $t2 = $real + 600 * $S10 - $day
+    $ch = Step-ExclusiveDuty $rec @($st) $pairs $rk $t2
+    $shifted = $ch -and $rec.Backoff.builder.Clamped -eq $t2 -and $rec.Backoff.builder.Until -eq $t2 + 1800 * $S10
+    $on = 0
+    for ($h = 0; $h -lt 20; $h++) { $t = $t2 + [long]$h * 3600 * $S10; [void](Step-ExclusiveDuty $rec @($st) $pairs $rk $t); if (Test-DutyBackoffOn $rec 'builder' $t $rk) { $on++ } }
+    $cut -and $shifted -and $on -le 1 }
+CheckTry 'M1 (Q7e): a stamp ahead of the clock beyond the length (a hand-made file) is capped to the length from now after the shift' {
+    $rk = @{} + $ranking; $now = [long]$T0
+    $pairs = @([pscustomobject]@{ Machine = 'builder'; Class = 'timing' }); $st = & $stateOf $bldM (& $lp @{ CpuPct = 80; ProbeStart = 0 })
+    $rec = @{ Empty = @{}; Backoff = @{ builder = @{ Until = $now + 864000 * $S10; Cpu = 80.0; Len = 1800.0; Orphan = $false; Clamped = $now + 3600 * $S10 } } }
+    [void](Step-ExclusiveDuty $rec @($st) $pairs $rk $now)
+    $rec.Backoff.builder.Until -eq $now + 1800 * $S10 -and $rec.Backoff.builder.Clamped -eq $now }
+CheckTry 'quiet time (Q7e): a small step back of the clock (300 s, under ExclusiveQuietSeconds) moves the empty time back by the step instead of restarting it; a large one (1 h) restarts it once' {
+    $rk = @{} + $ranking; $now = [long]$T0 + 1000 * $S10
+    $pairs = @([pscustomobject]@{ Machine = 'builder'; Class = 'timing' }); $st = & $stateOf $bldM (& $lp @{ CpuPct = 80; ProbeStart = 0 })
+    $recS = @{ Empty = @{ builder = @{ Since = $now - 100 * $S10; Seen = $now } }; Backoff = @{} }
+    $recL = @{ Empty = @{ builder = @{ Since = $now - 100 * $S10; Seen = $now } }; Backoff = @{} }
+    $chS = Step-ExclusiveDuty $recS @($st) $pairs $rk ($now - 300 * $S10)
+    $chL = Step-ExclusiveDuty $recL @($st) $pairs $rk ($now - 3600 * $S10)
+    $chS -and $recS.Empty.builder.Since -eq $now - 400 * $S10 -and $recS.Empty.builder.Seen -eq $now - 300 * $S10 -and $chL -and $recL.Empty.builder.Since -eq $now - 3600 * $S10 -and $recL.Empty.builder.Seen -eq $now - 3600 * $S10 }
+CheckTry 'carried (Q7e): a ticket that is already running (it holds a lease) is no waiting carried ticket: it makes no duty file; a waiting one does' {
+    $dR = & $dutyDir; $dW = & $dutyDir
+    $run = & $tkCarry 't1' 0 'wt'; $run | Add-Member -NotePropertyName Running -NotePropertyValue $true
+    $wait = & $tkCarry 't1' 0 'wt'; $wait | Add-Member -NotePropertyName Running -NotePropertyValue $false
+    $st = & $stateOf $bldM (& $lp @{ CpuPct = 40; ProbeStart = ($T0 + 295 * $S10) })
+    Update-ExclusiveDuty $dR @($st) @($run) $rkB ($T0 + 300 * $S10); Update-ExclusiveDuty $dW @($st) @($wait) $rkB ($T0 + 300 * $S10)
+    -not (Test-Path (Join-Path $dR 'exclusive-duty.json')) -and (Read-ExclusiveDuty $dW).Empty.ContainsKey('builder') }
 # L1 (Q5e): an exclusive job's own tail started a back-off: no ticket owns the machine while the job runs, so the old empty time (Since) survived a run under 2 minutes and the first probe after it read the job's own CPU
 CheckTry 'duty (L1): the admission of an exclusive job ends the machine''s empty time (the real Invoke-Admission); that of a plain job does not' {
     $dA = & $dutyDir; $dB = & $dutyDir
