@@ -455,6 +455,26 @@ try {
     $uncThrew = $false; $uncVal = 'none'
     try { $uncVal = Get-FreeBytes '\\mq-no-such-host.invalid\share' } catch { $uncThrew = $true }
     Check 'disk free (Q8t 4): a UNC path that cannot be reached gives no reading and no error' (-not $uncThrew -and $null -eq $uncVal)
+    # Q9t 3: the probe's free_gb is the same reading (GetDiskFreeSpaceEx on the Root: a mounted folder or a UNC root is no drive letter), within 1 GB of the independent one
+    $pkv = @{}; foreach ($l in ((Invoke-Agent $m 'probe' @{} 90).Out -split "`r?`n")) { if ($l -match '^(\w+)=(.*)$') { $pkv[$Matches[1]] = $Matches[2].Trim() } }
+    $pkGb = if ("$($pkv.free_gb)" -match '^\d+$') { [int]$pkv.free_gb } else { -1 }
+    Check "probe free_gb (Q9t 3): the probe's free_gb ($($pkv.free_gb)) is GetDiskFreeSpaceEx's reading ($([int]($dfA / 1GB)) GB) within 1 GB" ($dfOk -and $pkGb -ge 0 -and [Math]::Abs($pkGb - [int]($dfA / 1GB)) -le 1)
+    # Q9t 4: free space that cannot be read (the hook; on a machine in Constrained Language Mode `Add-Type` is refused) is no licence to gc unchecked: GC|skipped|free space unreadable, the hook did not run
+    Remove-Item -LiteralPath $gcMarker -Force -ErrorAction SilentlyContinue
+    $nonV = Get-PruneVars 1; $nonV['TestGcFreeMb'] = 'none'
+    $non = Invoke-Agent $m 'prune' $nonV 120
+    Check "prune free space unreadable (Q9t 4): GC|skipped|free space unreadable, git gc did not run, the prune ends RC-OK ($(($non.Out -split "`r?`n" | Where-Object { $_ -like 'GC|*' }) -join ' '))" ($non.Out -match '(?m)^GC\|skipped\|free space unreadable\r?$' -and -not (Test-Path $gcMarker) -and $non.Out -match 'RC-OK pruned')
+    # Q9t 1: the call's age is a Stopwatch, not the wall clock minus the process's start: a step of Get-Date (2 h forward or back) does not move what Get-CallLeftMs says (a 60 s caller, a few seconds in: 45 to 50 s left)
+    $clkFn = @($agentAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-CallLeftMs' }, $true) | ForEach-Object { $_.Extent.Text })
+    . ([scriptblock]::Create(($clkFn -join "`n")))
+    $MqCallSec = 60; $script:CallClock = [Diagnostics.Stopwatch]::StartNew()
+    $clk0 = Get-CallLeftMs
+    function Get-Date { [DateTime]::Now.AddHours(2) }
+    $clkFwd = Get-CallLeftMs
+    function Get-Date { [DateTime]::Now.AddHours(-2) }
+    $clkBack = Get-CallLeftMs
+    Remove-Item Function:\Get-Date; Remove-Variable MqCallSec
+    Check "call clock (Q9t 1): Get-CallLeftMs ($clk0 ms) does not move with a wall clock 2 h forward ($clkFwd) or 2 h back ($clkBack)" ($clkFn.Count -eq 1 -and $clk0 -gt 45000 -and $clk0 -le 50000 -and [Math]::Abs($clkFwd - $clk0) -lt 2000 -and [Math]::Abs($clkBack - $clk0) -lt 2000)
     & { $ErrorActionPreference = 'Continue'; git --git-dir $gcGit config --unset gc.auto *> $null }
     Remove-Item -LiteralPath "$gcGit\hooks\pre-auto-gc" -Force -ErrorAction SilentlyContinue
 

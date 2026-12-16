@@ -12,6 +12,8 @@
 #   $RunId, $Offset, $Why, $RunnerB64, $JobB64, ...: the action's own arguments. $Test*: test hooks, never set in production.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+# The time this call has run: a Stopwatch (monotonic), not the wall clock minus the process's start time (a step of the machine's clock would lengthen or shorten every bound of this call).
+$script:CallClock = [Diagnostics.Stopwatch]::StartNew()
 if (-not $MQ_PREFIX) { $MQ_PREFIX = 'mq' }
 # the prefix becomes part of file and task names: only these characters
 if ($MQ_PREFIX -cnotmatch '^[A-Za-z0-9_-]+$') { [Console]::Out.WriteLine('RC-FAIL bad prefix'); exit 3 }
@@ -192,11 +194,11 @@ function Invoke-GitBounded([string[]]$a, [string]$text, [int]$ms) {
 # are set by the action that wants a bound (`prepare`, ~30 s; what is left over, the prune deletes later). $ms = the time a git call would be given: the lesser of it and what is left.
 $script:RefClock = $null; $script:RefBudgetMs = 0; $script:RefHung = $false
 # The ms of this call that are left before its CALLER gives up on it, less 10 s: $MqCallSec (remote/watchdog.ps1: the caller's own timeout, not the watchdog's, which fires 20 s later) less the time
-# since this process started, less 10 s (the caller's clock starts before the ssh handshake, up to the 8 s ConnectTimeout; agent.sh: time_left does the same). -1 = no caller timeout known (no bound).
+# since this agent started (a Stopwatch, $script:CallClock), less 10 s (the caller's clock starts before the ssh handshake, up to the 8 s ConnectTimeout; agent.sh: time_left does the same). -1 = no caller timeout known (no bound).
 # A `stop`'s waits and ref deletions must not be what runs the call past its caller's timeout (the answer would be lost, the stop reported as failed though the run closed).
 function Get-CallLeftMs {
     if (-not $MqCallSec) { return -1 }
-    $up = 0.0; try { $up = ((Get-Date) - (Get-Process -Id $PID).StartTime).TotalSeconds } catch { }
+    $up = 0.0; if ($script:CallClock) { $up = $script:CallClock.Elapsed.TotalSeconds }
     [int][Math]::Max(0, ([int]$MqCallSec - 10 - $up) * 1000)
 }
 function Get-RefMs([int]$want) { if (-not $script:RefClock) { return $want }; [int][Math]::Max(0, [Math]::Min($want, $script:RefBudgetMs - $script:RefClock.ElapsedMilliseconds)) }
@@ -655,12 +657,13 @@ switch ($Action) {
         # -Apply: `git gc --auto` in repo.git (the pushes of every run leave loose objects; gc packs them only past git's own threshold). Bounded to 300 s or what the caller's timeout leaves, no
         # detach (a background gc would outlive the call). A failure is a line (`GC|failed|why`), never an error: the folders and refs above are already done.
         # Beside running jobs: the agent's priority is BelowNormal (set at the start of this action; git and its children inherit it) and git packs with 2 threads, not one per core. A gc that was ended
-        # leaves temporary packs (Remove-StaleGcTemp: the old ones go first), and a gc rewrites the packs: it is skipped when the disk has less free than the objects' size + a 1 GB margin.
+        # leaves temporary packs (Remove-StaleGcTemp: the old ones go first), and a gc rewrites the packs: it is skipped when the disk has less free than the objects' size + a 1 GB margin, or when the free space cannot be read.
         if ([int]$Apply -eq 1 -and (Test-Path "$Root\repo.git\HEAD")) {
             Remove-StaleGcTemp
             $gcMs = 300000; $left = Get-CallLeftMs; if ($left -ge 0 -and $left -lt $gcMs) { $gcMs = $left }
             $free = $null
-            if ("$TestGcFreeMb") { $free = [long]$TestGcFreeMb * 1MB }      # test hook
+            if ("$TestGcFreeMb" -eq 'none') { $free = $null }      # test hooks: free space that cannot be read, or a reading
+            elseif ("$TestGcFreeMb") { $free = [long]$TestGcFreeMb * 1MB }
             else { $free = Get-FreeBytes $Root }
             $objBytes = 0
             if ($gcMs -gt 0 -and $null -ne $free) {
@@ -669,7 +672,8 @@ switch ($Action) {
                 $gcMs = 300000; $left = Get-CallLeftMs; if ($left -ge 0 -and $left -lt $gcMs) { $gcMs = $left }      # after the walk: its time is not the gc's
             }
             if ($gcMs -le 0) { Out-Line 'GC|skipped|no time left in this call' }
-            elseif ($null -ne $free -and $free -lt $objBytes + 1GB) { Out-Line "GC|skipped|low disk ($([long]($free / 1MB)) MB free, less than the objects' $([long]($objBytes / 1MB)) MB plus a 1024 MB margin)" }
+            elseif ($null -eq $free) { Out-Line 'GC|skipped|free space unreadable' }      # a gc rewrites the packs: not without knowing the room it has
+            elseif ($free -lt $objBytes + 1GB) { Out-Line "GC|skipped|low disk ($([long]($free / 1MB)) MB free, less than the objects' $([long]($objBytes / 1MB)) MB plus a 1024 MB margin)" }
             else {
                 $gcWhy = 'ok'
                 try {
@@ -697,8 +701,9 @@ switch ($Action) {
             if (Test-Path $vs) { $msvc = (& $vs -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1) }
             Out-Line ("msvc=" + $(if ($msvc) { 'yes' } else { 'no' }))
         }
-        $d = Get-PSDrive -Name $Root.Substring(0, 1) -ErrorAction SilentlyContinue
-        Out-Line ("free_gb=" + $(if ($d) { [int]($d.Free / 1GB) } else { '' }))
+        # (GetDiskFreeSpaceEx on the Root itself: a mounted folder reads its own volume, a UNC root is no drive letter)
+        $fb = Get-FreeBytes $Root
+        Out-Line ("free_gb=" + $(if ($null -ne $fb) { [int]($fb / 1GB) } else { '' }))
         # Free physical memory (KB in CIM): a machine can be idle in CPU and still out of memory (a long analysis).
         $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 20 -ErrorAction SilentlyContinue
         Out-Line ("mem_free_gb=" + $(if ($os) { ([double]$os.FreePhysicalMemory / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { '' }))

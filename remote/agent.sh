@@ -12,6 +12,15 @@
 #   HEAVY_STATE_GLOB, HEAVY_NAME    a process that matches HEAVY_MATCH and not HEAVY_IGNORE is a heavy job; the probe says `heavy=<HEAVY_NAME, default yes>`.
 #   RUN_ID, OFFSET, WHY, RUNNER_B64, JOB_B64, KEEP_B64, REPO, CLONE, LEASED, BUDGET_GB, APPLY, BOOT_CMD, STALE_LONG_SEC: the action's own arguments.
 #   TEST_*                          test hooks, never set in production.
+# The agent's clock (`elapsed`): seconds since this shell started, read on perl's CLOCK_MONOTONIC when perl answers (taken ONCE here, as the runner's MONO_PERL), else bash's $SECONDS. $SECONDS follows the
+# wall clock in bash: a step backward would lengthen every wait of this call (the answer lost to the watchdog), a step forward shorten it (a repeated `start` answering "no pid within 45 s" at once).
+# Both are seconds since the start, so a reading that falls back to $SECONDS is still comparable with one taken from perl.
+mono_perl() { /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%d", clock_gettime(CLOCK_MONOTONIC)' 2>/dev/null; }
+MONO0=; [ -n "$TEST_NO_PERL" ] || MONO0="$(mono_perl)"
+elapsed() {
+  local t
+  if [ -n "$MONO0" ] && t="$(mono_perl)" && [ -n "$t" ]; then echo $((t - MONO0)); else echo "$SECONDS"; fi
+}
 eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null)"
 PFX="${MQ_PREFIX:-mq}"
 case "$PFX" in *[!A-Za-z0-9_-]*) echo 'RC-FAIL bad prefix'; exit 3 ;; esac
@@ -195,17 +204,21 @@ remove_run_refs_of() {
 # Runs the command `$3...` with stdin from the file $2 (/dev/null for none) in a process group of its own, and ends it with what it started when it is still there after $1 seconds.
 # Returns its exit code, 124 when it was ended.
 run_bounded() {
-  local secs=$1 in=$2 p end timed=0; shift 2
-  end=$((SECONDS + secs))      # a wall-clock deadline: a count of 0.1 s ticks runs long when the process is throttled (taskpolicy -b) and each `ps` / `sleep` takes more than it should
+  local secs=$1 in=$2 p t timed=0; shift 2
+  # the bound is a `sleep` of its own, not a reading of a clock: the machine's clock may step (and $SECONDS with it), a count of 0.1 s ticks runs long when the process is throttled
+  # (taskpolicy -b) and each `ps` / `sleep` takes more than it should; a sleep runs for its time whatever else is slow. A bound of 0 ends at once.
+  sleep "$secs" >/dev/null 2>&1 & t=$!
   set -m
   ( "$@" ) <"$in" >/dev/null 2>&1 &
   p=$!
   set +m
+  [ -z "$TEST_SECONDS_STEP" ] || { SECONDS=$((SECONDS + TEST_SECONDS_STEP)); TEST_SECONDS_STEP=; }      # test hook: the wall clock steps once while the command runs (the bound must not notice)
   while :; do
     case "$(ps -o stat= -p "$p" 2>/dev/null)" in ''|Z*) break ;; esac      # gone, or a zombie not reaped yet
-    [ "$SECONDS" -ge "$end" ] && { timed=1; break; }
+    kill -0 "$t" 2>/dev/null || { timed=1; break; }
     sleep 0.1
   done
+  kill "$t" 2>/dev/null; wait "$t" 2>/dev/null
   if [ "$timed" = 1 ]; then kill -KILL -- "-$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; wait "$p" 2>/dev/null; return 124; fi
   wait "$p"
 }
@@ -215,13 +228,13 @@ run_bounded() {
 # fails each ref is deleted alone, (3) the count is what a new listing no longer shows. Each call is ended after 30 s / 20 s (a hook that never ends); the first one that is ended
 # stops the rest, also of later calls in this run of the agent (REFS_HUNG: `prepare` closing several dead runs waits for one hook, not for each).
 # The seconds a bounded step may take: $1 (its own bound), or what is left of this call before the CALLER gives up on it (MQ_CALL_SEC, set by watchdog.sh: the caller's timeout, not the
-# watchdog's, which fires 20 s later; SECONDS counts from the start of this shell) less 10 s, when that is less; 0 = nothing is left. The 10 s: the caller's clock starts before the ssh handshake
+# watchdog's, which fires 20 s later; `elapsed` counts from the start of this shell) less 10 s, when that is less; 0 = nothing is left. The 10 s: the caller's clock starts before the ssh handshake
 # (up to the 8 s ConnectTimeout), this shell's after it (agent.ps1: Get-CallLeftMs does the same). The wait and the ref deletions of a `stop` must not be the thing
 # that runs the call past its caller's timeout (the answer would be lost, the stop reported as failed though the run closed).
 time_left() {
   local l
   [ -n "$MQ_CALL_SEC" ] || { echo "$1"; return 0; }
-  l=$(( MQ_CALL_SEC - SECONDS - 10 )); [ "$l" -gt 0 ] || l=0
+  l=$(( MQ_CALL_SEC - $(elapsed) - 10 )); [ "$l" -gt 0 ] || l=0
   [ "$l" -lt "$1" ] && echo "$l" || echo "$1"
 }
 delete_refs() {
@@ -395,8 +408,8 @@ start)
   # The runner's pid (the first word of its `pid` file) once it has written the line `<pid> <start>`; '' when it did not within $1 x 0.3 s, or a
   # stop or an exit came first.
   wait_runner_pid() {
-    local end=$((SECONDS + $1)) w re='^([0-9]+) '      # $1 = seconds (wall time)
-    while [ "$SECONDS" -lt "$end" ]; do
+    local end=$(( $(elapsed) + $1 )) w re='^([0-9]+) '      # $1 = seconds (time that passed: `elapsed` does not follow the wall clock)
+    while [ "$(elapsed)" -lt "$end" ]; do
       w="$(small "$RD/pid")"
       if [[ $w =~ $re ]]; then echo "${BASH_REMATCH[1]}"; return 0; fi
       [ -f "$RD/stop" ] || [ -f "$RD/exit" ] && return 1
@@ -432,7 +445,7 @@ start)
     if [ ! -d "$RD/claim" ]; then rmdir "$RD" 2>/dev/null; echo "RC-FAIL cannot write the run folder $RD (no room or no permission)"; exit 3; fi
     # M1: the claim is another JOB's when its job file is not this one (two controllers drew one run id): this start must never answer that run's pid. The first start writes the
     # job file within a moment of its claim: waited for up to 10 s; the job file is compared whole (the retry of a lost answer sends the very same one).
-    jend=$((SECONDS + 10)); while [ ! -s "$RD/job.sh" ] && [ "$SECONDS" -lt "$jend" ] && [ ! -f "$RD/exit" ]; do sleep 0.3; done
+    jend=$(( $(elapsed) + 10 )); while [ ! -s "$RD/job.sh" ] && [ "$(elapsed)" -lt "$jend" ] && [ ! -f "$RD/exit" ]; do sleep 0.3; done
     if [ -s "$RD/job.sh" ] && ! job_is_ours; then echo 'RC-FAIL run id taken by another job'; exit 3; fi
     if w="$(wait_runner_pid 45)"; then echo "RC-STARTED $w"; exit 0; fi
     echo 'RC-FAIL this run id was claimed by an earlier start that got no runner going (stopped, or no pid within 45 s)'; exit 3
@@ -504,8 +517,8 @@ stop)
     # The runner's own worst case after TERM: the command's tree 5 s (TERM, then KILL) + the usage lock 2 s + the git sync's tree 5 s + the run's refs 20 s (remove_run_refs, a hook
     # that never ends) + the exit file = 32 s; 40 s covers it with room (the call's own timeout is 60 s).
     kill -TERM "$p" 2>/dev/null
-    wend=$(( SECONDS + $(time_left 40) ))      # (40 s, or what the caller's timeout leaves; wall time, not a count of sleeps)
-    while [ "$SECONDS" -lt "$wend" ] && [ ! -f "$RD/exit" ]; do sleep 0.5; done
+    wend=$(( $(elapsed) + $(time_left 40) ))      # (40 s, or what the caller's timeout leaves; time that passed, not a count of sleeps)
+    while [ "$(elapsed)" -lt "$wend" ] && [ ! -f "$RD/exit" ]; do sleep 0.5; done
     if [ ! -f "$RD/exit" ]; then
       if is_runner "$pt" "$RD"; then
         cf="$(small "$RD/child")"; c="${cf%% *}"; cs=; [ "$cf" != "$c" ] && cs="${cf#* }"      # `child` is `<pid> <start>`
@@ -642,7 +655,7 @@ EOF
   # -APPLY: `git gc --auto` in repo.git (the pushes of every run leave loose objects; gc packs them only past git's own threshold). Bounded to 300 s or what the caller's timeout leaves,
   # no detach (a background gc would outlive the call). A failure is a line (`GC|failed|why`), never an error: the folders and refs above are already done.
   # Beside running jobs: git packs with 2 threads, not one per core (this shell is niced already). A gc that was ended leaves temporary packs (the old ones, over an hour, go first: git removes them after
-  # 2 weeks; a push in flight writes its own), and a gc rewrites the packs: it is skipped when the disk has less free than the objects' size + a 1 GB margin.
+  # 2 weeks; a push in flight writes its own), and a gc rewrites the packs: it is skipped when the disk has less free than the objects' size + a 1 GB margin, or when the free space cannot be read.
   if [ "${APPLY:-0}" = 1 ] && [ -f "$ROOT/repo.git/HEAD" ]; then
     find "$ROOT/repo.git/objects/pack" -maxdepth 1 -type f \( -name 'tmp_pack_*' -o -name 'tmp_idx_*' -o -name '.tmp-*-pack*' \) -mmin +60 -delete 2>/dev/null
     find "$ROOT/repo.git/objects" -maxdepth 1 -type f -name 'tmp_obj_*' -mmin +60 -delete 2>/dev/null
@@ -653,6 +666,7 @@ EOF
     find "$ROOT/repo.git/objects/pack" -maxdepth 1 -type f -name 'multi-pack-index.lock' -mmin +60 -delete 2>/dev/null
     GC_SECS="$(time_left 300)"
     GC_FREE_MB="${TEST_GC_FREE_MB:-$(df -k "$ROOT" 2>/dev/null | awk 'NR==2 {print int($4 / 1024)}')}"
+    [ "$GC_FREE_MB" != none ] || GC_FREE_MB=      # test hook: free space that cannot be read
     GC_OBJ_MB=0
     if [ "$GC_SECS" -gt 0 ] && [ -n "$GC_FREE_MB" ]; then
       GC_OBJ_KB="$(du -sk "$ROOT/repo.git/objects" 2>/dev/null | awk '{print $1}')"; GC_OBJ_MB=$(( ${GC_OBJ_KB:-0} / 1024 ))
@@ -660,7 +674,8 @@ EOF
       GC_SECS="$(time_left 300)"      # after the walk: its time is not the gc's
     fi
     if [ "$GC_SECS" -le 0 ]; then echo 'GC|skipped|no time left in this call'
-    elif [ -n "$GC_FREE_MB" ] && [ "$GC_FREE_MB" -lt $(( GC_OBJ_MB + 1024 )) ]; then echo "GC|skipped|low disk ($GC_FREE_MB MB free, less than the objects' $GC_OBJ_MB MB plus a 1024 MB margin)"
+    elif [ -z "$GC_FREE_MB" ]; then echo 'GC|skipped|free space unreadable'      # a gc rewrites the packs: not without knowing the room it has
+    elif [ "$GC_FREE_MB" -lt $(( GC_OBJ_MB + 1024 )) ]; then echo "GC|skipped|low disk ($GC_FREE_MB MB free, less than the objects' $GC_OBJ_MB MB plus a 1024 MB margin)"
     else
       run_bounded "$GC_SECS" /dev/null git --git-dir "$ROOT/repo.git" -c gc.autoDetach=false -c pack.threads=2 gc --auto --quiet; GC_RC=$?
       if [ "$GC_RC" -eq 0 ]; then echo 'GC|ok'; elif [ "$GC_RC" -eq 124 ]; then echo "GC|failed|ended after $GC_SECS s"; else echo "GC|failed|exit $GC_RC"; fi
