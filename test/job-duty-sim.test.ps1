@@ -173,6 +173,37 @@ $qF2 = Invoke-StepSim { param($s) if ($s -ge 2700) { -500 } else { 0 } } 6; & $q
 Check 'sim Q8e F2: one step back of 500 s just after a back-off ended: 600 s idle in 40 minutes (the quiet time counts on from the end of the back-off; it was 900 s)' ($qF2.Worst -le 630)
 Write-Host "  (the Q8e step simulations took $([int]$swQ8.Elapsed.TotalSeconds) s)"
 
+# ---- Q9e P1: the time the probes of a round take is no clock step. A round reads the clock at its start, probes (a worker whose ssh stalls takes up to 2 x 60 s), then updates the duty cycle:
+# the Stopwatch is read where the clock is (the start), so the probes' minutes are in neither. No clock step at all; every $every-th round is slow by $slowSecs; the machine is empty and loud (CPU 80). ----
+function Invoke-LagSim([double]$slowSecs, [int]$every, [double]$hours = 6) {
+    $script:DutyClockLook = @{}; $rec = @{ Empty = @{}; Backoff = @{}; Gen = @{} }
+    $t = 0.0; $end = $hours * 3600; $k = 0; $buckets = New-Object 'System.Collections.Generic.List[int]'; $maxB = 0.0; $runB = 0.0; $shifts = 0
+    while ($t -lt $end) {
+        $d = $(if ($k % $every -eq 0) { $slowSecs } else { 0.5 })
+        $now = $q8R0 + [long]($t * $SEC)
+        $monoStart = $q8R0 + [long]($t * $SEC)
+        $script:DutyMonoTicks = $q8R0 + [long](($t + $d) * $SEC)      # (the probes are done: the Stopwatch moved by their time)
+        $steps = Get-DutyClockSteps @('builder') $now $monoStart
+        $g0 = [long]$rec.Gen['builder']
+        [void](Step-ExclusiveDuty $rec @(Get-Q8State $now) $q8Pairs $q8Rk $now @{} $steps)
+        if ([long]$rec.Gen['builder'] -ne $g0) { $shifts++ }
+        $on = Test-DutyBackoffOn $rec 'builder' $now $q8Rk
+        $dur = $d + 5      # (the round, then 5 s to the next)
+        for ($i = 0; $i -lt [int][Math]::Round($dur); $i++) { $buckets.Add($(if ($on) { 0 } else { 1 })) }
+        if ($on) { $runB += $dur; if ($runB -gt $maxB) { $maxB = $runB } } else { $runB = 0 }
+        $t += $dur; $k++
+    }
+    $a = $buckets.ToArray(); $worst = 0; $cur = 0
+    for ($i = 0; $i -lt $a.Length; $i++) { $cur += $a[$i]; if ($i -ge 2400) { $cur -= $a[$i - 2400] }; if ($cur -gt $worst) { $worst = $cur } }
+    $script:DutyMonoTicks = $null; $script:DutyClockLook = @{}
+    [pscustomobject]@{ Worst = $worst; MaxBackoff = [int]$maxB; Shifts = $shifts }
+}
+$lagCtl = Invoke-LagSim 0.5 7; Write-Host "  P1 control, no slow round (6 h): idle worst/40min $($lagCtl.Worst) s, longest back-off $($lagCtl.MaxBackoff) s, shifts $($lagCtl.Shifts)"
+$lag125 = Invoke-LagSim 125 7; Write-Host "  P1 one round in 7 takes 125 s (6 h): idle worst/40min $($lag125.Worst) s, longest back-off $($lag125.MaxBackoff) s, shifts $($lag125.Shifts)"
+$lag90 = Invoke-LagSim 90 3; Write-Host "  P1 one round in 3 takes 90 s (6 h): idle worst/40min $($lag90.Worst) s, longest back-off $($lag90.MaxBackoff) s, shifts $($lag90.Shifts)"
+Check 'sim Q9e P1: no clock step and every 7th round slowed 125 s by the probe of a stalled worker: no shift (no Gen), at most 700 s idle in any 40 minutes (it was 2400 s), no back-off longer than 1860 s (it was 7656 s)' ($lagCtl.Shifts -eq 0 -and $lag125.Shifts -eq 0 -and $lag125.Worst -le 700 -and $lag125.MaxBackoff -le 1860)
+Check 'sim Q9e P1: every 3rd round slowed 90 s: the same' ($lag90.Shifts -eq 0 -and $lag90.Worst -le 700 -and $lag90.MaxBackoff -le 1860)
+
 # ---- round 4: the cycle among other users of the machine (docs/scheduler.md "The CPU an exclusive job needs"): another project's process on the same jobs folder, short jobs that jump the hold,
 # two exclusive classes, and a Split class under a load that never ends. The same fake clock and machine; several ticket kinds in one sim. ----
 $K.Needs['timing2'] = @{ Exclusive = $true }; $K.Classes['timing2'] = @{} + $K.Classes['timing']
@@ -393,6 +424,24 @@ CheckTry 'loop: Invoke-JobQueue with a CPU that stays at 40 % (quiet time 30 s, 
     $code = @(Invoke-JobQueue $ctx | Where-Object { $_ -is [int] })[-1]
     $give = @($said | Where-Object { $_ -like 'job: waited * s without a turn (limit 36 s)*giving up (infrastructure, exit 3)' })
     $code -eq 3 -and $give.Count -eq 1 -and $give[0] -match 'builder: cpu 40 % on the empty machine for 1 min: other jobs run for 1 min, then it holds again' -and @(Get-Tickets $jd).Count -eq 0 }
+# Q9e P1 through the real loop: a probe that takes minutes (a stalled worker; the clock and the Stopwatch both move while it runs) is no clock step. Every 4th probe takes 125 s of simulated time (the clock
+# of the round is read before it, the Stopwatch beside it): the duty file is never shifted, so it carries no generation.
+CheckTry 'loop (Q9e P1): Invoke-JobQueue rounds with a probe that takes 125 s every 4th round (clock and Stopwatch both move, no clock step): the duty cycle shifts nothing (no Gen in the file) while it counts the quiet time and begins a back-off' {
+    $jd = Join-Path $td 'loop-slow-probe'; Initialize-JobsDir $jd
+    $rk = @{} + $K; $rk.Free = @{} + $K.Free
+    $fm = [pscustomobject]@{ Name = 'builder'; MaxJobs = 4; Slots = 4; KeepFreeGb = '6'; MemGb = '32'; Threads = '32'; Transport = 'fake'; Os = 'windows' }
+    $sim = @{ Clock0 = [DateTime]::UtcNow.Ticks; Mono0 = [DateTime]::UtcNow.Ticks; Off = [long]0; N = 0 }
+    $script:DutyClockLook = @{}; $script:DutyMonoTicks = $sim.Mono0
+    $probeFn = { param($m) $sim.N++; $sim.Off += [long]$(if ($sim.N % 4 -eq 0) { 125 } else { 1 }) * $SEC; $script:DutyMonoTicks = $sim.Mono0 + $sim.Off
+        [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = '28'; CpuPct = '40'; Runners = '0'; Heavy = ''; Runs = @(); Cpus = '32'; MemTotalGb = '32'; Time = [long]($sim.Clock0 + $sim.Off) } }
+    try {
+        $ctx = @{ Dir = $jd; Worktree = 'wt'; Class = 'timing'; Command = @('x'); Machines = @($fm); Ranking = $rk; Toolchain = 'R'; MaxWaitSeconds = 3; Now = { [DateTime]::new([long]($sim.Clock0 + $sim.Off), 'Utc') }
+            Probe = { param($m) & $probeFn $m }; Attempt = { param($m) @{ Code = 0; Abandoned = $false } }
+            Say = { param($t) }; PollMs = 20; Group = ''; Only = ''; IdleMs = 600000; Journal = $false; Pinned = @(); Project = 'app' }
+        $code = @(Invoke-JobQueue $ctx | Where-Object { $_ -is [int] })[-1]
+        $rec = Read-ExclusiveDuty $jd
+        $code -eq 3 -and $sim.N -ge 8 -and $rec.Empty.ContainsKey('builder') -and $rec.Gen.Count -eq 0
+    } finally { $script:DutyMonoTicks = $null; $script:DutyClockLook = @{} } }
 # F3: the ticket Invoke-JobQueue makes for an exclusive class carries the hold; one for another class does not; -Local holds nothing
 CheckTry 'loop (F3): the ticket of an exclusive class carries Exclusive and FirstChoice (the class''s first-choice machine, from the ranking alone); a plain class''s ticket and a -Local one carry none' {
     $fm = [pscustomobject]@{ Name = 'builder'; MaxJobs = 4; Slots = 4; KeepFreeGb = '6'; MemGb = '32'; Threads = '32'; Transport = 'fake'; Os = 'windows' }

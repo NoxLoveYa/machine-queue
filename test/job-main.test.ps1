@@ -825,6 +825,21 @@ Assert-True ($txt -match 'git gc --auto in repo\.git: failed: exit 1' -and $txt 
 Assert-True ($sum.folders -eq 2 -and $sum.freedMb -eq 3072 -and $sum.refs -eq 4 -and $sum.bases -eq 2 -and $sum.gc -eq 'failed|exit 1') 'prune: the summary file holds the deleted folders (2), the MB freed (3072), the refs, the bases and the gc line'
 Assert-True (-not (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-ssh1-0123abcd.json')) -and -not (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-old-mac-mini-89abcdef.json')) -and (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-ssh1-4567abcd.json')) -and (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-ssh1.out.log')) -and (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-ssh1.summary.json'))) 'prune (N4): housekeeping removes the stamp of a clone not pruned for 30 days (machine names with a dash too) and keeps a younger one, the out log and files that are no stamp'
 Assert-True ($script:AgentVars.Apply -eq 1 -and $script:AgentVars.BudgetGb -eq 120) 'prune: -Apply goes to the agent as Apply = 1, the budget defaults to 120 GB'
+# Q9e: a stamp is kept for 30 days or twice EveryHours when that is longer (a stamp that went early made the next job prune at once); an EveryHours too big for a date is capped at 10 years, not an error
+$stampKeep = {
+    param([string]$rankingBody, $ages)
+    $SE = New-PruneState $rankingBody; $SE.Apply = $true; $SE.Setup = @{ Machines = @{} }; $SE.Top = $repo; $SE.Machines = @([pscustomobject]@{ Name = 'ssh1'; Transport = 'ssh'; BudgetGb = 0 })
+    foreach ($kv in $ages.GetEnumerator()) { $af = Join-Path $SE.Dir "prune-ssh1-$($kv.Key).json"; Write-TestFile $af '{}'; (Get-Item -LiteralPath $af).LastWriteTime = (Get-Date).AddDays(-$kv.Value) }
+    $res = @(& { Invoke-JobPrune $SE } 6>&1); $code = @($res | Where-Object { $_ -is [int] })[-1]
+    $left = @{}; foreach ($kv in $ages.GetEnumerator()) { $left[$kv.Key] = [bool](Test-Path -LiteralPath (Join-Path $SE.Dir "prune-ssh1-$($kv.Key).json")) }
+    [pscustomobject]@{ Code = $code; Left = $left }
+}
+$sk24 = & $stampKeep '' @{ '00000031' = 31; '00000061' = 61 }
+$sk2000 = & $stampKeep 'Jobs = @{ Prune = @{ EveryHours = 2000 } }' @{ '00000031' = 31; '00000100' = 100; '00000200' = 200 }
+$skHuge = & $stampKeep 'Jobs = @{ Prune = @{ EveryHours = 1e300 } }' @{ '00000031' = 31; '00000400' = 400; '00004000' = 4000 }
+Assert-True (-not $sk24.Left['00000031'] -and -not $sk24.Left['00000061']) 'prune (Q9e): with the default EveryHours (24) a stamp is kept 30 days: one of 31 and one of 61 days are removed'
+Assert-True ($sk2000.Left['00000031'] -and $sk2000.Left['00000100'] -and -not $sk2000.Left['00000200']) 'prune (Q9e): EveryHours 2000 keeps a stamp for 4000 h (167 days): 31 and 100 days stay (the stamp of a live clone was removed after 30 days, and its next job pruned at once), 200 days goes'
+Assert-True ($skHuge.Code -eq 0 -and $skHuge.Left['00000031'] -and $skHuge.Left['00000400'] -and -not $skHuge.Left['00004000']) 'prune (Q9e): an EveryHours no date can hold (1e300) keeps stamps for 10 years at most: 400 days stays, 4000 days goes, no error'
 
 # N3: the agent's prune call ends before the child's cap does (else the stamp says "ended after the cap" while the agent runs on and a second prune starts beside it)
 Assert-True ($script:AgentTimeout -eq ((Get-PruneCapSeconds) - 60) -and $script:AgentTimeout -eq (Get-PruneCallSeconds) -and $script:AgentTimeout -gt 0) "prune (N3): the agent call's timeout ($($script:AgentTimeout) s) is the cap ($(Get-PruneCapSeconds) s) less 60 s"
