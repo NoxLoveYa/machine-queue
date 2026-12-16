@@ -63,6 +63,7 @@ function Invoke-DutySim([scriptblock]$foreignAt, [int]$secs, [int]$requeue = 500
         $tks = @()
         if ($timingPending) { $tks += [pscustomobject]@{ Id = 'timing'; Time = $timingT; Worktree = 'wt'; Class = 'timing'; Group = ''; Exclude = @(); Only = ''; Pinned = @() } }
         for ($q = 1; $q -le 4; $q++) { $tks += [pscustomobject]@{ Id = "s$($SIMS.N + $q)"; Time = $SIMS.T - 10 * $SEC + $q; Worktree = "w$($SIMS.N + $q)"; Class = 'stress'; Group = ''; Exclude = @(); Only = ''; Pinned = @() } }
+        $script:DutyMonoTicks = $T0s + [long]$t * $SEC      # (the simulated Stopwatch: the real time that has passed, the clock steps excluded)
         Update-ExclusiveDuty $simdir @($st) $tks $K $SIMS.T
         $a = Get-Assignments $tks @($st) $K $null ([DateTime]::new($SIMS.T, 'Utc'))
         $duty = $room.ExclusiveDuty['timing']
@@ -125,6 +126,53 @@ $often = Invoke-DutySim { param($x) 40 } 7000 500 @{ At = 600; Delta = -300; Eve
 Check 'sim Q7e: a clock that steps back 300 s every 600 s (a step under the quiet time) still lets the quiet time complete: 1 or more back-offs in 7000 s, and the machine stands with no job at most 1300 s in any 40 minutes' ($often.Backoffs -ge 1 -and $often.MaxIdle -le 1300)
 Write-Host "  (the simulations took $([int]$swAll.Elapsed.TotalSeconds) s)"
 
+# ---- Q8e L1: clock steps measured by the process's own Stopwatch. Step-ExclusiveDuty alone (no files), rounds every 30 s of the simulated real time, the wall clock offset by $off(real seconds); the machine stays
+# empty and loud (CPU 80). idle = the hold is on (no back-off) on the empty machine. Reports the worst idle in any 40 simulated minutes, the longest idle stretch and the longest back-off. ----
+$swQ8 = [Diagnostics.Stopwatch]::StartNew()
+$q8Pairs = @([pscustomobject]@{ Machine = 'builder'; Class = 'timing' }); $q8Rk = @{ Free = @{}; Jobs = @{}; Classes = @{}; Needs = @{} }; $q8M = [pscustomobject]@{ Name = 'builder'; Transport = 'ssh'; Os = 'windows' }
+$q8R0 = [DateTime]::UtcNow.Ticks
+function Get-Q8State([long]$now) { [pscustomobject]@{ Name = 'builder'; Machine = $q8M; Room = @{ Jobs = 0; Orphans = 0; Heavy = ''; CpuPct = 80.0; ExclusiveCpuIdle = 30; ProbeStart = $now; ClosedAfterProbe = 0 } } }
+function Invoke-StepSim([scriptblock]$off, [double]$hours, $rec = $null) {
+    $script:DutyClockLook = @{}
+    if (-not $rec) { $rec = @{ Empty = @{}; Backoff = @{} } }
+    $n = [int]($hours * 120); $idle = New-Object 'bool[]' $n; $runI = 0; $maxI = 0; $runB = 0; $maxB = 0
+    for ($k = 0; $k -lt $n; $k++) {
+        $rs = $k * 30; $now = $q8R0 + [long]$rs * $SEC + [long]((& $off $rs) * $SEC)
+        $script:DutyMonoTicks = $q8R0 + [long]$rs * $SEC
+        [void](Step-ExclusiveDuty $rec @(Get-Q8State $now) $q8Pairs $q8Rk $now)
+        $on = Test-DutyBackoffOn $rec 'builder' $now $q8Rk
+        $idle[$k] = -not $on
+        if ($on) { $runB += 30; $runI = 0 } else { $runI += 30; $runB = 0 }
+        if ($runI -gt $maxI) { $maxI = $runI }; if ($runB -gt $maxB) { $maxB = $runB }
+    }
+    $worst = 0; for ($k = 0; $k + 80 -le $n; $k++) { $c = 0; for ($j = $k; $j -lt $k + 80; $j++) { if ($idle[$j]) { $c += 30 } }; if ($c -gt $worst) { $worst = $c } }
+    [pscustomobject]@{ Worst = $worst; MaxIdle = $maxI; MaxBackoff = $maxB }
+}
+$q8Say = { param($label, $r) Write-Host "  ${label}: idle worst/40min $($r.Worst) s, longest idle $($r.MaxIdle) s, longest back-off $($r.MaxBackoff) s" }
+$qA = Invoke-StepSim { param($s) 0 } 6; & $q8Say 'A  no step (6 h)' $qA
+Check 'sim Q8e A: no clock step: 600 s idle in 40 minutes, a back-off of 1800 s' ($qA.Worst -le 630 -and $qA.MaxBackoff -le 1800)
+# B2: a back-off of 1800 s begun at 0, 600 s in (1200 s left) the clock steps back a day: 1200 s are left after the step (the clamp rule alone made it 1800: a renewal). The look at 600 s is the process's own.
+$script:DutyClockLook = @{}; $script:DutyMonoTicks = $null      # (the real Stopwatch: no time passes between the two looks, so the clock's whole move is the step)
+$recB = @{ Empty = @{}; Backoff = @{ builder = @{ Until = $q8R0 + 1800 * $SEC; Cpu = 80.0; Len = 1800.0; Orphan = $false; Clamped = [long]0 } } }
+$tB0 = $q8R0 + 600 * $SEC; [void](Step-ExclusiveDuty $recB @(Get-Q8State $tB0) $q8Pairs $q8Rk $tB0)
+$tB1 = $tB0 - 86400 * $SEC
+[void](Step-ExclusiveDuty $recB @(Get-Q8State $tB1) $q8Pairs $q8Rk $tB1); $leftB1 = ((Get-DutyBackoffUntil $recB 'builder' $tB1 $q8Rk) - $tB1) / $SEC
+Write-Host "  B2 a back-off of 1800 s, 600 s in the clock steps back a day: left after the step $([int]$leftB1) s (before the fix: 1800)"
+Check 'sim Q8e B2: a back-off of 1800 s whose clock steps back a day 600 s into it has 1200 s left after the step (not 1800: a renewal)' ([Math]::Abs($leftB1 - 1200) -lt 2)
+$qC = Invoke-StepSim { param($s) -3600 * [Math]::Floor($s / 1200) } 6; & $q8Say 'C  back 1 h every 20 min (6 h)' $qC
+Check 'sim Q8e C: a clock that steps back an hour every 20 minutes: no back-off is longer than 2400 s (it was 21000 s: the back-off stayed on for 6 h), 630 s idle in 40 minutes at most' ($qC.MaxBackoff -le 2400 -and $qC.Worst -le 700)
+$qC2 = Invoke-StepSim { param($s) -900 * [Math]::Floor($s / 1200) } 6; & $q8Say 'C2 back 15 min every 20 min (6 h)' $qC2
+Check 'sim Q8e C2: a clock that steps back 15 minutes every 20 minutes: no back-off is longer than 2400 s (it was 5100 s), at most 700 s idle in 40 minutes (it was 1500 s)' ($qC2.MaxBackoff -le 2400 -and $qC2.Worst -le 700)
+$qD = Invoke-StepSim { param($s) 3600 * ([Math]::Floor($s / 600) % 2) } 6; & $q8Say 'D  alternating +1 h / back every 10 min (6 h)' $qD
+Check 'sim Q8e D: a clock that alternates +1 h and back every 10 minutes: the quiet time completes, so the hold is let go (it was never released in 6 h) and no more than 700 s idle in 40 minutes' ($qD.MaxIdle -lt 3600 -and $qD.Worst -le 700)
+$qE = Invoke-StepSim { param($s) -300 * [Math]::Floor($s / 600) } 6; & $q8Say 'E  back 300 s every 600 s (6 h)' $qE
+Check 'sim Q8e E: a clock that steps back 300 s every 600 s: at most 700 s idle in 40 minutes (it was 1170 s)' ($qE.Worst -le 700)
+$qE2 = Invoke-StepSim { param($s) -500 * [Math]::Floor($s / 600) } 6; & $q8Say 'E2 back 500 s every 600 s (6 h)' $qE2
+Check 'sim Q8e E2: a clock that steps back 500 s every 600 s: at most 700 s idle in 40 minutes (it was 1980 s)' ($qE2.Worst -le 700)
+$qF2 = Invoke-StepSim { param($s) if ($s -ge 2700) { -500 } else { 0 } } 6; & $q8Say 'F2 one step back 500 s at 2700 s, just after the first back-off ended (6 h)' $qF2
+Check 'sim Q8e F2: one step back of 500 s just after a back-off ended: 600 s idle in 40 minutes (the quiet time counts on from the end of the back-off; it was 900 s)' ($qF2.Worst -le 630)
+Write-Host "  (the Q8e step simulations took $([int]$swQ8.Elapsed.TotalSeconds) s)"
+
 # ---- round 4: the cycle among other users of the machine (docs/scheduler.md "The CPU an exclusive job needs"): another project's process on the same jobs folder, short jobs that jump the hold,
 # two exclusive classes, and a Split class under a load that never ends. The same fake clock and machine; several ticket kinds in one sim. ----
 $K.Needs['timing2'] = @{ Exclusive = $true }; $K.Classes['timing2'] = @{} + $K.Classes['timing']
@@ -164,6 +212,7 @@ function Invoke-MultiSim([scriptblock]$foreignAt, [int]$secs, $ex, [scriptblock]
         foreach ($id in @($pend.Keys | Sort-Object)) { if ($t -ge $pend[$id].From) { $tks += [pscustomobject]@{ Id = $id; Time = $pend[$id].Time; Worktree = "wt-$id"; Class = $pend[$id].Class; Group = ''; Exclude = @(); Only = ''; Pinned = @() } } }
         if ($shortPending) { $tks += [pscustomobject]@{ Id = $shortPending.Id; Time = $shortPending.Time; Worktree = 'wsh'; Class = 'portable'; Group = ''; Exclude = @(); Only = ''; Pinned = @() } }
         for ($q = 1; $q -le 4; $q++) { $tks += [pscustomobject]@{ Id = "s$($SIMS.N + $q)"; Time = $SIMS.T - 10 * $SEC + $q; Worktree = "w$($SIMS.N + $q)"; Class = 'stress'; Group = ''; Exclude = @(); Only = ''; Pinned = @() } }
+        $script:DutyMonoTicks = $T0s + [long]$t * $SEC
         Update-ExclusiveDuty $simdir $states $tks $K $SIMS.T
         if ($after) { & $after $simdir $states $tks $SIMS.T }      # (the other project's process: the same jobs folder, the same machine, its own ranking)
         $a = Get-Assignments $tks $states $K $null ([DateTime]::new($SIMS.T, 'Utc'))
@@ -263,6 +312,7 @@ function Invoke-R5Sim([scriptblock]$foreignAt, [int]$secs, $ex, $procs, $o = @{}
             $closed = @(Read-LeaseRecords $simdir 'builder' | Where-Object { $_.PSObject.Properties['closed'] -and (($SIMS.T - [long]$_.closed) / 1e7) -lt 120 -and (($SIMS.T - [long]$_.closed) / 1e7) -ge -60 })
             $room = Get-MachineRoom $probe $held $M $rk $closed
             $st = [pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = 4 - $room.Jobs; Reachable = $true; Worktrees = @(); Machine = $M; Room = $room; Leases = @($held); Jumps = (Read-Jumps $simdir 'builder') }
+            $script:DutyMonoTicks = $T0s + [long]$t * $SEC
             Update-ExclusiveDuty $simdir @($st) $tks $rk $SIMS.T
             $a = Get-Assignments $tks @($st) $rk $null ([DateTime]::new($SIMS.T, 'Utc'))
             foreach ($id in @($a.Assign.Keys)) {

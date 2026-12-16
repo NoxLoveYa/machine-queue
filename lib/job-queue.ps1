@@ -549,6 +549,32 @@ function Get-DutyPath([string]$dir) { Join-Path $dir 'exclusive-duty.json' }
 function Get-DutySlackSeconds { 60 }
 function Get-DutySeenSeconds { 30 }
 function Get-DutyStaleSeconds { 120 }
+# A clock step as THIS process measures it: its own Stopwatch does not step, so (the wall clock's move since the last look) less (the Stopwatch's move) is the step, and every record of the machine
+# (the empty time, the back-off and its `Clamped` stamp) moves by it, both ways, before the stale and clamp rules: what was left of a back-off stays what was left, an empty time keeps its age. A process
+# that was not looking (no look, or the last one 2 minutes ago or more) has no measure and keeps the rules for a record it cannot explain (a stamp ahead of the clock is cut to its length from now, a
+# large step restarts the empty time once). The look is per machine: $script:DutyClockLook[machine] = @{ ClockT; MonoT; Gen }. Every process of the jobs folder measures the same step, so a record carries
+# a generation per machine (`Gen` in the file): a process shifts only while the generation it saw at its last look is still the file's, and counts it up (the process that comes second finds it moved).
+# $script:DutyClockLookOn = $false turns the measure off (the tests of the rules for a process that was not looking).
+$script:DutyClockLook = @{}
+$script:DutyClockLookOn = $true
+# ($script:DutyMonoTicks: the tests' simulated Stopwatch, in ticks; $null = the real one)
+function Get-DutyMonoT { if ($null -ne $script:DutyMonoTicks) { return [long]$script:DutyMonoTicks }; [long]([Diagnostics.Stopwatch]::GetTimestamp() / [double][Diagnostics.Stopwatch]::Frequency * 1e7) }
+# machine -> @{ T (the step in ticks, 0 = none or not measured); Gen (the generation seen at the last look) }; this is the look: it is refreshed for every machine named.
+function Get-DutyClockSteps([string[]]$machines, [long]$nowT) {
+    $steps = @{}
+    if (-not $script:DutyClockLookOn) { return $steps }
+    $mono = Get-DutyMonoT; $slackT = [long]((Get-DutySlackSeconds) * 1e7)
+    foreach ($n in @($machines)) {
+        $lk = $script:DutyClockLook["$n"]; $t = [long]0; $gen = [long]0
+        if ($lk) {
+            $gen = [long]$lk.Gen; $el = $mono - [long]$lk.MonoT
+            if ($el -ge 0 -and $el / 1e7 -lt (Get-DutyStaleSeconds)) { $s = ($nowT - [long]$lk.ClockT) - $el; if ([Math]::Abs($s) -gt $slackT) { $t = [long]$s } }
+        }
+        $steps["$n"] = @{ T = $t; Gen = $gen }
+        $script:DutyClockLook["$n"] = @{ ClockT = $nowT; MonoT = $mono; Gen = $gen }
+    }
+    $steps
+}
 function Test-ExclusiveClass([string]$class, $Ranking) {
     [bool]($Ranking -is [hashtable] -and $Ranking.Needs -is [hashtable] -and $Ranking.Needs[$class] -is [hashtable] -and $Ranking.Needs[$class].ContainsKey('Exclusive') -and (ConvertTo-RankingFlag $Ranking.Needs[$class].Exclusive))
 }
@@ -558,10 +584,14 @@ function Get-WaitingExclusiveClasses([object[]]$tickets, $Ranking) {
 }
 # The file as @{ Empty = @{ machine = @{ Since; Seen } }; Backoff = @{ machine = @{ Until; Cpu; Len } } } (ticks as long, Len in seconds, 0 = none stored; an entry that is no such thing is left out).
 function Read-ExclusiveDuty([string]$dir) {
-    $rec = @{ Empty = @{}; Backoff = @{} }
+    $rec = @{ Empty = @{}; Backoff = @{}; Gen = @{} }
     $j = Read-JsonFile (Get-DutyPath $dir)
     if (-not $j -or $j -is [string]) { return $rec }
     try {
+        $g = $j.PSObject.Properties['Gen']
+        if ($g -and $null -ne $g.Value -and $g.Value -isnot [string]) {
+            foreach ($p in $g.Value.PSObject.Properties) { $n = ConvertTo-OptionalTicks $p.Value; if ($n -gt 0 -and "$($p.Name)" -notmatch '\|') { $rec.Gen["$($p.Name)"] = [long]$n } }
+        }
         $e = $j.PSObject.Properties['Empty']
         if ($e -and $null -ne $e.Value -and $e.Value -isnot [string]) {
             foreach ($p in $e.Value.PSObject.Properties) {
@@ -594,6 +624,7 @@ function Write-ExclusiveDuty([string]$dir, $rec) {
         if ($rec.Backoff[$k].Orphan) { $o.Backoff["$k"]['Orphan'] = '1' }
         if ([long]$rec.Backoff[$k].Clamped -gt 0) { $o.Backoff["$k"]['Clamped'] = "$([long]$rec.Backoff[$k].Clamped)" }
     }
+    if ($rec.Gen -is [hashtable] -and $rec.Gen.Count) { $o['Gen'] = [ordered]@{}; foreach ($k in @($rec.Gen.Keys | Sort-Object { "$_" })) { $o.Gen["$k"] = "$([long]$rec.Gen[$k])" } }
     # (8 tries, about 0.2 s: a file that cannot be written must not hold the duty lock, and so every waiting process, for the 2 s of the default)
     Write-AtomicText (Get-DutyPath $dir) ($o | ConvertTo-Json -Compress -Depth 4) 8
 }
@@ -634,8 +665,21 @@ function Get-DutyLastAdmitted([string]$dir, $rec, [long]$nowT) {
 # lease admission), the evidence for an empty time that was not seen for a while.
 # The machine is EMPTY when none of our jobs is there and no heavy run: a run no lease explains (an orphan) is no job of ours that ends by itself and does not count (the quiet time runs; it counts as a loud CPU
 # when the quiet time is over, so the hold is let go and the jobs that fit run beside it, as they would at a loud CPU).
-function Step-ExclusiveDuty($rec, [object[]]$states, [object[]]$pairs, $Ranking, [long]$nowT, $admitted = @{}) {
+function Step-ExclusiveDuty($rec, [object[]]$states, [object[]]$pairs, $Ranking, [long]$nowT, $admitted = @{}, $steps = $null) {
     $changed = $false; $slackT = [long]((Get-DutySlackSeconds) * 1e7)
+    # the clock steps this process measured (Get-DutyClockSteps; Update-ExclusiveDuty measures once and gives the same to both of its steps): the machine's records move by the step first
+    if ($null -eq $steps) { $steps = Get-DutyClockSteps @($states | ForEach-Object { "$($_.Name)" }) $nowT }
+    if ($rec.Gen -isnot [hashtable]) { $rec.Gen = @{} }
+    foreach ($mn in @($steps.Keys)) {
+        $stp = [long]$steps[$mn].T
+        if ($stp -ne 0 -and [long]$rec.Gen[$mn] -le [long]$steps[$mn].Gen) {
+            $em0 = $rec.Empty[$mn]; $bo0 = $rec.Backoff[$mn]
+            if ($em0) { $em0.Since = [long]$em0.Since + $stp; $em0.Seen = [long]$em0.Seen + $stp }
+            if ($bo0) { $bo0.Until = [long]$bo0.Until + $stp; if ([long]$bo0.Clamped -gt 0) { $bo0.Clamped = [long]$bo0.Clamped + $stp } }
+            if ($em0 -or $bo0) { $rec.Gen[$mn] = [long]$rec.Gen[$mn] + 1; $changed = $true }
+        }
+        if ($script:DutyClockLook.ContainsKey("$mn")) { $script:DutyClockLook["$mn"].Gen = [long]$rec.Gen[$mn] }
+    }
     $quietSec = Get-ExclusiveQuietSeconds $Ranking; $quietT = [long]($quietSec * 1e7); $backSec = Get-ExclusiveBackoffSeconds $Ranking; $backT = [long]($backSec * 1e7)
     # An empty time is counted afresh when it has no owner's record behind it: a stamp ahead of the clock (it stepped back), or a record nobody has refreshed for so long that its owners are gone. One not seen
     # for a while (a round that blocks on a slow probe of another machine takes minutes) is still the same empty time unless a lease of the machine was admitted since it was last seen (the evidence:
@@ -725,8 +769,9 @@ function Update-ExclusiveDuty([string]$dir, [object[]]$states, [object[]]$ticket
     if (-not $classes.Count -and -not $carried.Count -and -not (Test-Path -LiteralPath $path)) { return }
     $pairs = @(); foreach ($s in @($states)) { foreach ($cls in $classes) { if ($Ranking.Classes[$cls] -is [hashtable] -and $Ranking.Classes[$cls].ContainsKey("$($s.Name)")) { $pairs += [pscustomobject]@{ Machine = "$($s.Name)"; Class = $cls } } } }
     foreach ($t in $carried) { foreach ($n in @(Get-TicketCarriedOrder $t $Ranking $nowT)) { if (@($states | Where-Object { "$($_.Name)" -eq $n }).Count) { $pairs += [pscustomobject]@{ Machine = "$n"; Class = "$($t.Class)" } } } }
+    $steps = Get-DutyClockSteps @($states | ForEach-Object { "$($_.Name)" }) $nowT      # (once per round: the step is the same for the look under the lock)
     $rec = Read-ExclusiveDuty $dir
-    $ch = Step-ExclusiveDuty $rec $states $pairs $Ranking $nowT (Get-DutyLastAdmitted $dir $rec $nowT)
+    $ch = Step-ExclusiveDuty $rec $states $pairs $Ranking $nowT (Get-DutyLastAdmitted $dir $rec $nowT) $steps
     if ($ch) {
         $lock = $null
         try { $lock = New-Object IO.FileStream (Join-Path $dir 'exclusive-duty.lock'), 'OpenOrCreate', 'ReadWrite', 'None' } catch { $lock = $null }
@@ -734,7 +779,7 @@ function Update-ExclusiveDuty([string]$dir, [object[]]$states, [object[]]$ticket
             try {
                 # read again under the lock and step again: the other processes' changes are not lost
                 $rec = Read-ExclusiveDuty $dir
-                [void](Step-ExclusiveDuty $rec $states $pairs $Ranking $nowT (Get-DutyLastAdmitted $dir $rec $nowT))
+                [void](Step-ExclusiveDuty $rec $states $pairs $Ranking $nowT (Get-DutyLastAdmitted $dir $rec $nowT) $steps)
                 try {
                     if ($rec.Empty.Count -eq 0 -and $rec.Backoff.Count -eq 0) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue } else { Write-ExclusiveDuty $dir $rec }
                     $script:DutyWriteError = ''

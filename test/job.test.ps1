@@ -2312,6 +2312,8 @@ CheckTry 'exclusive CPU: Free.ExclusiveCpuIdle moves the limit (50 lets 40 % in;
 # A timing ticket holds its first-choice machine so that it drains; on the EMPTY machine it starts when the probe's CPU is under Free.ExclusiveCpuIdle (30). When the CPU has not read that quiet
 # Free.ExclusiveQuietSeconds (600) after the machine became empty (a probe that started after those seconds decides), the hold is let go for Free.ExclusiveBackoffSeconds (1800), then it holds again.
 # A queue process looks every second, so these tests look at most a minute apart (an empty time not seen for 2 minutes is counted afresh).
+# These tests jump the clock between looks with no real time passing: they are the rules for a process that was NOT looking (no measured step), so the step measure is off here (the one test of it turns it on).
+$script:DutyClockLookOn = $false
 $closedAt = { param($thr, $run, [double]$sec) $c = & $ll 2 $thr $old200 $run; $c | Add-Member -NotePropertyName closed -NotePropertyValue ([long]($T0 + $sec * $S10)); $c }
 $nearS = { param($a, $b) [Math]::Abs([double]$a - [double]$b) -lt 0.01 }      # (the wait estimate takes the clock as a double: a few microseconds)
 $dutyDir = { $d = Join-Path $td ('duty-' + [guid]::NewGuid().ToString('N').Substring(0, 6)); Initialize-JobsDir $d; $d }
@@ -2547,6 +2549,36 @@ CheckTry 'quiet time (Q7e): a small step back of the clock (300 s, under Exclusi
     $chS = Step-ExclusiveDuty $recS @($st) $pairs $rk ($now - 300 * $S10)
     $chL = Step-ExclusiveDuty $recL @($st) $pairs $rk ($now - 3600 * $S10)
     $chS -and $recS.Empty.builder.Since -eq $now - 400 * $S10 -and $recS.Empty.builder.Seen -eq $now - 300 * $S10 -and $chL -and $recL.Empty.builder.Since -eq $now - 3600 * $S10 -and $recL.Empty.builder.Seen -eq $now - 3600 * $S10 }
+CheckTry 'duty (Q8e L1): a process that was looking measures a clock step by its own Stopwatch and moves the machine''s records by it, both ways (1200 s left of a back-off stay 1200 s after a step of a day back, and again after one of an hour forward: no Stopwatch time passes between these looks, so all of the clock move is step); a second process that measured the same step does not shift again (Gen); a process that was not looking keeps the clamp rule (1800 s from now, stamped)' {
+    $script:DutyClockLookOn = $true
+    try {
+        $rk = @{} + $ranking; $real = [long]$T0; $day = [long](86400 * $S10); $hour = [long](3600 * $S10)
+        $pairs = @([pscustomobject]@{ Machine = 'builder'; Class = 'timing' }); $st = & $stateOf $bldM (& $lp @{ CpuPct = 80; ProbeStart = 0 })
+        $left = { param($r, $t) ((Get-DutyBackoffUntil $r 'builder' $t $rk) - $t) / $S10 }
+        $script:DutyClockLook = @{}
+        $rec = @{ Empty = @{}; Backoff = @{ builder = @{ Until = $real + 1800 * $S10; Cpu = 80.0; Len = 1800.0; Orphan = $false; Clamped = [long]0 } } }
+        [void](Step-ExclusiveDuty $rec @($st) $pairs $rk ($real + 600 * $S10))
+        $t1 = $real + 600 * $S10 - $day; [void](Step-ExclusiveDuty $rec @($st) $pairs $rk $t1); $l1 = & $left $rec $t1
+        $t2 = $t1 + 600 * $S10 + $hour; [void](Step-ExclusiveDuty $rec @($st) $pairs $rk $t2); $l2 = & $left $rec $t2
+        # (two processes: B measured the same step as A, from the generation before A's shift; A's shift is in the file B reads)
+        $script:DutyClockLook = @{}
+        $recA = @{ Empty = @{}; Backoff = @{ builder = @{ Until = $real + 1800 * $S10; Cpu = 80.0; Len = 1800.0; Orphan = $false; Clamped = [long]0 } } }
+        [void](Step-ExclusiveDuty $recA @($st) $pairs $rk ($real + 600 * $S10))
+        $tb = $real + 600 * $S10 - $day
+        $stepsB = @{ builder = @{ T = [long](-$day); Gen = [long]0 } }
+        [void](Step-ExclusiveDuty $recA @($st) $pairs $rk $tb @{} $stepsB); $lA = & $left $recA $tb; $genA = [long]$recA.Gen['builder']
+        [void](Step-ExclusiveDuty $recA @($st) $pairs $rk $tb @{} $stepsB); $lB = & $left $recA $tb
+        # (a process that was not looking: the same file, no look)
+        $script:DutyClockLook = @{}
+        $recN = @{ Empty = @{}; Backoff = @{ builder = @{ Until = $real + 1800 * $S10; Cpu = 80.0; Len = 1800.0; Orphan = $false; Clamped = [long]0 } } }
+        [void](Step-ExclusiveDuty $recN @($st) $pairs $rk $tb); $lN = & $left $recN $tb
+        $script:DutyClockLook = @{}
+        [Math]::Abs($l1 - 1200) -lt 1 -and [Math]::Abs($l2 - 1200) -lt 1 -and $genA -eq 1 -and [Math]::Abs($lA - 1200) -lt 1 -and [Math]::Abs($lB - 1200) -lt 1 -and [Math]::Abs($lN - 1800) -lt 1 -and $recN.Backoff.builder.Clamped -eq $tb
+    } finally { $script:DutyClockLookOn = $false; $script:DutyClockLook = @{} } }
+CheckTry 'duty (Q8e L1): the generation is in the file (Gen), read back, and a file without it reads as none' {
+    $d = & $dutyDir; Write-ExclusiveDuty $d @{ Empty = @{ builder = @{ Since = [long]$T0; Seen = [long]$T0 } }; Backoff = @{}; Gen = @{ builder = [long]3 } }
+    $r = Read-ExclusiveDuty $d; $d2 = & $dutyDir; Write-ExclusiveDuty $d2 @{ Empty = @{ builder = @{ Since = [long]$T0; Seen = [long]$T0 } }; Backoff = @{} }
+    $r.Gen['builder'] -eq 3 -and (Read-ExclusiveDuty $d2).Gen.Count -eq 0 }
 CheckTry 'carried (Q7e): a ticket that is already running (it holds a lease) is no waiting carried ticket: it makes no duty file; a waiting one does' {
     $dR = & $dutyDir; $dW = & $dutyDir
     $run = & $tkCarry 't1' 0 'wt'; $run | Add-Member -NotePropertyName Running -NotePropertyValue $true

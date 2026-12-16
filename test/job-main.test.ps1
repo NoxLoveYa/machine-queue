@@ -629,6 +629,43 @@ Assert-True (-not $stK.Ok -and $stK.Tried -and [Math]::Abs(($stK.Last - $now.Add
 $SK.PruneWorker = New-WorkerStub '[IO.File]::WriteAllText($env:MQ_PRUNE_SUMMARY, ''{"folders":1,"freedMb":1024,"refs":0,"bases":0,"gc":"ok"}''); exit 0'
 [void](@(& { Invoke-AutoPruneChild $SK } 6>&1)); $stK = Read-PruneStamp $SK 'ssh1'
 Assert-True ($stK.Ok -and -not $stK.Tried -and ([DateTime]::UtcNow - $stK.Last).TotalMinutes -lt 2) 'prune child (L2): a prune that ran to its end sets Last = now and clears Tried'
+# N2 (Q8e): a child that gets the lock after another prune of the clone ended (the stamp is newer than the child's start) did what it was started for: it logs "pruned meanwhile" and does nothing
+$SM = New-PruneState; $SM.Machines = @($SM.Machines[0]); $marker = Join-Path $SM.Dir 'worker-ran.txt'
+$SM.PruneWorker = New-WorkerStub "[IO.File]::WriteAllText('$marker', 'x'); exit 0"
+$SM.ChildStartUtc = [DateTime]::UtcNow.AddMinutes(-1)
+Write-PruneStamp $SM 'ssh1' '1 folders, 1.0 GB freed' $true ([DateTime]::UtcNow.AddSeconds(-10))
+$o = @(& { Invoke-AutoPruneChild $SM } 6>&1)
+$ranA = Test-Path -LiteralPath $marker
+Assert-True (-not $ranA -and (@($o | ForEach-Object { "$_" }) -join "`n") -match 'pruned meanwhile' -and @($o | Where-Object { $_ -is [int] })[-1] -eq 0 -and [IO.File]::ReadAllText((Join-Path $SM.Dir 'prune.log')) -match 'ssh1: pruned meanwhile' -and -not (Test-PruneRunning $SM.Dir 'ssh1')) 'prune child (N2): a stamp of the clone newer than the child''s start: "pruned meanwhile", the worker does not run, exit 0, the lock is released'
+Write-PruneStamp $SM 'ssh1' 'failed (exit 3)' $false ([DateTime]::UtcNow.AddSeconds(-5))
+[void](@(& { Invoke-AutoPruneChild $SM } 6>&1)); $ranB = Test-Path -LiteralPath $marker
+Assert-True (-not $ranB) 'prune child (N2): a failed try (Tried) newer than the start counts as well'
+Write-PruneStamp $SM 'ssh1' 'x' $true ([DateTime]::UtcNow.AddSeconds(-90))
+[void](@(& { Invoke-AutoPruneChild $SM } 6>&1)); $ranC = Test-Path -LiteralPath $marker
+Assert-True $ranC 'prune child (N2): a stamp older than the child''s start (a prune that ended before it began) does not stop it'
+Remove-Item -LiteralPath $marker -Force
+Write-PruneStamp $SM 'ssh1' 'x' $true ([DateTime]::UtcNow.AddDays(3))
+[void](@(& { Invoke-AutoPruneChild $SM } 6>&1)); $ranD = Test-Path -LiteralPath $marker
+Assert-True $ranD 'prune child (N2): a stamp from the future (the clock stepped back) says nothing: the child runs'
+# N3 (Q8e): a prune that freed under 1 GB while the disk stays low frees little again: the disk trigger waits an hour after it, not 10 minutes (the age trigger is the same)
+$SF = New-PruneState; $mF = $SF.Machines[0]; Write-TestProbe $SF 'ssh1' 5
+Write-PruneStamp $SF 'ssh1' '0 folders, 0.1 GB freed' $true $now.AddMinutes(-30) $true 100
+$dF1 = Get-PruneDue $SF $mF $now; $stF = Read-PruneStamp $SF 'ssh1'
+Write-PruneStamp $SF 'ssh1' 'failed (exit 3)' $false $now.AddMinutes(-15)
+$dF2 = Get-PruneDue $SF $mF $now; $stF2 = Read-PruneStamp $SF 'ssh1'
+Write-PruneStamp $SF 'ssh1' '0 folders, 0.1 GB freed' $true $now.AddMinutes(-61) $true 100
+$dF3 = Get-PruneDue $SF $mF $now
+Write-PruneStamp $SF 'ssh1' '2 folders, 2.0 GB freed' $true $now.AddMinutes(-30) $true 2048
+$dF4 = Get-PruneDue $SF $mF $now
+Write-PruneStamp $SF 'ssh1' 'old stamp' $true $now.AddMinutes(-30)
+$dF5 = Get-PruneDue $SF $mF $now; $stF5 = Read-PruneStamp $SF 'ssh1'
+Assert-True (-not $dF1.Due -and $stF.FreedMb -eq 100 -and -not $dF2.Due -and $stF2.FreedMb -eq 100 -and $dF3.Due -and $dF3.Why -match '^disk:' -and $dF4.Due -and $dF4.Why -match '^disk:' -and $dF5.Due -and $null -eq $stF5.FreedMb) 'prune stamp (N3): after a prune that freed 0.1 GB a low disk waits an hour (30 min: not due; a failed try after it keeps the FreedMb; 61 min: due); after one that freed 2 GB, or a stamp with no FreedMb, the 10-minute floor stays'
+$SQ = New-PruneState; $SQ.Machines = @($SQ.Machines[0])
+$SQ.PruneWorker = New-WorkerStub '[IO.File]::WriteAllText($env:MQ_PRUNE_SUMMARY, ''{"folders":1,"freedMb":300,"refs":0,"bases":0,"gc":"ok"}''); exit 0'
+[void](@(& { Invoke-AutoPruneChild $SQ } 6>&1)); $stQ = Read-PruneStamp $SQ 'ssh1'
+$SQ.PruneWorker = New-WorkerStub '[IO.File]::WriteAllText($env:MQ_PRUNE_SUMMARY, ''{"skipped":"machine not available (x)"}''); exit 0'
+[void](@(& { Invoke-AutoPruneChild $SQ } 6>&1)); $stQ2 = Read-PruneStamp $SQ 'ssh1'
+Assert-True ($stQ.FreedMb -eq 300 -and $stQ2.FreedMb -eq 300 -and $stQ2.Tried) 'prune child (N3): the stamp holds what the prune freed (FreedMb 300), a skipped try keeps it'
 # L3: -Auto is the child's: refused by hand (it would delete without -Apply), refused without -Prune
 $env3 = @{ MQ_MACHINES = $mhome; MQ_PROJECT_CONFIG = $proj; MQ_JOBS_DIR = (Join-Path $jobs 'state-l3'); MQ_REMOTE_RUN = ''; MQ_PRUNE_CHILD = '' }
 $r1 = Invoke-Main @('-Prune', '-Auto', '-Machine', 'builder') $env3
@@ -658,9 +695,12 @@ $withPrefix = { param($p) $c = @{} + $envP; $c['MQ_PRUNE_PREFIX'] = $p; $c }
 [void](Invoke-Main @('-Prune', '-Apply', '-Auto', '-Machine', 'nosuch') $envP); $prefixNone = Get-RemotePrefix
 [void](Invoke-Main @('-Prune', '-Apply', '-Auto', '-Machine', 'nosuch') (& $withPrefix 'branchp')); $prefixSet = Get-RemotePrefix
 $rBad = Invoke-Main @('-Prune', '-Apply', '-Auto', '-Machine', 'nosuch') (& $withPrefix 'Bad!')
-$rHand = Invoke-Main @('-Prune', '-Apply', '-Machine', 'nosuch') (& $withPrefix 'branchp'); $prefixHand = Get-RemotePrefix
+# (by hand: no MQ_PRUNE_CHILD, the project's Prefix applies; the real prune the child starts has MQ_PRUNE_CHILD=1 and no -Auto: it names the folders, so it takes the job's Prefix too, Q8e H1)
+$envHand = & $withPrefix 'branchp'; $envHand['MQ_PRUNE_CHILD'] = ''
+$rHand = Invoke-Main @('-Prune', '-Apply', '-Machine', 'nosuch') $envHand; $prefixHand = Get-RemotePrefix
+$rWorker = Invoke-Main @('-Prune', '-Apply', '-Machine', 'nosuch') (& $withPrefix 'branchp'); $prefixWorker = Get-RemotePrefix
 Set-RemotePrefix 'mq'
-Assert-True ($prefixNone -eq 'mainp' -and $prefixSet -eq 'branchp' -and $rBad.Code -eq 1 -and $rBad.Text -match "Prefix 'Bad!' must be" -and $prefixHand -eq 'mainp') 'prune child (Q8c-6): with MQ_PRUNE_PREFIX the -Auto child uses it instead of the project''s Prefix; without it, or without -Auto, the project''s applies; a wrong one is refused like a wrong project Prefix'
+Assert-True ($prefixNone -eq 'mainp' -and $prefixSet -eq 'branchp' -and $rBad.Code -eq 1 -and $rBad.Text -match "Prefix 'Bad!' must be" -and $prefixHand -eq 'mainp' -and $prefixWorker -eq 'branchp') 'prune child (Q8c-6): with MQ_PRUNE_PREFIX the -Auto child and the real prune it starts (-Prune -Apply with MQ_PRUNE_CHILD=1) use it instead of the project''s Prefix; without it, or by hand (no MQ_PRUNE_CHILD), the project''s applies; a wrong one is refused like a wrong project Prefix'
 
 # S2: the detached child and its children run for up to 30 minutes: their working folder is the jobs folder, so the worktree the job ran in can be removed at once
 $s2Root = New-TestRoot; $s2Main = Join-Path $s2Root 'clone'; $s2Wt = Join-Path $s2Root 'job-wt'; $s2Ctl = Join-Path $s2Root 'control-wt'
@@ -696,6 +736,41 @@ try {
 Assert-True ($rA.Code -eq 1 -and $rA.Text -match 'not inside a git worktree' -and $rB.Code -eq 1 -and $rB.Text -match "no machine 'nosuch'" -and $stayed) 'prune child (S2): started in a folder that is no worktree, -Auto with MQ_PRUNE_TOP works from the clone it names (and the working folder is put back)'
 try { Stop-Process -Id $pidOk -Force -ErrorAction SilentlyContinue } catch { }
 git -C $s2Main worktree prune 2>$null | Out-Null
+# ---- Q8e H1: the child, end to end with no stub. The child runs from the jobs folder (no git there) with MQ_PRUNE_TOP naming the clone; the real prune it starts (`-Prune -Apply`, no -Auto)
+# inherits the jobs folder as its process folder, so it too must move to the clone: before, every automatic prune ended "failed (exit 1)" with "job: not inside a git worktree". ----
+$h1Mh = New-TestRoot
+Write-TestFile (Join-Path $h1Mh 'machines\ssh1.psd1') "@{ Alias = 'ssh1'; Os = 'windows'; Root = 'C:\mq'; Enabled = `$false; DisabledReason = 'h1 test' }"
+function Get-PruneStampResult([string]$dir) { $f = @(Get-ChildItem -LiteralPath $dir -Filter 'prune-ssh1-*.json' -ErrorAction SilentlyContinue)[0]; if ($f) { "$((Read-JsonFile $f.FullName).Result)" } else { '(no stamp)' } }
+function Read-PruneOutLog([string]$dir) { $f = Join-Path $dir 'prune-ssh1.out.log'; if (Test-Path -LiteralPath $f) { (Get-Content -LiteralPath $f -Raw) } else { '' } }
+$h1Dir = New-TestRoot; $h1Jobs = Join-Path $h1Dir 'jobs'; New-Item -ItemType Directory -Path $h1Jobs -Force | Out-Null
+$psi = New-Object Diagnostics.ProcessStartInfo $pruneHost, "-NoProfile -ExecutionPolicy Bypass -File `"$mq`" job -Prune -Apply -Auto -Machine ssh1"
+$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.WorkingDirectory = $h1Jobs
+foreach ($kv in @{ MQ_PRUNE_CHILD = '1'; MQ_PRUNE_TOP = $s2Main; MQ_PRUNE_PREFIX = 'branchp'; MQ_MACHINES = $h1Mh; MQ_PROJECT_CONFIG = $proj; MQ_JOBS_DIR = $h1Jobs }.GetEnumerator()) { $psi.EnvironmentVariables[$kv.Key] = $kv.Value }
+[void]$psi.EnvironmentVariables.Remove('MQ_REMOTE_RUN')
+$h1p = [Diagnostics.Process]::Start($psi)
+$h1Err = $h1p.StandardError.ReadToEndAsync(); $h1Out = $h1p.StandardOutput.ReadToEndAsync()
+if (-not $h1p.WaitForExit(180000)) { & taskkill.exe /PID $h1p.Id /T /F | Out-Null; [void]$h1p.WaitForExit(15000) }
+$h1Result = Get-PruneStampResult $h1Jobs
+Assert-True ($h1Result -match '^skipped: machine not available' -and $h1p.ExitCode -eq 0) "prune child (H1): the real child and the real worker (no stub), started in a folder that is no git worktree with MQ_PRUNE_TOP naming a clone: the worker finds the clone and the stamp says 'skipped: machine not available' (got '$h1Result'; $((Read-PruneOutLog $h1Jobs) -replace '\s+', ' '))"
+# the same through the trigger's own start (Start-AutoPrune: node lib\hidden-run.js, no window), bounded; the child's environment is the starter's
+$h1Node = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+$SH = New-PruneState; $SH.Top = $s2Main; $SH.Machines = @($SH.Machines[0]); $SH.Ranking.Dispatcher.Node = 'node'
+$envSave = @{}; foreach ($k in 'MQ_MACHINES', 'MQ_PROJECT_CONFIG', 'MQ_JOBS_DIR', 'MQ_REMOTE_RUN') { $envSave[$k] = [Environment]::GetEnvironmentVariable($k) }
+$shPid = 0; $shResult = '(not started)'
+try {
+    $env:MQ_MACHINES = $h1Mh; $env:MQ_PROJECT_CONFIG = $proj; $env:MQ_JOBS_DIR = $SH.Dir; Remove-Item Env:MQ_REMOTE_RUN -ErrorAction SilentlyContinue
+    if ($h1Node) {
+        $shPid = [int](Start-AutoPrune $SH $SH.Machines[0])
+        $until = [DateTime]::UtcNow.AddSeconds(180)
+        while ([DateTime]::UtcNow -lt $until -and (Get-PruneStampResult $SH.Dir) -eq '(no stamp)') { Start-Sleep -Milliseconds 250 }
+        $shResult = Get-PruneStampResult $SH.Dir
+    }
+} finally {
+    foreach ($k in $envSave.Keys) { [Environment]::SetEnvironmentVariable($k, $envSave[$k]) }
+    if ($shPid -gt 0 -and (Get-Process -Id $shPid -ErrorAction SilentlyContinue)) { & taskkill.exe /PID $shPid /T /F | Out-Null }
+}
+Assert-True ($null -ne $h1Node -and $shResult -match '^skipped: machine not available') "prune child (H1): Start-AutoPrune itself (node, hidden-run.js, the detached child, the worker) ends in the stamp 'skipped: machine not available' (got '$shResult'; $((Read-PruneOutLog $SH.Dir) -replace '\s+', ' '))"
+
 # the log: two children that end together keep both lines; the cut to 200 lines happens only past 400
 $logDir = New-TestRoot
 $fnText = (@('Add-PruneLogLine', 'Test-FileContention', 'Format-MqOneLine', 'Write-AtomicText') | ForEach-Object { "function $_ { $((Get-Command $_).ScriptBlock.ToString()) }" }) -join "`n"
@@ -708,6 +783,20 @@ $logDir2 = New-TestRoot
 for ($i = 0; $i -lt 450; $i++) { Add-PruneLogLine $logDir2 "n line $i" }
 $logLines2 = @([IO.File]::ReadAllLines((Join-Path $logDir2 'prune.log')))
 Assert-True ($logLines2.Count -ge 200 -and $logLines2.Count -le 400 -and $logLines2[-1] -match ' n line 449$' -and $logLines2[0] -notmatch ' n line 0$') "prune.log (nice): cut to the newest 200 only past 400 lines (450 written, $($logLines2.Count) kept, the newest last)"
+# N1 (Q8e): the cut rewrites what it read before the lock and the appenders took no lock: a line appended during a cut was lost. Every writer takes prune.log.lock around append and cut:
+# 390 lines there, two writers of 300 lines across the cut at 400: of what each writer wrote, the lines from its first kept one on are all there (none lost inside the kept range).
+$logDir3 = New-TestRoot
+[IO.File]::WriteAllText((Join-Path $logDir3 'prune.log'), ((0..389 | ForEach-Object { "2026-01-01T00:00:00Z seed $_" }) -join "`n") + "`n")
+$spawn3 = { param($tag) [powershell]::Create().AddScript("param(`$d, `$t)`n$fnText`nfor (`$i = 0; `$i -lt 300; `$i++) { Add-PruneLogLine `$d ('m' + `$t + ' line ' + `$i) }").AddArgument($logDir3).AddArgument($tag) }
+$w1 = & $spawn3 'a'; $w2 = & $spawn3 'b'
+$i1 = $w1.BeginInvoke(); $i2 = $w2.BeginInvoke(); [void]$w1.EndInvoke($i1); [void]$w2.EndInvoke($i2); $w1.Dispose(); $w2.Dispose()
+$ll3 = @([IO.File]::ReadAllLines((Join-Path $logDir3 'prune.log')))
+$holes3 = 0
+foreach ($t in 'a', 'b') {
+    $nums = @($ll3 | Where-Object { $_ -match " m$t line (\d+)$" } | ForEach-Object { [int]($_ -replace '.* line ', '') })
+    if ($nums.Count) { $lo = ($nums | Measure-Object -Minimum).Minimum; $holes3 += (299 - $lo + 1) - $nums.Count } else { $holes3 += 1000 }
+}
+Assert-True ($holes3 -eq 0 -and $ll3.Count -ge 200 -and $ll3.Count -le 400) "prune.log (N1): two writers of 300 lines across the cut at 400 lose no line inside the kept range ($holes3 lost, $($ll3.Count) kept)"
 
 # the switches
 $a = ConvertFrom-JobArgs @('-Prune', '-Apply', '-Auto', '-Machine', 'mac')
@@ -724,12 +813,16 @@ function Invoke-Agent($m, [string]$action, $vars = @{}, [int]$timeoutSec = 60) {
 $PSt = New-PruneState; $PSt.Apply = $true; $PSt.Setup = @{ Machines = @{} }; $PSt.Top = $repo
 $PSt.Machines = @([pscustomobject]@{ Name = 'ssh1'; Transport = 'ssh'; BudgetGb = 0 })
 $sumFile = Join-Path $PSt.Dir 'sum.json'
+# N4 (Q8e): the stamps of clones that were moved or deleted go after 30 days (housekeeping of every prune); a younger stamp, the logs and the lock stay
+$agedFiles = @{ 'prune-ssh1-0123abcd.json' = 31; 'prune-old-mac-mini-89abcdef.json' = 40; 'prune-ssh1-4567abcd.json' = 29; 'prune-ssh1.out.log' = 40; 'prune-ssh1.summary.json' = 40 }
+foreach ($kv in $agedFiles.GetEnumerator()) { $af = Join-Path $PSt.Dir $kv.Key; Write-TestFile $af '{}'; (Get-Item -LiteralPath $af).LastWriteTime = (Get-Date).AddDays(-$kv.Value) }
 $oldSum = $env:MQ_PRUNE_SUMMARY; $env:MQ_PRUNE_SUMMARY = $sumFile
 try { $o = @(& { Invoke-JobPrune $PSt } 6>&1) } finally { if ($null -eq $oldSum) { Remove-Item Env:MQ_PRUNE_SUMMARY -ErrorAction SilentlyContinue } else { $env:MQ_PRUNE_SUMMARY = $oldSum } }
 $txt = (@($o | Where-Object { $_ -is [Management.Automation.InformationRecord] } | ForEach-Object { "$_" }) -join "`n")
 $sum = Read-JsonFile $sumFile
 Assert-True ($txt -match 'git gc --auto in repo\.git: failed: exit 1' -and $txt -match 'old-a .*\(deleted\)') 'prune: the agent''s GC line is printed (a failure is a line), the deleted rows are marked'
 Assert-True ($sum.folders -eq 2 -and $sum.freedMb -eq 3072 -and $sum.refs -eq 4 -and $sum.bases -eq 2 -and $sum.gc -eq 'failed|exit 1') 'prune: the summary file holds the deleted folders (2), the MB freed (3072), the refs, the bases and the gc line'
+Assert-True (-not (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-ssh1-0123abcd.json')) -and -not (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-old-mac-mini-89abcdef.json')) -and (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-ssh1-4567abcd.json')) -and (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-ssh1.out.log')) -and (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-ssh1.summary.json'))) 'prune (N4): housekeeping removes the stamp of a clone not pruned for 30 days (machine names with a dash too) and keeps a younger one, the out log and files that are no stamp'
 Assert-True ($script:AgentVars.Apply -eq 1 -and $script:AgentVars.BudgetGb -eq 120) 'prune: -Apply goes to the agent as Apply = 1, the budget defaults to 120 GB'
 
 # N3: the agent's prune call ends before the child's cap does (else the stamp says "ended after the cap" while the agent runs on and a second prune starts beside it)
