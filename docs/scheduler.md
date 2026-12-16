@@ -226,11 +226,7 @@ drops the commit term and the memory pressure gate. `RampSeconds` and `ThreadOve
 per-probe limit, no CPU gate. The room then equals the old formulas whatever the probe carries (`test/job.test.ps1`, "rollback (M1)"). `Enabled = $false` alone keeps the live correction and the gates.
 To get the default of a job of unknown size from before the 2-thread rule (half the machine) add `Default = @{ MemGb = 6; Share = 0.5 }` to `Jobs`: `Jobs = @{ Default = @{ MemGb = 6; Share = 0.5 }; Learn = @{ ... } }`.
 
-`mq job -History -Needs -Seed` imports the journal's peaks as samples (memory only), so history counts on day one, in one locked write. It skips an attempt the runner measured (it has `cpuSec` or
-`avgCores`: its sample was stored when it ended), one dated more than a day ahead of the seeding clock or older than `MaxAgeDays`, and any target the store already knows: **a seed fills only commands and
-families the store has never learned; it never touches an entry that has runs** (an entry that is not there or holds no usable sample is unknown; the exact and the family entry are judged apart, and an attempt counts as
-imported when either took it). Of the rest it imports the newest `Window` attempts of each command, oldest first; a second import adds nothing. Attempts of one import never count against each other (two runs with the same peak
-minutes apart are two runs). The printed count is of the samples whose entry survived the store's cut to `MaxEntries`.
+Importing past journal runs (`-Seed`) is planned for v0.2: learned sizes come from real runs.
 
 **A key with no `ok` run never lowers the table.** The estimate carries `OkRuns`, the usable samples whose outcome is `ok`. With none (a first run that failed in 3 s with 50 MB, or only
 `limit` runs), `Get-JobNeed` reserves the larger of the class table's memory and the estimate's, and keeps the table's threads: a failed run says what it used, not what the next (maybe

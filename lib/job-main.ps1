@@ -10,8 +10,7 @@
 #   mq job -SelfTest                              # a queue with fake machines, no network (refused on the dispatcher machine without -Local; a worker runs it:
 #                                                 #   mq job -Machine <worker> -- bin\mq.cmd job -SelfTest)
 #   mq job -History [-Machine m] [-Class c]       # where the last 100 finished jobs ran (the job journal: jobs, busy time, fallbacks, failures per machine and class)
-#   mq job -History -Needs [-Machine m] [-Class c] [-Seed]  # the peak memory per class and machine (p90) against the Needs table, "raise to N GB" where needed; writes nothing
-#                                                           # except with -Seed: the journal's peaks become samples of the needs store (memory only)
+#   mq job -History -Needs [-Machine m] [-Class c]  # the peak memory per class and machine (p90) against the Needs table, "raise to N GB" where needed; writes nothing
 #   -Machine a,b: only these machines (a job pinned to a machine that is disabled is refused, exit 1; --force runs it there anyway, with a warning line; a machine whose
 #   file is invalid is refused whatever --force says).  -Group <id>: tickets of one check share a turn.  -Poll <ms>: queue poll (default 1000).
 #   -Parent <id>: the journal id of the group this job belongs to.  -Worktree <name>, -Name <n>: the folder name on the workers, and the fake machines' run name.
@@ -516,6 +515,7 @@ function Invoke-JobMain([string[]]$ArgList = @()) {
     $ErrorActionPreference = 'Continue'
     $o = ConvertFrom-JobArgs $ArgList
     if ($o.Error) { Write-JobError $o.Error; return 1 }
+    if ($o.Seed) { Write-JobError '-Seed is not in v0.1: learned sizes come from real runs'; return 2 }      # (importing past journal runs is planned for v0.2; the switch is parsed only to say so)
     # -Auto is the automatic prune's own child (lib/job-prune.ps1 sets MQ_PRUNE_CHILD): by hand, `-Prune -Auto` would delete without -Apply, and a job with -Auto is no job
     if ($o.Auto -and -not ($o.Prune -and $o.Apply -and "$env:MQ_PRUNE_CHILD" -eq '1')) { Write-JobError '-Auto is only for the automatic prune''s own child (mq job -Prune -Apply -Auto -Machine <m>, started by mq job itself): refused'; return 2 }
     $names = 'MQ_JOBS_DIR', 'MQ_MACHINES', 'MQ_PROJECT_CONFIG'
@@ -559,13 +559,6 @@ function Invoke-JobMainCore($o) {
             $needRanking = Import-Ranking $ns.Project.Ranking $ns.Project
             foreach ($n in $ns.Machines.Machines.Keys) { $needMachines[$n] = $ns.Machines.Machines[$n] }
         } catch { Write-JobError "cannot read the config ($($_.Exception.Message)): the machines it names show no table value below" }
-        # -Seed: the journal's peaks become samples of the needs store (memory only), so the learned reservations have history on day one; it writes the store, never the ranking file
-        if ($o.Seed) {
-            try {
-                $seeded = Import-NeedSeed (Get-JobsDir) @(Read-JournalEntries) $needMachines (Get-NeedKeyConfig $needRanking)
-                Write-JobLine "needs: $seeded sample(s) imported from the job journal into $(Get-NeedStorePath (Get-JobsDir))"
-            } catch { Write-JobError "cannot seed the needs store ($($_.Exception.Message))" }
-        }
         Show-JournalNeeds { param($c, $mn)
             if (-not $needRanking -or -not $needMachines.ContainsKey($mn)) { return $null }
             Get-NeedTableEntry $c $needMachines[$mn] $needRanking

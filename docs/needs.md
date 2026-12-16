@@ -69,7 +69,7 @@ clock times (epoch ms) kept for people and for readers; **the store decides noth
 - **Which samples count.** A measured peak, `sec` (the command's own seconds from the runner: a result with none, from an older worker, leaves no sample, because the
   attempt's stopwatch includes the sync and the wait for a slot) of 2 or more, and an outcome that counts: `ok` always;
   `failed` and `limit` only when their peak is above every one the entry holds (a test that fails in 6 s must not drag the figures of the 2-minute run down);
-  `infra` and `stopped` never. A peak above **2 x the machine's memory** (the machines file's `MemGb`, else the probe's `MemTotalGb`: the queue, `mq remote` and the seed (`-Seed`, from the cached `probe-<name>.json`) pass `Get-MachineCapacity`'s) is a measuring error and is dropped with one warning
+  `infra` and `stopped` never. A peak above **2 x the machine's memory** (the machines file's `MemGb`, else the probe's `MemTotalGb`: the queue and `mq remote` pass `Get-MachineCapacity`'s) is a measuring error and is dropped with one warning
   line, so a junk 64 GB cannot make a command wait for an empty machine. A stored sample whose fields are not numbers (`"peakMemMb":"abc"`) or that has no time or no peak is dropped when its entry is written; it never stops a write.
 - **Limits.** An entry keeps at most `Window` (10; at most 100, `NeedKey.Window`) samples. The store keeps at most `MaxEntries` (1000)
   entries, the least recently used first out (the lowest `usedN`: the entry whose last write is the oldest), and **at most `MaxBytes` (256 KB)**: a write that would pass it measures each
@@ -83,14 +83,7 @@ clock times (epoch ms) kept for people and for readers; **the store decides noth
   newest by `n`, and the ten after the correction push them out in turn) nor pin entries in the store (400 entries written a year ahead are older by `usedN` than any newer write). Nothing is
   deleted because of its age or its date. **Readers use the clock, and only to skip:** a sample older than `MaxAgeDays` (30) by the reader's own clock, or dated more than a day ahead of it,
   is not counted, so the estimate only ever counts samples of the last `MaxAgeDays` by the real age, whatever the file holds; such samples stay in the file until the counter pushes them out.
-  The one age rule left is the seed's: an attempt older than `MaxAgeDays`, or more than a day ahead, by the writer's own clock is not imported (no reader would count it), and `-Seed` says how many attempts it left out and why.
-  **A seed fills only commands and families the store has never learned; it never touches an entry that has runs.** For each seeded attempt and each of its targets (its exact entry, its family entry)
-  the sample is added only when that entry is not in the store or holds no usable sample; otherwise it is skipped with "the store already has runs of this command" (exact) or "... of this family".
-  An attempt counts as imported when any target took it. The check is made **under the lock** (`Add-NeedSamples`), so a live sample written while the seed waits for the lock counts. No date of a
-  stored sample is compared with anything, so a clock that stepped can neither hide a live run nor let an old attempt over it, and a second import adds nothing. An attempt dated more than a day ahead
-  of the seeding clock ("from the future by this clock: no reader would count it": it would take the window and be skipped by every reader) and one older than `MaxAgeDays` are not imported.
-  Within one import each entry takes the newest `Window` attempts by their end, numbered oldest first. An entry a seed makes ranks below every other in the cut to `MaxEntries` or to the size.
-  The count `-Seed` prints is of the samples whose entry survived that cut.
+  Importing past journal runs (`-Seed`) is planned for v0.2; `mq job -History -Needs -Seed` says so and exits 2.
   **A counter at or above 9e15** (a hand edit: `usedN` 9223372036854775807, `n` 2^53+1) is not trusted: the write numbers the store again from 1 in the same order, so `seq` never overflows and readers keep ordering by `n`.
   Only the samples a reader can use are numbered; an unusable one that is kept (see below) loses a `n` that is no counter, and the renumber never throws on it.
   A sample that is not exactly the writer's shape (an unknown key in the place of a known one, a number at 9e15 or more, an outcome other than `ok`, `failed` or `limit`) is rebuilt when usable. An unusable one
