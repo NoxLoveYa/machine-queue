@@ -623,6 +623,20 @@ switch ($Action) {
         $oldBases = Remove-OrphanBaseRefs ([int]$Apply -eq 1)      # after the folders: a worktree this prune just removed loses its negotiation refs now
         Out-Line "BASES|$oldBases|$(if ([int]$Apply -eq 1) { 'deleted' } else { 'stale' })"
         Out-Line "REFS|$oldRefs|$(if ([int]$Apply -eq 1) { 'deleted' } else { 'stale' })"
+        # -Apply: `git gc --auto` in repo.git (the pushes of every run leave loose objects; gc packs them only past git's own threshold). Bounded to 300 s or what the caller's timeout leaves, no
+        # detach (a background gc would outlive the call). A failure is a line (`GC|failed|why`), never an error: the folders and refs above are already done.
+        if ([int]$Apply -eq 1 -and (Test-Path "$Root\repo.git\HEAD")) {
+            $gcMs = 300000; $left = Get-CallLeftMs; if ($left -ge 0 -and $left -lt $gcMs) { $gcMs = $left }
+            if ($gcMs -le 0) { Out-Line 'GC|skipped|no time left in this call' }
+            else {
+                $gcWhy = 'ok'
+                try {
+                    $gc = Invoke-GitBounded @('--git-dir', "$Root\repo.git", '-c', 'gc.autoDetach=false', 'gc', '--auto', '--quiet') '' $gcMs
+                    if ($gc -eq -1) { $gcWhy = "failed|ended after $([int]($gcMs / 1000)) s" } elseif ($gc -ne 0) { $gcWhy = "failed|exit $gc" }
+                } catch { $gcWhy = "failed|$(($_.Exception.Message -replace '[\r\n|]+', ' '))" }
+                Out-Line "GC|$gcWhy"
+            }
+        }
         Out-Line 'RC-OK pruned'
     }
     'probe' {

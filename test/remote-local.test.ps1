@@ -368,6 +368,27 @@ try {
     if (-not $markerOk) { Write-Host "  marker text of $root\wt\${wtName}: [$($ownerText -replace "`r", '\r' -replace "`n", '\n')]"; Write-Host "  expected clone=[$cloneDir] name=[$wtName]" }
     Remove-Item -Recurse -Force "$root\wt\other-clone", "$root\wt\copied", "$root\wt\old-marker" -ErrorAction SilentlyContinue
 
+    # 13b. QP: -Apply also runs `git gc --auto` in repo.git (bounded; a failure is a line, not an error); without -Apply no gc runs. The proof that git ran it is a pre-auto-gc hook (git calls it
+    # only when an auto gc is needed: gc.auto = 1 and more than one loose object in objects\17, which 3000 blobs make certain): it writes a marker and refuses the gc, so the repository stays as it was.
+    $gcGit = "$root\repo.git"
+    Check 'prune gc: the machine has its repo.git' (Test-Path "$gcGit\HEAD")
+    $blobDir = Join-Path $work 'gcblobs'; New-Item -ItemType Directory -Force $blobDir | Out-Null
+    $blobList = foreach ($bn in 1..3000) { $bp = "$blobDir\b$bn.txt"; [IO.File]::WriteAllText($bp, "gc blob $bn"); $bp }
+    [IO.File]::WriteAllText("$work\gcblobs.lst", (($blobList -join "`n") + "`n"))
+    & { $ErrorActionPreference = 'Continue'; cmd /c "git --git-dir `"$gcGit`" hash-object -w --stdin-paths < `"$work\gcblobs.lst`" > nul" *> $null; git --git-dir $gcGit config gc.auto 1 *> $null }
+    $gcMarker = "$work\gc-ran.txt"
+    New-Item -ItemType Directory -Force "$gcGit\hooks" | Out-Null
+    [IO.File]::WriteAllText("$gcGit\hooks\pre-auto-gc", "#!/bin/sh`necho ran > '$($gcMarker -replace '\\', '/')'`nexit 1`n")
+    $g0 = Invoke-Agent $m 'prune' (Get-PruneVars 0) 120
+    Check 'prune gc: without -Apply no git gc runs (no GC line, the hook did not run)' ($g0.Code -eq 0 -and $g0.Out -notmatch '(?m)^GC\|' -and -not (Test-Path $gcMarker) -and $g0.Out -match 'RC-OK pruned')
+    $g1 = Invoke-Agent $m 'prune' (Get-PruneVars 1) 120
+    Check 'prune gc: -Apply runs git gc --auto in repo.git (the pre-auto-gc hook ran) and reports GC|ok' ($g1.Code -eq 0 -and (Test-Path $gcMarker) -and $g1.Out -match '(?m)^GC\|ok\r?$' -and $g1.Out -match 'RC-OK pruned')
+    & { $ErrorActionPreference = 'Continue'; git --git-dir $gcGit config gc.auto notanumber *> $null }
+    $g2 = Invoke-Agent $m 'prune' (Get-PruneVars 1) 120
+    Check 'prune gc: a git gc that fails is a line (GC|failed|exit N) and the prune still ends RC-OK' ($g2.Code -eq 0 -and $g2.Out -match '(?m)^GC\|failed\|exit \d+\r?$' -and $g2.Out -match 'RC-OK pruned')
+    & { $ErrorActionPreference = 'Continue'; git --git-dir $gcGit config --unset gc.auto *> $null }
+    Remove-Item -LiteralPath "$gcGit\hooks\pre-auto-gc" -Force -ErrorAction SilentlyContinue
+
     # 14. the sync commit refuses files that must not travel (a scratch repository; objects counted before and after)
     $scratch = Join-Path $work 'scratch'; New-Item -ItemType Directory $scratch | Out-Null
     git -C $scratch init -q; Set-Content "$scratch\a.txt" 'a'; git -C $scratch add -A | Out-Null; git -C $scratch -c user.name=t -c user.email=t@t commit -q -m init

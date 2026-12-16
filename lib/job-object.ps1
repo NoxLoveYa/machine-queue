@@ -173,6 +173,44 @@ public static class MqJobHold {
     }
     // A suspended process that will not be resumed (its Process object could not be made): ended, handles closed.
     public static void Abort(IntPtr hProcess, IntPtr hThread) { TerminateProcess(hProcess, 3); CloseHandle(hThread); CloseHandle(hProcess); }
+
+    // Starts a process that outlives this one: CREATE_NO_WINDOW (no window at all), in no job of ours, its own process group, this process's environment. Its stdin is NUL and its stdout and
+    // stderr APPEND to the file $logPath; those two handles are the only ones it inherits (a caller that reads this process's output to its end must not wait for the child: it holds
+    // none of this process's pipes). Returns the pid; throws a Win32Exception when the process cannot be created.
+    public static int StartDetached(string cmdLine, string cwd, string logPath) {
+        STARTUPINFOEX si = new STARTUPINFOEX(); si.Info.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+        PROCESS_INFORMATION pi;
+        IntPtr list = IntPtr.Zero, handles = IntPtr.Zero, nul = (IntPtr)(-1), log = (IntPtr)(-1);
+        bool listed = false;
+        try {
+            SA sa = new SA(); sa.Length = Marshal.SizeOf(typeof(SA)); sa.Inherit = 1;
+            nul = CreateFileW("NUL", 0x80000000u, 3, ref sa, 3, 0, IntPtr.Zero);                      // GENERIC_READ, OPEN_EXISTING
+            if (nul == (IntPtr)(-1)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            log = CreateFileW(logPath, 0x4u, 3, ref sa, 4, 0x80, IntPtr.Zero);                        // FILE_APPEND_DATA, share read | write, OPEN_ALWAYS, NORMAL
+            if (log == (IntPtr)(-1)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            si.Info.StdIn = nul; si.Info.StdOut = log; si.Info.StdErr = log; si.Info.Flags = 0x100;   // STARTF_USESTDHANDLES
+            IntPtr size = IntPtr.Zero;
+            InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+            list = Marshal.AllocHGlobal(size);
+            if (!InitializeProcThreadAttributeList(list, 1, 0, ref size)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            listed = true;
+            handles = Marshal.AllocHGlobal(IntPtr.Size * 2);
+            Marshal.WriteIntPtr(handles, 0, nul); Marshal.WriteIntPtr(handles, IntPtr.Size, log);
+            if (!UpdateProcThreadAttribute(list, 0, (IntPtr)0x20002, handles, (IntPtr)(IntPtr.Size * 2), IntPtr.Zero, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            si.AttributeList = list;
+            // EXTENDED_STARTUPINFO_PRESENT 0x80000 | CREATE_UNICODE_ENVIRONMENT 0x400 | CREATE_NEW_PROCESS_GROUP 0x200 | CREATE_NO_WINDOW 0x08000000
+            if (!CreateProcessW(null, new System.Text.StringBuilder(cmdLine), IntPtr.Zero, IntPtr.Zero, true, 0x08080600u, IntPtr.Zero, string.IsNullOrEmpty(cwd) ? null : cwd, ref si, out pi))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        } finally {
+            if (listed) DeleteProcThreadAttributeList(list);
+            if (list != IntPtr.Zero) Marshal.FreeHGlobal(list);
+            if (handles != IntPtr.Zero) Marshal.FreeHGlobal(handles);
+            if (nul != (IntPtr)(-1)) CloseHandle(nul);
+            if (log != (IntPtr)(-1)) CloseHandle(log);
+        }
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        return pi.dwProcessId;
+    }
 }
 '@
         }
@@ -237,4 +275,11 @@ function Stop-JobHoldProcesses([Diagnostics.Process]$p = $null) {
         } catch { }
     }
     if ($script:JobHoldReady) { try { [MqJobHold]::Terminate() } catch { } }
+}
+# Starts a program that outlives this process: no window, in no job of ours, its output appended to $log and no other handle of ours inherited (see MqJobHold.StartDetached). The
+# automatic prune's child is started this way, so the job that starts it can return at once. Returns the pid; throws when the native start is not available or the process cannot be made.
+function Start-DetachedHidden([string]$exe, [string]$argLine, [string]$cwd, [string]$log) {
+    if (-not (Initialize-JobHold)) { throw 'no native process start here (the job object type is not available)' }
+    $name = if ($exe.StartsWith('"')) { $exe } else { '"' + $exe + '"' }
+    [int][MqJobHold]::StartDetached("$name $argLine", $cwd, $log)
 }

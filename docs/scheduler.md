@@ -403,7 +403,7 @@ Queue state that cannot be written (the disk is full, a read-only ticket file: a
 mq job [-Class c] [-Local] [-Machine a,b] [--force] [-Limit s] [-Group g] [-Parent id] [-FailFirst] [-Poll ms] -- <command>
 mq job -Plan -- <command>       class, machines (can / cannot, absent and why) and the command each would get; nothing runs
 mq job -Status                  machines (state, probe, jobs and room, a hold), the leases held, the queue
-mq job -Prune [-Apply]          remote worktree folders whose worktree is gone, and the disk budget (a dry run unless -Apply)
+mq job -Prune [-Apply]          remote worktree folders whose worktree is gone, and the disk budget (a dry run unless -Apply); a worker is also pruned by itself after a job ([config.md](config.md#the-automatic-prune))
 mq job -History [-Needs] ...    the job journal ([journal.md](journal.md))
 mq job -SelfTest                a queue with fake machines (below)
 ```

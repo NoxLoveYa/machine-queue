@@ -5,7 +5,8 @@
 #   mq job -Local -- <command>                    # the dispatcher machine only (this controller): the way in for a wrapper that holds its own slot
 #   mq job -Plan -- <command>                     # class, machines and the command per machine; nothing runs
 #   mq job -Status                                # machines (state, probe, busy flag, jobs and room, a hold), the leases held, the queue
-#   mq job -Prune [-Apply]                        # remote worktree folders of worktrees that are gone, and the disk budget (lists first)
+#   mq job -Prune [-Apply]                        # remote worktree folders of worktrees that are gone, and the disk budget (lists first); with -Apply also `git gc --auto` in repo.git
+#                                                 #   (the automatic prune after a job, lib/job-prune.ps1, starts `-Prune -Apply -Auto -Machine <m>` detached: -Auto is that child's, not for hand use)
 #   mq job -SelfTest                              # a queue with fake machines, no network (refused on the dispatcher machine without -Local; a worker runs it:
 #                                                 #   mq job -Machine <worker> -- bin\mq.cmd job -SelfTest)
 #   mq job -History [-Machine m] [-Class c]       # where the last 100 finished jobs ran (the job journal: jobs, busy time, fallbacks, failures per machine and class)
@@ -36,6 +37,7 @@
 . (Join-Path $PSScriptRoot 'job-journal-history.ps1')
 . (Join-Path $PSScriptRoot 'job-needs.ps1')
 . (Join-Path $PSScriptRoot 'job-object.ps1')
+. (Join-Path $PSScriptRoot 'job-prune.ps1')
 
 $script:JobMainRoot = Split-Path -Parent $PSScriptRoot      # the repo folder: bin\mq.ps1 and lib\hidden-run.js are found from it
 $script:JobWorktreeName = ''                                  # the name Add-JobHistory writes
@@ -48,7 +50,7 @@ function Write-JobError([string]$text) { Write-Host "job: $text" }
 # command after it.
 function ConvertFrom-JobArgs([string[]]$a) {
     $o = [ordered]@{
-        Class = ''; Local = $false; Status = $false; Prune = $false; Apply = $false; SelfTest = $false; Plan = $false; History = $false; Needs = $false; FailFirst = $false; Seed = $false
+        Class = ''; Local = $false; Status = $false; Prune = $false; Apply = $false; Auto = $false; SelfTest = $false; Plan = $false; History = $false; Needs = $false; FailFirst = $false; Seed = $false
         Force = $false; Parent = ''; Fake = ''; Worktree = ''; Limit = 0; Name = ''; PollMs = 1000; Group = ''; Machines = @(); Command = @(); Error = ''
     }
     $a = @($a)
@@ -61,6 +63,7 @@ function ConvertFrom-JobArgs([string[]]$a) {
             '^-Status$' { $o.Status = $true }
             '^-Prune$' { $o.Prune = $true }
             '^-Apply$' { $o.Apply = $true }
+            '^-Auto$' { $o.Auto = $true }
             '^-SelfTest$' { $o.SelfTest = $true }
             '^-Plan$' { $o.Plan = $true }
             '^-History$' { $o.History = $true }
@@ -333,6 +336,7 @@ function Get-RemoteAttemptArgs($S, $m, [string[]]$cmd, $ticket, [string]$runId, 
 # $need: what the lease reserved (the queue's `need`): its Threads become the attempt's thread variables (`mq remote -Threads` for a remote run, the environment of the child for
 # a fake run). Returns @{ Code; Abandoned; Requeue; Reason; PeakMb }.
 function Invoke-JobAttempt($S, $m, [string[]]$cmd, $ticket, [string]$runId = '', $need = $null, $placement = $null) {
+    if (($m.Transport -in 'ssh', 'local') -and $S.Attempted -is [hashtable]) { $S.Attempted["$($m.Name)"] = $true }      # (the workers the automatic prune looks at after the job: lib/job-prune.ps1)
     $cmd2 = @(Convert-CommandForMachine $cmd $m $ticket.Class ([bool]$S.Local) ([bool]$S.Fake) $S.Ranking)
     if (($cmd2 -join ' ') -ne ($cmd -join ' ')) { Write-JobLine "job: command on $($m.Name): $($cmd2 -join ' ')" }
     if ($S.ClassWarning -and -not [bool](Get-MachineProp $m 'IsDispatcher') -and -not $S.ClassWarningShown) { Write-JobLine "job: warning: $($S.ClassWarning)"; $S.ClassWarningShown = $true }
@@ -426,6 +430,8 @@ function Show-JobStatus($S) {
     # which machine a waiting ticket holds (it fits nowhere and has waited HoldSeconds)
     $stStates = @($live | ForEach-Object { [pscustomobject]@{ Name = $_.M.Name; Free = $_.F.Free; FreeSlots = [Math]::Max(0, [int]$_.Room.Cap - [int]$_.Room.Jobs); Reachable = $true; Worktrees = @(Get-SharedWorktrees $_.Held $_.M.Name $S.Ranking); Machine = $_.M; Room = $_.Room } })
     $holds = (Get-Assignments @($tickets | Where-Object { -not $_.Running }) $stStates $S.Ranking @($live | ForEach-Object { $_.M.Name }) $now).Hold
+    $pc = Get-PruneConfig $S.Ranking
+    Write-JobLine $(if ($pc.Auto) { "automatic prune: after a job, a worker not pruned for $($pc.EveryHours) h (or with its disk near MinFreeGb) is pruned in the background (Jobs.Prune)" } else { 'automatic prune: off (Jobs.Prune.Auto = $false)' })
     Write-JobLine 'machines:'
     foreach ($r in $rows) {
         $m = $r.M
@@ -440,6 +446,7 @@ function Show-JobStatus($S) {
         if ($m.State -eq 'maintenance') { $res += "  [maintenance: $($m.Why)]" }
         Write-JobLine ("  {0,-8} {1,-7} jobs {2}/{3}{4}  {5}" -f $m.Name, $m.Os, $room.Jobs, $room.Cap, $res, $line)
         foreach ($h in $r.Held) { Write-JobLine ("             held: slot {0} by {1} (pid {2}), class {3}, since {4}: {5}" -f $h.slot, $h.worktree, $h.pid, $h.class, $h.since, $h.command) }
+        if ($m.Transport -in 'ssh', 'local') { Write-JobLine "             prune: $(Get-PruneStatusText $S.Dir $m.Name)" }
     }
     Write-JobLine "queue ($($tickets.Count)):"
     $n = 0
@@ -462,8 +469,14 @@ function Invoke-JobPrune($S) {
     if (-not $cloneDir) { Write-JobError 'cannot read this clone''s git dir: refusing to prune'; return 1 }
     $keepB64 = [Convert]::ToBase64String((New-Object Text.UTF8Encoding $false).GetBytes((@($keep) -join "`n")))
     $bad = 0
+    # MQ_PRUNE_SUMMARY: the automatic prune's supervisor (lib/job-prune.ps1) asks for the figures of this run in a file
+    $summaryFile = "$env:MQ_PRUNE_SUMMARY"
     foreach ($m in ($S.Machines | Where-Object { $_.Transport -in 'ssh', 'local' })) {     # 'local' only exists in a test machines folder (Resolve-Machine refuses it otherwise)
-        if (Get-MachineAbsence $m) { Write-JobLine "$($m.Name): skipped ($(Format-MachineState $m))"; continue }
+        if (Get-MachineAbsence $m) {
+            Write-JobLine "$($m.Name): skipped ($(Format-MachineState $m))"
+            if ($summaryFile) { Write-AtomicText $summaryFile (@{ skipped = "machine not available ($(Format-MachineState $m))" } | ConvertTo-Json -Compress) }
+            continue
+        }
         $leased = @(Get-HeldLeases $S.Dir $m.Name | ForEach-Object { $_.worktree })
         $budget = if ($m.BudgetGb) { [int]$m.BudgetGb } else { 120 }
         $rm = $null
@@ -471,16 +484,25 @@ function Invoke-JobPrune($S) {
         $r = Invoke-Agent $rm 'prune' ([ordered]@{ KeepB64 = $keepB64; Repo = $repoId; Clone = $cloneDir; Leased = ($leased -join ','); BudgetGb = $budget; Apply = $(if ($S.Apply) { 1 } else { 0 }) }) 1800
         if ($r.Code -ne 0) { Write-JobLine "$($m.Name): prune failed (exit $($r.Code)) $($r.Out.Trim()) $($r.Err.Trim())"; $bad++; continue }
         Write-JobLine "$($m.Name) (budget $budget GB, $(if ($S.Apply) { 'deleting' } else { 'dry run: -Apply deletes' })):"
+        $sum = @{ folders = 0; freedMb = 0; refs = 0; bases = 0; gc = '' }
         foreach ($l in ($r.Out -split "`r?`n")) {
             if ($l -match '^WT\|([^|]*)\|(\d+)\|(\d+)\|(\w+)\|(\d)') {
                 $used = [DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[3]).LocalDateTime.ToString('yyyy-MM-dd HH:mm')
                 Write-JobLine ("  {0,-24} {1,8:N1} GB  last used {2}  {3}{4}" -f $Matches[1], ([double]$Matches[2] / 1024), $used, $Matches[4], $(if ($Matches[5] -eq '1') { ' (deleted)' } else { '' }))
+                if ($Matches[5] -eq '1') { $sum.folders++; $sum.freedMb += [long]$Matches[2] }
             } elseif ($l -match '^REFS\|(\d+)\|(deleted|stale)') {
                 Write-JobLine "  refs of dead runs: $($Matches[1]) $($Matches[2])"
+                if ($Matches[2] -eq 'deleted') { $sum.refs = [int]$Matches[1] }
             } elseif ($l -match '^BASES\|(\d+)\|(deleted|stale)') {
                 Write-JobLine "  push bases of worktrees with no folder left: $($Matches[1]) $($Matches[2])"
+                if ($Matches[2] -eq 'deleted') { $sum.bases = [int]$Matches[1] }
+            } elseif ($l -match '^GC\|(ok|failed|skipped)(?:\|(.*))?$') {
+                # (-Apply only: `git gc --auto` of repo.git; a failure is this line, never an error)
+                $sum.gc = if ($Matches[2]) { "$($Matches[1])|$($Matches[2].Trim())" } else { $Matches[1] }
+                Write-JobLine "  git gc --auto in repo.git: $($sum.gc -replace '\|', ': ')"
             }
         }
+        if ($summaryFile) { Write-AtomicText $summaryFile ($sum | ConvertTo-Json -Compress) }
     }
     # housekeeping of the shared state: old probe files
     Get-ChildItem $S.Dir -Filter 'probe-*.json' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } | Remove-Item -Force -ErrorAction SilentlyContinue
@@ -607,12 +629,13 @@ function Invoke-JobMainCore($o) {
     $S = @{
         Dir = $dir; Top = $top; Setup = $setup; Project = $project; Ranking = $ranking; Machines = $machines; DispatcherName = $dn; Local = $Local; Fake = "$($o.Fake)"; Name = "$($o.Name)"
         Toolchain = $toolchain; ToolchainId = $toolchainId; Limits = $limits; LimitArg = [int]$o.Limit; WorktreeName = $worktreeName; Prefix = "$($project.Prefix)"; Apply = [bool]$o.Apply
-        Exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName; DurSw = $null; DurTable = @{}; Admission = $null
+        Exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName; DurSw = $null; DurTable = @{}; Admission = $null; Attempted = @{}
     }
     # the self test's admission hook: the file <fake dir>\dispatcher-busy says the dispatcher may not take a job now
     if ($o.Fake) { $fk = $o.Fake; $S.Admission = { param($ticket, $fresh) if (Test-Path -LiteralPath (Join-Path $fk 'dispatcher-busy')) { 'dispatcher busy' } else { '' } }.GetNewClosure() }
 
     if ($o.Status) { Show-JobStatus $S; return 0 }
+    if ($o.Prune -and $o.Auto) { return (Invoke-AutoPruneChild $S) }
     if ($o.Prune) { return (Invoke-JobPrune $S) }
 
     # ---- a job ----
@@ -677,5 +700,8 @@ function Invoke-JobMainCore($o) {
         $ctx.AfterRead = { $hook = Join-Path $fk2 'dispatcher-busy-after-read'; if (Test-Path -LiteralPath $hook) { Remove-Item -LiteralPath $hook -ErrorAction SilentlyContinue; New-Item -ItemType File (Join-Path $fk2 'dispatcher-busy') -Force | Out-Null } }.GetNewClosure()
     }
     $res = @(Invoke-JobQueue $ctx)
-    [int]$res[-1]
+    # the result is decided: a worker that ran the job may be due for its automatic prune (a detached child; it never changes the exit code, lib/job-prune.ps1)
+    $code = [int]$res[-1]
+    [void](Invoke-AutoPruneAfterJob $S)
+    $code
 }

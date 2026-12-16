@@ -38,7 +38,7 @@ machine's file or loses your comments.
 | `MaxJobs` | most jobs at once, 1 to 64. The memory and threads a job reserves decide below it |
 | `MemGb`, `Threads` | the machine's capacity; they win over what a probe reports. Without both the machine runs one job at a time |
 | `KeepFreeGb` | memory left for the OS and the user, 0 or more, below `MemGb` |
-| `BudgetGb`, `MinFreeGb` | disk budget of the build root, and the free disk below which the machine takes no job |
+| `BudgetGb`, `MinFreeGb` | disk budget of the build root (default 120 GB: the worktree folders over it are deleted, least recently used first, by the [automatic prune](#the-automatic-prune)), and the free disk below which the machine takes no job (default `Free.MinFreeGb` of the ranking, 20) |
 | `CargoBuildJobs`, `TestThreads` | caps on the thread count handed to a job |
 | `SyncLimit` | seconds a run may stay in `syncing` on this machine before the poller stops it (a whole number, 1 or more; default 600; wins over a class row's `SyncLimit` and `MQ_REMOTE_SYNC_LIMIT`) |
 | `Classes` | optional allow-list of class names, any project; empty means every class the project's ranking gives this machine |
@@ -118,6 +118,29 @@ default, and `mq job -Status` warns, naming the key, the value and the default. 
 A section that is no table (`Free = 8`, `Jobs = 5`, `Limit = 3`), a `Free.KeepFreeGb` that is a number (it is a table by OS: `@{ macos = 2; windows = 6 }`), a `Jobs.Default` or `Jobs.Heavy` that is a number,
 a `Jobs.Learn` that is not a table, and a `Needs` entry, a class or a class's machine entry that is no table (`Needs = @{ unit = 6 }`), are each a warning and are ignored (the defaults apply).
 `Jobs = @{ Learn = $false }` does not turn the learning off (the warning says so): write `Learn = @{ Enabled = $false }`. An unknown key is a warning. None of these stops a command.
+
+### The automatic prune
+
+`Jobs.Prune = @{ Auto = $true; EveryHours = 24 }` in the ranking file. Both keys are optional; the values shown are the defaults.
+
+| Key | Meaning |
+|---|---|
+| `Auto` | `$false` turns the automatic prune off (`mq job -Prune -Apply` by hand still works). A flag: write `$true` / `$false` |
+| `EveryHours` | a worker is pruned when its last prune is older than this (a number, 1 or more; anything else is a warning and 24) |
+
+After an `mq job` that ran on a worker, the machine is pruned in the background when its last prune is older than `EveryHours`, or when its last probe shows free disk under `MinFreeGb` + 10 GB and its
+last prune is older than 10 minutes. The job is not delayed and its exit code is not changed: the prune is a separate process (a detached child with no window, started through
+`lib/hidden-run.js`; a failure to start is one warning line). Per machine, in the jobs folder:
+
+| File | Holds |
+|---|---|
+| `prune-<machine>.json` | the stamp, written whole when a prune ends: `Last` (UTC ticks), `At` (the same as text), `Ok`, `Result` (`3 folders, 1.2 GB freed`, or why it failed) |
+| `prune-<machine>.lock` | held open by the running prune (its pid and start inside); a second trigger while it runs does nothing, a dead owner's lock is taken over |
+| `prune-<machine>.out.log` | what the child printed (the listing of `-Prune`); restarted when it passes 2 MB |
+| `prune.log` | one line per automatic prune of any machine (the newest 200) |
+
+The child ends the real prune (`mq job -Prune -Apply -Machine <m>`) and its whole process tree after 30 minutes. `mq job -Status` shows each worker's last prune and result, and whether one runs now.
+`-Apply` also runs `git gc --auto` in the worker's `repo.git` ([calls.md](transport/calls.md#the-agent)). The stamp is in the jobs folder, not in `queue\`: every `*.json` there is read as a ticket.
 
 ## The snapshot
 

@@ -17,7 +17,7 @@ $script:RankingFileKeys = @('Free', 'Jobs', 'Limit', 'Needs', 'Classes', 'First'
 $script:RankingAddedKeys = @('Classify', 'Presets', 'CargoClasses', 'Cargo', 'Toolchain', 'Hooks', 'ProjectName', 'NeedKey', 'NeedStore', 'FileKeys', 'ShapeProblems')
 $script:RankingSubKeys = @{
     'Free' = @('MinFreeGb', 'MinFreeMemGb', 'KeepFreeGb', 'ExclusiveCpuIdle', 'ExclusiveQuietSeconds', 'ExclusiveBackoffSeconds', 'ProbeSeconds', 'IdleCpuTrustSeconds', 'SettleSeconds', 'CpuIdle')
-    'Jobs' = @('BlockedSeconds', 'MaxWaitSeconds', 'HoldSeconds', 'ThreadOvercommit', 'RampSeconds', 'Default', 'ShortJobSeconds', 'JumpBudgetSeconds', 'Heavy', 'Learn')
+    'Jobs' = @('BlockedSeconds', 'MaxWaitSeconds', 'HoldSeconds', 'ThreadOvercommit', 'RampSeconds', 'Default', 'ShortJobSeconds', 'JumpBudgetSeconds', 'Heavy', 'Learn', 'Prune')
     'Limit' = @('Factor', 'PlusSeconds', 'ColdFactor')
     'Jobs.Default' = @('MemGb', 'Threads', 'Share')
     'Jobs.Heavy' = @('MemGb', 'Threads')
@@ -55,6 +55,7 @@ function Import-Ranking([string]$Path = '', $Config = $null) {
             if ($k -eq 'Jobs') {
                 if ($tbl.ContainsKey('Default') -and $tbl['Default'] -isnot [hashtable]) { $shape += "ranking: Jobs.Default is not a table (@{ MemGb = 6; Threads = 2 }): ignored, the defaults apply"; $tbl.Remove('Default') }
                 if ($tbl.ContainsKey('Heavy') -and $tbl['Heavy'] -isnot [hashtable]) { $shape += "ranking: Jobs.Heavy is not a table (@{ MemGb = 8; Threads = 4 }): ignored"; $tbl.Remove('Heavy') }
+                if ($tbl.ContainsKey('Prune') -and $tbl['Prune'] -isnot [hashtable]) { $shape += "ranking: Jobs.Prune is not a table (@{ Auto = `$true; EveryHours = 24 }): ignored, the automatic prune stays on its defaults"; $tbl.Remove('Prune') }
                 if ($tbl.ContainsKey('Learn') -and $tbl['Learn'] -isnot [hashtable]) {
                     $shape += $(if ($tbl['Learn'] -is [bool]) { "ranking: Jobs.Learn = `$$($tbl['Learn'].ToString().ToLowerInvariant()) is not a table: ignored, the learning stays as it was (to turn it off use Learn = @{ Enabled = `$false })" } else { "ranking: Jobs.Learn is not a table (@{ Enabled = `$false }): ignored" })
                     $tbl.Remove('Learn')
@@ -241,11 +242,34 @@ function Get-RankingNumberWarnings($Ranking) {
     }
     $w
 }
+# Jobs.Prune = @{ Auto = $true; EveryHours = 24 }: the automatic disk cleanup after a job (lib/job-prune.ps1). Auto is a ranking flag; EveryHours a number of 1 or more, else the default.
+$script:PruneEveryHoursDefault = 24
+function Get-PruneConfig($Ranking) {
+    $p = if ($Ranking -is [hashtable] -and $Ranking.Jobs -is [hashtable] -and $Ranking.Jobs.Prune -is [hashtable]) { $Ranking.Jobs.Prune } else { @{} }
+    $auto = if ($p.ContainsKey('Auto')) { ConvertTo-RankingFlag $p.Auto } else { $true }
+    $h = ConvertTo-OptionalNumber $p.EveryHours
+    if ($null -eq $h -or [double]::IsNaN($h) -or [double]::IsInfinity($h) -or $h -lt 1) { $h = $script:PruneEveryHoursDefault }
+    @{ Auto = [bool]$auto; EveryHours = [double]$h }
+}
+# Warnings of a Jobs.Prune that is written wrong (a Jobs.Prune that is no table is in Import-Ranking's ShapeProblems).
+function Get-PruneConfigWarnings($Ranking) {
+    $w = @()
+    if ($Ranking -isnot [hashtable] -or $Ranking.Jobs -isnot [hashtable] -or $Ranking.Jobs.Prune -isnot [hashtable]) { return $w }
+    $p = $Ranking.Jobs.Prune
+    foreach ($k in @($p.Keys | Where-Object { @('Auto', 'EveryHours') -notcontains "$_" } | Sort-Object { "$_" })) { $w += "ranking: Jobs.Prune.$k is not a known key (a typo? Jobs.Prune takes Auto and EveryHours)" }
+    if ($p.ContainsKey('Auto')) { $fw = Get-RankingFlagWarning 'Jobs.Prune.Auto' $p.Auto; if ($fw) { $w += $fw } }
+    if ($p.ContainsKey('EveryHours')) {
+        $h = ConvertTo-OptionalNumber $p.EveryHours
+        if ($null -eq $h -or [double]::IsNaN($h) -or [double]::IsInfinity($h) -or $h -lt 1) { $w += "ranking: Jobs.Prune.EveryHours = '$($p.EveryHours)' is not a number of 1 or more: the default ($($script:PruneEveryHoursDefault)) applies" }
+    }
+    $w
+}
 function Get-RankingWarnings($Ranking, [object[]]$Machines) {
     $known = @($Machines | Where-Object { $_ } | ForEach-Object { "$($_.Name)" }) + @(Get-DispatcherName $Ranking)
     $w = @((Read-LearnConfig $Ranking).Problems)
     if ($Ranking -is [hashtable] -and $Ranking.ShapeProblems) { $w += @($Ranking.ShapeProblems) }
     $w += @(Get-LearnKnobWarnings $Ranking)
+    $w += @(Get-PruneConfigWarnings $Ranking)      # (lib/job-prune.ps1: Jobs.Prune)
     $w += @(Get-RankingKeyWarnings $Ranking)
     $w += @(Get-RankingNumberWarnings $Ranking)
     # a machine's Classes list names a class the ranking lacks (a typo takes the machine out of every class)

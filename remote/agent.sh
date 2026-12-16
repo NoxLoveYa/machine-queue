@@ -632,6 +632,16 @@ EOF
   fi
   echo "BASES|$OLD_BASES|$([ "${APPLY:-0}" = 1 ] && echo deleted || echo stale)"
   echo "REFS|$OLD_REFS|$([ "${APPLY:-0}" = 1 ] && echo deleted || echo stale)"
+  # -APPLY: `git gc --auto` in repo.git (the pushes of every run leave loose objects; gc packs them only past git's own threshold). Bounded to 300 s or what the caller's timeout leaves,
+  # no detach (a background gc would outlive the call). A failure is a line (`GC|failed|why`), never an error: the folders and refs above are already done.
+  if [ "${APPLY:-0}" = 1 ] && [ -f "$ROOT/repo.git/HEAD" ]; then
+    GC_SECS="$(time_left 300)"
+    if [ "$GC_SECS" -le 0 ]; then echo 'GC|skipped|no time left in this call'
+    else
+      run_bounded "$GC_SECS" /dev/null git --git-dir "$ROOT/repo.git" -c gc.autoDetach=false gc --auto --quiet; GC_RC=$?
+      if [ "$GC_RC" -eq 0 ]; then echo 'GC|ok'; elif [ "$GC_RC" -eq 124 ]; then echo "GC|failed|ended after $GC_SECS s"; else echo "GC|failed|exit $GC_RC"; fi
+    fi
+  fi
   echo "RC-OK pruned"
   ;;
 probe)
