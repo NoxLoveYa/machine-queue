@@ -596,6 +596,8 @@ function Invoke-JobMainCore($o) {
     }
     if ($cfgError -and -not $Local -and -not $o.Plan) { Write-JobError "cannot read the machines config ($cfgError): nothing can run remotely, and the dispatcher runs a job only as a fallback while the workers are unreachable or with -Local"; return 3 }
     $project = $setup.Project; $cfg = $setup.Machines
+    # the prune child takes the Prefix of the job that started it (MQ_PRUNE_PREFIX, lib/job-prune.ps1), not the one of the clone's main worktree
+    if ($o.Auto -and "$env:MQ_PRUNE_PREFIX") { $project.Prefix = "$env:MQ_PRUNE_PREFIX" }
     try { Set-RemotePrefix $project.Prefix } catch { Write-JobError $_.Exception.Message; return 1 }
     foreach ($w in @($cfg.Warnings)) { if ($w -notlike 'no machines folder*') { Write-JobLine "job: warning: $w" } }
     $ranking0 = $null

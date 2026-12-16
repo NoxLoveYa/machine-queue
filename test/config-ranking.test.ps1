@@ -204,7 +204,9 @@ $rkNeg = Get-PruneRanking "@{ Free = @{ MinFreeGb = -5; MinFreeMemGb = -1 } }"
 Assert-True ((Get-MachineMinFreeGb $null $rkNeg) -eq 20 -and (Get-MachineCapacity ([pscustomobject]@{ Ok = $true }) ([pscustomobject]@{ Name = 'x'; Os = 'linux' }) $rkNeg).KeepFreeGb -eq 8) 'Free.MinFreeGb -5 reads as 20 and Free.MinFreeMemGb -1 as 8 (a negative floor would admit a full disk)'
 $mNeg = [pscustomobject]@{ Name = 'neg'; Os = 'windows'; Classes = @(); MinFreeGb = -3 }
 $w = Get-Warn '@{ }' @($mNeg)
-Assert-True ((Count-Match $w 'machine neg: MinFreeGb = .-3. is below 0') -eq 1 -and (Get-MachineMinFreeGb $mNeg (Get-PruneRanking '@{ Free = @{ MinFreeGb = 7 } }')) -eq 7) 'a machine MinFreeGb below 0 is named and the ranking''s applies'
+Assert-True ((Count-Match $w 'MinFreeGb') -eq 0 -and (Get-MachineMinFreeGb $mNeg (Get-PruneRanking '@{ Free = @{ MinFreeGb = 7 } }')) -eq 7) 'a machine MinFreeGb below 0 is no ranking warning (the machine is invalid: Test-MachineConfig says so); the ranking''s floor applies if one reads it anyway'
+$chkNeg = Test-MachineConfig 'b1' @{ Transport = 'ssh'; Alias = 'b1'; Os = 'windows'; Root = 'C:\mq'; MinFreeGb = -5 }
+Assert-True (@($chkNeg.Errors | Where-Object { $_ -match 'MinFreeGb must be a number, 0 or more' }).Count -eq 1) 'a machine MinFreeGb of -5 makes the machine invalid, with that error'
 # Q7c M3: one floor for admission and for the prune: the machine's own, else the ranking's, else 20
 $rk20 = Get-PruneRanking '@{ Free = @{ MinFreeGb = 20 } }'
 Assert-True ((Get-MachineMinFreeGb ([pscustomobject]@{ MinFreeGb = 5 }) $rk20) -eq 5 -and (Get-MachineMinFreeGb ([pscustomobject]@{ MinFreeGb = 0 }) $rk20) -eq 0 -and (Get-MachineMinFreeGb ([pscustomobject]@{ MinFreeGb = 'x' }) $rk20) -eq 20 -and (Get-MachineMinFreeGb ([pscustomobject]@{ Name = 'a' }) $rk20) -eq 20 -and (Get-MachineMinFreeGb $null @{ }) -eq 20) 'Get-MachineMinFreeGb: the machine''s own (0 too), else the ranking''s, else 20'
@@ -223,5 +225,22 @@ $w = Get-Warn "@{ Jobs = @{ Prune = @{ Auto = 'true'; Every = 5 } } }"
 Assert-True ((Count-Match $w 'Jobs\.Prune\.Auto = .true. is not \$true or \$false') -eq 1 -and (Count-Match $w 'Jobs\.Prune\.Every is not a known key') -eq 1) 'Jobs.Prune: Auto as text and a misspelled key are named'
 Assert-True ((Get-PruneConfig (Get-PruneRanking "@{ Jobs = @{ Prune = @{ Auto = 'true' } } }")).Auto) 'Jobs.Prune: Auto = the text true reads as true (ConvertTo-RankingFlag)'
 Assert-True (-not (Get-PruneConfig (Get-PruneRanking "@{ Jobs = @{ Prune = @{ Auto = 'no' } } }")).Auto) 'Jobs.Prune: Auto = the text no reads as false'
+
+# ---- Q8c ----
+# 3: Free.KeepFreeGb.<os> below 0 or over 1e6 is read as the default (6) with one warning: a negative keep placed a 20 GB need on a 16 GB machine, 1e300 made every need the whole machine
+foreach ($v in '-6', '1e300') {
+    $rf = Join-Path (New-TestRoot) 'ranking.psd1'; Write-TestFile $rf "@{ Free = @{ KeepFreeGb = @{ windows = $v } }; Needs = @{ big = @{ MemGb = 20 } } }"
+    $rk = Import-Ranking $rf; $m = [pscustomobject]@{ Name = 'w1'; Transport = 'ssh'; Os = 'windows'; MemGb = 16; Threads = 8 }
+    $cap = Get-MachineCapacity $null $m $rk; $need = Get-JobNeed 'big' $m $rk $cap
+    $w = @(Get-RankingWarnings $rk @($m))
+    Assert-True ($cap.KeepFreeGb -eq 6 -and $need.MemGb -eq 10 -and $need.Whole) "Free.KeepFreeGb.windows = $v : the default keep (6) applies: a 20 GB need on 16 GB is clamped to 10 and whole (keep $($cap.KeepFreeGb), need $($need.MemGb))"
+    Assert-True ((Count-Match $w 'KeepFreeGb') -eq 1 -and (Count-Match $w 'Free\.KeepFreeGb\.windows = .* is below 0, or over 1e6: the default \(6\) applies') -eq 1) "Free.KeepFreeGb.windows = $v : one warning that names it"
+}
+# 7: a MinFreeGb over 1e9 (ranking or machine) was read as 20 without a word: it warns
+$w = Get-Warn '@{ Free = @{ MinFreeGb = 1e10; MinFreeMemGb = 1e7 } }'
+Assert-True ((Count-Match $w 'Free\.MinFreeGb = .* is over 1e9: the default \(20\) applies') -eq 1 -and (Count-Match $w 'Free\.MinFreeMemGb = .* is over 1e6: the default \(8\) applies') -eq 1 -and (Get-MachineMinFreeGb $null (Get-PruneRanking '@{ Free = @{ MinFreeGb = 1e10 } }')) -eq 20) 'Free.MinFreeGb over 1e9 and Free.MinFreeMemGb over 1e6 are named with the default that applies'
+$mBig = [pscustomobject]@{ Name = 'big'; Os = 'windows'; Classes = @(); MinFreeGb = 1e10 }
+$w = Get-Warn '@{ }' @($mBig)
+Assert-True ((Count-Match $w 'machine big: MinFreeGb = .* is over 1e9: the ranking''s Free\.MinFreeGb applies') -eq 1 -and (Get-MachineMinFreeGb $mBig (Get-PruneRanking '@{ Free = @{ MinFreeGb = 7 } }')) -eq 7) 'a machine MinFreeGb over 1e9 is named and the ranking''s applies'
 
 Complete-Tests

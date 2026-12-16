@@ -227,9 +227,10 @@ per-probe limit, no CPU gate. The room then equals the old formulas whatever the
 To get the default of a job of unknown size from before the 2-thread rule (half the machine) add `Default = @{ MemGb = 6; Share = 0.5 }` to `Jobs`: `Jobs = @{ Default = @{ MemGb = 6; Share = 0.5 }; Learn = @{ ... } }`.
 
 `mq job -History -Needs -Seed` imports the journal's peaks as samples (memory only), so history counts on day one, in one locked write. It skips an attempt the runner measured (it has `cpuSec` or
-`avgCores`: its sample was stored when it ended), one whose exact entry in the store already holds a sample that ended at or after it ("the store has newer runs of this command": the window is by write order, so
-an older attempt written now would push a newer live run out) and one with the same peak that ended within 5 s of it. Of the rest it imports the newest `Window` attempts of each command, oldest first; a second import adds nothing.
-Attempts of one import never count against each other (two runs with the same peak minutes apart are two runs).
+`avgCores`: its sample was stored when it ended), one dated more than a day ahead of the seeding clock or older than `MaxAgeDays`, and any target the store already knows: **a seed fills only commands and
+families the store has never learned; it never touches an entry that has runs** (an entry that is not there or holds no usable sample is unknown; the exact and the family entry are judged apart, and an attempt counts as
+imported when either took it). Of the rest it imports the newest `Window` attempts of each command, oldest first; a second import adds nothing. Attempts of one import never count against each other (two runs with the same peak
+minutes apart are two runs). The printed count is of the samples whose entry survived the store's cut to `MaxEntries`.
 
 **A key with no `ok` run never lowers the table.** The estimate carries `OkRuns`, the usable samples whose outcome is `ok`. With none (a first run that failed in 3 s with 50 MB, or only
 `limit` runs), `Get-JobNeed` reserves the larger of the class table's memory and the estimate's, and keeps the table's threads: a failed run says what it used, not what the next (maybe

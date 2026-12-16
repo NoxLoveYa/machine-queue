@@ -166,7 +166,7 @@ function Get-PruneChildLine($S, $m) {
     if (-not $cmd) { throw "'$node' was not found (the dispatcher's Node): hidden-run.js cannot start" }
     $mq = Join-Path (Join-Path $script:JobMainRoot 'bin') 'mq.ps1'
     $inner = @($S.Exe, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $mq, 'job', '-Prune', '-Apply', '-Auto', '-Machine', "$($m.Name)")
-    @{ Exe = "$($cmd.Source)"; Args = (Join-QuotedArgs (@((Join-Path $PSScriptRoot 'hidden-run.js')) + $inner)); Cwd = "$($S.Dir)"; Top = (Get-PruneCloneTop $S); Log = (Get-PrunePath $S.Dir "$($m.Name)" 'out.log') }
+    @{ Exe = "$($cmd.Source)"; Args = (Join-QuotedArgs (@((Join-Path $PSScriptRoot 'hidden-run.js')) + $inner)); Cwd = "$($S.Dir)"; Top = (Get-PruneCloneTop $S); Prefix = "$($S.Prefix)"; Log = (Get-PrunePath $S.Dir "$($m.Name)" 'out.log') }
 }
 # Starts the child for machine $m; returns its pid. $S.PruneStart (a scriptblock: line -> pid) replaces the native start in the tests.
 function Start-AutoPrune($S, $m) {
@@ -175,14 +175,17 @@ function Start-AutoPrune($S, $m) {
     try { $fi = New-Object IO.FileInfo $line.Log; if ($fi.Exists -and $fi.Length -gt 2MB) { $fi.Delete() } } catch { }
     # MQ_PRUNE_CHILD=1 in the child's environment is what lets `mq job -Prune -Apply -Auto` run (Invoke-Main refuses -Auto otherwise: by hand it would delete with no listing and no -Apply asked)
     # MQ_PRUNE_TOP: the clone the child prunes for (it starts in the jobs folder, see Get-PruneCloneTop)
+    # MQ_PRUNE_PREFIX: the Prefix of the job that starts it (the child reads the config of the clone's main worktree, whose Prefix may differ on another branch: every folder would be `foreign`)
     $old = $env:MQ_PRUNE_CHILD; $env:MQ_PRUNE_CHILD = '1'
     $oldTop = $env:MQ_PRUNE_TOP; $env:MQ_PRUNE_TOP = $line.Top
+    $oldPrefix = $env:MQ_PRUNE_PREFIX; if ($line.Prefix) { $env:MQ_PRUNE_PREFIX = $line.Prefix } else { Remove-Item Env:MQ_PRUNE_PREFIX -ErrorAction SilentlyContinue }
     try {
         if ($S.ContainsKey('PruneStart') -and $S.PruneStart) { return (& $S.PruneStart $line) }
         Start-DetachedHidden $line.Exe $line.Args $line.Cwd $line.Log
     } finally {
         if ($null -eq $old) { Remove-Item Env:MQ_PRUNE_CHILD -ErrorAction SilentlyContinue } else { $env:MQ_PRUNE_CHILD = $old }
         if ($null -eq $oldTop) { Remove-Item Env:MQ_PRUNE_TOP -ErrorAction SilentlyContinue } else { $env:MQ_PRUNE_TOP = $oldTop }
+        if ($null -eq $oldPrefix) { Remove-Item Env:MQ_PRUNE_PREFIX -ErrorAction SilentlyContinue } else { $env:MQ_PRUNE_PREFIX = $oldPrefix }
     }
 }
 # After the job: for each worker it ran on, start the prune when it is due. Never throws and never writes to the pipeline: the job's exit code is not touched. A failure is one warning line.

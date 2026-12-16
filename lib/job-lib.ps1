@@ -200,11 +200,13 @@ function Get-RankingNumberWarnings($Ranking) {
         if ($sec -is [hashtable]) { $w += @(& $bad "$($spec[0]).$($spec[1])" $sec[$spec[1]] $spec[2]) }
     }
     $w += @(& $bad 'FallbackSeconds' $Ranking.FallbackSeconds '180')
-    # a free-space floor below 0 is no floor (it would admit a full disk): the default applies (Get-MachineMinFreeGb, Get-MachineCapacity)
+    # a free-space floor below 0 is no floor (it would admit a full disk), and one over 1e9 (MinFreeMemGb: 1e6) is read as none: the default applies (Get-MachineMinFreeGb, Get-MachineCapacity)
     if ($Ranking.Free -is [hashtable]) {
-        foreach ($spec in @(@('MinFreeGb', '20'), @('MinFreeMemGb', '8'))) {
+        foreach ($spec in @(@('MinFreeGb', '20', 1e9, '1e9'), @('MinFreeMemGb', '8', 1e6, '1e6'))) {
             $v = ConvertTo-OptionalNumber $Ranking.Free[$spec[0]]
-            if ($null -ne $v -and -not [double]::IsNaN($v) -and $v -lt 0) { $w += "ranking: Free.$($spec[0]) = '$($Ranking.Free[$spec[0]])' is below 0: the default ($($spec[1])) applies" }
+            if ($null -eq $v -or [double]::IsNaN($v) -or [double]::IsInfinity($v)) { continue }      # (not a number: the loop above names it)
+            if ($v -lt 0) { $w += "ranking: Free.$($spec[0]) = '$($Ranking.Free[$spec[0]])' is below 0: the default ($($spec[1])) applies" }
+            elseif ($v -gt $spec[2]) { $w += "ranking: Free.$($spec[0]) = '$($Ranking.Free[$spec[0]])' is over $($spec[3]): the default ($($spec[1])) applies" }
         }
     }
     # the duty cycle of an exclusive class (Get-ExclusiveQuietSeconds, Get-ExclusiveBackoffSeconds): out of range = the default; 0 for the CPU limit would make every exclusive class wait for ever
@@ -227,7 +229,11 @@ function Get-RankingNumberWarnings($Ranking) {
         }
     }
     else { foreach ($k in 'DesktopPenalty', 'DesktopWaitMinutes') { $w += @(& $bad $k $Ranking[$k] '60') } }
-    if ($Ranking.Free -is [hashtable] -and $Ranking.Free.KeepFreeGb -is [hashtable]) { foreach ($os in ($Ranking.Free.KeepFreeGb.Keys | Sort-Object { "$_" })) { $w += @(& $bad "Free.KeepFreeGb.$os" $Ranking.Free.KeepFreeGb[$os] 'Free.MinFreeMemGb') } }
+    if ($Ranking.Free -is [hashtable] -and $Ranking.Free.KeepFreeGb -is [hashtable]) { foreach ($os in ($Ranking.Free.KeepFreeGb.Keys | Sort-Object { "$_" })) {
+        $kv = $Ranking.Free.KeepFreeGb[$os]; $w += @(& $bad "Free.KeepFreeGb.$os" $kv '6')      # (6: what Get-MachineCapacity reads for it)
+        $d = ConvertTo-OptionalNumber $kv
+        if ($null -ne $d -and -not [double]::IsNaN($d) -and -not [double]::IsInfinity($d) -and ($d -lt 0 -or $d -gt 1e6)) { $w += "ranking: Free.KeepFreeGb.$os = '$kv' is below 0, or over 1e6: the default (6) applies" }
+    } }
     if ($Ranking.Jobs -is [hashtable]) {
         if ($Ranking.Jobs.Default -is [hashtable]) { $w += @(& $bad 'Jobs.Default.MemGb' $Ranking.Jobs.Default.MemGb '6') }
         if ($Ranking.Jobs.Heavy -is [hashtable]) { foreach ($k in 'MemGb', 'Threads') { $w += @(& $bad "Jobs.Heavy.$k" $Ranking.Jobs.Heavy[$k] $(if ($k -eq 'MemGb') { '8' } else { '4' })) } }
@@ -292,8 +298,9 @@ function Get-RankingWarnings($Ranking, [object[]]$Machines) {
     $w += @(Get-RankingKeyWarnings $Ranking)
     $w += @(Get-RankingNumberWarnings $Ranking)
     foreach ($mm in @($Machines | Where-Object { $_ })) {
+        # (a MinFreeGb below 0 makes the machine invalid: Test-MachineConfig says so; one over 1e9 is read as none)
         $v = ConvertTo-OptionalNumber (Get-MachineProp $mm 'MinFreeGb')
-        if ($null -ne $v -and -not [double]::IsNaN($v) -and $v -lt 0) { $w += "machine $($mm.Name): MinFreeGb = '$v' is below 0: the ranking's Free.MinFreeGb applies" }
+        if ($null -ne $v -and -not [double]::IsNaN($v) -and -not [double]::IsInfinity($v) -and $v -gt 1e9) { $w += "machine $($mm.Name): MinFreeGb = '$(Get-MachineProp $mm 'MinFreeGb')' is over 1e9: the ranking's Free.MinFreeGb applies" }
     }
     # a machine's Classes list names a class the ranking lacks (a typo takes the machine out of every class)
     if ($Ranking.Classes -is [hashtable] -and $Ranking.Classes.Count) { $w += @(Get-MachineClassWarnings $Machines @($Ranking.Classes.Keys | ForEach-Object { "$_" })) }
@@ -601,7 +608,7 @@ function Get-MachineAbsence($m, [datetime]$Now = (Get-Date), [int]$GiveUpSeconds
 # The free disk (GB) below which machine $m takes no job, and the line the automatic prune measures by (Get-PruneDue): the machine's own MinFreeGb (a number of 0 or more), else the ranking's
 # Free.MinFreeGb (the same bounds), else 20. One rule for both, so a machine the queue refuses for its disk is one the prune sees as low.
 function Get-MachineMinFreeGb($m, $Ranking) {
-    $own = ConvertTo-BoundedNumber (Get-MachineProp $m 'MinFreeGb') 0 1e9
+    $own = ConvertTo-BoundedNumber (Get-MachineProp $m 'MinFreeGb') 0 1e9      # (below 0 or over 1e9: the machine's is none; Get-RankingWarnings names an over-1e9 one, Test-MachineConfig a negative one)
     if ($null -ne $own) { return $own }
     $r = $null; if ($Ranking -is [hashtable] -and $Ranking.Free -is [hashtable]) { $r = ConvertTo-BoundedNumber $Ranking.Free.MinFreeGb 0 1e9 }
     if ($null -ne $r) { return $r }
@@ -844,7 +851,7 @@ function Get-MachineCapacity($probe, $m, $Ranking) {
     $keep = ConvertTo-BoundedNumber (Get-MachineProp $m 'KeepFreeGb') 0 1e6
     if ($null -eq $keep) {
         $byOs = $Ranking.Free.KeepFreeGb; $os = "$(Get-MachineProp $m 'Os')"      # (a number is no table by OS: Import-Ranking drops it with a warning; a hand-made ranking is guarded here)
-        $keep = if ($byOs -is [hashtable] -and $os -and $byOs.ContainsKey($os)) { ConvertTo-NumberOrDefault $byOs[$os] 6 } else { $mf = ConvertTo-BoundedNumber $Ranking.Free.MinFreeMemGb 0 1e6; if ($null -ne $mf) { $mf } else { 8 } }
+        $keep = if ($byOs -is [hashtable] -and $os -and $byOs.ContainsKey($os)) { $ok = ConvertTo-BoundedNumber $byOs[$os] 0 1e6; if ($null -ne $ok) { $ok } else { 6 } } else { $mf = ConvertTo-BoundedNumber $Ranking.Free.MinFreeMemGb 0 1e6; if ($null -ne $mf) { $mf } else { 8 } }
     }
     @{ MemGb = $mem; Cpus = $(if ($null -ne $cpu) { [int]$cpu } else { $null }); KeepFreeGb = [double]$keep }
 }
