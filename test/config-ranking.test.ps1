@@ -276,4 +276,68 @@ $mHuge = [pscustomobject]@{ Name = 'h1'; Transport = 'ssh'; Os = 'windows'; MemG
 $wH = @(Get-RankingWarnings $rkSmall @($mHuge))
 Assert-True ((Get-MachineCapacity $empty32 $mHuge $rkSmall).KeepFreeGb -eq 6 -and (Count-Match $wH "machine h1: KeepFreeGb = '2000000' is over 1e6: the default applies") -eq 1 -and (Count-Match $wH 'leaves under') -eq 0) 'Q9c a machine KeepFreeGb of 2e6 reads as 6 and warns once'
 
+# ---- Q10c M1: a machine whose memory less its reserve is under Jobs.Default.MemGb takes no default-size job (class x has NO Needs entry, so it needs 6 GB): it is refused, once warned, never a false "the default applies" ----
+$rk0 = Get-PruneRanking '@{ }'
+function New-CapMachine([string]$Name, [string]$Os, $Mem, $Keep = $null) {
+    $h = [ordered]@{ Name = $Name; Transport = 'ssh'; Os = $Os; Threads = 8; Classes = @() }
+    if ($null -ne $Mem) { $h.MemGb = $Mem }; if ($null -ne $Keep) { $h.KeepFreeGb = $Keep }
+    [pscustomobject]$h
+}
+function New-CapProbe($Total) { $h = [ordered]@{ Ok = $true; MemFreeGb = $(if ($null -ne $Total) { $Total - 0.2 } else { 4 }); Cpus = 8; CpuPct = 1; Runners = 0; ProbeStart = [DateTime]::UtcNow.Ticks }; if ($null -ne $Total) { $h.MemTotalGb = $Total }; [pscustomobject]$h }
+$capCases = @(
+    @{ L = 'A win 8 GB, default reserve';          M = (New-CapMachine 'a' 'windows' 8);     R = '@{ }';                                                       Keep = 6; Left = 2;  Need = 6;  Warn = 'machine a: a reserve of 6 GB leaves 2 GB of its 8 GB, under 6 GB: no default-size job \(6 GB\) fits there' },
+    @{ L = 'B win 8 GB, KeepFreeGb 8';             M = (New-CapMachine 'b' 'windows' 8 8);   R = '@{ }';                                                       Keep = 8; Left = 0;  Need = 6;  Warn = 'machine b: a reserve of 8 GB leaves 0 GB of its 8 GB, under 6 GB: no default-size job' },
+    @{ L = 'C win 6 GB, default reserve';          M = (New-CapMachine 'c' 'windows' 6);     R = '@{ }';                                                       Keep = 6; Left = 0;  Need = 6;  Warn = 'machine c: a reserve of 6 GB leaves 0 GB of its 6 GB, under 6 GB' },
+    @{ L = 'D mac 4 GB, default reserve 2';        M = (New-CapMachine 'd' 'macos' 4);       R = '@{ }';                                                       Keep = 2; Left = 2;  Need = 6;  Warn = 'machine d: a reserve of 2 GB leaves 2 GB of its 4 GB, under 6 GB' },
+    @{ L = 'E win 10 GB, KeepFreeGb 8 (6 would leave 4: stays 8)';       M = (New-CapMachine 'e' 'windows' 10 8);  R = '@{ }';                                                       Keep = 8; Left = 2;  Need = 6;  Warn = 'machine e: a reserve of 8 GB leaves 2 GB of its 10 GB, under 6 GB: no default-size job' },
+    @{ L = 'F win 32 GB, Jobs.Default.MemGb 30';   M = (New-CapMachine 'f' 'windows' 32);    R = '@{ Jobs = @{ Default = @{ MemGb = 30 } } }';                 Keep = 6; Left = 26; Need = 30; Warn = 'machine f: a reserve of 6 GB leaves 26 GB of its 32 GB, under 30 GB: no default-size job \(30 GB\) fits there' }
+)
+foreach ($c in $capCases) {
+    $rk = Get-PruneRanking $c.R; $mem = $c.M.MemGb; $p = New-CapProbe $mem
+    $cap = Get-MachineCapacity $p $c.M $rk; $ref = Get-MemoryRefusal 'x' $c.M $rk $cap
+    $need = Get-JobNeed 'x' $c.M $rk $cap
+    Assert-Equal $ref "not enough memory: $mem GB with $($c.Keep) GB kept free leaves $($c.Left) GB, class x needs $($c.Need) GB" "Q10c $($c.L): the machine cannot take the class, the reason names its memory, its reserve and the need"
+    Assert-True ($cap.KeepFreeGb -eq $c.Keep) "Q10c $($c.L): the reserve is read as $($c.Keep) (it is $($cap.KeepFreeGb))"
+    $rkC = @{} + $rk; $rkC.Classes = @{ x = @{ "$($c.M.Name)" = @{ Run = 1 } } }
+    $x = Expand-RankingForMachines $rkC @($c.M)
+    $bl = Get-JobBlockers 'x' @($c.M) $x @{} @() '' @() ([datetime]'2026-12-14T10:00:00') 600
+    Assert-True (-not $bl.Placeable -and $bl.Text -eq "$($c.M.Name): $ref") "Q10c $($c.L): no machine can ever take the class: the job fails at once with the reason ($($bl.Text))"
+    $w = @(Get-RankingWarnings $rk @($c.M))
+    Assert-Equal (Count-Match $w "^machine $($c.M.Name):") 1 "Q10c $($c.L): one warning for the machine"
+    Assert-True ((Count-Match $w $c.Warn) -eq 1) "Q10c $($c.L): the warning says what happens ($($w -join ' | '))"
+    Assert-Equal (Count-Match $w 'the default applies') 0 "Q10c $($c.L): never 'the default applies' where the reserve still leaves too little"
+    # the machines file's own check reads the same condition (when the file gives a reserve; the memory comes from the file)
+    if ($null -ne $c.M.PSObject.Properties['KeepFreeGb']) {
+        $raw = @{ Transport = 'ssh'; Alias = $c.M.Name; Os = $c.M.Os; Root = $(if ($c.M.Os -eq 'macos') { '~/mq' } else { 'C:\mq' }); MemGb = $mem; KeepFreeGb = $c.M.KeepFreeGb }
+        $tw = @((Test-MachineConfig $c.M.Name $raw).Warnings)
+        Assert-True ((Count-Match $tw '^a reserve of .* GB leaves .* GB of its .* GB, under 6 GB: no default-size job') -eq 1 -and (Count-Match $tw 'the default applies') -eq 0) "Q10c $($c.L): Test-MachineConfig says the same ($($tw -join ' | '))"
+    }
+}
+# H: the machine's 10 on 12 GB leaves 2, under 6: the ranking's own reserve for Windows (4) applies, which is enough: no refusal, the plain warning
+$rkH = Get-PruneRanking '@{ Free = @{ KeepFreeGb = @{ windows = 4; macos = 2 } } }'; $mH = New-CapMachine 'h' 'windows' 12 10; $capH = Get-MachineCapacity (New-CapProbe 12) $mH $rkH
+Assert-True ($capH.KeepFreeGb -eq 4 -and (Get-MemoryRefusal 'x' $mH $rkH $capH) -eq '' -and (Count-Match @(Get-RankingWarnings $rkH @($mH)) 'machine h: KeepFreeGb 10 leaves under 6 GB of its 12 GB: the default applies$') -eq 1) 'Q10c H: a machine KeepFreeGb of 10 on 12 GB falls back to the ranking''s Free.KeepFreeGb.windows (4), not a literal 6; a default-size job fits'
+# the substitute reserve is used only when it leaves enough: 16 GB with Jobs.Default.MemGb 16 and KeepFreeGb 8 keeps 8 (6 would leave 10, under 16) and is warned and refused; a 16 GB Mac with KeepFreeGb 20 reads 2
+$rk16 = Get-PruneRanking '@{ Jobs = @{ Default = @{ MemGb = 16 } } }'; $m16 = New-CapMachine 'm16' 'windows' 16 8; $cap16 = Get-MachineCapacity (New-CapProbe 16) $m16 $rk16
+$mMac = New-CapMachine 'mac1' 'macos' 16 20; $capMac = Get-MachineCapacity (New-CapProbe 16) $mMac $rk0
+Assert-True ($cap16.KeepFreeGb -eq 8 -and (Get-MemoryRefusal 'x' $m16 $rk16 $cap16) -match 'class x needs 16 GB$' -and (Count-Match @(Get-RankingWarnings $rk16 @($m16)) '^machine m16: a reserve of 8 GB leaves 8 GB of its 16 GB, under 16 GB') -eq 1 -and $capMac.KeepFreeGb -eq 2 -and (Get-MemoryRefusal 'x' $mMac $rk0 $capMac) -eq '') 'Q10c a substitute reserve that still leaves too little is not used: the machine keeps its own and is reported; one that leaves enough is used'
+# a reserve that leaves enough, and one of 6 or less, stay as written; an unknown memory is never refused
+foreach ($t in @(@('32 GB, reserve 26', (New-CapMachine 'i' 'windows' 32 26), 26), @('32 GB, reserve 2', (New-CapMachine 'i' 'windows' 32 2), 2), @('8 GB, reserve 3 (leaves 5: under 6, stays)', (New-CapMachine 'i' 'windows' 8 3), 3))) {
+    $capI = Get-MachineCapacity (New-CapProbe $t[1].MemGb) $t[1] $rk0
+    Assert-Equal $capI.KeepFreeGb $t[2] "Q10c a reserve of $($t[2]) on $($t[0]) stays as written"
+}
+$mG = New-CapMachine 'g' 'windows' $null; $capG = Get-MachineCapacity (New-CapProbe $null) $mG $rk0
+Assert-True ($null -eq $capG.MemGb -and (Get-MemoryRefusal 'x' $mG $rk0 $capG) -eq '' -and (Count-Match @(Get-RankingWarnings $rk0 @($mG)) '^machine g:') -eq 0) 'Q10c G: a machine with no known memory is never refused and never warned about'
+# J (L2): a Free.KeepFreeGb table that names one OS keeps the default of the other (a Mac reads 2, not Free.MinFreeMemGb 8)
+$rkJ = Get-PruneRanking '@{ Free = @{ KeepFreeGb = @{ windows = 4 } } }'
+Assert-True ($rkJ.Free.KeepFreeGb.macos -eq 2 -and $rkJ.Free.KeepFreeGb.windows -eq 4 -and (Get-MachineCapacity (New-CapProbe 16) (New-CapMachine 'j' 'macos' 16) $rkJ).KeepFreeGb -eq 2 -and (Get-MachineCapacity (New-CapProbe 16) (New-CapMachine 'j' 'windows' 16) $rkJ).KeepFreeGb -eq 4) 'Q10c L2: KeepFreeGb = @{ windows = 4 } gives a Mac its default 2'
+$rkJ2 = Get-PruneRanking '@{ Free = @{ KeepFreeGb = @{ macos = 3 } } }'
+Assert-True ($rkJ2.Free.KeepFreeGb.windows -eq 6 -and $rkJ2.Free.KeepFreeGb.macos -eq 3) 'Q10c L2: the same for a table that names macos only'
+# K (L1): a memory need that is 0, negative or over 1e6 is no figure: the default applies, with a warning (it made the need -5 and Test-JobFits skipped the memory)
+$rkK = Get-PruneRanking '@{ Jobs = @{ Default = @{ MemGb = -5 } }; Needs = @{ n1 = @{ MemGb = -1 }; n2 = @{ MemGb = 0 }; n3 = @{ MemGb = 1e7 } }; Classes = @{ n1 = @{ k = @{ Run = 1; MemGb = -2 } } } }'
+$mK = New-CapMachine 'k' 'windows' 32; $pK = New-CapProbe 32; $pK.MemFreeGb = 7; $capK = Get-MachineCapacity $pK $mK $rkK
+$roomK = Get-MachineRoom $pK @() $mK $rkK      # (7 GB free less the reserve 6: 1 GB of room)
+Assert-True ((Get-DefaultJobGb $rkK) -eq 6 -and (Get-JobNeed 'zz' $mK $rkK $capK).MemGb -eq 6 -and -not (Test-JobFits (Get-JobNeed 'zz' $mK $rkK $capK) $roomK).Fits -and (Get-JobNeed 'n1' $mK $rkK $capK).MemGb -eq 6 -and (Get-JobNeed 'n2' $mK $rkK $capK).MemGb -eq 6 -and (Get-JobNeed 'n3' $mK $rkK $capK).MemGb -eq 6) 'Q10c L1: Jobs.Default.MemGb -5, Needs.MemGb -1 / 0 / 1e7 and a class entry MemGb -2 read as the default 6: a 1 GB room does not fit'
+$wK = @(Get-RankingWarnings $rkK @($mK))
+Assert-True ((Count-Match $wK "ranking: Jobs\.Default\.MemGb = '-5' is 0 or less, or over 1e6: the default \(6\) applies") -eq 1 -and (Count-Match $wK "ranking: Needs\.n1\.MemGb = '-1' is 0 or less") -eq 1 -and (Count-Match $wK "ranking: Needs\.n2\.MemGb = '0' is 0 or less") -eq 1 -and (Count-Match $wK "ranking: Needs\.n3\.MemGb = '10000000' is 0 or less, or over 1e6") -eq 1 -and (Count-Match $wK "ranking: Classes\.n1\.k\.MemGb = '-2' is 0 or less") -eq 1) 'Q10c L1: each is named, once'
+
 Complete-Tests

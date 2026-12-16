@@ -83,9 +83,11 @@ $rows = @(
     @{ S = @{ KeepFreeGb = -1 }; Err = 'KeepFreeGb must be a number, 0 or more' }
     @{ S = @{ KeepFreeGb = 0 }; Ok = $true }
     @{ S = @{ MinFreeGb = -2 }; Err = 'MinFreeGb must' }
-    @{ S = @{ MemGb = 8; KeepFreeGb = 8 }; Ok = $true; Warn = 'KeepFreeGb 8 leaves under Jobs\.Default\.MemGb of its 8 GB: the default applies' }
-    @{ S = @{ MemGb = 8; KeepFreeGb = 40 }; Ok = $true; Warn = 'KeepFreeGb 40 leaves under Jobs\.Default\.MemGb of its 8 GB: the default applies' }
-    @{ S = @{ MemGb = 8; KeepFreeGb = 3 }; Ok = $true }
+    # (the reserve the queue reads leaves under a default-size job, 6 GB: Q10c says so, and never "the default applies" where the default still leaves too little)
+    @{ S = @{ MemGb = 8; KeepFreeGb = 8 }; Ok = $true; Warn = '^a reserve of 8 GB leaves 0 GB of its 8 GB, under 6 GB: no default-size job \(6 GB\) fits there' }
+    @{ S = @{ MemGb = 8; KeepFreeGb = 40 }; Ok = $true; Warn = '^a reserve of 40 GB leaves 0 GB of its 8 GB, under 6 GB: no default-size job' }
+    @{ S = @{ MemGb = 32; KeepFreeGb = 28 }; Ok = $true; Warn = 'KeepFreeGb 28 leaves under 6 GB of its 32 GB: the default applies$' }
+    @{ S = @{ MemGb = 8; KeepFreeGb = 3 }; Ok = $true; Warn = 'a reserve of 3 GB leaves 5 GB of its 8 GB, under 6 GB: no default-size job' }
     @{ S = @{ Classes = @('win build') }; Err = "'win build' is not a class name" }
     @{ S = @{ Classes = @(1) }; Err = 'Classes must be a list' }
     @{ S = @{ Classes = @('a', 'b.c') }; Ok = $true }
@@ -138,6 +140,9 @@ foreach ($r in $rows) {
 }
 Assert-True (@((Test-MachineConfig 'box' (New-Raw @{ Classes = @('a', 'b') }) 'desktop' @('a')).Warnings) -match "no class 'b'") 'a class the ranking lacks is a warning'
 Assert-Equal (@((Test-MachineConfig 'box' (New-Raw @{ Classes = @('a') }) 'desktop' @('a')).Warnings).Count) 0 'a class the ranking has is no warning'
+foreach ($ok in @(@{ MemGb = 32; KeepFreeGb = 26 }, @{ MemGb = 32; KeepFreeGb = 6 }, @{ MemGb = 8; KeepFreeGb = 2 }, @{ MemGb = 16; KeepFreeGb = 0 })) {
+    Assert-Equal (@((Test-MachineConfig 'box' (New-Raw $ok)).Warnings).Count) 0 "Q10c a reserve that leaves a default-size job, or is 6 or less with enough memory, says nothing (MemGb $($ok.MemGb), KeepFreeGb $($ok.KeepFreeGb))"
+}
 
 # ---- loading the folder ----
 $root = New-Folder @{} "@{ Default = 'builder' }"

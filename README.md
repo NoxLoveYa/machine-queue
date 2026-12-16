@@ -63,7 +63,7 @@ With no worker the jobs run on the controller, under the dispatcher's rules
 
 Exit codes: 0 done; the command's own code when it fails; 1 bad use or a refusal; 3 infrastructure (no machine can take
 the job, a worker stayed unreachable, a run gave no result); 124 the time limit ran out or the command hung; 130 stopped by
-hand. `mq job -SelfTest` adds 2 (refused here).
+hand. `mq job` adds 2 when it refuses a switch: `-SelfTest` (refused here), `-Seed` (not in v0.1) and `-Auto` (only the automatic prune's own child uses it).
 
 ## Documentation
 

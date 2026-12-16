@@ -1738,6 +1738,44 @@ CheckTry 'blockers: a job for an unknown class, or with every machine dropped, c
     -not $u.Placeable -and $lone.Placeable -and -not $loneP.Placeable
 }
 
+# ---- Q10c: a machine whose memory less its reserve is under what the class needs can never take it (class x has no Needs entry: it needs Jobs.Default.MemGb, 6 GB) ----
+$mSmall = & $mach 'small' 'windows' @{ MemGb = 8 }; $mBigW = & $mach 'big' 'windows' @{ MemGb = 32 }; $mNoMem = [pscustomobject]@{ Name = 'nomem'; Transport = 'ssh'; Os = 'windows'; Threads = 16; MaxJobs = 4; Classes = @() }      # (no MemGb in its file)
+$rkCap = Import-Ranking ''; $rkCap.Classes = @{ x = @{ small = @{ Run = 1; Sync = 0; Cold = 0 }; big = @{ Run = 2; Sync = 0; Cold = 0 }; nomem = @{ Run = 3; Sync = 0; Cold = 0 } } }
+$exCap = Expand-RankingForMachines $rkCap @($mSmall, $mBigW, $mNoMem)
+$capBl = { param($machines, $free = @{}) Get-JobBlockers 'x' $machines $exCap $free @() '' @() $nowD 600 }
+CheckTry 'Q10c blockers: the only machine has 8 GB and keeps 6 free: the job can never be placed, and the text names the machine, its memory, its reserve and the need' {
+    $r = & $capBl @($mSmall)
+    $b = @($r.Blockers | Where-Object { $_.Machine -eq 'small' })[0]
+    -not $r.Placeable -and $b.Permanent -and $r.Text -eq 'small: not enough memory: 8 GB with 6 GB kept free leaves 2 GB, class x needs 6 GB'
+}
+CheckTry 'Q10c blockers: with a machine that has room the job is placeable, and the small one is a permanent blocker; an unknown memory is never a reason' {
+    $r = & $capBl @($mSmall, $mBigW, $mNoMem)
+    $s = @($r.Blockers | Where-Object { $_.Machine -eq 'small' })[0]; $b = @($r.Blockers | Where-Object { $_.Machine -eq 'big' })[0]; $n = @($r.Blockers | Where-Object { $_.Machine -eq 'nomem' })[0]
+    $r.Placeable -and $s.Permanent -and $s.Reason -match '^not enough memory' -and -not $b.Permanent -and $b.Reason -eq '' -and -not $n.Permanent -and $n.Reason -eq '' -and (& $capBl @($mNoMem)).Placeable
+}
+CheckTry 'Q10c blockers: a machine with no MemGb in its file uses the probe''s memory (the Free answer carries it): 4 GB is refused, 32 GB is not; the file''s MemGb wins over the probe' {
+    $pOf = { param($gb) [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemTotalGb = $gb; MemFreeGb = $gb - 0.5; CpuPct = 1; Busy = 'none'; Ac = 'yes'; Runners = 0 } }
+    $fr = { param($gb) @{ nomem = (Get-MachineFree (& $pOf $gb) 'R' 0 $exCap $nowD $mNoMem) } }
+    $four = & $capBl @($mNoMem) (& $fr 4); $big = & $capBl @($mNoMem) (& $fr 32)
+    $smallFile = & $capBl @($mSmall) @{ small = (Get-MachineFree (& $pOf 64) 'R' 0 $exCap $nowD $mSmall) }
+    -not $four.Placeable -and $four.Text -eq 'nomem: not enough memory: 4 GB with 6 GB kept free leaves 0 GB, class x needs 6 GB' -and $big.Placeable -and -not $smallFile.Placeable
+}
+CheckTry 'Q10c blockers: an exclusive class without MemGb needs Jobs.Default.MemGb from an empty machine too; a Needs.MemGb above the room is clamped to the Default floor, refused as well; a Needs.MemGb the machine can hold is capable' {
+    $rk = Import-Ranking ''; $rk.Needs = @{ xcl = @{ Exclusive = $true }; xbig = @{ MemGb = 40 }; xok = @{ MemGb = 2 } }
+    $rk.Classes = @{ xcl = @{ small = @{ Run = 1 } }; xbig = @{ small = @{ Run = 1 } }; xok = @{ small = @{ Run = 1 } } }
+    $ex = Expand-RankingForMachines $rk @($mSmall)
+    $cl = Get-JobBlockers 'xcl' @($mSmall) $ex @{} @() '' @() $nowD 600; $bg = Get-JobBlockers 'xbig' @($mSmall) $ex @{} @() '' @() $nowD 600; $ok = Get-JobBlockers 'xok' @($mSmall) $ex @{} @() '' @() $nowD 600
+    -not $cl.Placeable -and $cl.Text -match 'class xcl needs 6 GB' -and -not $bg.Placeable -and $ok.Placeable
+}
+CheckTry 'Q10c placement: Get-Assignments never gives the ticket the small machine, says why, and treats it as gone (not unreachable-for-others); the big machine takes it' {
+    $mk = { param($m, $total) $p = [pscustomobject]@{ Ok = $true; MemTotalGb = $total; MemFreeGb = $total - 0.5; Cpus = 8; CpuPct = 1; Runners = 0; ProbeStart = $T0 }; $room = Get-MachineRoom $p @() $m $exCap
+        [pscustomobject]@{ Name = $m.Name; Free = $true; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $true; Worktrees = @(); Machine = $m; Room = $room; Leases = @() } }
+    $sS = & $mk $mSmall 8; $sB = & $mk $mBigW 32
+    $both = Get-Assignments @((& $tkAt 'a' 0 'A' 'x')) @($sS, $sB) $exCap @('small', 'big') (& $nowAt 300)
+    $only = Get-Assignments @((& $tkAt 'a' 0 'A' 'x')) @($sS) $exCap @('small') (& $nowAt 300)      # (300 s old: past the hold time, a ticket with a first choice would hold it)
+    $both.Assign['a'] -eq 'big' -and $both.Why['a']['small'] -match '^not enough memory: 8 GB' -and -not $only.Assign.ContainsKey('a') -and $only.Why['a']['small'] -match 'class x needs 6 GB' -and -not $only.Hold.ContainsKey('small') -and $sS.Reachable
+}
+
 # ---- the queue loop with machines from a config: the fallback at once, the fail at once, the wait ----
 $qroot = New-TestRoot
 $pUp = { $n = [DateTime]::UtcNow.Ticks; [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 32; CpuPct = 5; Busy = 'none'; Ac = 'yes'; Runners = 0; Time = $n; DownSince = 0 } }
@@ -1774,6 +1812,13 @@ CheckTry "loop: test is builder's with a Split desktop; the only configured work
 $script:qCalls = @()
 $code = & $runLoop 'inv' 'test' (& $mcSet @('ci-box')) $pUp $okAttempt
 CheckTry "loop: an invalid worker file reads as absent: the rest of the queue works, the dispatcher takes the job (calls: $($script:qCalls -join ','), exit $code)" { $code -eq 0 -and ($script:qCalls -join ',') -eq 'desktop' }
+
+$script:qCalls = @()
+$code = & $runLoop 'q10small' 'x' @($mSmall) $pUp $okAttempt @{} $exCap
+CheckTry "Q10c loop: the only machine has 8 GB and keeps 6 free, class x needs 6: exit 3 at once, nothing ran, the line names the machine, its memory, its reserve and the need (exit $code)" { $code -eq 3 -and $script:qCalls.Count -eq 0 -and $script:qTurns -le 3 -and @($script:qLines | Where-Object { $_ -eq 'job: no machine can ever take class x: small: not enough memory: 8 GB with 6 GB kept free leaves 2 GB, class x needs 6 GB' }).Count -eq 1 }
+$script:qCalls = @()
+$code = & $runLoop 'q10both' 'x' @($mSmall, $mBigW) $pUp $okAttempt @{} $exCap
+CheckTry "Q10c loop: a machine with room beside the small one takes the job, the small one is never asked (calls: $($script:qCalls -join ','), exit $code)" { $code -eq 0 -and ($script:qCalls -join ',') -eq 'big' }
 
 $script:qCalls = @()
 $code = & $runLoop 'win' 'window' (& $mcSet @('mini')) $pUp $okAttempt
