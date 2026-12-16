@@ -18,7 +18,9 @@
 mono_perl() { /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%d", clock_gettime(CLOCK_MONOTONIC)' 2>/dev/null; }
 # The call's clock starts when this shell started, not when the script arrived (the watchdog, the prelude and the bash read of stdin came before): MONO0 is perl's now less the seconds
 # bash has run ($SECONDS counts from the shell's start; a step of the wall clock in the few seconds before this line is not seen).
-MONO0=; [ -n "$TEST_NO_PERL" ] || { MONO0="$(mono_perl)"; [ -z "$MONO0" ] || MONO0=$((MONO0 - SECONDS)); }
+# A $SECONDS outside 0..120 (the wall clock stepped in the shell's first moments) is not a count of seconds since the start: taken as 0 (a bootstrap lasts a few seconds).
+[ -z "$TEST_SECONDS_PRESET" ] || SECONDS=$((SECONDS + TEST_SECONDS_PRESET))      # test hook: the wall clock steps in the shell's first moments, before MONO0 is read
+MONO0=; [ -n "$TEST_NO_PERL" ] || { MONO0="$(mono_perl)"; [ -z "$MONO0" ] || { s=$SECONDS; [ "$s" -ge 0 ] && [ "$s" -le 120 ] || s=0; MONO0=$((MONO0 - s)); }; }
 [ -z "$TEST_SECONDS_STEP" ] || SECONDS=$((SECONDS + TEST_SECONDS_STEP))      # test hook: the wall clock steps here too (run_bounded steps it again, while its command runs): `elapsed` must not notice
 elapsed() {
   local t
@@ -374,6 +376,8 @@ prepare)
   mkdir -p "$ROOT/wt" "$ROOT/run" "$ROOT/bin" "$ROOT/slot" "$ROOT/lock"
   stop_stale_agent_calls
   [ -f "$ROOT/repo.git/HEAD" ] || git init --bare -q "$ROOT/repo.git"
+  # A push never runs its own `gc --auto` (unbounded, normal priority, inside the controller's push): the prune's gc is the one, bounded and at low priority (idempotent).
+  git --git-dir "$ROOT/repo.git" config receive.autogc false 2>/dev/null
   # A run folder with no `exit` whose runner is gone (the machine restarted, the runner was killed) and whose heartbeat is older than twice its poll limit is closed here: its
   # command is ended if it still lives (kill_child), its locks are freed and the run ends as infrastructure (exit 3). Otherwise it stays for ever, every probe counts it and
   # it is never pruned. A runner that lives, or that ps cannot tell apart (runner_state 2), is left alone.

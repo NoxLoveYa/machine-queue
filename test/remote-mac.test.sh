@@ -506,6 +506,10 @@ touch -t 202001010000 "$W/root/bin/runner.sh.111" "$W/root/run/$RA/bin/runner.sh
 env ACTION=prepare ROOT="$W/root" bash "$REMOTE_DIR/agent.sh" > "$W/prepare.out" 2>&1
 check "prepare: an old temp copy in bin and one in a run's bin are gone" lacks <(ls "$W/root/bin" "$W/root/run/$RA/bin") 'runner\.sh\.(111|222)'
 check "prepare: a young temp copy (a start may be writing it) stays, and the runner copy of the run stays" [ -f "$W/root/bin/runner.sh.333" -a -f "$W/root/run/$RA/bin/runner.sh" ]
+# Q11t 2: a push never runs its own `gc --auto` (the prune's bounded gc is the one): prepare sets receive.autogc = false, on a repo.git it made and on one that was there, and twice is the same
+PG="$ROOT_TMP/q11t-autogc"; mkdir -p "$PG"
+env ACTION=prepare ROOT="$PG/new" bash "$REMOTE_DIR/agent.sh" > "$PG/prepare1.out" 2>&1; env ACTION=prepare ROOT="$PG/new" bash "$REMOTE_DIR/agent.sh" > "$PG/prepare2.out" 2>&1
+check "prepare (Q11t 2): receive.autogc is false in the repo.git it created (and after a second prepare), and in the one that was there" bash -c "[ \"\$(git --git-dir '$PG/new/repo.git' config --get receive.autogc)\" = false ] && [ \"\$(git --git-dir '$W/root/repo.git' config --get receive.autogc)\" = false ] && [ \"\$(git --git-dir '$PG/new/repo.git' config --get-all receive.autogc | wc -l | tr -d ' ')\" = 1 ]"
 
 # ---- 9b. prune judges a folder by the marker of its prefix: a folder of this clone whose controller worktree is gone is `stale`, any other marker is `foreign` ----
 mkdir -p "$W/root/wt/pn"
@@ -1744,11 +1748,11 @@ check "sync, no poller, polls during the hang (Q2T 1): no hook process (sleep $H
 # 15b (Low 2). One reading of the monotonic clock that fails (a `perl` that did not answer) is not the wall clock: the run is polled all the time and must not end for "no poller" (the wall
 # clock's seconds against the monotonic ones made the age huge). The hook fails the first reading after the command started.
 RMO=20261215-130001-f102; RDMO="$W/root/run/$RMO"; GOMO="$W/go-mo"
-start_with "$RMO" mo1 "bash -c 'i=0; while [ ! -f \"\$1\" ] && [ \$i -lt 600 ]; do sleep 0.2; i=\$((i + 1)); done' x '$GOMO'" "$(printf 'JOB_POLL_LIMIT=8\nJOB_IDLE_SECONDS=0\nJOB_TEST_MONO_FAIL_ONCE=1')"
+start_with "$RMO" mo1 "bash -c 'i=0; while [ ! -f \"\$1\" ] && [ \$i -lt 600 ]; do sleep 0.2; i=\$((i + 1)); done' x '$GOMO'" "$(printf 'JOB_POLL_LIMIT=8\nJOB_IDLE_SECONDS=0\nJOB_TEST_MONO_FAIL_ONCE=poll')"
 i=0; while [ ! -d "$RDMO/mono-failed" ] && [ $i -lt 600 ]; do date +%s > "$RDMO/polled"; sleep 0.5; i=$((i + 1)); done
 track "$(cpid "$RDMO/child")"
 i=0; while [ $i -lt 12 ]; do date +%s > "$RDMO/polled"; sleep 0.5; i=$((i + 1)); done      # two heartbeat loops and more after the failed reading, polled throughout
-check "poll clock (Q2T 2): the reading failed once while the run is polled (hook), and the run lives (no nopoller file)" bash -c "[ -d '$RDMO/mono-failed' ] && [ ! -e '$RDMO/nopoller' ] && [ ! -e '$RDMO/exit' ]"
+check "poll clock (Q2T 2): the reading that failed once (the hook names poll_tick, the only reader it fails) was the poll clock's, the run is polled, and it lives (no nopoller file)" bash -c "[ -d '$RDMO/mono-failed' ] && [ ! -e '$RDMO/nopoller' ] && [ ! -e '$RDMO/exit' ]"
 : > "$GOMO"
 wait_for "$RDMO/exit" '^[0-9]+$' 300
 check "poll clock (Q2T 2): the run ends with its own exit 0" bash -c "grep -qx 0 '$RDMO/exit' && [ ! -e '$RDMO/nopoller' ]"
@@ -1767,6 +1771,9 @@ wait_for "$RDDS/usage" 'run_sec=' 300
 : > "$W/date-step"
 wait_for "$RDDS/exit" '^[0-9]+$' 300
 check "watcher clock (Q10t M2): the wall clock stepped 700 s forward under a 600 s hang rule and a 300 s limit: the run ends with its own exit 0 (exit $(val "$RDDS/exit"); no hung ($(val "$RDDS/hung")), no limit ($(val "$RDDS/limit")))" bash -c "grep -qx 0 '$RDDS/exit' && [ ! -e '$RDDS/hung' ] && [ ! -e '$RDDS/limit' ] && [ ! -e '$RDDS/nopoller' ]"
+# Q11t 4: the command's own seconds (the usage's final run_sec, 'command took') are on the same clock: 700 s of the wall clock inside a 12 s command are not part of them
+DS_RUNSEC="$(ufig "$RDDS/usage" run_sec)"
+check "watcher clock (Q11t 4): the same step does not reach the final run_sec ($DS_RUNSEC; a 12 s command: 11 to 14)" bash -c "[ -n '$DS_RUNSEC' ] && [ '$DS_RUNSEC' -ge 11 ] && [ '$DS_RUNSEC' -le 14 ] && grep -qE '^remote: command took (11|12|13|14) s, exit 0\$' '$RDDS/log'"
 rm -f "$W/date-step"
 
 # 15c (Low 3). The 30 s takeover of a dead start's claim must not take a LIVE start's claim: `claim/owner` holds the claiming call's `<pid> <start>`. A claim older than 30 s whose owner lives stays
@@ -1862,6 +1869,11 @@ check "time_left (Q4T N1): a 60 s caller at second 0 has 50 s left (10 s margin)
 check "time_left (Q4T N1): at second 45 of a 60 s caller 5 s are left; at second 55 nothing (0, never negative)" bash -c "$(declare -f time_left elapsed mono_perl); MONO0=; MQ_CALL_SEC=60; SECONDS=45; [ \"\$(time_left 40)\" = 5 ] && SECONDS=55 && [ \"\$(time_left 40)\" = 0 ]"
 # Q9t 1: with perl's reading (MONO0 = the monotonic second the agent started at) a step of $SECONDS changes nothing: a 60 s caller 3 s in has 47 s left whatever $SECONDS says
 check "elapsed (Q9t 1): with a perl reading the seconds come from it: a step of \$SECONDS 30 s each way does not move time_left" bash -c "$(declare -f time_left elapsed mono_perl); MONO0=\$(( \$(mono_perl) - 3 )); MQ_CALL_SEC=60; a=\$(time_left 100); SECONDS=\$((SECONDS - 30)); b=\$(time_left 100); SECONDS=\$((SECONDS + 60)); c=\$(time_left 100); [ \"\$a\" -ge 46 ] && [ \"\$a\" -le 47 ] && [ \"\$b\" -ge \$((a - 1)) ] && [ \"\$b\" -le \$((a + 1)) ] && [ \"\$c\" -ge \$((a - 1)) ] && [ \"\$c\" -le \$((a + 1)) ]"
+# Q11t 7: the agent's own start lines (MONO0), run with the wall clock stepped an hour BACK before they read $SECONDS (-3600: $SECONDS is negative) and an hour forward: `elapsed` stays a few seconds, not -3600 / 3600
+sed -n '/^mono_perl() {/p; /^\[ -z "[$]TEST_SECONDS_PRESET" \]/p; /^MONO0=;/p; /^elapsed() {/,/^}/p' "$REMOTE_DIR/agent.sh" > "$W/mono0.sh"
+echo 'sleep 1; elapsed' >> "$W/mono0.sh"
+EL_BACK="$(env TEST_SECONDS_PRESET=-3600 bash "$W/mono0.sh" 2>&1)"; EL_FWD="$(env TEST_SECONDS_PRESET=3600 bash "$W/mono0.sh" 2>&1)"
+check "elapsed (Q11t 7): \$SECONDS stepped back an hour before MONO0 is read does not make the call's clock -3600 s ($EL_BACK; 0 to 5), nor does +3600 ($EL_FWD)" bash -c "[ '$EL_BACK' -ge 0 ] && [ '$EL_BACK' -le 5 ] && [ '$EL_FWD' -ge 0 ] && [ '$EL_FWD' -le 5 ]"
 
 # 15d (N4, Q3T 2). The ref deletion of a `stop` has only the time its call has left before the CALLER gives up (MQ_CALL_SEC, SECONDS), not before its watchdog (20 s later): a hook that never ends
 # cost it 30 s on top of the 40 s wait. Here the caller's timeout is 15 s and the watchdog's 35 s: the batch is given what is left (15 - 10 = 5 s at most), is ended with the hook, and the call answers within 15 s.

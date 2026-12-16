@@ -459,7 +459,7 @@ try {
     $pkv = @{}; foreach ($l in ((Invoke-Agent $m 'probe' @{} 90).Out -split "`r?`n")) { if ($l -match '^(\w+)=(.*)$') { $pkv[$Matches[1]] = $Matches[2].Trim() } }
     $pkGb = if ("$($pkv.free_gb)" -match '^\d+$') { [int]$pkv.free_gb } else { -1 }
     Check "probe free_gb (Q9t 3): the probe's free_gb ($($pkv.free_gb)) is GetDiskFreeSpaceEx's reading ($([int]($dfA / 1GB)) GB) within 1 GB" ($dfOk -and $pkGb -ge 0 -and [Math]::Abs($pkGb - [int]($dfA / 1GB)) -le 1)
-    # Q9t 4: free space that cannot be read (the hook; on a machine in Constrained Language Mode `Add-Type` is refused) is no licence to gc unchecked: GC|skipped|free space unreadable, the hook did not run
+    # Q9t 4: free space that cannot be read (the hook; a compile that is refused, a full %TEMP%) is no licence to gc unchecked: GC|skipped|free space unreadable, the hook did not run
     Remove-Item -LiteralPath $gcMarker -Force -ErrorAction SilentlyContinue
     $nonV = Get-PruneVars 1; $nonV['TestGcFreeMb'] = 'none'
     $non = Invoke-Agent $m 'prune' $nonV 120
@@ -475,7 +475,7 @@ try {
     $clkBack = Get-CallLeftMs
     Remove-Item Function:\Get-Date; Remove-Variable MqCallSec
     Check "call clock (Q9t 1): Get-CallLeftMs ($clk0 ms) does not move with a wall clock 2 h forward ($clkFwd) or 2 h back ($clkBack)" ($clkFn.Count -eq 1 -and $clk0 -gt 45000 -and $clk0 -le 50000 -and [Math]::Abs($clkFwd - $clk0) -lt 2000 -and [Math]::Abs($clkBack - $clk0) -lt 2000)
-    # Q10t M1: when Add-Type cannot compile (a full %TEMP%, Constrained Language Mode) the reading is the drive's own counter, not nothing: Get-FreeBytes with Add-MqSize that throws is a number within 1 GB of
+    # Q10t M1: when Add-Type cannot compile (a full %TEMP%) the reading is the drive's own counter, not nothing: Get-FreeBytes with Add-MqSize that throws is a number within 1 GB of
     # GetDiskFreeSpaceEx's (nothing before: the probe's free_gb was empty, the admission skipped the disk check). A root that is no drive letter still reads nothing.
     function Add-MqSize { throw 'test: Add-Type refused' }
     $noAt = Get-FreeBytes $root; $noAtUnc = Get-FreeBytes '\\mq-no-such-host.invalid\share'
@@ -510,8 +510,9 @@ try {
     } finally { if (-not $lateP.HasExited) { try { $lateP.Kill() } catch { } } }
     $lateLeft = if ($lateOut.Wait(10000) -and $lateOut.Result -match '(?m)^LEFT=(-?\d+)') { [int]$Matches[1] } else { -1 }
     Check "call clock (Q10t L1): the script arrived 8 s late in a 60 s caller: Get-CallLeftMs ($lateLeft ms) is 30 to 47 s (about 49.7 s when the clock starts after the script arrived)" ($lateCut -gt 0 -and $lateLeft -gt 30000 -and $lateLeft -le 47000)
-    & { $ErrorActionPreference = 'Continue'; git --git-dir $gcGit config --unset gc.auto *> $null }
     Remove-Item -LiteralPath "$gcGit\hooks\pre-auto-gc" -Force -ErrorAction SilentlyContinue
+    # (the 3000 blobs above are unreachable: packed away and pruned now, so that no later push finds repo.git over git's own auto-gc threshold)
+    & { $ErrorActionPreference = 'Continue'; git --git-dir $gcGit config --unset gc.auto *> $null; git --git-dir $gcGit gc --prune=now --quiet *> $null }
 
     # 14. the sync commit refuses files that must not travel (a scratch repository; objects counted before and after)
     $scratch = Join-Path $work 'scratch'; New-Item -ItemType Directory $scratch | Out-Null
@@ -951,6 +952,19 @@ Write-Output ("CODE=$($r.Code) OUT=$($r.Out.Trim()) ERR=$($r.Err.Trim())")
     $o3 = (Wait-Remote (Start-Ps $agentStart "`"$envVars`"" $repo @{ MQ_TEST_REPO = $repo }) 90).Out
     $envEnded = Wait-Until { Test-Path "$envRd\exit" } 90
     Check "MQ_REMOTE_RUN: a job file's env that names it does not win: the command sees its own run id (ref $realRef, ended $envEnded, start: $($o3.Trim()))" ($envEnded -and (Read-File "$envRd\log") -match "(?m)^RRUN=$([regex]::Escape($envRunId))\s*$" -and (Read-File "$envRd\log") -notmatch 'not-the-run-id')
+    # Q11t: `polled` is written by the runner (at its start) and by the agent's `poll`; a collision ("being used by another process") ended the run as a runner error (exit 3, infrastructure)
+    # before any lock. The runner is held 3 s before its pid; meanwhile this test opens `polled` for writing without sharing it, and keeps it open until 0.5 s after the pid appears: the runner's write is refused
+    # for that long and must be tried again (Write-RunFile), the run ends with exit 0.
+    $pollWatch = New-RunDirWatcher
+    $pollRun = Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo @{ MQ_REMOTE_TEST_DELAY_BEFORE_PID_MS = '3000' }
+    $pollDir = $null; [void](Wait-Until { $script:pollDir = & $pollWatch; [bool]$script:pollDir } 60)
+    $pollHeld = $null; $pollSawPid = $false
+    if ($pollDir) {
+        $pollHeld = New-Object IO.FileStream("$($pollDir.FullName)\polled", 'OpenOrCreate', 'Write', 'Read')
+        try { $pollSawPid = Wait-Until { Test-Path "$($pollDir.FullName)\pid" } 30; Start-Sleep -Milliseconds 500 } finally { $pollHeld.Dispose() }
+    }
+    $pr = Wait-Remote $pollRun 90
+    Check "polled (Q11t): the runner's write of polled is refused for 0.5 s after its pid (the file held open without sharing): the run still ends with exit 0, no `"cannot write the run folder`" (pid seen $pollSawPid, exit $($pr.Code))" ($pollDir -and $pollSawPid -and $pr.Code -eq 0 -and $pr.Out -notmatch 'cannot write the run folder')
     # two runs started close together, the first one's runner 5 s from writing its pid: each has its own copy of runner.ps1 (a shared file that every
     # start rewrites meets a sharing violation while another runner's powershell.exe reads it), and both runs end with exit 0
     $twoA = New-RunId; $twoB = New-RunId; $twoRdA = "$root\run\$twoA"; $twoRdB = "$root\run\$twoB"
@@ -1660,7 +1674,8 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     # 29. the audit of M-B (docs/transport/sync.md, "The negotiation refs", docs/transport/runner.md, "A run id taken by another job")
     # H1: a run that has run before sends and fetches only what is new. The push is measured by git's own count of the objects it packs (trace2, `write_pack_file/wrote`), the
     # fetch by the `remote: Total <n>` line of a fetch into the folder the runner left (a probe commit pushed by hand: what the next run would fetch).
-    function Get-PackedObjects([string]$f) { $n = 0; foreach ($l in @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue)) { if ($l -match '"key":"write_pack_file/wrote","value":"(\d+)"') { $n += [int]$Matches[1] } }; $n }
+    # (only the events of the push's own pack-objects, a child of the push: its `sid` has one `/`. The pack-objects of a gc that receive-pack started (the machine's repack, not the push) is deeper.)
+    function Get-PackedObjects([string]$f) { $n = 0; foreach ($l in @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue)) { if ($l -match '"sid":"[^"/]*/[^"/]*"' -and $l -match '"key":"write_pack_file/wrote","value":"(\d+)"') { $n += [int]$Matches[1] } }; $n }
     function Get-ProbeFetchTotal([string]$src, [string]$folder) {
         & { $ErrorActionPreference = 'Continue'
             Set-Content "$src\probe.txt" "probe $(Get-Random)"; git -C $src add -A *> $null; git -C $src -c user.name=t -c user.email=t@t commit -q -m probe *> $null
@@ -1706,6 +1721,23 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     $h6 = & $negRun 'f6.txt' @() 'exit 0' "$work\neg6.trace"
     Check "stale base lock (nice 1): a lock of the last minutes stays (a live git may hold it): the base keeps the earlier commit, the run ends with exit $($h6.Code) all the same" ($h6.Code -eq 0 -and (Test-Path $lockRepo) -and (& git --git-dir "$root\repo.git" rev-parse "refs/mq-base/$baseH" 2>$null) -eq $head5)
     Remove-Item -Force $lockRepo -ErrorAction SilentlyContinue
+
+    # Q11t: a push never runs its own `gc --auto` (receive.autogc = false): git starts one when objects\17 holds more than 27 loose objects. repo.git gets 27 more (blobs whose id starts with 17) and then
+    # a run pushes a changed file whose blob id starts with 17 too. The packs written below the push's own pack-objects (sid with two or more `/`) are the gc's repack: none (before the fix: 75 objects).
+    $sha1 = [Security.Cryptography.SHA1]::Create()
+    $findBlobs = { param([string]$prefix, [int]$want) $found = New-Object Collections.ArrayList; for ($i = 0; $found.Count -lt $want; $i++) { $t = "$prefix $i"; $b = [Text.Encoding]::UTF8.GetBytes($t); $d = $sha1.ComputeHash([Text.Encoding]::ASCII.GetBytes("blob $($b.Length)`0") + $b); if ($d[0] -eq 0x17) { [void]$found.Add($t) } }; $found }
+    $fillDir = Join-Path $work 'gcfill'; New-Item -ItemType Directory $fillDir | Out-Null
+    $fillTexts = & $findBlobs 'gc fill' 27; $fillPaths = New-Object Collections.ArrayList
+    foreach ($ft in $fillTexts) { $fp = "$fillDir\f$($fillPaths.Count).txt"; [IO.File]::WriteAllText($fp, $ft); [void]$fillPaths.Add($fp) }
+    [IO.File]::WriteAllText("$work\gcfill.lst", (($fillPaths -join "`n") + "`n"))
+    & { $ErrorActionPreference = 'Continue'; cmd /c "git --git-dir `"$root\repo.git`" hash-object -w --stdin-paths < `"$work\gcfill.lst`" > nul" *> $null }
+    $loose17 = @(Get-ChildItem "$root\repo.git\objects\17" -File -ErrorAction SilentlyContinue).Count
+    $pushText = (& $findBlobs 'gc push' 1)[0]
+    [IO.File]::WriteAllText("$wH\f7.txt", $pushText)
+    $h7 = Wait-Remote (Start-Remote @('-Machine', 'par', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $wH @{ GIT_TRACE2_EVENT = "$work\neg7.trace" }) 120
+    $deepWrites = 0; foreach ($l in @(Get-Content -LiteralPath "$work\neg7.trace" -ErrorAction SilentlyContinue)) { if ($l -match '"sid":"[^"/]*(/[^"/]*){2,}"' -and $l -match '"key":"write_pack_file/wrote","value":"(\d+)"') { $deepWrites += [int]$Matches[1] } }
+    $autoGc = "$(& git --git-dir "$root\repo.git" config --get receive.autogc 2>$null)".Trim()
+    Check "receive.autogc (Q11t): with $loose17 loose objects in objects\17 and a push of one more, the push starts no gc of its own ($deepWrites objects written below it, exit $($h7.Code)) and repo.git says receive.autogc = '$autoGc'" ($h7.Code -eq 0 -and $loose17 -ge 27 -and $deepWrites -lt 10 -and $autoGc -eq 'false')
 
     # MBF2 (nice 2): a `reference-transaction` hook that never ends for the base refs: the command still starts, the update is ended after 20 s with the hook, the run ends with exit 0
     $hookSleep = 600 + (Get-Random -Maximum 300); $hookFile = "$root\repo.git\hooks\reference-transaction"
