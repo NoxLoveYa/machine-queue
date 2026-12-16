@@ -1,4 +1,4 @@
-﻿# Test of the job CLI (lib/job-main.ps1): the switches, the refusals (a pinned machine that is disabled or invalid, no class, a missing wrapper), the command lines it builds
+# Test of the job CLI (lib/job-main.ps1): the switches, the refusals (a pinned machine that is disabled or invalid, no class, a missing wrapper), the command lines it builds
 # (`mq remote` for a worker, the wrapper for the dispatcher) and its handling of a remote attempt's result file, against stubs. Whole runs of the queue with fake machines
 # are `mq job -SelfTest`. No network, no waiting: the refusals happen before the queue starts.
 #   powershell -NoProfile -File test\job-main.test.ps1
@@ -644,6 +644,23 @@ Assert-True ($script:envSeen -eq '1' -and -not $env:MQ_PRUNE_CHILD) 'prune -Auto
 $SE.PruneStart = { param($line) $script:topSeen = $env:MQ_PRUNE_TOP; 1 }
 [void](@(& { Invoke-AutoPruneAfterJob $SE } 6>&1))
 Assert-True ($script:topSeen -eq $SE.Top -and -not $env:MQ_PRUNE_TOP) 'prune child (S2): the trigger sets MQ_PRUNE_TOP (the clone) for the child it starts and puts the environment back'
+# Q8c-6: the child takes the Prefix of the job that started it (the config of the clone's main worktree may have another on this branch: every folder would be foreign)
+$SE.Prefix = 'branchp'; $script:prefixSeen = $null; $env:MQ_PRUNE_PREFIX = 'outer'
+$SE.PruneStart = { param($line) $script:prefixSeen = $env:MQ_PRUNE_PREFIX; 1 }
+[void](@(& { Invoke-AutoPruneAfterJob $SE } 6>&1))
+$seenOuter = $script:prefixSeen; $prefixBack = $env:MQ_PRUNE_PREFIX; Remove-Item Env:MQ_PRUNE_PREFIX -ErrorAction SilentlyContinue
+$script:prefixSeen = $null
+[void](@(& { Invoke-AutoPruneAfterJob $SE } 6>&1))
+Assert-True ($seenOuter -eq 'branchp' -and $prefixBack -eq 'outer' -and $script:prefixSeen -eq 'branchp' -and -not $env:MQ_PRUNE_PREFIX) 'prune child (Q8c-6): the trigger sets MQ_PRUNE_PREFIX to the job''s Prefix for the child it starts and puts the environment back (as it was, or unset)'
+$projP = Join-Path $jobs 'project-prefix.psd1'; Write-TestFile $projP "@{ Name = 'app'; Prefix = 'mainp'; Ranking = '$($rankingFile.Replace("'", "''"))' }"
+$envP = @{ MQ_MACHINES = $mhome; MQ_PROJECT_CONFIG = $projP; MQ_JOBS_DIR = (Join-Path $jobs 'state-q8c6'); MQ_REMOTE_RUN = ''; MQ_PRUNE_CHILD = '1'; MQ_PRUNE_PREFIX = '' }
+$withPrefix = { param($p) $c = @{} + $envP; $c['MQ_PRUNE_PREFIX'] = $p; $c }
+[void](Invoke-Main @('-Prune', '-Apply', '-Auto', '-Machine', 'nosuch') $envP); $prefixNone = Get-RemotePrefix
+[void](Invoke-Main @('-Prune', '-Apply', '-Auto', '-Machine', 'nosuch') (& $withPrefix 'branchp')); $prefixSet = Get-RemotePrefix
+$rBad = Invoke-Main @('-Prune', '-Apply', '-Auto', '-Machine', 'nosuch') (& $withPrefix 'Bad!')
+$rHand = Invoke-Main @('-Prune', '-Apply', '-Machine', 'nosuch') (& $withPrefix 'branchp'); $prefixHand = Get-RemotePrefix
+Set-RemotePrefix 'mq'
+Assert-True ($prefixNone -eq 'mainp' -and $prefixSet -eq 'branchp' -and $rBad.Code -eq 1 -and $rBad.Text -match "Prefix 'Bad!' must be" -and $prefixHand -eq 'mainp') 'prune child (Q8c-6): with MQ_PRUNE_PREFIX the -Auto child uses it instead of the project''s Prefix; without it, or without -Auto, the project''s applies; a wrong one is refused like a wrong project Prefix'
 
 # S2: the detached child and its children run for up to 30 minutes: their working folder is the jobs folder, so the worktree the job ran in can be removed at once
 $s2Root = New-TestRoot; $s2Main = Join-Path $s2Root 'clone'; $s2Wt = Join-Path $s2Root 'job-wt'; $s2Ctl = Join-Path $s2Root 'control-wt'
