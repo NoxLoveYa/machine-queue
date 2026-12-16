@@ -1060,6 +1060,23 @@ function Get-SharedRound([string]$dir, [string]$sig, [scriptblock]$compute, [str
 # A not-free reason (Get-MachineFree's text) that is not load: the machine is out of reach, short of disk, flagged busy for a while, on battery or in maintenance. Load (a busy
 # CPU, a full machine) is not: it ends when the other jobs do.
 function Test-NonLoadReason([string]$why) { "$why" -match '^(unreachable|disk:|busy flag|on battery|maintenance:)' }
+# The machines of $class's table that this job can never use, known when it queues (no probe is made: the machines file's MemGb, else the cached probe's MemTotalGb; the toolchain of a probe
+# not older than Get-ProbeTrustSeconds): memory under the class's need (Get-MemoryRefusal) or a toolchain that differs or is missing. A ticket's hold leaves them out (Get-ClassHoldOrder).
+function Get-ClassRefusedMachines([string]$class, $Ranking, [object[]]$Machines, [string]$dir, [string]$toolchain, [string]$channel) {
+    $table = $Ranking.Classes[$class]
+    if (-not $table) { return @() }
+    $nowT = [DateTime]::UtcNow.Ticks
+    @(foreach ($m in @($Machines | Where-Object { $_ })) {
+        $n = "$($m.Name)"
+        if (-not $table.ContainsKey($n) -or (Test-NoResourceModel $m)) { continue }
+        $probe = Read-JsonFile (Join-Path $dir "probe-$n.json")
+        if (Get-MemoryRefusal $class $m $Ranking (Get-MachineCapacity $probe $m $Ranking)) { $n; continue }
+        if ($toolchain -and $probe -and $probe.Ok -and "$($probe.Time)" -match '^[1-9]\d{0,17}$' -and (($nowT - [long]$probe.Time) / 1e7) -le (Get-ProbeTrustSeconds)) {
+            $id = Get-ProbeToolchainIdFor $probe $channel
+            if ($null -ne $id -and $id -ne $toolchain) { $n }
+        }
+    })
+}
 function Invoke-JobQueue([hashtable]$c) {
     $dir = $c.Dir; Initialize-JobsDir $dir
     $say = $c.Say
@@ -1071,7 +1088,11 @@ function Invoke-JobQueue([hashtable]$c) {
     if (Test-Path -LiteralPath 'function:Get-TicketNeedKeys') { try { $kc = Get-NeedKeyConfig $c.Ranking; $kc.Worktree = "$($c.WorktreePath)"; $nk = Get-TicketNeedKeys $c.Command "$($c.Class)" $kc } catch { $nk = $null } }
     $tf = @{ Worktree = $c.Worktree; Class = $c.Class; Group = $c.Group; Only = $c.Only; Pinned = @($c.Pinned); Command = $c.Command; NeedKey = $nk; Toolchain = $(if ("$($c.Toolchain)") { "$($c.Toolchain)" } else { Get-NoToolchainMarker }); Channel = "$($c.Channel)" }
     # an exclusive class's ticket carries the machine it holds (a -Local ticket holds none)
-    if (-not "$($c.Only)" -and (Test-ExclusiveClass "$($c.Class)" $c.Ranking)) { $tf['Exclusive'] = $true; $tf['FirstChoice'] = Get-ClassFirstChoice "$($c.Class)" $c.Ranking @($c.Pinned); $tf['HoldOrder'] = @(Get-ClassHoldOrder "$($c.Class)" $c.Ranking @($c.Pinned)) }
+    # (not one this job can never use: another project's reader would hold it empty for a ticket that never runs there)
+    if (-not "$($c.Only)" -and (Test-ExclusiveClass "$($c.Class)" $c.Ranking)) {
+        $never = @(); try { $never = @(Get-ClassRefusedMachines "$($c.Class)" $c.Ranking $(if (@($c.Machines).Count) { @($c.Machines) } elseif ($c.MachinesNow) { @(& $c.MachinesNow (& $c.Now) $false) } else { @() }) $dir "$($c.Toolchain)" "$($c.Channel)") } catch { $never = @() }
+        $tf['Exclusive'] = $true; $tf['FirstChoice'] = Get-ClassFirstChoice "$($c.Class)" $c.Ranking @($c.Pinned) $never; $tf['HoldOrder'] = @(Get-ClassHoldOrder "$($c.Class)" $c.Ranking @($c.Pinned) $never)
+    }
     $ticket = New-Ticket $dir $tf
     # every duration inside this process is a Stopwatch (monotonic: a step of the clock, an hour at the daylight-saving change, moves none of them); $c.Now is only the wall
     # clock the placement reads (maintenance windows, a busy flag's end)
@@ -1209,6 +1230,10 @@ function Invoke-JobQueue([hashtable]$c) {
             # comes and goes is no outage: MaxWaitSeconds bounds that).
             $core = @($capable | Where-Object { -not (Test-FallbackEntry $ticket.Class $_ $c.Ranking) })
             if ($core.Count -eq 0) { $core = $capable }
+            # a machine blocked for good (its memory under the class's need, its toolchain differing) is no machine the job waits for: only the others count, or one of them
+            # unreachable would hold the job to MaxWaitSeconds instead of BlockedSeconds
+            $perm = @($blk.Blockers | Where-Object { $_.Permanent } | ForEach-Object { $_.Machine })
+            $core = @($core | Where-Object { $perm -notcontains $_ })
             $blockedNow = @($core | Where-Object { $why.ContainsKey($_) -and (Test-NonLoadReason "$($why[$_])") })
             if ($core.Count -gt 0 -and $blockedNow.Count -eq $core.Count) {
                 if (-not $downSw) { $downSw = [Diagnostics.Stopwatch]::StartNew() }
