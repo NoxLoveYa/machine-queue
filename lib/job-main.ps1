@@ -481,7 +481,7 @@ function Invoke-JobPrune($S) {
         $budget = if ($m.BudgetGb) { [int]$m.BudgetGb } else { 120 }
         $rm = $null
         try { $rm = Resolve-Machine $S.Setup.Machines $m.Name } catch { Write-JobLine "$($m.Name): prune failed ($($_.Exception.Message))"; $bad++; continue }
-        $r = Invoke-Agent $rm 'prune' ([ordered]@{ KeepB64 = $keepB64; Repo = $repoId; Clone = $cloneDir; Leased = ($leased -join ','); BudgetGb = $budget; Apply = $(if ($S.Apply) { 1 } else { 0 }) }) 1800
+        $r = Invoke-Agent $rm 'prune' ([ordered]@{ KeepB64 = $keepB64; Repo = $repoId; Clone = $cloneDir; Leased = ($leased -join ','); BudgetGb = $budget; Apply = $(if ($S.Apply) { 1 } else { 0 }) }) (Get-PruneCallSeconds)
         if ($r.Code -ne 0) { Write-JobLine "$($m.Name): prune failed (exit $($r.Code)) $($r.Out.Trim()) $($r.Err.Trim())"; $bad++; continue }
         Write-JobLine "$($m.Name) (budget $budget GB, $(if ($S.Apply) { 'deleting' } else { 'dry run: -Apply deletes' })):"
         $sum = @{ folders = 0; freedMb = 0; refs = 0; bases = 0; gc = '' }
@@ -572,6 +572,9 @@ function Invoke-JobMainCore($o) {
     }
     if ($o.History) { Show-JournalHistory $mFilter $o.Class; return 0 }
 
+    # The automatic prune's child starts in the jobs folder, not in a job's worktree (a process that runs for up to 30 minutes with a worktree as its working folder makes `git worktree remove`
+    # fail on Windows): the clone is named by MQ_PRUNE_TOP (lib/job-prune.ps1, Get-PruneCloneTop). Any worktree of the clone gives the same keep list and the same stamp key.
+    if ($o.Auto -and "$env:MQ_PRUNE_TOP" -and (Test-Path -LiteralPath $env:MQ_PRUNE_TOP -PathType Container)) { Set-Location -LiteralPath $env:MQ_PRUNE_TOP }
     $gitTop = $null
     try { $gitOut = & git rev-parse --show-toplevel 2>$null; if ($LASTEXITCODE -eq 0 -and $gitOut) { $gitTop = "$(@($gitOut)[0])" } } catch { $gitTop = $null }
     $needsWorktree = (-not $o.Status -and -not $o.Plan) -or $o.Prune

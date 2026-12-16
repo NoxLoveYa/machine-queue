@@ -1,4 +1,4 @@
-# Test of the job CLI (lib/job-main.ps1): the switches, the refusals (a pinned machine that is disabled or invalid, no class, a missing wrapper), the command lines it builds
+﻿# Test of the job CLI (lib/job-main.ps1): the switches, the refusals (a pinned machine that is disabled or invalid, no class, a missing wrapper), the command lines it builds
 # (`mq remote` for a worker, the wrapper for the dispatcher) and its handling of a remote attempt's result file, against stubs. Whole runs of the queue with fake machines
 # are `mq job -SelfTest`. No network, no waiting: the refusals happen before the queue starts.
 #   powershell -NoProfile -File test\job-main.test.ps1
@@ -437,7 +437,7 @@ Assert-True ($calls.Count -eq 1 -and @($o | Where-Object { $_ -isnot [Management
 $line = $calls[0]
 $childArgs = $line.Args
 Assert-True ($line.Exe -eq $pruneHost -and $childArgs.StartsWith('"' + (Join-Path $repo 'lib\hidden-run.js') + '"') -and $childArgs -match '"job" "-Prune" "-Apply" "-Auto" "-Machine" "ssh1"$' -and $childArgs -match '"-File" "[^"]*bin\\mq\.ps1"') 'prune trigger: the child is node lib\hidden-run.js (no window ever) running this host''s `mq job -Prune -Apply -Auto -Machine ssh1`'
-Assert-True ($line.Cwd -eq $S.Top -and $line.Log -eq (Join-Path $S.Dir 'prune-ssh1.out.log')) 'prune trigger: the child starts in the same worktree and writes its output to prune-<machine>.out.log in the jobs folder'
+Assert-True ($line.Cwd -eq $S.Dir -and $line.Top -eq $S.Top -and $line.Log -eq (Join-Path $S.Dir 'prune-ssh1.out.log')) 'prune trigger (S2): the child starts in the jobs folder (never a worktree), is told the clone''s top (here no git: the state''s own top), and writes its output to prune-<machine>.out.log in the jobs folder'
 $SNo = New-PruneState; $calls2 = New-Object Collections.ArrayList
 $SNo.PruneStart = { param($line) [void]$calls2.Add($line); 1 }.GetNewClosure()
 [void](@(& { Invoke-AutoPruneAfterJob $SNo } 6>&1))
@@ -641,6 +641,44 @@ $SE = New-PruneState; $SE.Attempted['ssh1'] = $true; $script:envSeen = $null
 $SE.PruneStart = { param($line) $script:envSeen = $env:MQ_PRUNE_CHILD; 1 }
 [void](@(& { Invoke-AutoPruneAfterJob $SE } 6>&1))
 Assert-True ($script:envSeen -eq '1' -and -not $env:MQ_PRUNE_CHILD) 'prune -Auto (L3): the trigger sets MQ_PRUNE_CHILD=1 for the child it starts and puts the environment back'
+$SE.PruneStart = { param($line) $script:topSeen = $env:MQ_PRUNE_TOP; 1 }
+[void](@(& { Invoke-AutoPruneAfterJob $SE } 6>&1))
+Assert-True ($script:topSeen -eq $SE.Top -and -not $env:MQ_PRUNE_TOP) 'prune child (S2): the trigger sets MQ_PRUNE_TOP (the clone) for the child it starts and puts the environment back'
+
+# S2: the detached child and its children run for up to 30 minutes: their working folder is the jobs folder, so the worktree the job ran in can be removed at once
+$s2Root = New-TestRoot; $s2Main = Join-Path $s2Root 'clone'; $s2Wt = Join-Path $s2Root 'job-wt'; $s2Ctl = Join-Path $s2Root 'control-wt'
+git init -q $s2Main 2>$null | Out-Null
+git -C $s2Main -c user.name=t -c user.useConfigOnly=false -c "user.email=t" commit -q --allow-empty -m first 2>$null | Out-Null
+git -C $s2Main worktree add -q --detach $s2Wt 2>$null | Out-Null
+git -C $s2Main worktree add -q --detach $s2Ctl 2>$null | Out-Null
+$S2 = New-PruneState; $S2.Top = $s2Wt
+$l2 = Get-PruneChildLine $S2 $S2.Machines[0]
+Assert-True ($l2.Cwd -eq $S2.Dir -and (Test-Path -LiteralPath (Join-Path $l2.Top '.git') -PathType Container) -and $l2.Top -ne $s2Wt) 'prune child (S2): started from a linked worktree, the child starts in the jobs folder and is told the clone''s main worktree (not the job''s)'
+$k1 = Get-PruneCloneKey @{ Top = $s2Wt }; $k2 = Get-PruneCloneKey @{ Top = $l2.Top }
+Assert-True ($k1 -match '^[0-9a-f]{8}$' -and $k1 -eq $k2) 'prune child (S2): the stamp key the child computes (from the main worktree) is the key the starting process computes (from its linked worktree)'
+$s2Log = Join-Path $S2.Dir 'stub.log'; $ping = "$env:SystemRoot\System32\PING.EXE"
+$pidOk = Start-DetachedHidden $ping '-n 60 127.0.0.1' $l2.Cwd $s2Log          # the child's way: started in the jobs folder, runs on
+$pidCtl = Start-DetachedHidden $ping '-n 60 127.0.0.1' $s2Ctl $s2Log          # control: started in a worktree
+try {
+    $ctlFailed = $false; try { Remove-Item -LiteralPath $s2Ctl -Recurse -Force -ErrorAction Stop } catch { $ctlFailed = $true }
+    $okFailed = $false; try { Remove-Item -LiteralPath $s2Wt -Recurse -Force -ErrorAction Stop } catch { $okFailed = $true }
+    Assert-True ($ctlFailed -and -not $okFailed -and -not (Test-Path -LiteralPath $s2Wt)) 'prune child (S2): the worktree the job ran in is removed while the child runs on (a process started in a worktree holds it: the control fails to remove its own)'
+} finally {
+    foreach ($p in @($pidOk, $pidCtl)) { try { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue } catch { } }
+}
+# in the child, MQ_PRUNE_TOP is what makes the prune run from the clone: with it a jobs folder is no "not inside a git worktree"
+$s2Away = New-TestRoot
+$env2 = @{ MQ_MACHINES = $mhome; MQ_PROJECT_CONFIG = $proj; MQ_JOBS_DIR = (Join-Path $jobs 'state-s2'); MQ_REMOTE_RUN = ''; MQ_PRUNE_CHILD = '1'; MQ_PRUNE_TOP = '' }
+Set-Location $s2Away
+try {
+    $rA = Invoke-Main @('-Prune', '-Apply', '-Auto', '-Machine', 'nosuch') $env2
+    $env2.MQ_PRUNE_TOP = $s2Main
+    $rB = Invoke-Main @('-Prune', '-Apply', '-Auto', '-Machine', 'nosuch') $env2
+    $stayed = ((Get-Location).Path -eq $s2Away)
+} finally { Set-Location $cwd0 }
+Assert-True ($rA.Code -eq 1 -and $rA.Text -match 'not inside a git worktree' -and $rB.Code -eq 1 -and $rB.Text -match "no machine 'nosuch'" -and $stayed) 'prune child (S2): started in a folder that is no worktree, -Auto with MQ_PRUNE_TOP works from the clone it names (and the working folder is put back)'
+try { Stop-Process -Id $pidOk -Force -ErrorAction SilentlyContinue } catch { }
+git -C $s2Main worktree prune 2>$null | Out-Null
 # the log: two children that end together keep both lines; the cut to 200 lines happens only past 400
 $logDir = New-TestRoot
 $fnText = (@('Add-PruneLogLine', 'Test-FileContention', 'Format-MqOneLine', 'Write-AtomicText') | ForEach-Object { "function $_ { $((Get-Command $_).ScriptBlock.ToString()) }" }) -join "`n"
@@ -662,7 +700,7 @@ Assert-True (-not (ConvertFrom-JobArgs @('-Prune', '-Apply')).Auto) 'args: -Auto
 # -Prune against a faked agent: the GC line, the summary file the child reads, the folders and the freed size counted from the deleted rows
 function Resolve-Machine($cfg, $name) { [pscustomobject]@{ Name = $name; Transport = 'ssh' } }
 function Invoke-Agent($m, [string]$action, $vars = @{}, [int]$timeoutSec = 60) {
-    $script:AgentVars = $vars
+    $script:AgentVars = $vars; $script:AgentTimeout = $timeoutSec
     $out = @('WT|old-a|2048|1700000000|stale|1', 'WT|old-b|1024|1700000000|stale|1', 'WT|keep-c|500|1700000000|keep|0', 'WT|busy-d|100|1700000000|locked|0', 'BASES|2|deleted', 'REFS|4|deleted', 'GC|failed|exit 1', 'RC-OK pruned') -join "`n"
     [pscustomobject]@{ Code = 0; Out = $out; Err = ''; Secs = 0; Bytes = 0 }
 }
@@ -676,5 +714,8 @@ $sum = Read-JsonFile $sumFile
 Assert-True ($txt -match 'git gc --auto in repo\.git: failed: exit 1' -and $txt -match 'old-a .*\(deleted\)') 'prune: the agent''s GC line is printed (a failure is a line), the deleted rows are marked'
 Assert-True ($sum.folders -eq 2 -and $sum.freedMb -eq 3072 -and $sum.refs -eq 4 -and $sum.bases -eq 2 -and $sum.gc -eq 'failed|exit 1') 'prune: the summary file holds the deleted folders (2), the MB freed (3072), the refs, the bases and the gc line'
 Assert-True ($script:AgentVars.Apply -eq 1 -and $script:AgentVars.BudgetGb -eq 120) 'prune: -Apply goes to the agent as Apply = 1, the budget defaults to 120 GB'
+
+# N3: the agent's prune call ends before the child's cap does (else the stamp says "ended after the cap" while the agent runs on and a second prune starts beside it)
+Assert-True ($script:AgentTimeout -eq ((Get-PruneCapSeconds) - 60) -and $script:AgentTimeout -eq (Get-PruneCallSeconds) -and $script:AgentTimeout -gt 0) "prune (N3): the agent call's timeout ($($script:AgentTimeout) s) is the cap ($(Get-PruneCapSeconds) s) less 60 s"
 
 Complete-Tests
