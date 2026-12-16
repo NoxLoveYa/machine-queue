@@ -1060,7 +1060,7 @@ function Get-SharedRound([string]$dir, [string]$sig, [scriptblock]$compute, [str
 # A not-free reason (Get-MachineFree's text) that is not load: the machine is out of reach, short of disk, flagged busy for a while, on battery or in maintenance. Load (a busy
 # CPU, a full machine) is not: it ends when the other jobs do.
 function Test-NonLoadReason([string]$why) { "$why" -match '^(unreachable|disk:|busy flag|on battery|maintenance:)' }
-# The machines of $class's table that this job can never use, known when it queues (no probe is made: the machines file's MemGb, else the cached probe's MemTotalGb; the toolchain of a probe
+# The machines of $class's table that this job can never use, known when it queues (no probe is made: the machines file's MemGb, else the cached probe's MemTotalGb if it is a day old at most; the toolchain of a probe
 # not older than Get-ProbeTrustSeconds): memory under the class's need (Get-MemoryRefusal) or a toolchain that differs or is missing. A ticket's hold leaves them out (Get-ClassHoldOrder).
 function Get-ClassRefusedMachines([string]$class, $Ranking, [object[]]$Machines, [string]$dir, [string]$toolchain, [string]$channel) {
     $table = $Ranking.Classes[$class]
@@ -1070,7 +1070,9 @@ function Get-ClassRefusedMachines([string]$class, $Ranking, [object[]]$Machines,
         $n = "$($m.Name)"
         if (-not $table.ContainsKey($n) -or (Test-NoResourceModel $m)) { continue }
         $probe = Read-JsonFile (Join-Path $dir "probe-$n.json")
-        if (Get-MemoryRefusal $class $m $Ranking (Get-MachineCapacity $probe $m $Ranking)) { $n; continue }
+        # the cached probe's memory counts only within a day (the machine may have been changed since); older, only the machines file's MemGb
+        $memProbe = if ($probe -and "$($probe.Time)" -match '^[1-9]\d{0,17}$' -and (($nowT - [long]$probe.Time) / 1e7) -le 86400) { $probe } else { $null }
+        if (Get-MemoryRefusal $class $m $Ranking (Get-MachineCapacity $memProbe $m $Ranking)) { $n; continue }
         if ($toolchain -and $probe -and $probe.Ok -and "$($probe.Time)" -match '^[1-9]\d{0,17}$' -and (($nowT - [long]$probe.Time) / 1e7) -le (Get-ProbeTrustSeconds)) {
             $id = Get-ProbeToolchainIdFor $probe $channel
             if ($null -ne $id -and $id -ne $toolchain) { $n }

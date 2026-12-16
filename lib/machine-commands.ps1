@@ -145,17 +145,25 @@ function Get-MachineProbeResult($cfg, [string]$Name, [string]$Toolchain = '', [s
         $ref = Get-ToolchainRefusal $Toolchain $ControllerId (Read-ProbeOutputText "$($r.Out)")['rustc']
         if ($ref) { $refusal = "$($ref.Reason)" }
     }
-    @{ Ran = $true; Checks = @(Get-MachineProbeChecks $m $r $refusal) }
+    # Kv: what the agent answered (key=value lines), $null when it did not run
+    @{ Ran = $true; Checks = @(Get-MachineProbeChecks $m $r $refusal); Kv = $(if ($r.Code -eq 0 -and -not $r.ContainsKey('Config')) { Read-ProbeOutputText "$($r.Out)" } else { $null }) }
 }
-# Probes one machine and prints each check with its fix; returns $true when all pass.
-function Show-MachineProbe($cfg, [string]$Name, [string]$Toolchain = '', [string]$ControllerId = '') {
-    $res = Get-MachineProbeResult $cfg $Name $Toolchain $ControllerId
+# Prints the checks of a probe result with their fixes; returns $true when all pass.
+function Write-MachineProbeResult($cfg, [string]$Name, $res) {
     if (-not $res.Ran) { Write-Host "  agent probe: none for transport '$($cfg.Machines[$Name].Transport)'"; return $true }
     $ok = $true
     foreach ($c in $res.Checks) {
         Write-Host "  $(if ($c.Ok) { 'ok  ' } else { 'FAIL' }) $($c.Name): $($c.Text)"
         if (-not $c.Ok) { $ok = $false; Write-Host "       fix: $($c.Fix)" }
     }
+    $ok
+}
+# Probes one machine and prints each check with its fix; returns $true when all pass. $Setup (the project's, for the memory note of a machine whose file has no MemGb): the reserve note
+# against the memory the agent reported follows the checks as a warning.
+function Show-MachineProbe($cfg, [string]$Name, [string]$Toolchain = '', [string]$ControllerId = '', $Setup = $null) {
+    $res = Get-MachineProbeResult $cfg $Name $Toolchain $ControllerId
+    $ok = Write-MachineProbeResult $cfg $Name $res
+    if ($Setup -and $res.Ran) { $note = Get-MachineAgentMemoryNote $Setup $cfg.Machines[$Name] $res.Kv; if ($note) { Write-Host "  warning: $note" } }
     $ok
 }
 
@@ -235,8 +243,10 @@ function Get-MachinesWriteRoot($cfg) {
 }
 # Adds to each machine's warnings what its reserve leaves of the memory (Get-MemoryReserveNote), judged against the PROJECT's ranking (Jobs.Default.MemGb, Free.KeepFreeGb): the machine file
 # alone cannot say it (Test-MachineConfig). Only the memory the file states counts (no probe is read here); a project whose ranking cannot be read adds nothing.
+# A ranking that cannot be read adds one warning to the machines' own (the notes are skipped, and the person is told why).
 function Add-MachineMemoryNotes($setup) {
-    try { $rk = Import-Ranking "$($setup.Project.Ranking)" $setup.Project } catch { return }
+    try { $rk = Import-Ranking "$($setup.Project.Ranking)" $setup.Project }
+    catch { $setup.Machines.Warnings = @($setup.Machines.Warnings) + "ranking not read ($(Format-MqOneLine $_.Exception.Message)): the memory notes are skipped"; return }
     foreach ($n in @($setup.Machines.Machines.Keys)) {
         $m = $setup.Machines.Machines[$n]
         if (Test-NoResourceModel $m) { continue }
@@ -245,6 +255,15 @@ function Add-MachineMemoryNotes($setup) {
         $note = Get-MemoryReserveNote (Get-MachineKeepFree $mem $m $rk)
         if ($note) { $m.Warnings = @($m.Warnings) + $note }
     }
+}
+# The reserve note of a machine whose file states no MemGb, judged against the memory its agent reported (mem_total_gb of the probe answer $kv): `mq machine add` writes no MemGb, so the file alone
+# says nothing of a worker that has too little memory for the project's classes. '' when the file has a MemGb (Add-MachineMemoryNotes), the agent gave none, or the ranking cannot be read.
+function Get-MachineAgentMemoryNote($setup, $m, $kv) {
+    if ($null -eq $kv -or (Test-NoResourceModel $m) -or $null -ne (Get-MachineMemGb $null $m)) { return '' }
+    $mem = Get-MachineMemGb ([pscustomobject]@{ MemTotalGb = $kv['mem_total_gb'] }) $m
+    if ($null -eq $mem) { return '' }
+    try { $rk = Import-Ranking "$($setup.Project.Ranking)" $setup.Project } catch { return '' }
+    Get-MemoryReserveNote (Get-MachineKeepFree $mem $m $rk)
 }
 function Show-MachineWarnings($cfg) {
     foreach ($w in $cfg.Warnings) { Write-Warning $w }
@@ -626,6 +645,7 @@ function Invoke-MachineMain([string[]]$ArgList = @(), [string]$Dir = '.', [datet
         $setup = Get-MqSetup -Dir $Dir -Now $Now
         $cfg = $setup.Machines
         if ($cmd -eq 'add') { return (Invoke-MachineAdd $cfg $o $Dir $Now) }
+        $nWarn = @($cfg.Warnings).Count
         if ($cmd -in 'list', 'probe') { Add-MachineMemoryNotes $setup }
         if ($one) {
             $n = $o.Names[0]
@@ -651,6 +671,7 @@ function Invoke-MachineMain([string[]]$ArgList = @(), [string]$Dir = '.', [datet
                 $tc = "$($setup.Project.Toolchain)"
                 $ctl = if ($tc -and -not $o.Opt['config-only'] -and (Get-Command Get-ControllerToolchainId -ErrorAction SilentlyContinue)) { Get-ControllerToolchainId $tc } else { '' }
                 $bad = 0; $out = @()
+                if (-not $json) { foreach ($w in @(@($cfg.Warnings) | Select-Object -Skip $nWarn)) { Write-Host "warning: $w" } }      # (the one Add-MachineMemoryNotes added: a ranking that is not read)
                 foreach ($n in $pick) {
                     $m = $cfg.Machines[$n]
                     $ok = (@($m.Errors).Count -eq 0)
@@ -661,14 +682,18 @@ function Invoke-MachineMain([string[]]$ArgList = @(), [string]$Dir = '.', [datet
                         foreach ($e in @($m.Errors)) { Write-Host "  error: $e" }
                         foreach ($w in @($m.Warnings)) { Write-Host "  warning: $w" }
                     }
+                    $warns = @($m.Warnings)
                     if ($ok -and -not $o.Opt['config-only']) {
                         if ($json) {
                             $res = Get-MachineProbeResult $cfg $n $tc $ctl
-                            if ($res.Ran) { $checks = @($res.Checks | ForEach-Object { [ordered]@{ name = $_.Name; ok = $_.Ok; text = $_.Text; fix = $_.Fix } }); $agentOk = -not @($res.Checks | Where-Object { -not $_.Ok }).Count }
-                        } else { $agentOk = Show-MachineProbe $cfg $n $tc $ctl }
+                            if ($res.Ran) {
+                                $checks = @($res.Checks | ForEach-Object { [ordered]@{ name = $_.Name; ok = $_.Ok; text = $_.Text; fix = $_.Fix } }); $agentOk = -not @($res.Checks | Where-Object { -not $_.Ok }).Count
+                                $an = Get-MachineAgentMemoryNote $setup $m $res.Kv; if ($an) { $warns += $an }
+                            }
+                        } else { $agentOk = Show-MachineProbe $cfg $n $tc $ctl $setup }
                         if ($agentOk -eq $false) { $bad++ }
                     }
-                    $out += [ordered]@{ name = $n; configOk = $ok; errors = @($m.Errors); warnings = @($m.Warnings); agent = $agentOk; checks = $checks }
+                    $out += [ordered]@{ name = $n; configOk = $ok; errors = @($m.Errors); warnings = $warns; agent = $agentOk; checks = $checks }
                 }
                 if ($json) { Write-Host (ConvertTo-Json -InputObject $out -Depth 5) }
                 return $(if ($bad) { 1 } else { 0 })

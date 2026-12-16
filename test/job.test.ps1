@@ -671,13 +671,13 @@ $deskTaken = & $stateOf $deskM ([pscustomobject]@{ Ok = $true }) @((& $leaseOf 0
 $r0 = Get-MachineRoom (& $probeAt 28) @() $bldM $ranking
 Check 'dyn room: an empty builder: the probe term (28 - 6 KeepFree = 22 GB) is under the ledger (32 - 6 = 26), 16 threads, 0 of 4 jobs' ($r0.MemGb -eq 22 -and $r0.Threads -eq 16 -and $r0.Jobs -eq 0 -and $r0.Cap -eq 4 -and $r0.Known -and $r0.ThreadLimit -eq 16)
 $r1 = Get-MachineRoom (& $probeAt 28) @((& $leaseOf 6 8 ($T0 - 200 * $S10))) $bldM $ranking
-Check 'dyn room: a lease the probe saw (and past its ramp): the ledger term (32 - 6 - 6 = 20 GB) is under the probe term (22), 8 threads left, 1 job' ($r1.MemGb -eq 20 -and $r1.Threads -eq 8 -and $r1.Jobs -eq 1)
+Check 'dyn room: a lease the probe saw (and past its ramp): the ledger term (32 - 6 - 1 - 6 = 19 GB) is under the probe term (22), 8 threads left, 1 job' ($r1.MemGb -eq 19 -and $r1.Threads -eq 8 -and $r1.Jobs -eq 1)
 $r2 = Get-MachineRoom (& $probeAt 12) @((& $leaseOf 6 8 ($T0 - 200 * $S10))) $bldM $ranking
 Check 'dyn room: other users of the memory (12 GB free): the probe term (12 - 6 = 6 GB) is under the ledger (20)' ($r2.MemGb -eq 6)
 $r3 = Get-MachineRoom (& $probeAt 28) @((& $leaseOf 6 8 ($T0 + 5 * $S10))) $bldM $ranking
 Check 'dyn room: a lease admitted after the probe started is unseen: the probe term takes it off (28 - 6 - 6 = 16 GB)' ($r3.MemGb -eq 16 -and $r3.Jobs -eq 1)
 $r4 = Get-MachineRoom (& $probeAt 28 0 1) @() $bldM $ranking
-Check 'dyn room: a run no lease explains is an orphan and reserves Default (6 GB, 8 threads): 20 GB, 8 threads, 1 job' ($r4.Orphans -eq 1 -and $r4.Jobs -eq 1 -and $r4.MemGb -eq 20 -and $r4.Threads -eq 8)
+Check 'dyn room: a run no lease explains is an orphan and reserves Default (6 GB, 8 threads): 19 GB, 8 threads, 1 job' ($r4.Orphans -eq 1 -and $r4.Jobs -eq 1 -and $r4.MemGb -eq 19 -and $r4.Threads -eq 8)
 $r5 = Get-MachineRoom (& $probeAt 28 0 1) @((& $leaseOf 6 8 ($T0 - 200 * $S10))) $bldM $ranking
 $r6 = Get-MachineRoom (& $probeAt 28 0 1) @((& $leaseOf 6 8 ($T0 + 100 * $S10))) $bldM $ranking
 Check 'dyn room: a seen lease explains the run (no orphan); a lease admitted after the probe does not (1 orphan, 2 jobs)' ($r5.Orphans -eq 0 -and $r5.Jobs -eq 1 -and $r6.Orphans -eq 1 -and $r6.Jobs -eq 2)
@@ -690,7 +690,7 @@ Check 'dyn room: unknown capacity (no MemGb/Threads, an old probe): the ledger t
 $r10 = Get-MachineRoom ([pscustomobject]@{ Ok = $true; MemFreeGb = 28; CpuPct = 0; Runners = 0; ProbeStart = $T0; MemTotalGb = 32; Cpus = 16 }) @() $unk $ranking
 Check 'dyn room: a probe that reports its capacity (MemTotalGb, Cpus) gives the ledger and the threads without the machines file, and the machines file''s MaxJobs 4 counts again' ($r10.MemGb -eq 22 -and $r10.Threads -eq 16 -and $r10.Cap -eq 4)
 $r11 = Get-MachineRoom (& $probeAt 28) @([pscustomobject]@{ pid = 1 }) $bldM $ranking
-Check 'dyn room: a lease without the new fields (an older the queue) counts as Default (6 GB, 8 threads), not exclusive' ($r11.MemGb -eq 20 -and $r11.Threads -eq 8 -and $r11.Jobs -eq 1 -and -not $r11.Exclusive)
+Check 'dyn room: a lease without the new fields (an older the queue) counts as Default (6 GB, 8 threads), not exclusive' ($r11.MemGb -eq 19 -and $r11.Threads -eq 8 -and $r11.Jobs -eq 1 -and -not $r11.Exclusive)
 $r12 = Get-MachineRoom (& $probeAt 28) @((& $leaseOf 32 16 ($T0 - $S10) $true)) $bldM $ranking
 Check 'dyn room: an exclusive lease reserves the whole machine: no memory, no threads, Exclusive' ($r12.Exclusive -and $r12.MemGb -lt 0 -and $r12.Threads -le 0)
 $rd = Get-MachineRoom (& $probeAt 28) @((& $leaseOf 0 0 $T0)) $deskM $ranking
@@ -714,10 +714,10 @@ Check 'dyn fit: a need above the capacity (40 GB on 32) is cut to the room of an
 Check 'dyn fit: the desktop (no resource model) is full only by its cap; the new texts pass Get-ShortWhy whole' ((Test-JobFits (Get-JobNeed 'test' $deskM $ranking) $rd).Why -eq 'full: 1 of 1 jobs' -and (Get-ShortWhy 'full: 4 threads free, needs 8') -eq 'full: 4 threads free, needs 8' -and (Get-ShortWhy 'held for gate') -eq 'held for gate' -and (Get-ShortWhy 'waits for the machine to empty') -eq 'waits for the machine to empty')
 
 # 3. placement through Get-Assignments
-$miniFull = & $stateOf $miniM (& $probeAt 4); $bldEmpty = & $stateOf $bldM (& $probeAt 28)
+$miniFull = & $stateOf $miniM (& $probeAt 4) @(& $leaseOf 0.5 1 ($T0 - $S10)); $bldEmpty = & $stateOf $bldM (& $probeAt 28)
 $resFull = Get-Assignments @((& $tkAt 'a1' 0 'A' 'build')) @($miniFull, $bldEmpty, $deskSt) $ranking $null (& $nowAt 1)
 $rsn = Get-PlacementReason 'build' 'builder' @($miniFull, $bldEmpty, $deskSt) $resFull.Why['a1'] $ranking '' @() @{} (Get-JobNeed 'build' $bldM $ranking) $bldEmpty.Room
-Check 'dyn placement: a mini without room (2 GB free, needs 3) sends build to the builder, and the reason says why' ($resFull.Assign['a1'] -eq 'builder' -and $rsn.reason -eq 'fastest free (mini full: 2 GB free, needs 3)' -and $rsn.skipped[0].machine -eq 'mini' -and $rsn.skipped[0].why -eq 'full: 2 GB free, needs 3' -and $rsn.need.memGb -eq 4 -and $rsn.need.threads -eq 8 -and $rsn.room.cap -eq 4)
+Check 'dyn placement: a mini with a job of ours and no room (2 GB free, needs 3: a whole-machine need since Q12c) sends build to the builder, and the reason says why' ($resFull.Assign['a1'] -eq 'builder' -and $rsn.reason -eq 'fastest free (mini waits for the machine to empty)' -and $rsn.skipped[0].machine -eq 'mini' -and $rsn.skipped[0].why -eq 'waits for the machine to empty' -and $rsn.need.memGb -eq 4 -and $rsn.need.threads -eq 8 -and $rsn.room.cap -eq 4)
 $bldFull = & $stateOf $bldM (& $probeAt 28) @(1..4 | ForEach-Object { & $leaseOf 1 1 ($T0 - $S10) })
 $resBld = Get-Assignments @((& $tkAt 'a1' 0 'A' 'test')) @($bldFull, $deskSt) $ranking $null (& $nowAt 1)
 Check 'dyn placement: a builder with 4 of 4 jobs never sends test to the desktop while it is reachable: the job waits, "full: 4 of 4 jobs"' (-not $resBld.Assign.ContainsKey('a1') -and $resBld.Why['a1']['builder'] -eq 'full: 4 of 4 jobs')
@@ -757,7 +757,7 @@ CheckTry 'old lease: {class gate} with no exclusive field on an idle builder mak
     $ag = Get-Assignments @((& $tkAt 'w' 0 'W')) @($sg, $deskSt) $ranking $null (& $nowAt 5)
     $ar = Get-Assignments @((& $tkAt 'w' 0 'W')) @($sr, $deskSt) $ranking $null (& $nowAt 5)
     $sg.Room.Exclusive -and $sg.Room.Jobs -eq 1 -and -not $ag.Assign.ContainsKey('w') -and $ag.Why['w']['builder'] -eq 'exclusive job there' -and
-        -not $sr.Room.Exclusive -and $sr.Room.Jobs -eq 1 -and $sr.Room.MemGb -eq 20 -and $sr.Room.Threads -eq 8 -and $ar.Assign['w'] -eq 'builder'
+        -not $sr.Room.Exclusive -and $sr.Room.Jobs -eq 1 -and $sr.Room.MemGb -eq 19 -and $sr.Room.Threads -eq 8 -and $ar.Assign['w'] -eq 'builder'
 }
 
 # ---- the split: the dispatcher takes a job only when it would otherwise wait longer than SplitWaitMinutes for the workers ----
@@ -774,7 +774,7 @@ CheckTry 'split: the builder has room and the desktop is free: every class goes 
     $ok = $true
     $bldIdle = & $bldRuns 0
     foreach ($cl in 'test', 'window', 'gate', 'release') { $a = & $wait @((& $tkAt 'a1' 0 'A' $cl)) @($bldIdle, $deskFree) @{}; if ($a.Assign['a1'] -ne 'builder') { $ok = $false } }
-    $a = & $wait @((& $tkAt 'a1' 0 'A' 'build')) @((& $stateOf $miniM (& $probeAt 1)), $bldIdle, $deskFree) @{}
+    $a = & $wait @((& $tkAt 'a1' 0 'A' 'build')) @((& $stateOf $miniM (& $probeAt 1) @(& $leaseOf 0.5 1 ($T0 - $S10))), $bldIdle, $deskFree) @{}
     $ok -and $a.Assign['a1'] -eq 'builder' -and (Get-Placement 'test' @((& $sl 'desktop'), (& $sl 'builder')) $ranking) -eq 'builder'
 }
 CheckTry 'split: the builder is full and the estimated wait is 59 minutes: the job stays for the builder (waits), the desktop is free' {
@@ -971,7 +971,7 @@ CheckTry 'R5: a mini with a heavy run (9 GB free, 4 of 8 threads busy; the machi
     $a = & $wait @((& $tkAt 'a1' 0 'A' 'build')) @($st, (& $stateOf $bldM (& $probeAt 1)), $deskFree) @{}
     $fWhole = Test-JobFits (Get-JobNeed 'timing' $miniHv $ranking $st.Room.Capacity) $st.Room
     $busyHigh = Get-MachineFree ([pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 9; CpuPct = 90; Busy = 'none'; Ac = 'yes'; Runners = 0; Heavy = '1'; Cpus = 8 }) 'R' 0 $ranking (Get-Date) $miniHv
-    $f.Free -and $st.Room.Heavy -and $a.Assign['a1'] -eq 'mini' -and $st.Room.MemGb -eq 6 -and $st.Room.Threads -eq 4 -and -not $fWhole.Fits -and $fWhole.Why -eq 'a heavy run is there' -and $busyHigh.Free
+    $f.Free -and $st.Room.Heavy -and $a.Assign['a1'] -eq 'mini' -and $st.Room.MemGb -eq 5 -and $st.Room.Threads -eq 4 -and -not $fWhole.Fits -and $fWhole.Why -eq 'a heavy run is there' -and $busyHigh.Free
 }
 CheckTry 'R5: with the heavy run there only one build fits (the threads: 4 of 8 are the run''s); the second waits ("full: ..."), and without the run the mini takes both as before' {
     $miniG = [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 9; CpuPct = 50; Busy = 'none'; Ac = 'yes'; Runners = 0; Heavy = '1'; MemTotalGb = 24; Cpus = 8; ProbeStart = $T0 }
@@ -1024,8 +1024,8 @@ CheckTry 'M1 old group by age: a gate (t=0, turn 1) and a test (t=100, turn 0) b
     $a1.Hold['builder'].Id -eq 'g' -and -not $a1.Assign.ContainsKey('x') -and $a1.Why['x']['builder'] -eq 'held for gate'
 }
 # re-audit M2: a hold only when the ticket would fit with none of our leases there
-CheckTry 'M2 hold vs foreign use: an empty builder, 10 GB free (the LLM server): a test ticket (6 GB, aged 300 s) fits nowhere, even empty (room 4 < 6): no hold, and a portable ticket (t=290) is admitted' {
-    $stLlm = & $stateOf $bldM (& $probeAt 10)
+CheckTry 'M2 hold vs foreign use: a builder with a run no lease explains (an orphan: the LLM server), 10 GB free: a test ticket (6 GB, aged 300 s) fits nowhere, even with none of our jobs (room 4 < 6; a need over it is whole only with no orphan, Q12c): no hold, and a portable ticket (t=290) is admitted' {
+    $stLlm = & $stateOf $bldM (& $probeAt 10 0 1)
     $e1 = Get-Assignments @((& $tkTurn 'g' 0 'G' 'test' 0), (& $tkTurn 'p' 290 'P' 'portable' 0)) @($stLlm, $deskSt) $ranking $null (& $nowAt 300) $longDur
     $e1.Hold.Count -eq 0 -and $e1.Assign['p'] -eq 'builder' -and $stLlm.Room.EmptyMemGb -eq 4 -and $stLlm.Room.EmptyThreads -eq 16
 }
@@ -2087,7 +2087,7 @@ CheckTry 'heavy room: a machine whose heavy run reports its own settings (heap 1
     $dflt = Get-MachineRoom (& $mk @{}) @() $miniM $ranking
     Write-Host "     heavy room: own $($own.MemGb) GB / $($own.Threads) thr, keyed $($keyed.MemGb) / $($keyed.Threads), default $($dflt.MemGb) / $($dflt.Threads)"
     # (the default run reserves 4 threads while the probe shows 75 % of 8 = 6 busy: the 2 the reserve does not explain are foreign, so 8 - 4 - 2 = 2 are left)
-    $own.MemGb -eq 10 -and $own.Threads -eq 2 -and $own.Heavy -and $keyed.MemGb -eq 6 -and $keyed.Threads -eq 2 -and $dflt.MemGb -eq 14 -and $dflt.Threads -eq 2
+    $own.MemGb -eq 9 -and $own.Threads -eq 2 -and $own.Heavy -and $keyed.MemGb -eq 5 -and $keyed.Threads -eq 2 -and $dflt.MemGb -eq 13 -and $dflt.Threads -eq 2
 }
 CheckTry 'heavy wait: an exclusive job (a gate) on a machine that runs a heavy job has an infinite wait there (it never starts beside it), not 0; without the heavy run the wait is 0' {
     # (a 64 GB machine: the memory left beside the run would fit the gate, so only the heavy flag can make the wait infinite)
@@ -2352,13 +2352,13 @@ $old200 = $T0 - 200 * $S10; $old10 = $T0 - 10 * $S10
 CheckTry 'room 5.2: a first-run lease past its ramp whose line shows 0.3 GB counts 3 GB: ledger 32 - 6 - 3 = 23, probe 28 - 6 - headroom (3 - 0.29) = 19.29; threads 16 - 1; the hold''s empty room uses the same eff (28 - 6 + 3 = 25)' {
     $r = Get-MachineRoom (& $lp @{ Runners = 1; Runs = @(& $ru 'r1' 300 300 0.5 150) }) @(& $ll 6 8 $old200 'r1') $bldM $ranking
     (& $near $r.MemGb (22 - (3 - 300 / 1024))) -and $r.Threads -eq 15 -and $r.Jobs -eq 1 -and $r.Orphans -eq 0 -and (& $near $r.EmptyMemGb 25) }
-CheckTry 'room 5.2 (F3): the same lease and the same probe without Runs: the run has no line yet, so its whole reservation stays headroom: probe 28 - 6 - 6 = 16 under the ledger 20; threads 8, empty 26; a lease with no run id keeps today''s room (20)' {
+CheckTry 'room 5.2 (F3): the same lease and the same probe without Runs: the run has no line yet, so its whole reservation stays headroom: probe 28 - 6 - 6 = 16 under the ledger 19; threads 8, empty 25; a lease with no run id keeps today''s room (19)' {
     $r = Get-MachineRoom (& $lp @{ Runners = 1 }) @(& $ll 6 8 $old200 'r1') $bldM $ranking
     $o = Get-MachineRoom (& $lp @{ Runners = 1 }) @(& $ll 6 8 $old200 '') $bldM $ranking
-    $r.MemGb -eq 16 -and $r.Threads -eq 8 -and $r.EmptyMemGb -eq 26 -and $o.MemGb -eq 20 }
-CheckTry 'room 5.2: a learned lease (1 GB, 2 threads) whose line shows 9 GB: eff 10.35 GB: ledger 32 - 6 - 10.35 = 15.65 (headroom 1.35 keeps the probe term at 20.65); threads 16 - 2' {
+    $r.MemGb -eq 16 -and $r.Threads -eq 8 -and $r.EmptyMemGb -eq 25 -and $o.MemGb -eq 19 }
+CheckTry 'room 5.2: a learned lease (1 GB, 2 threads) whose line shows 9 GB: eff 10.35 GB: ledger 32 - 6 - 1 - 10.35 = 14.65 (headroom 1.35 keeps the probe term at 20.65); threads 16 - 2' {
     $r = Get-MachineRoom (& $lp @{ Runners = 1; Runs = @(& $ru 'r1' 9216 9216 1 300) }) @(& $ll 1 2 $old200 'r1' 'history') $bldM $ranking
-    (& $near $r.MemGb 15.65) -and $r.Threads -eq 14 }
+    (& $near $r.MemGb 14.65) -and $r.Threads -eq 14 }
 CheckTry 'room 5.2: a ramping lease with a line keeps R (it is inside its ramp) and its headroom (6 - 0.39) replaces R in the probe term: 22 - 5.61 = 16.39; with no line the whole R comes off (today: 16)' {
     $with = Get-MachineRoom (& $lp @{ Runners = 1; Runs = @(& $ru 'r1' 400 400 2 10) }) @(& $ll 6 8 $old10 'r1') $bldM $ranking
     $none = Get-MachineRoom (& $lp @{ Runners = 1 }) @(& $ll 6 8 $old10 'r1') $bldM $ranking
@@ -2377,8 +2377,8 @@ CheckTry 'room 5.2: a line of another run id explains nothing of this lease (R s
     $a = Get-MachineRoom (& $lp @{ Runners = 1; Runs = @(& $ru 'other' 300 300 0.5 150) }) @(& $ll 6 8 $old200 'r1') $bldM $ranking
     $b = Get-MachineRoom (& $lp @{ Runners = 1; Runs = @(& $ru 'r1' 300 300 0.5 150) }) @(& $ll 6 8 $old200 '') $bldM $ranking
     # (the line of 'other' is an orphan's, not the lease's: the lease keeps its 6 GB / 8 threads, the orphan's 0.3 GB x 1.15 and 1 thread come on top; the lease with no run id owns the line of r1)
-    # (F3: its own run has no line yet, so the probe term keeps the whole 6 GB as headroom: 28 - 6 - 6 = 16, under the ledger's 19.66)
-    $a.MemGb -eq 16 -and $a.Threads -eq 7 -and $a.Orphans -eq 1 -and $b.MemGb -eq 20 -and $b.Orphans -eq 0 }
+    # (F3: its own run has no line yet, so the probe term keeps the whole 6 GB as headroom: 28 - 6 - 6 = 16, under the ledger's 18.66)
+    $a.MemGb -eq 16 -and $a.Threads -eq 7 -and $a.Orphans -eq 1 -and $b.MemGb -eq 19 -and $b.Orphans -eq 0 }
 
 # the commit term (Windows probes with commit_free_gb)
 CheckTry 'room commit: the commit headroom caps the room like the probe term: 8 - 6 = 2 GB; 30 GB of commit changes nothing; no commit figure drops the term' {
@@ -2918,40 +2918,40 @@ CheckTry 'gate memory pressure: macOS mem_pressure 2 or more: the machine is not
 
 # the orphans: a run the probe lists that no lease explains. Sampled: peak x 1.15 memory and max(1, ceil(cores30 x 1.15)) threads; unsampled, or an old agent: Default (6 GB, 8 threads).
 $o2 = @((& $ru 'oa' 512 512 1 200), (& $ru 'ob' 512 512 1 200))
-CheckTry 'orphans: two runs the probe has no line for hold Default each (ledger 40 free memory: 32 - 6 - 12 = 14 GB, threads 32 - 32 = 0, 2 jobs)' {
+CheckTry 'orphans: two runs the probe has no line for hold Default each (ledger 40 free memory: 32 - 6 - 1 - 12 = 13 GB, threads 32 - 32 = 0, 2 jobs)' {
     $r = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 2 }) @() $bldM $ranking
-    $r.Orphans -eq 2 -and $r.Jobs -eq 2 -and $r.MemGb -eq 14 -and $r.Threads -eq 0 }
+    $r.Orphans -eq 2 -and $r.Jobs -eq 2 -and $r.MemGb -eq 13 -and $r.Threads -eq 0 }
 CheckTry 'orphans: an old agent (a runner count, no run= lines) is the same: Default each' {
     $r = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 2; Runs = @() }) @() $bldM $ranking
-    $r.MemGb -eq 14 -and $r.Threads -eq 0 }
-CheckTry 'orphans: with the built-in Jobs.Default (6 GB, 2 threads) an unsampled orphan reserves 6 GB and 2 threads: 32 - 6 - 6 = 20 GB (ledger 32 free), 14 threads, 1 job; two reserve 12 GB and 4 threads' {
+    $r.MemGb -eq 13 -and $r.Threads -eq 0 }
+CheckTry 'orphans: with the built-in Jobs.Default (6 GB, 2 threads) an unsampled orphan reserves 6 GB and 2 threads: 32 - 6 - 1 - 6 = 19 GB (ledger 32 free), 14 threads, 1 job; two reserve 12 GB and 4 threads' {
     $dr = Import-Ranking
     $r = Get-MachineRoom (& $lp @{ MemFreeGb = 32; Runners = 1 }) @() $bldM $dr; $r2 = Get-MachineRoom (& $lp @{ MemFreeGb = 32; Runners = 2; Runs = @() }) @() $bldM $dr
-    $r.Orphans -eq 1 -and $r.Jobs -eq 1 -and $r.MemGb -eq 20 -and $r.Threads -eq 14 -and $r2.Orphans -eq 2 -and $r2.MemGb -eq 14 -and $r2.Threads -eq 12 }
-CheckTry 'orphans: two runs with 0.5 GB and 1 core sampled reserve 2 x 0.575 GB and 2 x 2 threads: 32 - 6 - 1.15 = 24.85 GB and 12 threads, so four 2-thread, 1 GB jobs fit beside them (a builder with MaxJobs 6); unsampled they leave none' {
+    $r.Orphans -eq 1 -and $r.Jobs -eq 1 -and $r.MemGb -eq 19 -and $r.Threads -eq 14 -and $r2.Orphans -eq 2 -and $r2.MemGb -eq 13 -and $r2.Threads -eq 12 }
+CheckTry 'orphans: two runs with 0.5 GB and 1 core sampled reserve 2 x 0.575 GB and 2 x 2 threads: 32 - 6 - 1 - 1.15 = 23.85 GB and 12 threads, so four 2-thread, 1 GB jobs fit beside them (a builder with MaxJobs 6); unsampled they leave none' {
     $m6 = & $dyn 'builder' 32 16 6 6 8
     $s = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 2; Runs = $o2 }) @() $m6 $ranking
     $u = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 2 }) @() $m6 $ranking
     $job = @{ MemGb = 1; Threads = 2; Exclusive = $false; Whole = $false }
-    (& $near $s.MemGb 24.85) -and $s.Threads -eq 12 -and $s.Orphans -eq 2 -and $s.Jobs -eq 2 -and (Test-JobFits $job $s).Fits -and -not (Test-JobFits $job $u).Fits -and
+    (& $near $s.MemGb 23.85) -and $s.Threads -eq 12 -and $s.Orphans -eq 2 -and $s.Jobs -eq 2 -and (Test-JobFits $job $s).Fits -and -not (Test-JobFits $job $u).Fits -and
         (& { $room = @{} + $s; $ok = $true; 1..4 | ForEach-Object { if (-not (Test-JobFits $job $room).Fits) { $ok = $false }; $room.MemGb -= 1; $room.Threads -= 2; $room.Jobs++ }; $ok }) }
-CheckTry 'orphans: one sampled and one not: 0.575 + 6 GB and 2 + 8 threads (32 - 6 - 6.575 = 19.425 GB, 6 threads)' {
+CheckTry 'orphans: one sampled and one not: 0.575 + 6 GB and 2 + 8 threads (32 - 6 - 1 - 6.575 = 18.425 GB, 6 threads)' {
     $r = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 2; Runs = @((& $ru 'oa' 512 512 1 200)) }) @() $bldM $ranking
-    (& $near $r.MemGb 19.425) -and $r.Threads -eq 6 }
+    (& $near $r.MemGb 18.425) -and $r.Threads -eq 6 }
 CheckTry 'orphans: the peak counts, not the current use (a line of 100 MB now and 900 MB peak reserves 0.879 x 1.15 GB); the cores30 round up (2.1 x 1.15 = 2.4: 3 threads); at least 1 thread' {
     $a = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 1; Runs = @((& $ru 'oa' 100 900 2.1 200)) }) @() $bldM $ranking
     $b = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 1; Runs = @((& $ru 'oa' 100 100 0.0 200)) }) @() $bldM $ranking
-    (& $near $a.MemGb (26 - 900 / 1024 * 1.15)) -and $a.Threads -eq 13 -and $b.Threads -eq 15 }
+    (& $near $a.MemGb (25 - 900 / 1024 * 1.15)) -and $a.Threads -eq 13 -and $b.Threads -eq 15 }
 CheckTry 'orphans: a run a lease explains (by its run id) is not one; a line whose lease has no run id (an older queue version) is not an extra one either' {
     $a = Get-MachineRoom (& $lp @{ Runners = 1; Runs = @((& $ru 'r1' 300 300 0.5 150)) }) @(& $ll 6 8 $old200 'r1') $bldM $ranking
     $b = Get-MachineRoom (& $lp @{ Runners = 1; Runs = @((& $ru 'r1' 300 300 0.5 150)) }) @(& $ll 6 8 $old200 '') $bldM $ranking
     $a.Orphans -eq 0 -and $b.Orphans -eq 0 -and $b.Jobs -eq 1 }
 CheckTry 'orphans: Learn.Live = $false: the lines are not read, every orphan holds Default' {
     $r = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 2; Runs = $o2 }) @() $bldM (& $withLearn @{ Live = $false })
-    $r.MemGb -eq 14 -and $r.Threads -eq 0 }
+    $r.MemGb -eq 13 -and $r.Threads -eq 0 }
 CheckTry 'orphans: a bad line (no id, no memory figure) is left out; the orphan holds Default' {
     $r = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 1; Runs = @(@{ Id = ''; PeakMb = 100 }, @{ Id = 'x' }) }) @() $bldM $ranking
-    $r.MemGb -eq 20 -and $r.Threads -eq 8 }
+    $r.MemGb -eq 19 -and $r.Threads -eq 8 }
 
 # parity: with no store and no Runs every decision is the one before the learning briefs. The oracle is the room of docs/dev (2.2) written out again.
 $oldRoom = {
@@ -2962,8 +2962,8 @@ $oldRoom = {
         $orph = [Math]::Max(0, [int]$probe.Runners - $seen.Count)
         $sm = { param($set, $f) $t = 0.0; foreach ($r in $set) { $t += $r.$f }; $t }
         $rMem = (& $sm $leases 'memGb') + $orph * $def.MemGb; $rThr = (& $sm $leases 'threads') + $orph * $def.Threads
-        $memRoom = [Math]::Min([double]$cap.MemGb - $cap.KeepFreeGb - $rMem, $probe.MemFreeGb - $cap.KeepFreeGb - (& $sm $unseen 'memGb') - (& $sm $ramping 'memGb'))
-        $empty = [Math]::Min([double]$cap.MemGb - $cap.KeepFreeGb - $orph * $def.MemGb, $probe.MemFreeGb - $cap.KeepFreeGb + (& $sm $seen 'memGb'))
+        $memRoom = [Math]::Min([double]$cap.MemGb - $cap.KeepFreeGb - (Get-OsUseGb $ranking) - $rMem, $probe.MemFreeGb - $cap.KeepFreeGb - (& $sm $unseen 'memGb') - (& $sm $ramping 'memGb'))
+        $empty = [Math]::Min([double]$cap.MemGb - $cap.KeepFreeGb - (Get-OsUseGb $ranking) - $orph * $def.MemGb, $probe.MemFreeGb - $cap.KeepFreeGb + (& $sm $seen 'memGb'))
         $busy = [int][Math]::Round($probe.CpuPct / 100.0 * $cap.Cpus, [MidpointRounding]::AwayFromZero)
         $foreign = [Math]::Max(0, [int]($busy - ((& $sm $seen 'threads') + $orph * $def.Threads)))
         @{ MemGb = $memRoom; Threads = [int]([int]$cap.Cpus - $rThr - $foreign); EmptyMemGb = $empty; EmptyThreads = [int]([int]$cap.Cpus - $foreign); Orphans = $orph; Jobs = $leases.Count + $orph }
@@ -2998,10 +2998,10 @@ CheckTry 'orphans (M4): a run younger than RampSeconds reserves at least Default
     $young = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 1; Runs = @(& $ru 'o1' 200 200 0.2 5) }) @() $bldM $ranking
     $heavy = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 1; Runs = @(& $ru 'o1' 9000 9216 10 5) }) @() $bldM $ranking
     $old = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 1; Runs = @(& $ru 'o1' 200 200 0.2 150) }) @() $bldM $ranking
-    $young.MemGb -eq 20 -and $young.Threads -eq 8 -and (& $near $heavy.MemGb (26 - 9216 / 1024 * 1.15)) -and $heavy.Threads -eq (16 - 12) -and (& $near $old.MemGb (26 - 200 / 1024 * 1.15)) -and $old.Threads -eq 15 }
+    $young.MemGb -eq 19 -and $young.Threads -eq 8 -and (& $near $heavy.MemGb (25 - 9216 / 1024 * 1.15)) -and $heavy.Threads -eq (16 - 12) -and (& $near $old.MemGb (25 - 200 / 1024 * 1.15)) -and $old.Threads -eq 15 }
 CheckTry 'orphans (M4): a lease that is still syncing (no runner yet) beside an orphan that runs: the runner count says 0 orphans, the orphan''s line says 1: it counts (0.575 GB, 2 threads)' {
     $r = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 1; Runs = @(& $ru 'o1' 512 512 1 200) }) @(& $ll 6 8 $old200 'r1') $bldM $ranking
-    $r.Orphans -eq 1 -and $r.Jobs -eq 2 -and (& $near $r.MemGb (26 - 6 - 512 / 1024 * 1.15)) -and $r.Threads -eq (16 - 8 - 2) }
+    $r.Orphans -eq 1 -and $r.Jobs -eq 2 -and (& $near $r.MemGb (25 - 6 - 512 / 1024 * 1.15)) -and $r.Threads -eq (16 - 8 - 2) }
 CheckTry 'orphans (M4): leases with no run id (an older queue version) take their own lines: two of them, two lines, runners 2: no orphan; a third line is one' {
     $two = Get-MachineRoom (& $lp @{ Runners = 2; Runs = @((& $ru 'a' 300 300 1 200), (& $ru 'b' 300 300 1 200)) }) @((& $ll 6 8 $old200 ''), (& $ll 6 8 $old200 '')) $bldM $ranking
     $three = Get-MachineRoom (& $lp @{ Runners = 2; Runs = @((& $ru 'a' 300 300 1 200), (& $ru 'b' 300 300 1 200), (& $ru 'c' 300 300 1 200)) }) @((& $ll 6 8 $old200 ''), (& $ll 6 8 $old200 '')) $bldM $ranking

@@ -26,17 +26,18 @@ function Get-OsKeepFreeDefault([string]$Os) { if ($Os -eq 'macos') { 2.0 } else 
 # A reserve over 6 that leaves the machine ($Mem, $null = unknown) under $JobGb is replaced by $Fallback, but only when that leaves enough ($Mem - $Fallback at least $JobGb) (Under);
 # otherwise the reserve stays as written and the machine is reported. One of 6 or less stays as written.
 # Short: what is left after the reserve actually used is under $JobGb, so no default-size job ever fits.
-function Resolve-MachineKeepFree($Mem, [double]$Asked, [double]$Fallback, [double]$JobGb) {
+# $AskedName: where $Asked is written (KeepFreeGb of the machine's file, Free.KeepFreeGb.<os>, Free.MinFreeMemGb), for the note.
+function Resolve-MachineKeepFree($Mem, [double]$Asked, [double]$Fallback, [double]$JobGb, [string]$AskedName = 'KeepFreeGb') {
     $under = $null -ne $Mem -and $Asked -gt 6 -and $Fallback -lt $Asked -and ([double]$Mem - $Asked) -lt $JobGb - 1e-9 -and ([double]$Mem - $Fallback) -ge $JobGb - 1e-9
     $used = if ($under) { $Fallback } else { $Asked }
     $short = $null -ne $Mem -and ([double]$Mem - $used) -lt $JobGb - 1e-9
-    @{ Mem = $Mem; Asked = $Asked; Used = $used; Under = [bool]$under; Short = [bool]$short; JobGb = $JobGb }
+    @{ Mem = $Mem; Asked = $Asked; AskedName = $AskedName; Used = $used; Under = [bool]$under; Short = [bool]$short; JobGb = $JobGb }
 }
 # The warning for a machine whose reserve ($r: Resolve-MachineKeepFree's) is replaced or leaves under a default-size job, '' when it says nothing.
 function Get-MemoryReserveNote($r) {
     if (-not $r.Under -and -not $r.Short) { return '' }
     $mem = Format-MemGb $r.Mem; $job = Format-MemGb $r.JobGb; $left = Format-MemGb ([Math]::Max(0.0, [double]$r.Mem - [double]$r.Used))
-    if ($r.Under) { return "KeepFreeGb $(Format-MemGb $r.Asked) leaves under $job GB of its $mem GB: the default applies (reads $(Format-MemGb $r.Used) GB)" }
+    if ($r.Under) { $an = if (Get-Field $r 'AskedName') { Get-Field $r 'AskedName' } else { 'KeepFreeGb' }; return "$an $(Format-MemGb $r.Asked) leaves under $job GB of its $mem GB: the default applies (reads $(Format-MemGb $r.Used) GB)" }
     "a reserve of $(Format-MemGb $r.Used) GB leaves $left GB of its $mem GB, under $job GB: no default-size job ($job GB) fits there, a job of that size is refused at once (lower the reserve or Jobs.Default.MemGb)"
 }
 

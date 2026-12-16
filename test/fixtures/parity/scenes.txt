@@ -398,12 +398,12 @@ assign: none (waits)
 why: builder=cpu 40 %; desktop=slot taken
 == mini-heavy-run/machines ==
 builder: free=True reason=[] reachable=True worktrees= room: jobs=0/4 mem=20 threads=30/32 exclusive=False orphans=0 known=True memFree=26 emptyMem=20 emptyThreads=30
-mini: free=True reason=[] reachable=True worktrees= room: jobs=0/3 mem=6 threads=8/12 exclusive=False orphans=0 known=True memFree=20 emptyMem=6 emptyThreads=8
+mini: free=True reason=[] reachable=True worktrees= room: jobs=0/3 mem=5 threads=8/12 exclusive=False orphans=0 known=True memFree=20 emptyMem=5 emptyThreads=8
 desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- threads=- exclusive=False orphans=0 known=False memFree=- emptyMem=- emptyThreads=-
 == mini-heavy-run/build ==
 capable: builder,mini,desktop
 assign: mini
-placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":6,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":5,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
 attempt: limit=2400 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
 == mini-heavy-run/desktop-only ==
@@ -421,7 +421,7 @@ threads: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16 env:
 == mini-heavy-run/portable ==
 capable: builder,mini,desktop
 assign: mini
-placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":2,"threads":3,"exclusive":false},"room":{"memGb":6,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":2,"threads":3,"exclusive":false},"room":{"memGb":5,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
 attempt: limit=240 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env: 
 == mini-heavy-run/prepared ==
@@ -445,7 +445,7 @@ threads: CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 env:
 == mini-heavy-run/shell-test ==
 capable: builder,mini
 assign: mini
-placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":1,"threads":3,"exclusive":false},"room":{"memGb":6,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":1,"threads":3,"exclusive":false},"room":{"memGb":5,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
 attempt: limit=1200 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env: 
 == mini-heavy-run/stress ==
@@ -468,10 +468,8 @@ attempt: limit=2820 lost=600 interactive=True fallback=False
 threads: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16 env: 
 == mini-heavy-run/unix-only ==
 capable: mini
-assign: mini
-placement: {"kind":"only","machine":"mini","preferred":"mini","reason":"class unix-only has one machine: mini","skipped":[],"need":{"memGb":6,"threads":6,"exclusive":false},"room":{"memGb":6,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
-attempt: limit=180 lost=0 interactive=False fallback=False
-threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
+assign: none (waits)
+why: mini=full: 5 GB free, needs 6
 == mini-heavy-run/window ==
 capable: builder,desktop
 assign: builder
@@ -622,10 +620,10 @@ mini: free=True reason=[] reachable=True worktrees= room: jobs=0/3 mem=2.5 threa
 desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- threads=- exclusive=False orphans=0 known=False memFree=- emptyMem=- emptyThreads=-
 == mini-mem-tight/build ==
 capable: builder,mini,desktop
-assign: builder
-placement: {"kind":"fastest","machine":"builder","preferred":"mini","reason":"fastest free (mini full: 2.5 GB free, needs 3)","skipped":[{"machine":"mini","why":"full: 2.5 GB free, needs 3"}],"need":{"memGb":4,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+assign: mini
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":2.5,"threads":11,"jobs":0,"cap":3,"memFreeGb":4.5}}
 attempt: limit=2400 lost=0 interactive=False fallback=False
-threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
 == mini-mem-tight/desktop-only ==
 capable: desktop
 assign: desktop
@@ -688,8 +686,10 @@ attempt: limit=2820 lost=600 interactive=True fallback=False
 threads: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16 env: 
 == mini-mem-tight/unix-only ==
 capable: mini
-assign: none (waits)
-why: mini=full: 2.5 GB free, needs 6
+assign: mini
+placement: {"kind":"only","machine":"mini","preferred":"mini","reason":"class unix-only has one machine: mini","skipped":[],"need":{"memGb":6,"threads":6,"exclusive":false},"room":{"memGb":2.5,"threads":11,"jobs":0,"cap":3,"memFreeGb":4.5}}
+attempt: limit=180 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
 == mini-mem-tight/window ==
 capable: builder,desktop
 assign: builder
@@ -726,12 +726,16 @@ attempt: limit=240 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env: 
 == builder-mem-tight/prepared ==
 capable: builder
-assign: none (waits)
-why: builder=full: 4 GB free, needs 6
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class prepared has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":4,"threads":30,"jobs":0,"cap":4,"memFreeGb":10}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: APP_DATA=C:\mq\data APP_DATA_REQUIRED=1
 == builder-mem-tight/release ==
 capable: builder,desktop
-assign: none (waits)
-why: builder=full: 4 GB free, needs 6; desktop=slot taken
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class release has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":4,"threads":30,"jobs":0,"cap":4,"memFreeGb":10}}
+attempt: limit=560 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
 == builder-mem-tight/script-test ==
 capable: builder,desktop
 assign: builder
@@ -752,8 +756,10 @@ attempt: limit=1020 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
 == builder-mem-tight/test ==
 capable: builder,desktop
-assign: none (waits)
-why: builder=full: 4 GB free, needs 6; desktop=slot taken
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":4,"threads":30,"jobs":0,"cap":4,"memFreeGb":10}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
 == builder-mem-tight/timing ==
 capable: builder,desktop
 assign: builder
@@ -779,7 +785,7 @@ desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- thre
 == builder-foreign-load/build ==
 capable: builder,mini,desktop
 assign: mini
-placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"full: 2 GB free, needs 4"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
 attempt: limit=2400 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
 == builder-foreign-load/desktop-only ==
@@ -802,12 +808,16 @@ attempt: limit=240 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env: 
 == builder-foreign-load/prepared ==
 capable: builder
-assign: none (waits)
-why: builder=full: 2 GB free, needs 6
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class prepared has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":2,"threads":30,"jobs":0,"cap":4,"memFreeGb":8}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: APP_DATA=C:\mq\data APP_DATA_REQUIRED=1
 == builder-foreign-load/release ==
 capable: builder,desktop
-assign: none (waits)
-why: builder=full: 2 GB free, needs 6; desktop=slot taken
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class release has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":2,"threads":30,"jobs":0,"cap":4,"memFreeGb":8}}
+attempt: limit=560 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
 == builder-foreign-load/script-test ==
 capable: builder,desktop
 assign: builder
@@ -822,12 +832,16 @@ attempt: limit=1200 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env: 
 == builder-foreign-load/stress ==
 capable: builder,desktop
-assign: none (waits)
-why: builder=full: 2 GB free, needs 4; desktop=slot taken
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class stress has one machine: builder","skipped":[],"need":{"memGb":4,"threads":16,"exclusive":false},"room":{"memGb":2,"threads":30,"jobs":0,"cap":4,"memFreeGb":8}}
+attempt: limit=1020 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
 == builder-foreign-load/test ==
 capable: builder,desktop
-assign: none (waits)
-why: builder=full: 2 GB free, needs 6; desktop=slot taken
+assign: builder
+placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"class test has one machine: builder","skipped":[],"need":{"memGb":6,"threads":16,"exclusive":false},"room":{"memGb":2,"threads":30,"jobs":0,"cap":4,"memFreeGb":8}}
+attempt: limit=720 lost=0 interactive=False fallback=False
+threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
 == builder-foreign-load/timing ==
 capable: builder,desktop
 assign: builder
@@ -847,7 +861,7 @@ placement: {"kind":"only","machine":"builder","preferred":"builder","reason":"cl
 attempt: limit=720 lost=300 interactive=True fallback=False
 threads: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16 env: 
 == thread-tight/machines ==
-builder: free=True reason=[] reachable=True worktrees=wt1,wt2 room: jobs=2/4 mem=14 threads=1/32 exclusive=False orphans=0 known=True memFree=26 emptyMem=26 emptyThreads=32
+builder: free=True reason=[] reachable=True worktrees=wt1,wt2 room: jobs=2/4 mem=13 threads=1/32 exclusive=False orphans=0 known=True memFree=26 emptyMem=25 emptyThreads=32
 mini: free=True reason=[] reachable=True worktrees= room: jobs=0/3 mem=18 threads=11/12 exclusive=False orphans=0 known=True memFree=20 emptyMem=18 emptyThreads=11
 desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- threads=- exclusive=False orphans=0 known=False memFree=- emptyMem=- emptyThreads=-
 == thread-tight/build ==
@@ -913,7 +927,7 @@ capable: builder,desktop
 assign: none (waits)
 why: builder=waits for the machine to empty; desktop=slot taken
 == max-jobs/machines ==
-builder: free=True reason=[] reachable=True worktrees=wt1,wt2,wt3,wt4 room: jobs=4/4 mem=22 threads=28/32 exclusive=False orphans=0 known=True memFree=28 emptyMem=26 emptyThreads=32
+builder: free=True reason=[] reachable=True worktrees=wt1,wt2,wt3,wt4 room: jobs=4/4 mem=21 threads=28/32 exclusive=False orphans=0 known=True memFree=28 emptyMem=25 emptyThreads=32
 mini: free=True reason=[] reachable=True worktrees= room: jobs=0/3 mem=18 threads=11/12 exclusive=False orphans=0 known=True memFree=20 emptyMem=18 emptyThreads=11
 desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- threads=- exclusive=False orphans=0 known=False memFree=- emptyMem=- emptyThreads=-
 == max-jobs/build ==
@@ -1055,7 +1069,7 @@ capable: builder,desktop
 assign: none (waits)
 why: builder=waits for the machine to empty; desktop=slot taken
 == exclusive-lease/machines ==
-builder: free=True reason=[] reachable=True worktrees=wt1 room: jobs=1/4 mem=-6 threads=0/32 exclusive=True orphans=0 known=True memFree=2 emptyMem=26 emptyThreads=32
+builder: free=True reason=[] reachable=True worktrees=wt1 room: jobs=1/4 mem=-7 threads=0/32 exclusive=True orphans=0 known=True memFree=2 emptyMem=25 emptyThreads=32
 mini: free=True reason=[] reachable=True worktrees= room: jobs=0/3 mem=18 threads=11/12 exclusive=False orphans=0 known=True memFree=20 emptyMem=18 emptyThreads=11
 desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- threads=- exclusive=False orphans=0 known=False memFree=- emptyMem=- emptyThreads=-
 == exclusive-lease/build ==
@@ -1121,7 +1135,7 @@ capable: builder,desktop
 assign: none (waits)
 why: builder=waits for the machine to empty; desktop=slot taken
 == ramping/machines ==
-builder: free=True reason=[] reachable=True worktrees=wt1 room: jobs=1/4 mem=14 threads=16/32 exclusive=False orphans=0 known=True memFree=26 emptyMem=26 emptyThreads=32
+builder: free=True reason=[] reachable=True worktrees=wt1 room: jobs=1/4 mem=14 threads=16/32 exclusive=False orphans=0 known=True memFree=26 emptyMem=25 emptyThreads=32
 mini: free=True reason=[] reachable=True worktrees= room: jobs=0/3 mem=18 threads=11/12 exclusive=False orphans=0 known=True memFree=20 emptyMem=18 emptyThreads=11
 desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- threads=- exclusive=False orphans=0 known=False memFree=- emptyMem=- emptyThreads=-
 == ramping/build ==
@@ -1197,7 +1211,7 @@ capable: builder,desktop
 assign: none (waits)
 why: builder=waits for the machine to empty; desktop=slot taken
 == old-leases/machines ==
-builder: free=True reason=[] reachable=True worktrees=wt1 room: jobs=1/4 mem=-6 threads=0/32 exclusive=True orphans=0 known=True memFree=26 emptyMem=26 emptyThreads=32
+builder: free=True reason=[] reachable=True worktrees=wt1 room: jobs=1/4 mem=-7 threads=0/32 exclusive=True orphans=0 known=True memFree=26 emptyMem=25 emptyThreads=32
 mini: free=True reason=[] reachable=True worktrees=wt2 room: jobs=1/3 mem=18 threads=6/12 exclusive=False orphans=0 known=True memFree=20 emptyMem=21 emptyThreads=12
 desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- threads=- exclusive=False orphans=0 known=False memFree=- emptyMem=- emptyThreads=-
 == old-leases/build ==
@@ -1263,7 +1277,7 @@ capable: builder,desktop
 assign: none (waits)
 why: builder=waits for the machine to empty; desktop=slot taken
 == orphan-runs/machines ==
-builder: free=True reason=[] reachable=True worktrees= room: jobs=2/4 mem=14 threads=0/32 exclusive=False orphans=2 known=True memFree=26 emptyMem=14 emptyThreads=32
+builder: free=True reason=[] reachable=True worktrees= room: jobs=2/4 mem=13 threads=0/32 exclusive=False orphans=2 known=True memFree=26 emptyMem=13 emptyThreads=32
 mini: free=True reason=[] reachable=True worktrees= room: jobs=0/3 mem=18 threads=11/12 exclusive=False orphans=0 known=True memFree=20 emptyMem=18 emptyThreads=11
 desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- threads=- exclusive=False orphans=0 known=False memFree=- emptyMem=- emptyThreads=-
 == orphan-runs/build ==
@@ -1671,12 +1685,12 @@ threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env:
 capable: builder
 holds: builder held for older-gate (gate)
 assign: none (waits)
-why: builder=full: 2 GB free, needs 6
+why: builder=held for gate
 == hold-never-fits/release ==
 capable: builder,desktop
 holds: builder held for older-gate (gate)
 assign: none (waits)
-why: builder=full: 2 GB free, needs 6; desktop=slot taken
+why: builder=held for gate; desktop=builder wait ~16 min <= 60
 == hold-never-fits/script-test ==
 capable: builder,desktop
 holds: builder held for older-gate (gate)
@@ -1698,7 +1712,7 @@ why: builder=held for gate; desktop=slot taken
 capable: builder,desktop
 holds: builder held for older-gate (gate)
 assign: none (waits)
-why: builder=full: 2 GB free, needs 6; desktop=slot taken
+why: builder=held for gate; desktop=builder wait ~17 min <= 60
 == hold-never-fits/timing ==
 capable: builder,desktop
 holds: builder held for older-gate (gate)
@@ -2463,12 +2477,12 @@ attempt: limit=720 lost=300 interactive=True fallback=False
 threads: RUST_TEST_THREADS=16 env: 
 == capacity-from-probe/machines ==
 builder: free=True reason=[] reachable=True worktrees= room: jobs=0/4 mem=20 threads=15/16 exclusive=False orphans=0 known=True memFree=26 emptyMem=20 emptyThreads=15
-mini: free=True reason=[] reachable=True worktrees= room: jobs=0/3 mem=14 threads=8/8 exclusive=False orphans=0 known=True memFree=20 emptyMem=14 emptyThreads=8
+mini: free=True reason=[] reachable=True worktrees= room: jobs=0/3 mem=13 threads=8/8 exclusive=False orphans=0 known=True memFree=20 emptyMem=13 emptyThreads=8
 desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- threads=- exclusive=False orphans=0 known=False memFree=- emptyMem=- emptyThreads=-
 == capacity-from-probe/build ==
 capable: builder,mini,desktop
 assign: mini
-placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":4,"exclusive":false},"room":{"memGb":14,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":4,"exclusive":false},"room":{"memGb":13,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
 attempt: limit=2400 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 env: 
 == capacity-from-probe/desktop-only ==
@@ -2486,7 +2500,7 @@ threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env:
 == capacity-from-probe/portable ==
 capable: builder,mini,desktop
 assign: mini
-placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":2,"threads":2,"exclusive":false},"room":{"memGb":14,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":2,"threads":2,"exclusive":false},"room":{"memGb":13,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
 attempt: limit=240 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 env: 
 == capacity-from-probe/prepared ==
@@ -2510,7 +2524,7 @@ threads: CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 env:
 == capacity-from-probe/shell-test ==
 capable: builder,mini
 assign: mini
-placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":1,"threads":2,"exclusive":false},"room":{"memGb":14,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":1,"threads":2,"exclusive":false},"room":{"memGb":13,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
 attempt: limit=1200 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 env: 
 == capacity-from-probe/stress ==
@@ -2534,7 +2548,7 @@ threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env:
 == capacity-from-probe/unix-only ==
 capable: mini
 assign: mini
-placement: {"kind":"only","machine":"mini","preferred":"mini","reason":"class unix-only has one machine: mini","skipped":[],"need":{"memGb":6,"threads":4,"exclusive":false},"room":{"memGb":14,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
+placement: {"kind":"only","machine":"mini","preferred":"mini","reason":"class unix-only has one machine: mini","skipped":[],"need":{"memGb":6,"threads":4,"exclusive":false},"room":{"memGb":13,"threads":8,"jobs":0,"cap":3,"memFreeGb":20}}
 attempt: limit=180 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 env: 
 == capacity-from-probe/window ==
