@@ -12,6 +12,9 @@ $script:PruneLowDiskMarginGb = 10        # a machine whose free disk is under Mi
 $script:PruneLowDiskMinutes = 10         # ... but not more often than this
 $script:PruneRetryMinutes = 60           # a prune that failed or was skipped is tried again after this (not after EveryHours)
 function Get-PruneCapSeconds { 1800 }
+# The agent `prune` call's own timeout (Invoke-JobPrune): 60 s under the cap, so the call ends (and the agent with it) before the cap ends the tree. At the cap the stamp would say "ended after
+# the cap" while the agent ran on, and the next prune (the lock is free by then) could start beside it.
+function Get-PruneCallSeconds { [Math]::Max(60, (Get-PruneCapSeconds) - 60) }
 # (the config, Get-PruneConfig = Jobs.Prune in the ranking, is in lib/job-lib.ps1 with the rest of the ranking)
 
 # ---- the stamp, the lock, the log (all in the jobs folder) ----
@@ -143,6 +146,19 @@ function Get-PruneDue($S, $m, [datetime]$nowUtc = [DateTime]::UtcNow) {
 
 # ---- the trigger: after a job ----
 # The child's command line: the dispatcher's Node (default `node`) runs lib/hidden-run.js (no window ever), which runs this host's `mq job -Prune -Apply -Auto -Machine <m>`.
+# The clone's main worktree (the first of `git worktree list`, which is never removed), or $S.Top when git cannot say, the clone is bare or the folder is gone. The child names the clone by it
+# (MQ_PRUNE_TOP) and starts in the jobs folder: the job's own worktree, which its owner may `git worktree remove` at once, is never the working folder of a process that runs for 30 minutes.
+function Get-PruneCloneTop($S) {
+    try {
+        $block = @(); foreach ($l in @(git -C "$($S.Top)" worktree list --porcelain 2>$null)) { if ("$l".Trim() -eq '') { if ($block.Count) { break } } else { $block += "$l" } }
+        $first = @($block | Where-Object { $_ -like 'worktree *' })[0]
+        if ($first -and -not ($block -contains 'bare')) {
+            $p = [IO.Path]::GetFullPath("$first".Substring(9).Trim())
+            if (Test-Path -LiteralPath $p -PathType Container) { return $p }
+        }
+    } catch { }
+    "$($S.Top)"
+}
 function Get-PruneChildLine($S, $m) {
     $d = Get-DispatcherInfo $S.Ranking
     $node = if ("$($d.Node)") { "$($d.Node)" } else { 'node' }
@@ -150,7 +166,7 @@ function Get-PruneChildLine($S, $m) {
     if (-not $cmd) { throw "'$node' was not found (the dispatcher's Node): hidden-run.js cannot start" }
     $mq = Join-Path (Join-Path $script:JobMainRoot 'bin') 'mq.ps1'
     $inner = @($S.Exe, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $mq, 'job', '-Prune', '-Apply', '-Auto', '-Machine', "$($m.Name)")
-    @{ Exe = "$($cmd.Source)"; Args = (Join-QuotedArgs (@((Join-Path $PSScriptRoot 'hidden-run.js')) + $inner)); Cwd = "$($S.Top)"; Log = (Get-PrunePath $S.Dir "$($m.Name)" 'out.log') }
+    @{ Exe = "$($cmd.Source)"; Args = (Join-QuotedArgs (@((Join-Path $PSScriptRoot 'hidden-run.js')) + $inner)); Cwd = "$($S.Dir)"; Top = (Get-PruneCloneTop $S); Log = (Get-PrunePath $S.Dir "$($m.Name)" 'out.log') }
 }
 # Starts the child for machine $m; returns its pid. $S.PruneStart (a scriptblock: line -> pid) replaces the native start in the tests.
 function Start-AutoPrune($S, $m) {
@@ -158,11 +174,16 @@ function Start-AutoPrune($S, $m) {
     # the child's output file is kept small: a log older than 2 MB starts over
     try { $fi = New-Object IO.FileInfo $line.Log; if ($fi.Exists -and $fi.Length -gt 2MB) { $fi.Delete() } } catch { }
     # MQ_PRUNE_CHILD=1 in the child's environment is what lets `mq job -Prune -Apply -Auto` run (Invoke-Main refuses -Auto otherwise: by hand it would delete with no listing and no -Apply asked)
+    # MQ_PRUNE_TOP: the clone the child prunes for (it starts in the jobs folder, see Get-PruneCloneTop)
     $old = $env:MQ_PRUNE_CHILD; $env:MQ_PRUNE_CHILD = '1'
+    $oldTop = $env:MQ_PRUNE_TOP; $env:MQ_PRUNE_TOP = $line.Top
     try {
         if ($S.ContainsKey('PruneStart') -and $S.PruneStart) { return (& $S.PruneStart $line) }
         Start-DetachedHidden $line.Exe $line.Args $line.Cwd $line.Log
-    } finally { if ($null -eq $old) { Remove-Item Env:MQ_PRUNE_CHILD -ErrorAction SilentlyContinue } else { $env:MQ_PRUNE_CHILD = $old } }
+    } finally {
+        if ($null -eq $old) { Remove-Item Env:MQ_PRUNE_CHILD -ErrorAction SilentlyContinue } else { $env:MQ_PRUNE_CHILD = $old }
+        if ($null -eq $oldTop) { Remove-Item Env:MQ_PRUNE_TOP -ErrorAction SilentlyContinue } else { $env:MQ_PRUNE_TOP = $oldTop }
+    }
 }
 # After the job: for each worker it ran on, start the prune when it is due. Never throws and never writes to the pipeline: the job's exit code is not touched. A failure is one warning line.
 function Invoke-AutoPruneAfterJob($S) {

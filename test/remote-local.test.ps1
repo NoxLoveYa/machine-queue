@@ -378,14 +378,46 @@ try {
     & { $ErrorActionPreference = 'Continue'; cmd /c "git --git-dir `"$gcGit`" hash-object -w --stdin-paths < `"$work\gcblobs.lst`" > nul" *> $null; git --git-dir $gcGit config gc.auto 1 *> $null }
     $gcMarker = "$work\gc-ran.txt"
     New-Item -ItemType Directory -Force "$gcGit\hooks" | Out-Null
-    [IO.File]::WriteAllText("$gcGit\hooks\pre-auto-gc", "#!/bin/sh`necho ran > '$($gcMarker -replace '\\', '/')'`nexit 1`n")
+    $gcThreads = "$work\gc-threads.txt"; $gcPrio = "$work\gc-priority.txt"
+    [IO.File]::WriteAllText("$gcGit\hooks\pre-auto-gc", "#!/bin/sh`necho ran > '$($gcMarker -replace '\\', '/')'`ngit config pack.threads > '$($gcThreads -replace '\\', '/')'`nexit 1`n")
     $g0 = Invoke-Agent $m 'prune' (Get-PruneVars 0) 120
     Check 'prune gc: without -Apply no git gc runs (no GC line, the hook did not run)' ($g0.Code -eq 0 -and $g0.Out -notmatch '(?m)^GC\|' -and -not (Test-Path $gcMarker) -and $g0.Out -match 'RC-OK pruned')
-    $g1 = Invoke-Agent $m 'prune' (Get-PruneVars 1) 120
+    $g1v = Get-PruneVars 1; $g1v['TestPrunePriorityFile'] = $gcPrio
+    $g1 = Invoke-Agent $m 'prune' $g1v 120
     Check 'prune gc: -Apply runs git gc --auto in repo.git (the pre-auto-gc hook ran) and reports GC|ok' ($g1.Code -eq 0 -and (Test-Path $gcMarker) -and $g1.Out -match '(?m)^GC\|ok\r?$' -and $g1.Out -match 'RC-OK pruned')
+    # Q7t S3: the unattended prune runs beside jobs: the agent is BelowNormal (git inherits it) and git packs with 2 threads (the hook reads the `-c` option through git's own environment)
+    Check "prune load (Q7t S3): the agent ran at BelowNormal priority ($(Read-File $gcPrio)) and gc with pack.threads=2 (the hook saw '$(Read-File $gcThreads)')" ((Read-File $gcPrio) -eq 'BelowNormal' -and (Read-File $gcThreads) -eq '2')
     & { $ErrorActionPreference = 'Continue'; git --git-dir $gcGit config gc.auto notanumber *> $null }
     $g2 = Invoke-Agent $m 'prune' (Get-PruneVars 1) 120
     Check 'prune gc: a git gc that fails is a line (GC|failed|exit N) and the prune still ends RC-OK' ($g2.Code -eq 0 -and $g2.Out -match '(?m)^GC\|failed\|exit \d+\r?$' -and $g2.Out -match 'RC-OK pruned')
+    # Q7t S1 (disk): a gc that was ended leaves objects\pack\tmp_pack_* (git removes it only after 2 weeks). Before gc the prune deletes the ones older than an hour (tmp_pack_*, tmp_idx_*, .tmp-*-pack*,
+    # objects\tmp_obj_*), never a younger one (a push in flight writes its own); without -Apply nothing is deleted. A disk with less free than the objects' size + 1 GB skips the gc (the hook TestGcFreeMb is the reading).
+    & { $ErrorActionPreference = 'Continue'; git --git-dir $gcGit config gc.auto 1 *> $null }
+    $tmpOld = @("$gcGit\objects\pack\tmp_pack_old", "$gcGit\objects\pack\tmp_idx_old", "$gcGit\objects\pack\.tmp-1-pack-old", "$gcGit\objects\tmp_obj_old")
+    $tmpNew = @("$gcGit\objects\pack\tmp_pack_new", "$gcGit\objects\tmp_obj_new")
+    New-Item -ItemType Directory -Force "$gcGit\objects\pack" | Out-Null
+    foreach ($f in $tmpOld + $tmpNew) { [IO.File]::WriteAllText($f, 'x') }
+    foreach ($f in $tmpOld) { [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow.AddHours(-2)) }
+    [void](Invoke-Agent $m 'prune' (Get-PruneVars 0) 120)
+    Check 'prune temp (Q7t S1): without -Apply no temporary file is deleted' (@($tmpOld | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0)
+    [void](Invoke-Agent $m 'prune' (Get-PruneVars 1) 120)
+    Check 'prune temp (Q7t S1): -Apply deletes the temporary packs, indexes and objects older than an hour and keeps the younger ones' (@($tmpOld | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0 -and @($tmpNew | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0)
+    Remove-Item -LiteralPath $gcMarker -Force -ErrorAction SilentlyContinue
+    $lowV = Get-PruneVars 1; $lowV['TestGcFreeMb'] = 100
+    $low = Invoke-Agent $m 'prune' $lowV 120
+    Check "prune low disk (Q7t S1): 100 MB free is less than the objects + 1024 MB: GC|skipped|low disk, git gc did not run, the prune ends RC-OK ($(($low.Out -split "`r?`n" | Where-Object { $_ -like 'GC|*' }) -join ' '))" ($low.Out -match '(?m)^GC\|skipped\|low disk' -and -not (Test-Path $gcMarker) -and $low.Out -match 'RC-OK pruned')
+    $freeV = Get-PruneVars 1; $freeV['TestGcFreeMb'] = 10000000
+    $free = Invoke-Agent $m 'prune' $freeV 120
+    Check 'prune low disk (Q7t S1): plenty free: gc runs again (GC|ok, the hook ran)' ($free.Out -match '(?m)^GC\|ok\r?$' -and (Test-Path $gcMarker))
+    # Q7t N6 (gc bound): a pre-auto-gc hook that never ends and a caller that waits 30 s: the gc is ended after what the call has left (30 - 10 - the call's age), `GC|failed|ended after N s`, the hook's process
+    # is gone; a caller of 10 s has nothing left (10 - 10 - age < 0): `GC|skipped|no time left in this call`.
+    $hzg = 700 + (Get-Random -Maximum 200)
+    [IO.File]::WriteAllText("$gcGit\hooks\pre-auto-gc", "#!/bin/sh`nexec sleep $hzg`n")
+    $gb = Invoke-Agent $m 'prune' (Get-PruneVars 1) 30
+    Check "prune gc bound (Q7t N6): a hook that never ends and a 30 s caller: GC|failed|ended after N s, the prune ends RC-OK ($(($gb.Out -split "`r?`n" | Where-Object { $_ -like 'GC|*' }) -join ' '))" ($gb.Code -eq 0 -and $gb.Out -match '(?m)^GC\|failed\|ended after \d+ s\r?$' -and $gb.Out -match 'RC-OK pruned')
+    Check "prune gc bound (Q7t N6): no hook process (sleep $hzg) is left" (Wait-Until { @(Get-CimInstance Win32_Process -Filter "Name='sleep.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match "sleep(\.exe)?""?\s+$hzg" }).Count -eq 0 } 30)
+    $gs = Invoke-Agent $m 'prune' (Get-PruneVars 1) 10
+    Check 'prune gc bound (Q7t N6): a 10 s caller leaves nothing for the gc: GC|skipped|no time left in this call' ($gs.Out -match '(?m)^GC\|skipped\|no time left in this call\r?$' -and $gs.Out -match 'RC-OK pruned')
     & { $ErrorActionPreference = 'Continue'; git --git-dir $gcGit config --unset gc.auto *> $null }
     Remove-Item -LiteralPath "$gcGit\hooks\pre-auto-gc" -Force -ErrorAction SilentlyContinue
 
@@ -1881,6 +1913,18 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     Check 'hand stop after a natural exit (Q6T): the run ends' (Wait-Until { Test-Path "$hnRd\exit" } 60)
     Check "hand stop after a natural exit (Q6T): 130 'stopped by hand', not the command's 0 (exit $(Read-File "$hnRd\exit"), infra: $(Read-File "$hnRd\infra"))" ((Read-File "$hnRd\exit") -eq '130' -and (Read-File "$hnRd\infra") -match 'stopped by hand')
 
+    # 10i. (Q7t N4) a hand stop that lands after the result was written (the runner is held 6 s after it, as Stop-Leftovers and Remove-RunRefs can hold it) is 130, as on macOS, not the command's 0: the runner
+    # checks for a hand stop again before its exit and rewrites `result`. (6 s: shorter than the agent's 12 s wait for the exit file, so the runner is not ended by pid.)
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('-IdleLimit', '0', '-NoProgress', '0', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo @{ MQ_REMOTE_TEST_HOLD_AFTER_RESULT_MS = 6000 }
+    Check 'hand stop after the result (Q7t N4): the run starts' (Wait-Until { & $watch } 60)
+    $hrRd = (& $watch).FullName
+    try { $poller.P.Kill() } catch { }
+    Check 'hand stop after the result (Q7t N4): the runner wrote result 0 and no exit yet' (Wait-Until { (Read-File "$hrRd\result") -match '^0(\r?\n|$)' -and -not (Test-Path "$hrRd\exit") } 60)
+    [void](Invoke-Agent $m 'stop' @{ RunId = (Split-Path $hrRd -Leaf); Why = 'hand' } 60)
+    Check 'hand stop after the result (Q7t N4): the run ends' (Wait-Until { Test-Path "$hrRd\exit" } 60)
+    Check "hand stop after the result (Q7t N4): exit 130 'stopped by hand', result rewritten, the runner was not ended by pid (exit $(Read-File "$hrRd\exit"), result: $((Read-File "$hrRd\result") -replace '\s+', ' '), infra: $(Read-File "$hrRd\infra"))" ((Read-File "$hrRd\exit") -eq '130' -and (Read-File "$hrRd\result") -match '^130(\r?\n|$)' -and (Read-File "$hrRd\infra") -match 'stopped by hand' -and (Read-File "$hrRd\log") -notmatch 'did not answer -Stop')
+
     # the closers of a run whose runner is gone (`gone`, `prepare`), in the runner's order: hand 130, else result, else limit/hung 124, else 3; a torn result is ignored
     $dr = @{}
     $drIds = [ordered]@{ rl = '20261215-130040-ff01'; rh = '20261215-130041-ff02'; rn = '20261215-130042-ff03'; rt = '20261215-130043-ff04'; pr = '20261215-130044-ff05'; ph = '20261215-130045-ff06' }
@@ -1905,6 +1949,15 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     (Get-Item "$zr\lock\lg-stale").CreationTimeUtc = [DateTime]::UtcNow.AddHours(3)
     $lg = (Invoke-Agent $mz 'prune' (Get-PruneVars 1) 120).Out
     Check 'clock step back (Q7T 12): a pid-less lock folder dated 3 h ahead does not hold the stale worktree: it is deleted' ((Get-WtLine $lg 'lg-stale') -match '\|stale\|1$' -and -not (Test-Path "$zr\wt\lg-stale"))
+
+    # Q7t N2: a run that holds a lease whose worktree folder is not made yet keeps its negotiation ref (refs/mq-base/<key>); without the lease the ref goes
+    $leasedKey = 'leased-wt-q7t'; $leasedRef = "refs/mq-base/$(Get-SubKey $leasedKey)"
+    & { $ErrorActionPreference = 'Continue'; git --git-dir $zg update-ref $leasedRef $seedZ *> $null }
+    $n2v = Get-PruneVars 1; $n2v['Leased'] = $leasedKey
+    $n2a = (Invoke-Agent $mz 'prune' $n2v 120).Out
+    Check "prune bases (Q7t N2): Leased names a worktree with no folder: its base stays (BASES|0|deleted)" ($n2a -match '(?m)^BASES\|0\|deleted' -and [bool](& git --git-dir $zg rev-parse -q --verify $leasedRef 2>$null))
+    $n2b = (Invoke-Agent $mz 'prune' (Get-PruneVars 1) 120).Out
+    Check "prune bases (Q7t N2): without the lease the base goes (BASES|1|deleted)" ($n2b -match '(?m)^BASES\|1\|deleted' -and -not (& git --git-dir $zg rev-parse -q --verify $leasedRef 2>$null))
 } finally {
     foreach ($p in $started) { try { if (-not $p.HasExited) { $p.Kill() } } catch { } }     # only Process objects this test started
     foreach ($c in $cimStarted) { try { if ((Get-Process -Id $c.Id -ErrorAction SilentlyContinue) -and (Get-StartTicks $c.Id) -eq $c.Created) { Stop-Process -Id $c.Id -Force } } catch { } }

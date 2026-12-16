@@ -47,7 +47,7 @@ a lost or wrong one only makes a transfer larger, the `HEAD` check stays the gua
 - Two runs of one worktree at once write the same `mq-base` ref: the last one wins. The ref is the worktree's, not the folder's; each per-run folder has its own `refs/mq/base`, so the first run
   in a new `@n` folder receives the whole tree (once per folder).
 - `repo.git` keeps the objects the refs name (a worktree's history); the agent's `prune` deletes a `mq-base` ref when its worktree has **no folder left** under `wt/` (a per-run folder
-  `<key>@<n>` counts for `<key>`), after it has deleted the stale folders: `BASES|<n>|deleted` (`stale` without `Apply`; `mq job -Prune` says `push bases of worktrees with no folder left`).
+  `<key>@<n>` counts for `<key>`; so does the name of a lease or of a live lock: a leased run whose folder is not made yet keeps its base), after it has deleted the stale folders: `BASES|<n>|deleted` (`stale` without `Apply`; `mq job -Prune` says `push bases of worktrees with no folder left`).
 
 ## Folders: shared and per-run
 

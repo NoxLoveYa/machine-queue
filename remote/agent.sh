@@ -548,6 +548,11 @@ prune)
   # worktree, overwritten by every run), when the commit (made by the controller just before the push) is older than 24 h: a run waits at most 10 minutes (worktree) + its slot limit (600 s, capped at 12 h) + 10 minutes (per-run folder) between push and fetch.
   # `BASES|<n>|deleted` counts the negotiation refs (refs/mq-base/<key of the worktree>[-<key of a submodule>], docs/transport/sync.md) of worktrees that have no folder left, deleted
   # after the folders were (a worktree the pruned run just removed loses its base at once). All deletions of a kind are one `git update-ref --stdin` (delete_refs: old `.lock` files go first, a failed batch falls back to one call per ref, the count is the refs gone).
+  # The prune runs unattended beside jobs (the controller starts it after a job): this shell is niced (+10) and, when the system has `taskpolicy`, put in the background class (less CPU and
+  # disk I/O); `du`, the deletes and git inherit both.
+  renice -n 10 -p $$ > /dev/null 2>&1
+  command -v taskpolicy > /dev/null 2>&1 && taskpolicy -b -p $$ > /dev/null 2>&1
+  [ -n "$TEST_PRUNE_NICE_FILE" ] && lps -o nice= -p $$ | tr -d ' ' > "$TEST_PRUNE_NICE_FILE"      # test hook
   OLD_REFS=0; OLD_BASES=0
   if [ -f "$ROOT/repo.git/HEAD" ]; then
     REF_CUT=$(( $(date +%s) - 86400 ))
@@ -613,6 +618,8 @@ EOF
   if [ -f "$ROOT/repo.git/HEAD" ]; then
     # the keys of the worktrees that still have a folder (a per-run folder `<key>@<n>` counts for `<key>`)
     HAVE_KEYS=" "
+    # (and of the leased and locked names: a leased run whose folder is not made yet keeps its base)
+    for n in $(printf %s "$LOCKED" | tr ',' ' '); do HAVE_KEYS="$HAVE_KEYS$(sub_key "$n") $(sub_key "${n%@*}") "; done
     for d in "$ROOT"/wt/*; do
       [ -d "$d" ] || continue
       n="$(basename "$d")"
@@ -634,11 +641,19 @@ EOF
   echo "REFS|$OLD_REFS|$([ "${APPLY:-0}" = 1 ] && echo deleted || echo stale)"
   # -APPLY: `git gc --auto` in repo.git (the pushes of every run leave loose objects; gc packs them only past git's own threshold). Bounded to 300 s or what the caller's timeout leaves,
   # no detach (a background gc would outlive the call). A failure is a line (`GC|failed|why`), never an error: the folders and refs above are already done.
+  # Beside running jobs: git packs with 2 threads, not one per core (this shell is niced already). A gc that was ended leaves temporary packs (the old ones, over an hour, go first: git removes them after
+  # 2 weeks; a push in flight writes its own), and a gc rewrites the packs: it is skipped when the disk has less free than the objects' size + a 1 GB margin.
   if [ "${APPLY:-0}" = 1 ] && [ -f "$ROOT/repo.git/HEAD" ]; then
+    find "$ROOT/repo.git/objects/pack" -maxdepth 1 -type f \( -name 'tmp_pack_*' -o -name 'tmp_idx_*' -o -name '.tmp-*-pack*' \) -mmin +60 -delete 2>/dev/null
+    find "$ROOT/repo.git/objects" -maxdepth 1 -type f -name 'tmp_obj_*' -mmin +60 -delete 2>/dev/null
     GC_SECS="$(time_left 300)"
+    GC_FREE_MB="${TEST_GC_FREE_MB:-$(df -k "$ROOT" 2>/dev/null | awk 'NR==2 {print int($4 / 1024)}')}"
+    GC_OBJ_MB=0
+    if [ "$GC_SECS" -gt 0 ] && [ -n "$GC_FREE_MB" ]; then GC_OBJ_KB="$(du -sk "$ROOT/repo.git/objects" 2>/dev/null | awk '{print $1}')"; GC_OBJ_MB=$(( ${GC_OBJ_KB:-0} / 1024 )); fi
     if [ "$GC_SECS" -le 0 ]; then echo 'GC|skipped|no time left in this call'
+    elif [ -n "$GC_FREE_MB" ] && [ "$GC_FREE_MB" -lt $(( GC_OBJ_MB + 1024 )) ]; then echo "GC|skipped|low disk ($GC_FREE_MB MB free, less than the objects' $GC_OBJ_MB MB plus a 1024 MB margin)"
     else
-      run_bounded "$GC_SECS" /dev/null git --git-dir "$ROOT/repo.git" -c gc.autoDetach=false gc --auto --quiet; GC_RC=$?
+      run_bounded "$GC_SECS" /dev/null git --git-dir "$ROOT/repo.git" -c gc.autoDetach=false -c pack.threads=2 gc --auto --quiet; GC_RC=$?
       if [ "$GC_RC" -eq 0 ]; then echo 'GC|ok'; elif [ "$GC_RC" -eq 124 ]; then echo "GC|failed|ended after $GC_SECS s"; else echo "GC|failed|exit $GC_RC"; fi
     fi
   fi

@@ -727,7 +727,7 @@ elif [ -f "$RUNDIR/hung" ] || [ -f "$RUNDIR/limit" ]; then
   # the run's own watchdog ended it: a failed job (exit 124, never retried), not infrastructure
   why="$(cat "$RUNDIR/hung" "$RUNDIR/limit" 2>/dev/null | head -1)"
   log "stopped: $why"; infra "$why"; code=124
-elif [ -f "$RUNDIR/stop" ]; then log "stopped by -Stop"; infra "stopped by -Stop"; code=3
+elif [ -f "$RUNDIR/stop" ] && [ -z "$CMD_CODE" ]; then log "stopped by -Stop"; infra "stopped by -Stop"; code=3      # (a command that ended on its own keeps its code: on_stop restores it, as the Windows runner's KilledWhileRunning)
 elif [ -f "$RUNDIR/preempted" ]; then
   why="the busy flag says '$(cat "$RUNDIR/preempted")'"
   log "stopped: $why; the job moves to another machine"; infra "preempted: $why"; code=3

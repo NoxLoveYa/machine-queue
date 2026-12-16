@@ -1059,6 +1059,8 @@ try {
     Remove-RunRefs
     foreach ($d in $held) { if ((Get-Content "$d\pid" -ErrorAction SilentlyContinue) -eq $me) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue } }
 }
+# a hand stop that landed after the result was written (Stop-Leftovers and Remove-RunRefs take up to a minute) is 130, as on macOS (on_stop): the result is rewritten, the exit follows it
+if ($code -ne 130 -and (Test-Path "$RunDir\stop") -and (Test-StopByHand)) { Log 'stopped by hand (-Stop)'; Set-Infra 'stopped by hand: -Stop'; $code = 130; Write-Result $code }
 Write-Done $code
 try { $log.Dispose() } catch { }
 try { $ps.Stop(); $rs.Dispose() } catch { }
