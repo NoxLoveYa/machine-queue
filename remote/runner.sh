@@ -723,11 +723,12 @@ if [ -n "$JOB_TEST_DELAY_AFTER_RUN_MS" ]; then i=0; while [ "$i" -lt $(( JOB_TES
 # a hand stop comes first (as in check_poller and sync_fail): a `-Stop` that came with the busy flag is a hand stop (130, never run again), not a preemption (3, retried);
 # then the watchdog's own end (124: a job that hit its limit never runs again, whatever stop landed after the watchdog wrote its file), then a stop that is not by hand
 if [ -f "$RUNDIR/stop" ] && [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then log "stopped by hand (-Stop)"; infra "stopped by hand: -Stop"; code=130
+elif [ -n "$CMD_CODE" ]; then :      # the command ended on its own (no file said otherwise when it did): a heartbeat round that saw its child before end_command may write preempted / limit / nopoller / blind after the wait, and none of them ended anything
 elif [ -f "$RUNDIR/hung" ] || [ -f "$RUNDIR/limit" ]; then
   # the run's own watchdog ended it: a failed job (exit 124, never retried), not infrastructure
   why="$(cat "$RUNDIR/hung" "$RUNDIR/limit" 2>/dev/null | head -1)"
   log "stopped: $why"; infra "$why"; code=124
-elif [ -f "$RUNDIR/stop" ] && [ -z "$CMD_CODE" ]; then log "stopped by -Stop"; infra "stopped by -Stop"; code=3      # (a command that ended on its own keeps its code: on_stop restores it, as the Windows runner's KilledWhileRunning)
+elif [ -f "$RUNDIR/stop" ]; then log "stopped by -Stop"; infra "stopped by -Stop"; code=3      # (a command that ended on its own keeps its code: the CMD_CODE branch above, as the Windows runner's KilledWhileRunning)
 elif [ -f "$RUNDIR/preempted" ]; then
   why="the busy flag says '$(cat "$RUNDIR/preempted")'"
   log "stopped: $why; the job moves to another machine"; infra "preempted: $why"; code=3

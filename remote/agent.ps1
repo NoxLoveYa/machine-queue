@@ -113,14 +113,23 @@ function Remove-RunLocks([string]$rd, [string]$pidText) {
         if ($l.Id -eq $own.Id -and ($own.Start -le 0 -or ($l.Start -gt 0 -and (Test-SameStart $l.Start $own.Start)))) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }
     }
 }
-# Bytes under a folder, never following a junction or symlink (Get-ChildItem -Recurse in PowerShell 5.1 may). Compiled once, on first use.
-function Get-TreeBytes([string]$path) {
+# Bytes under a folder, never following a junction or symlink (Get-ChildItem -Recurse in PowerShell 5.1 may), and the free bytes of the volume a folder is on. Compiled once, on first use.
+function Add-MqSize {
     if (-not ('MqSize' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 public static class MqSize {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool GetDiskFreeSpaceEx(string dir, out ulong avail, out ulong total, out ulong free);
+    // the bytes free for this user on the volume $dir is on (a mounted folder reads its own volume, a UNC share its own); -1 = unreadable
+    public static long Free(string dir) {
+        ulong a, t, f;
+        if (!dir.EndsWith(@"\")) dir += @"\";
+        return GetDiskFreeSpaceEx(dir, out a, out t, out f) ? (long)a : -1;
+    }
     public static long Walk(string root) {
         long total = 0;
         Stack<string> stack = new Stack<string>(); stack.Push(root);
@@ -139,8 +148,10 @@ public static class MqSize {
 }
 '@
     }
-    [MqSize]::Walk($path)
 }
+function Get-TreeBytes([string]$path) { Add-MqSize; [MqSize]::Walk($path) }
+# Free bytes on the volume of $path (GetDiskFreeSpaceEx: right for a mounted folder and a UNC path too); $null when it cannot be read.
+function Get-FreeBytes([string]$path) { try { Add-MqSize; $n = [MqSize]::Free($path); if ($n -ge 0) { $n } } catch { } }
 # A lock is a folder made atomically with its owner `<pid> <start>` inside (the same as the runner's). Taken over when its owner is gone.
 $me = "$PID $(Get-StartTicks $PID)"
 function Lock-Dir([string]$dir) {
@@ -266,7 +277,8 @@ function Remove-OrphanBaseRefs([bool]$apply, [string[]]$keepNames = @()) {
 # them only after 2 weeks, and a pack of tens of MB stays on a disk that was full. Only the ones older than an hour: a push in flight writes its own. A failure never fails the prune.
 function Remove-StaleGcTemp {
     $gd = "$Root\repo.git"; $cut = [DateTime]::UtcNow.AddHours(-1)
-    foreach ($spec in @(@('objects\pack', 'tmp_pack_*'), @('objects\pack', 'tmp_idx_*'), @('objects\pack', '.tmp-*-pack*'), @('objects', 'tmp_obj_*'))) {
+    # (and the lock files a gc that was killed left: a stale gc.pid.lock or commit-graph lock makes every later `gc --auto` fail with 128)
+    foreach ($spec in @(@('objects\pack', 'tmp_pack_*'), @('objects\pack', 'tmp_idx_*'), @('objects\pack', '.tmp-*-pack*'), @('objects', 'tmp_obj_*'), @('.', 'gc.pid.lock'), @('objects\info', 'commit-graph.lock'), @('objects\info\commit-graphs', '*.lock'), @('objects\pack', 'multi-pack-index.lock'))) {
         try {
             foreach ($f in @(Get-ChildItem "$gd\$($spec[0])" -Force -File -Filter $spec[1] -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -lt $cut })) {
                 try { [IO.File]::Delete($f.FullName) } catch { }
@@ -649,8 +661,13 @@ switch ($Action) {
             $gcMs = 300000; $left = Get-CallLeftMs; if ($left -ge 0 -and $left -lt $gcMs) { $gcMs = $left }
             $free = $null
             if ("$TestGcFreeMb") { $free = [long]$TestGcFreeMb * 1MB }      # test hook
-            else { try { $free = [long](New-Object IO.DriveInfo($Root.Substring(0, 1))).AvailableFreeSpace } catch { } }
-            $objBytes = if ($gcMs -gt 0 -and $null -ne $free) { Get-TreeBytes "$Root\repo.git\objects" } else { 0 }
+            else { $free = Get-FreeBytes $Root }
+            $objBytes = 0
+            if ($gcMs -gt 0 -and $null -ne $free) {
+                $objBytes = Get-TreeBytes "$Root\repo.git\objects"
+                if ("$TestGcWalkMs") { Start-Sleep -Milliseconds ([int]$TestGcWalkMs) }      # test hook: a slow walk
+                $gcMs = 300000; $left = Get-CallLeftMs; if ($left -ge 0 -and $left -lt $gcMs) { $gcMs = $left }      # after the walk: its time is not the gc's
+            }
             if ($gcMs -le 0) { Out-Line 'GC|skipped|no time left in this call' }
             elseif ($null -ne $free -and $free -lt $objBytes + 1GB) { Out-Line "GC|skipped|low disk ($([long]($free / 1MB)) MB free, less than the objects' $([long]($objBytes / 1MB)) MB plus a 1024 MB margin)" }
             else {
