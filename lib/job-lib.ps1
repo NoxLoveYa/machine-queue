@@ -289,7 +289,7 @@ function Get-PruneConfigWarnings($Ranking) {
     }
     $w
 }
-function Get-RankingWarnings($Ranking, [object[]]$Machines) {
+function Get-RankingWarnings($Ranking, [object[]]$Machines, $Probes = $null) {      # ($Probes: the cached probe of each machine by name, for its MemTotalGb when the file has no MemGb)
     $known = @($Machines | Where-Object { $_ } | ForEach-Object { "$($_.Name)" }) + @(Get-DispatcherName $Ranking)
     $w = @((Read-LearnConfig $Ranking).Problems)
     if ($Ranking -is [hashtable] -and $Ranking.ShapeProblems) { $w += @($Ranking.ShapeProblems) }
@@ -301,6 +301,13 @@ function Get-RankingWarnings($Ranking, [object[]]$Machines) {
         # (a MinFreeGb below 0 makes the machine invalid: Test-MachineConfig says so; one over 1e9 is read as none)
         $v = ConvertTo-OptionalNumber (Get-MachineProp $mm 'MinFreeGb')
         if ($null -ne $v -and -not [double]::IsNaN($v) -and -not [double]::IsInfinity($v) -and $v -gt 1e9) { $w += "machine $($mm.Name): MinFreeGb = '$(Get-MachineProp $mm 'MinFreeGb')' is over 1e9: the ranking's Free.MinFreeGb applies" }
+        # a reserve over 1e6 is read as none (the OS default applies); one that leaves the machine under Jobs.Default.MemGb (from the file's KeepFreeGb or Free.KeepFreeGb.<os>) is the OS default, 6
+        $kv = ConvertTo-OptionalNumber (Get-MachineProp $mm 'KeepFreeGb')
+        if ($null -ne $kv -and -not [double]::IsNaN($kv) -and -not [double]::IsInfinity($kv) -and $kv -gt 1e6) { $w += "machine $($mm.Name): KeepFreeGb = '$(Get-MachineProp $mm 'KeepFreeGb')' is over 1e6: the default applies" }
+        $pr = if ($Probes -is [hashtable]) { $Probes["$($mm.Name)"] } else { $null }
+        $memG = Get-MachineMemGb $pr $mm
+        $kf = Get-MachineKeepFree $memG $mm $Ranking
+        if ($kf.Under) { $w += "machine $($mm.Name): KeepFreeGb $($kf.Asked) leaves under $($kf.JobGb) GB of its $memG GB: the default applies" }
     }
     # a machine's Classes list names a class the ranking lacks (a typo takes the machine out of every class)
     if ($Ranking.Classes -is [hashtable] -and $Ranking.Classes.Count) { $w += @(Get-MachineClassWarnings $Machines @($Ranking.Classes.Keys | ForEach-Object { "$_" })) }
@@ -843,17 +850,30 @@ function Get-ExclusiveBackoffSeconds($Ranking) { Get-ExclusiveDutySeconds $Ranki
 # probe reports (MemTotalGb, Cpus); KeepFreeGb = the file's, else the default of the machine's OS (Free.KeepFreeGb: macos 2,
 # windows 6), else Free.MinFreeMemGb.
 function Get-MachineCapacity($probe, $m, $Ranking) {
+    $mem = Get-MachineMemGb $probe $m
     # (the probe's figures are bounded: a text, NaN or absurd MemTotalGb or Cpus is no figure, the capacity is then unknown)
-    $mem = ConvertTo-BoundedNumber (Get-MachineProp $m 'MemGb') 0 1e6; if ($null -eq $mem) { $mem = ConvertTo-BoundedNumber (Get-MachineProp $probe 'MemTotalGb') 0 1e6 }
     $cpu = ConvertTo-BoundedNumber (Get-MachineProp $m 'Threads') 0 4096; if ($null -eq $cpu) { $cpu = ConvertTo-BoundedNumber (Get-MachineProp $probe 'Cpus') 0 4096 }
-    if ($null -ne $mem -and $mem -le 0) { $mem = $null }
     if ($null -ne $cpu -and $cpu -lt 1) { $cpu = $null }
+    @{ MemGb = $mem; Cpus = $(if ($null -ne $cpu) { [int]$cpu } else { $null }); KeepFreeGb = [double](Get-MachineKeepFree $mem $m $Ranking).Used }
+}
+# The memory a machine has: the machines file's MemGb, else the probe's MemTotalGb; $null = unknown.
+function Get-MachineMemGb($probe, $m) {
+    $mem = ConvertTo-BoundedNumber (Get-MachineProp $m 'MemGb') 0 1e6; if ($null -eq $mem) { $mem = ConvertTo-BoundedNumber (Get-MachineProp $probe 'MemTotalGb') 0 1e6 }
+    if ($null -ne $mem -and $mem -le 0) { $mem = $null }
+    $mem
+}
+# The memory a machine keeps free: @{ Asked; Used; Under; JobGb }. Asked: the file's KeepFreeGb, else Free.KeepFreeGb.<os>, else Free.MinFreeMemGb (a value that is no
+# number, or over 1e6, is the OS default, 6). Used: Asked, except that one which leaves the machine under Jobs.Default.MemGb (a reserve of 32 on 32 GB: no job
+# would ever fit, it would wait MaxWaitSeconds and fail as "full") is the OS default, 6 (Under; one that is already 6 or less stays). Get-RankingWarnings and Test-MachineConfig name it.
+function Get-MachineKeepFree($mem, $m, $Ranking) {
     $keep = ConvertTo-BoundedNumber (Get-MachineProp $m 'KeepFreeGb') 0 1e6
     if ($null -eq $keep) {
         $byOs = $Ranking.Free.KeepFreeGb; $os = "$(Get-MachineProp $m 'Os')"      # (a number is no table by OS: Import-Ranking drops it with a warning; a hand-made ranking is guarded here)
         $keep = if ($byOs -is [hashtable] -and $os -and $byOs.ContainsKey($os)) { $ok = ConvertTo-BoundedNumber $byOs[$os] 0 1e6; if ($null -ne $ok) { $ok } else { 6 } } else { $mf = ConvertTo-BoundedNumber $Ranking.Free.MinFreeMemGb 0 1e6; if ($null -ne $mf) { $mf } else { 8 } }
     }
-    @{ MemGb = $mem; Cpus = $(if ($null -ne $cpu) { [int]$cpu } else { $null }); KeepFreeGb = [double]$keep }
+    $jobGb = 6.0; if ($Ranking.Jobs -and $Ranking.Jobs.Default) { $jobGb = ConvertTo-NumberOrDefault $Ranking.Jobs.Default.MemGb 6.0 }
+    $under = $null -ne $mem -and [double]$keep -gt 6 -and ([double]$mem - [double]$keep) -lt $jobGb - 1e-9
+    @{ Asked = [double]$keep; Used = $(if ($under) { 6.0 } else { [double]$keep }); Under = [bool]$under; JobGb = [double]$jobGb }
 }
 # The threads of a need: $threads (an absolute count, at most the machine's CPUs) when given, else max(1, floor($share x the machine's CPUs)).
 function Get-ThreadShare([double]$share, $cap, $threads = $null) {

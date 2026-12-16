@@ -243,4 +243,37 @@ $mBig = [pscustomobject]@{ Name = 'big'; Os = 'windows'; Classes = @(); MinFreeG
 $w = Get-Warn '@{ }' @($mBig)
 Assert-True ((Count-Match $w 'machine big: MinFreeGb = .* is over 1e9: the ranking''s Free\.MinFreeGb applies') -eq 1 -and (Get-MachineMinFreeGb $mBig (Get-PruneRanking '@{ Free = @{ MinFreeGb = 7 } }')) -eq 7) 'a machine MinFreeGb over 1e9 is named and the ranking''s applies'
 
+# ---- Q9c: a reserve that leaves the machine under Jobs.Default.MemGb (a stall: "full: 0 GB free, needs 6" every round) is the OS default, 6, with a warning ----
+$m32 = [pscustomobject]@{ Name = 'w32'; Transport = 'ssh'; Os = 'windows'; MemGb = 32; Threads = 16; Classes = @() }
+$empty32 = [pscustomobject]@{ Ok = $true; MemTotalGb = 32; MemFreeGb = 30; Cpus = 16; CpuPct = 1; Runners = 0; ProbeStart = [DateTime]::UtcNow.Ticks }
+foreach ($v in '32', '31.9', '1e6') {
+    $rk = Get-PruneRanking "@{ Free = @{ KeepFreeGb = @{ windows = $v } }; Needs = @{ small = @{ MemGb = 4 } } }"
+    $cap = Get-MachineCapacity $empty32 $m32 $rk; $need = Get-JobNeed 'small' $m32 $rk $cap
+    $w = @(Get-RankingWarnings $rk @($m32))
+    Assert-True ($cap.KeepFreeGb -eq 6 -and $need.MemGb -eq 4 -and -not $need.Whole) "Q9c Free.KeepFreeGb.windows = $v on 32 GB: the default keep (6) applies, a 4 GB job needs 4 (keep $($cap.KeepFreeGb), need $($need.MemGb), whole $($need.Whole))"
+    Assert-True ((Count-Match $w 'machine w32: KeepFreeGb .* leaves under 6 GB of its 32 GB: the default applies') -eq 1) "Q9c Free.KeepFreeGb.windows = $v on 32 GB: one warning that names the machine"
+}
+$rkSmall = Get-PruneRanking "@{ Needs = @{ small = @{ MemGb = 4 } } }"
+$rk32 = Get-PruneRanking "@{ Free = @{ KeepFreeGb = @{ windows = 32 } }; Needs = @{ small = @{ MemGb = 4 } } }"
+$fit = Test-JobFits (Get-JobNeed 'small' $m32 $rk32 (Get-MachineCapacity $empty32 $m32 $rk32)) (Get-MachineRoom $empty32 @() $m32 $rk32)
+Assert-True ($fit.Fits) "Q9c a 4 GB job fits an empty probe on 32 GB with the reserve 32 ($($fit.Why))"
+# a reserve that leaves exactly Jobs.Default.MemGb (26 of 32), a smaller one and the default stay as they are, with no warning
+foreach ($v in '26', '2', '6') {
+    $rk = Get-PruneRanking "@{ Free = @{ KeepFreeGb = @{ windows = $v } } }"
+    Assert-True ((Get-MachineCapacity $empty32 $m32 $rk).KeepFreeGb -eq [double]$v -and (Count-Match @(Get-RankingWarnings $rk @($m32)) 'leaves under') -eq 0) "Q9c Free.KeepFreeGb.windows = $v on 32 GB: read as it is, no warning"
+}
+# Jobs.Default.MemGb counts: 8 GB default needs 8 GB left
+$rkD = Get-PruneRanking "@{ Free = @{ KeepFreeGb = @{ windows = 26 } }; Jobs = @{ Default = @{ MemGb = 8 } } }"
+Assert-True ((Get-MachineCapacity $empty32 $m32 $rkD).KeepFreeGb -eq 6 -and (Count-Match @(Get-RankingWarnings $rkD @($m32)) 'machine w32: KeepFreeGb 26 leaves under 8 GB of its 32 GB') -eq 1) 'Q9c Jobs.Default.MemGb 8: a reserve of 26 on 32 GB leaves 6 GB, under 8: the default applies and is named'
+# the machine file's own KeepFreeGb, with no MemGb: the cached probe's MemTotalGb is the memory (Get-RankingWarnings gets the probes by machine name)
+$mNoMem = [pscustomobject]@{ Name = 'p1'; Transport = 'ssh'; Os = 'windows'; Threads = 16; KeepFreeGb = 40; Classes = @() }
+$capP = Get-MachineCapacity $empty32 $mNoMem $rkSmall; $needP = Get-JobNeed 'small' $mNoMem $rkSmall $capP
+$wP = @(Get-RankingWarnings $rkSmall @($mNoMem) @{ p1 = $empty32 })
+Assert-True ($capP.KeepFreeGb -eq 6 -and $needP.MemGb -eq 4 -and (Test-JobFits $needP (Get-MachineRoom $empty32 @() $mNoMem $rkSmall)).Fits) 'Q9c a machine KeepFreeGb of 40, no MemGb, probe 32 GB: the default keep (6) applies and a 4 GB job fits an empty probe'
+Assert-True ((Count-Match $wP 'machine p1: KeepFreeGb 40 leaves under 6 GB of its 32 GB: the default applies') -eq 1 -and (Count-Match @(Get-RankingWarnings $rkSmall @($mNoMem)) 'leaves under') -eq 0) 'Q9c that machine is named when the probe is given; without a probe the memory is unknown and nothing is said'
+# a machine KeepFreeGb over 1e6 reads as the OS default and warns (it was silent)
+$mHuge = [pscustomobject]@{ Name = 'h1'; Transport = 'ssh'; Os = 'windows'; MemGb = 32; KeepFreeGb = 2e6; Classes = @() }
+$wH = @(Get-RankingWarnings $rkSmall @($mHuge))
+Assert-True ((Get-MachineCapacity $empty32 $mHuge $rkSmall).KeepFreeGb -eq 6 -and (Count-Match $wH "machine h1: KeepFreeGb = '2000000' is over 1e6: the default applies") -eq 1 -and (Count-Match $wH 'leaves under') -eq 0) 'Q9c a machine KeepFreeGb of 2e6 reads as 6 and warns once'
+
 Complete-Tests
