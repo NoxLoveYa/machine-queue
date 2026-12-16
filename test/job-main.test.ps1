@@ -465,6 +465,55 @@ $o = @(& { Invoke-AutoPruneAfterJob $SNode } 6>&1)
 $txt = (@($o | Where-Object { $_ -is [Management.Automation.InformationRecord] } | ForEach-Object { "$_" }) -join "`n")
 Assert-True ($txt -match "could not start \('no-such-node-program-qp' was not found" -and @($o | Where-Object { $_ -isnot [Management.Automation.InformationRecord] }).Count -eq 0) 'prune trigger: no Node program for hidden-run.js: a warning that names it'
 
+# Q7c M3: admission and the prune measure a machine's disk by the same floor (the machine's own MinFreeGb, else the ranking's, else 20)
+$S3 = New-PruneState 'Free = @{ MinFreeGb = 20 }'
+$mLow = [pscustomobject]@{ Name = 'ssh1'; Transport = 'ssh'; MinFreeGb = 5 }; $mHigh = [pscustomobject]@{ Name = 'ssh1'; Transport = 'ssh'; MinFreeGb = 50 }
+Write-PruneStamp $S3.Dir 'ssh1' 'x' $true $now.AddMinutes(-30)
+Write-TestProbe $S3 'ssh1' 17
+$f = Get-MachineFree ([pscustomobject]@{ Ok = $true; FreeGb = 17; Busy = ''; Ac = 'yes' }) '' 0 $S3.Ranking $now $mLow
+Assert-True ($f.Free -and -not (Get-PruneDue $S3 $mLow $now).Due) 'disk floor: a machine with its own MinFreeGb 5 (ranking 20) at 17 GB free: admitted, and the prune is not due (one floor)'
+Write-TestProbe $S3 'ssh1' 30
+$f = Get-MachineFree ([pscustomobject]@{ Ok = $true; FreeGb = 30; Busy = ''; Ac = 'yes' }) '' 0 $S3.Ranking $now $mHigh
+$d = Get-PruneDue $S3 $mHigh $now
+Assert-True (-not $f.Free -and $f.Reason -match '^disk: 30 GB free' -and $d.Due -and $d.Why -match 'under 60 GB') 'disk floor: MinFreeGb 50 at 30 GB free (ranking 20): refused for its disk (the machine''s floor applies), and the prune is due by disk'
+# a worker refused for its disk gets no job, so none ends there: the wait loop starts its prune (Invoke-AutoPruneOnDisk through ctx.PruneDisk), not more than once per 10 min
+function New-DiskPrune($S) { $c = New-Object Collections.ArrayList; $S.PruneStart = { param($line) [void]$c.Add($line); 4242 }.GetNewClosure(); , $c }
+$script:PruneDiskNext = @{}
+$SD = New-PruneState; Write-TestProbe $SD 'ssh1' 5; $cD = New-DiskPrune $SD
+[void](@(& { Invoke-AutoPruneOnDisk $SD $SD.Machines[0] } 6>&1))
+Assert-True ($cD.Count -eq 1 -and $cD[0].Args -match '"-Machine" "ssh1"$') 'disk prune: a worker refused for its disk (5 GB free, never pruned) gets its prune started'
+[void](@(& { Invoke-AutoPruneOnDisk $SD $SD.Machines[0] } 6>&1))
+Assert-True ($cD.Count -eq 1) 'disk prune: the next round does not start a second one (at most one per 10 minutes per machine)'
+$script:PruneDiskNext = @{}
+$SD2 = New-PruneState; Write-TestProbe $SD2 'ssh1' 100; $cD2 = New-DiskPrune $SD2
+Write-PruneStamp $SD2.Dir 'ssh1' 'x' $true ([DateTime]::UtcNow.AddHours(-1))
+[void](@(& { Invoke-AutoPruneOnDisk $SD2 $SD2.Machines[0] } 6>&1))
+Assert-True ($cD2.Count -eq 0) 'disk prune: a machine that is not due (pruned an hour ago, disk fine) starts none'
+$script:PruneDiskNext = @{}
+$SD3 = New-PruneState 'Jobs = @{ Prune = @{ Auto = $false } }'; Write-TestProbe $SD3 'ssh1' 5; $cD3 = New-DiskPrune $SD3
+[void](@(& { Invoke-AutoPruneOnDisk $SD3 $SD3.Machines[0] } 6>&1)); [void](@(& { Invoke-AutoPruneOnDisk $SD3 $SD3.Machines[2] } 6>&1))
+$SD3b = New-PruneState; Write-TestProbe $SD3b 'ssh1' 5; $SD3b.Fake = 'x'; $cD3b = New-DiskPrune $SD3b
+[void](@(& { Invoke-AutoPruneOnDisk $SD3b $SD3b.Machines[0] } 6>&1)); $SD3c = New-PruneState; $cD3c = New-DiskPrune $SD3c
+[void](@(& { Invoke-AutoPruneOnDisk $SD3c $SD3c.Machines[2] } 6>&1))
+Assert-True ($cD3.Count -eq 0 -and $cD3b.Count -eq 0 -and $cD3c.Count -eq 0) 'disk prune: none with Auto = $false, in a fake run, or for the dispatcher'
+$script:PruneDiskNext = @{}
+$SD4 = New-PruneState; Write-TestProbe $SD4 'ssh1' 5; $SD4.PruneStart = { param($line) throw 'no process can be made' }
+$oD4 = @(& { Invoke-AutoPruneOnDisk $SD4 $SD4.Machines[0] } 6>&1)
+Assert-True (@($oD4 | Where-Object { $_ -isnot [Management.Automation.InformationRecord] }).Count -eq 0 -and "$($oD4 -join ' ')" -match 'could not start \(no process can be made\)') 'disk prune: a child that cannot start is one warning line, no error'
+# the wait loop itself: a ticket for a worker whose disk is low calls ctx.PruneDisk for it (a round never waits on it)
+$script:PruneDiskNext = @{}
+$rkL = Import-Ranking (Join-Path $PSScriptRoot 'fixtures\ranking.psd1')
+$mL = [pscustomobject]@{ Name = 'builder'; Slots = 1; Transport = 'ssh'; Os = 'windows' }
+$rkL = Expand-RankingForMachines $rkL @($mL)
+$qdL = Join-Path (New-TestRoot) 'q'; Initialize-JobsDir $qdL
+$pruned = New-Object Collections.ArrayList
+$ctxL = @{ Dir = $qdL; Worktree = 'w-disk'; Class = 'shell-test'; Command = @('x'); Machines = @($mL); Ranking = $rkL; Toolchain = 'R'; Now = { Get-Date }
+    Probe = { param($m) [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 5; MemFreeGb = 32; CpuPct = 5; Busy = 'none'; Ac = 'yes'; Runners = 0; Time = [DateTime]::UtcNow.Ticks; DownSince = 0 } }
+    Attempt = { param($m, $cmd, $ticket, $rid) @{ Code = 0; Abandoned = $false } }; Say = { param($s) }; PollMs = 20; Group = ''; Only = ''; IdleMs = 0; RetryPauseMs = 0; UnreachableSeconds = 2
+    PruneDisk = { param($m) [void]$pruned.Add("$($m.Name)") }.GetNewClosure() }
+$codeL = -99; try { $codeL = [int]@(Invoke-JobQueue $ctxL)[-1] } catch { }
+Assert-True ($codeL -eq 3 -and $pruned.Count -ge 1 -and @($pruned | Where-Object { $_ -ne 'builder' }).Count -eq 0) "wait loop: a worker refused for its disk (5 GB free, floor 20) is handed to ctx.PruneDisk (exit $codeL, $($pruned.Count) call(s))"
+
 # the detached start: no window, and none of the caller's pipes (a caller that reads this process's output to the end does not wait for the child)
 . (Join-Path $repo 'lib\job-object.ps1')
 $dtDir = New-TestRoot

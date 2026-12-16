@@ -125,11 +125,15 @@ a `Jobs.Learn` that is not a table, and a `Needs` entry, a class or a class's ma
 
 | Key | Meaning |
 |---|---|
-| `Auto` | `$false` turns the automatic prune off (`mq job -Prune -Apply` by hand still works). A flag: write `$true` / `$false` |
+| `Auto` | `$false` turns the automatic prune off (`mq job -Prune -Apply` by hand still works). A flag: write `$true` / `$false`; `$null` counts as `$false` (a warning says so) |
 | `EveryHours` | a worker is pruned when its last prune is older than this (a number, 1 or more; anything else is a warning and 24) |
 
+The prune deletes folders, so a `Jobs.Prune` that is not understood never leaves it on: `Jobs.Prune = $true` is the defaults (on, every 24 h); any other value that is no table (`$false`, `'off'`, `0`, `5`)
+turns it off, with the warning "the automatic prune is off (write `@{ Auto = $false }` to say so, or `@{ Auto = $true }`)". `Auto = $true` says "on" in the form that is read.
+
 After an `mq job` that ran on a worker, the machine is pruned in the background when its last prune is older than `EveryHours`, or when its last probe shows free disk under `MinFreeGb` + 10 GB and its
-last prune is older than 10 minutes. The job is not delayed and its exit code is not changed: the prune is a separate process (a detached child with no window, started through
+last prune is older than 10 minutes. `MinFreeGb` is the one the queue admits by: the machine's own key, else `Free.MinFreeGb` of the ranking (default 20). A worker the queue refuses for its disk
+(`disk: N GB free`) gets no job, so none ends there: a waiting `mq job` starts its prune on the same terms (the same lock and stamp; one start per 10 minutes per process and machine). The job is not delayed and its exit code is not changed: the prune is a separate process (a detached child with no window, started through
 `lib/hidden-run.js`; a failure to start is one warning line). Per machine, in the jobs folder:
 
 | File | Holds |

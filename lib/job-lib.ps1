@@ -55,7 +55,11 @@ function Import-Ranking([string]$Path = '', $Config = $null) {
             if ($k -eq 'Jobs') {
                 if ($tbl.ContainsKey('Default') -and $tbl['Default'] -isnot [hashtable]) { $shape += "ranking: Jobs.Default is not a table (@{ MemGb = 6; Threads = 2 }): ignored, the defaults apply"; $tbl.Remove('Default') }
                 if ($tbl.ContainsKey('Heavy') -and $tbl['Heavy'] -isnot [hashtable]) { $shape += "ranking: Jobs.Heavy is not a table (@{ MemGb = 8; Threads = 4 }): ignored"; $tbl.Remove('Heavy') }
-                if ($tbl.ContainsKey('Prune') -and $tbl['Prune'] -isnot [hashtable]) { $shape += "ranking: Jobs.Prune is not a table (@{ Auto = `$true; EveryHours = 24 }): ignored, the automatic prune stays on its defaults"; $tbl.Remove('Prune') }
+                if ($tbl.ContainsKey('Prune') -and $tbl['Prune'] -isnot [hashtable]) {
+                    # `Prune = $true` is the defaults; any other value that is no table (`$false`, 'off', 0) reads as "off": the prune deletes, so a value that is not understood never leaves it on
+                    if ($tbl['Prune'] -is [bool] -and $tbl['Prune']) { $tbl.Remove('Prune') }
+                    else { $shape += "ranking: Jobs.Prune = '$($tbl['Prune'])' is not a table: the automatic prune is off (write ``@{ Auto = `$false }`` to say so, or ``@{ Auto = `$true }``)"; $tbl['Prune'] = @{ Auto = $false } }
+                }
                 if ($tbl.ContainsKey('Learn') -and $tbl['Learn'] -isnot [hashtable]) {
                     $shape += $(if ($tbl['Learn'] -is [bool]) { "ranking: Jobs.Learn = `$$($tbl['Learn'].ToString().ToLowerInvariant()) is not a table: ignored, the learning stays as it was (to turn it off use Learn = @{ Enabled = `$false })" } else { "ranking: Jobs.Learn is not a table (@{ Enabled = `$false }): ignored" })
                     $tbl.Remove('Learn')
@@ -196,6 +200,13 @@ function Get-RankingNumberWarnings($Ranking) {
         if ($sec -is [hashtable]) { $w += @(& $bad "$($spec[0]).$($spec[1])" $sec[$spec[1]] $spec[2]) }
     }
     $w += @(& $bad 'FallbackSeconds' $Ranking.FallbackSeconds '180')
+    # a free-space floor below 0 is no floor (it would admit a full disk): the default applies (Get-MachineMinFreeGb, Get-MachineCapacity)
+    if ($Ranking.Free -is [hashtable]) {
+        foreach ($spec in @(@('MinFreeGb', '20'), @('MinFreeMemGb', '8'))) {
+            $v = ConvertTo-OptionalNumber $Ranking.Free[$spec[0]]
+            if ($null -ne $v -and -not [double]::IsNaN($v) -and $v -lt 0) { $w += "ranking: Free.$($spec[0]) = '$($Ranking.Free[$spec[0]])' is below 0: the default ($($spec[1])) applies" }
+        }
+    }
     # the duty cycle of an exclusive class (Get-ExclusiveQuietSeconds, Get-ExclusiveBackoffSeconds): out of range = the default; 0 for the CPU limit would make every exclusive class wait for ever
     if ($Ranking.Free -is [hashtable]) {
         $f = $Ranking.Free
@@ -245,7 +256,12 @@ function Get-RankingNumberWarnings($Ranking) {
 # Jobs.Prune = @{ Auto = $true; EveryHours = 24 }: the automatic disk cleanup after a job (lib/job-prune.ps1). Auto is a ranking flag; EveryHours a number of 1 or more, else the default.
 $script:PruneEveryHoursDefault = 24
 function Get-PruneConfig($Ranking) {
-    $p = if ($Ranking -is [hashtable] -and $Ranking.Jobs -is [hashtable] -and $Ranking.Jobs.Prune -is [hashtable]) { $Ranking.Jobs.Prune } else { @{} }
+    $p = @{}
+    if ($Ranking -is [hashtable] -and $Ranking.Jobs -is [hashtable] -and $Ranking.Jobs.ContainsKey('Prune')) {
+        $pv = $Ranking.Jobs.Prune
+        if ($pv -is [hashtable]) { $p = $pv }
+        elseif (-not ($pv -is [bool] -and $pv)) { return @{ Auto = $false; EveryHours = [double]$script:PruneEveryHoursDefault } }      # (a ranking Import-Ranking did not see: the same rule, any value that is no table and not $true is off)
+    }
     $auto = if ($p.ContainsKey('Auto')) { ConvertTo-RankingFlag $p.Auto } else { $true }
     $h = ConvertTo-OptionalNumber $p.EveryHours
     if ($null -eq $h -or [double]::IsNaN($h) -or [double]::IsInfinity($h) -or $h -lt 1) { $h = $script:PruneEveryHoursDefault }
@@ -257,7 +273,10 @@ function Get-PruneConfigWarnings($Ranking) {
     if ($Ranking -isnot [hashtable] -or $Ranking.Jobs -isnot [hashtable] -or $Ranking.Jobs.Prune -isnot [hashtable]) { return $w }
     $p = $Ranking.Jobs.Prune
     foreach ($k in @($p.Keys | Where-Object { @('Auto', 'EveryHours') -notcontains "$_" } | Sort-Object { "$_" })) { $w += "ranking: Jobs.Prune.$k is not a known key (a typo? Jobs.Prune takes Auto and EveryHours)" }
-    if ($p.ContainsKey('Auto')) { $fw = Get-RankingFlagWarning 'Jobs.Prune.Auto' $p.Auto; if ($fw) { $w += $fw } }
+    if ($p.ContainsKey('Auto')) {
+        if ($null -eq $p.Auto) { $w += 'ranking: Jobs.Prune.Auto = $null counts as false: the automatic prune is off (write $true or $false)' }
+        else { $fw = Get-RankingFlagWarning 'Jobs.Prune.Auto' $p.Auto; if ($fw) { $w += $fw } }
+    }
     if ($p.ContainsKey('EveryHours')) {
         $h = ConvertTo-OptionalNumber $p.EveryHours
         if ($null -eq $h -or [double]::IsNaN($h) -or [double]::IsInfinity($h) -or $h -lt 1) { $w += "ranking: Jobs.Prune.EveryHours = '$($p.EveryHours)' is not a number of 1 or more: the default ($($script:PruneEveryHoursDefault)) applies" }
@@ -272,6 +291,10 @@ function Get-RankingWarnings($Ranking, [object[]]$Machines) {
     $w += @(Get-PruneConfigWarnings $Ranking)      # (lib/job-prune.ps1: Jobs.Prune)
     $w += @(Get-RankingKeyWarnings $Ranking)
     $w += @(Get-RankingNumberWarnings $Ranking)
+    foreach ($mm in @($Machines | Where-Object { $_ })) {
+        $v = ConvertTo-OptionalNumber (Get-MachineProp $mm 'MinFreeGb')
+        if ($null -ne $v -and -not [double]::IsNaN($v) -and $v -lt 0) { $w += "machine $($mm.Name): MinFreeGb = '$v' is below 0: the ranking's Free.MinFreeGb applies" }
+    }
     # a machine's Classes list names a class the ranking lacks (a typo takes the machine out of every class)
     if ($Ranking.Classes -is [hashtable] -and $Ranking.Classes.Count) { $w += @(Get-MachineClassWarnings $Machines @($Ranking.Classes.Keys | ForEach-Object { "$_" })) }
     # Free.CpuIdle was a gate that refused a machine whose CPU was over it while none of our jobs ran there; it is gone for jobs that share a machine (the thread room subtracts foreign load, CpuFullPct stops a saturated machine); a job that needs the whole machine has Free.ExclusiveCpuIdle
@@ -575,6 +598,15 @@ function Get-MachineAbsence($m, [datetime]$Now = (Get-Date), [int]$GiveUpSeconds
 # this controller's leases ($held is no longer read: the CPU idle rule it served is gone). "Free" is binary and says only that the machine may take jobs at all; whether one
 # more job FITS (memory, threads, MaxJobs, a CPU full in two probes) is Get-MachineRoom + Test-JobFits: the load that is not ours comes off the thread room there.
 # Returns @{ Free; Reason; Permanent }. Permanent: waiting will not change the answer (the toolchain is missing or differs): the queue does not wait for the machine.
+# The free disk (GB) below which machine $m takes no job, and the line the automatic prune measures by (Get-PruneDue): the machine's own MinFreeGb (a number of 0 or more), else the ranking's
+# Free.MinFreeGb (the same bounds), else 20. One rule for both, so a machine the queue refuses for its disk is one the prune sees as low.
+function Get-MachineMinFreeGb($m, $Ranking) {
+    $own = ConvertTo-BoundedNumber (Get-MachineProp $m 'MinFreeGb') 0 1e9
+    if ($null -ne $own) { return $own }
+    $r = $null; if ($Ranking -is [hashtable] -and $Ranking.Free -is [hashtable]) { $r = ConvertTo-BoundedNumber $Ranking.Free.MinFreeGb 0 1e9 }
+    if ($null -ne $r) { return $r }
+    20.0
+}
 function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [datetime]$now, $m = $null, [string]$channel = '') {
     $t = $Ranking.Free
     $no = { param($why, $perm = $false) [pscustomobject]@{ Free = $false; Reason = $why; Permanent = [bool]$perm } }
@@ -591,7 +623,7 @@ function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [date
     }
     # (a FreeGb that is no number, or no plausible one, is no disk check; a MinFreeGb that is no number is the default, 20: Get-RankingWarnings names it)
     $fg = ConvertTo-BoundedNumber $probe.FreeGb 0 1e9
-    if ($null -ne $fg -and [Math]::Round($fg) -lt [Math]::Round((ConvertTo-NumberOrDefault $t.MinFreeGb 20))) { return (& $no "disk: $($probe.FreeGb) GB free") }
+    if ($null -ne $fg -and [Math]::Round($fg) -lt [Math]::Round((Get-MachineMinFreeGb $m $Ranking))) { return (& $no "disk: $($probe.FreeGb) GB free") }
     # A heavy run there (the machine's `Heavy` key) does not make the machine not free: its memory and threads are RESERVED in the room (Get-MachineRoom), and
     # only a job that needs the whole machine waits for it (Test-JobFits).
     if ($probe.Ac -eq 'no') { return (& $no 'on battery') }
@@ -812,7 +844,7 @@ function Get-MachineCapacity($probe, $m, $Ranking) {
     $keep = ConvertTo-BoundedNumber (Get-MachineProp $m 'KeepFreeGb') 0 1e6
     if ($null -eq $keep) {
         $byOs = $Ranking.Free.KeepFreeGb; $os = "$(Get-MachineProp $m 'Os')"      # (a number is no table by OS: Import-Ranking drops it with a warning; a hand-made ranking is guarded here)
-        $keep = if ($byOs -is [hashtable] -and $os -and $byOs.ContainsKey($os)) { ConvertTo-NumberOrDefault $byOs[$os] 6 } else { ConvertTo-NumberOrDefault $Ranking.Free.MinFreeMemGb 8 }
+        $keep = if ($byOs -is [hashtable] -and $os -and $byOs.ContainsKey($os)) { ConvertTo-NumberOrDefault $byOs[$os] 6 } else { $mf = ConvertTo-BoundedNumber $Ranking.Free.MinFreeMemGb 0 1e6; if ($null -ne $mf) { $mf } else { 8 } }
     }
     @{ MemGb = $mem; Cpus = $(if ($null -ne $cpu) { [int]$cpu } else { $null }); KeepFreeGb = [double]$keep }
 }

@@ -183,11 +183,36 @@ Assert-True ($pc.Auto -and $pc.EveryHours -eq 24) 'Jobs.Prune: no table = Auto o
 $pc = Get-PruneConfig (Get-PruneRanking "@{ Jobs = @{ Prune = @{ Auto = `$false; EveryHours = 6 } } }")
 Assert-True (-not $pc.Auto -and $pc.EveryHours -eq 6) 'Jobs.Prune: Auto = $false turns it off, EveryHours = 6 is read'
 Assert-Equal (Get-Warn "@{ Jobs = @{ Prune = @{ Auto = `$true; EveryHours = 12 } } }").Count 0 'Jobs.Prune: a good table gives no warning'
-$w = Get-Warn "@{ Jobs = @{ Prune = 5 } }"
-Assert-True ($w.Count -eq 1 -and $w[0] -match 'Jobs\.Prune is not a table') 'Jobs.Prune: a number is no table: one shape warning'
-$rp = Get-PruneRanking "@{ Jobs = @{ Prune = 5 } }"
-$pc = Get-PruneConfig $rp
-Assert-True ($pc.Auto -and $pc.EveryHours -eq 24 -and -not $rp.Jobs.ContainsKey('Prune')) 'Jobs.Prune: a value that is no table is dropped, the defaults apply'
+# Q7c M2: a Jobs.Prune that is no table and not $true means "off" (the prune deletes: a value that is not understood never leaves it on), with one warning that says so
+foreach ($bad in '$false', "'off'", '0', '5') {
+    $w = Get-Warn "@{ Jobs = @{ Prune = $bad } }"
+    $rp = Get-PruneRanking "@{ Jobs = @{ Prune = $bad } }"
+    $pc = Get-PruneConfig $rp
+    Assert-True ($w.Count -eq 1 -and $w[0] -match 'Jobs\.Prune = .* is not a table: the automatic prune is off \(write `@\{ Auto = \$false \}` to say so' -and $w[0] -match 'or `@\{ Auto = \$true \}`\)' -and -not $pc.Auto -and $pc.EveryHours -eq 24) "Jobs.Prune = $bad : one warning, the automatic prune is off"
+    Assert-True (-not (Get-PruneConfig @{ Jobs = @{ Prune = $(Invoke-Expression $bad) } }).Auto) "Jobs.Prune = $bad : Get-PruneConfig of a ranking Import-Ranking did not see reads it as off too"
+}
+$w = Get-Warn "@{ Jobs = @{ Prune = `$true } }"
+$pc = Get-PruneConfig (Get-PruneRanking "@{ Jobs = @{ Prune = `$true } }")
+Assert-True ($w.Count -eq 0 -and $pc.Auto -and $pc.EveryHours -eq 24) 'Jobs.Prune = $true: the defaults (on, every 24 h), no warning'
+# Q7c N1: Auto = $null counts as false, and the warning says so
+$w = Get-Warn "@{ Jobs = @{ Prune = @{ Auto = `$null } } }"
+Assert-True ($w.Count -eq 1 -and $w[0] -match 'Jobs\.Prune\.Auto = \$null counts as false' -and -not (Get-PruneConfig (Get-PruneRanking "@{ Jobs = @{ Prune = @{ Auto = `$null } } }")).Auto) 'Jobs.Prune.Auto = $null: off, with a warning that says it counts as false'
+# Q7c N2: a free-space floor below 0 warns and the default applies; a machine's own, too
+$w = Get-Warn "@{ Free = @{ MinFreeGb = -5; MinFreeMemGb = -1 } }"
+Assert-True ((Count-Match $w 'Free\.MinFreeGb = .-5. is below 0: the default \(20\) applies') -eq 1 -and (Count-Match $w 'Free\.MinFreeMemGb = .-1. is below 0: the default \(8\) applies') -eq 1) 'Free.MinFreeGb and Free.MinFreeMemGb below 0 are named, with the default that applies'
+$rkNeg = Get-PruneRanking "@{ Free = @{ MinFreeGb = -5; MinFreeMemGb = -1 } }"
+Assert-True ((Get-MachineMinFreeGb $null $rkNeg) -eq 20 -and (Get-MachineCapacity ([pscustomobject]@{ Ok = $true }) ([pscustomobject]@{ Name = 'x'; Os = 'linux' }) $rkNeg).KeepFreeGb -eq 8) 'Free.MinFreeGb -5 reads as 20 and Free.MinFreeMemGb -1 as 8 (a negative floor would admit a full disk)'
+$mNeg = [pscustomobject]@{ Name = 'neg'; Os = 'windows'; Classes = @(); MinFreeGb = -3 }
+$w = Get-Warn '@{ }' @($mNeg)
+Assert-True ((Count-Match $w 'machine neg: MinFreeGb = .-3. is below 0') -eq 1 -and (Get-MachineMinFreeGb $mNeg (Get-PruneRanking '@{ Free = @{ MinFreeGb = 7 } }')) -eq 7) 'a machine MinFreeGb below 0 is named and the ranking''s applies'
+# Q7c M3: one floor for admission and for the prune: the machine's own, else the ranking's, else 20
+$rk20 = Get-PruneRanking '@{ Free = @{ MinFreeGb = 20 } }'
+Assert-True ((Get-MachineMinFreeGb ([pscustomobject]@{ MinFreeGb = 5 }) $rk20) -eq 5 -and (Get-MachineMinFreeGb ([pscustomobject]@{ MinFreeGb = 0 }) $rk20) -eq 0 -and (Get-MachineMinFreeGb ([pscustomobject]@{ MinFreeGb = 'x' }) $rk20) -eq 20 -and (Get-MachineMinFreeGb ([pscustomobject]@{ Name = 'a' }) $rk20) -eq 20 -and (Get-MachineMinFreeGb $null @{ }) -eq 20) 'Get-MachineMinFreeGb: the machine''s own (0 too), else the ranking''s, else 20'
+$probeLow = [pscustomobject]@{ Ok = $true; FreeGb = 17; Busy = ''; Ac = 'yes' }; $tNow = [DateTime]::UtcNow
+Assert-True ((Get-MachineFree $probeLow '' 0 $rk20 $tNow ([pscustomobject]@{ Name = 'a'; MinFreeGb = 5 })).Free -and -not (Get-MachineFree $probeLow '' 0 $rk20 $tNow ([pscustomobject]@{ Name = 'a' })).Free) 'admission: a machine with MinFreeGb 5 takes a job at 17 GB free (the ranking says 20, the machine''s own wins)'
+$probeMid = [pscustomobject]@{ Ok = $true; FreeGb = 30; Busy = ''; Ac = 'yes' }
+$fMid = Get-MachineFree $probeMid '' 0 $rk20 $tNow ([pscustomobject]@{ Name = 'a'; MinFreeGb = 50 })
+Assert-True (-not $fMid.Free -and $fMid.Reason -match '^disk: 30 GB free') 'admission: a machine with MinFreeGb 50 is refused at 30 GB free (the ranking says 20)'
 foreach ($bad in "'x'", '0', '0.5', '-3') {
     $text = "@{ Jobs = @{ Prune = @{ EveryHours = $bad } } }"
     $w = Get-Warn $text

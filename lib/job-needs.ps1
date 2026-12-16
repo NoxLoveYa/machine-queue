@@ -404,10 +404,19 @@ function ConvertTo-NeedEntries($doc) {
 # counter is near 9e15: a file whose counter was edited that high would otherwise get samples that no reader accepts as a counter (they would be read by their clock).
 function Reset-NeedCounters($entries) {
     $rows = New-Object Collections.ArrayList; $i = 0
-    foreach ($e in $entries) { foreach ($s in $e['samples']) { if ($s -is [Collections.IDictionary] -and $null -ne $s['n']) { [void]$rows.Add([pscustomobject]@{ N = [long]$s['n']; I = $i++; S = $s }) } } }
+    foreach ($e in $entries) {
+        foreach ($s in $e['samples']) {
+            if ($s -isnot [Collections.IDictionary]) { continue }
+            # only a sample a reader can use is numbered; an unusable one that ConvertTo-NeedEntries kept (readers skip it, its entry's next write drops it) loses a `n` that is no counter ("zz", 1e19):
+            # a cast of it would throw here, and with the counter this high every later write would throw the same, for good
+            if ($null -eq (Repair-NeedSample $s)) { if ($null -ne $s['n'] -and $null -eq (ConvertTo-NeedCounter $s['n'])) { [void]$s.Remove('n') }; continue }
+            $c = ConvertTo-NeedCounter $s['n']
+            if ($null -ne $c) { [void]$rows.Add([pscustomobject]@{ N = $c; I = $i++; S = $s }) }
+        }
+    }
     $seq = 0L
     foreach ($r in @($rows | Sort-Object N, I)) { $seq++; $r.S['n'] = $seq }
-    $i = 0; $rows = foreach ($e in $entries) { [pscustomobject]@{ U = [long]$e['usedN']; I = $i++; E = $e } }
+    $i = 0; $rows = foreach ($e in $entries) { [pscustomobject]@{ U = [long]$(if ($null -eq (ConvertTo-NeedCounter $e['usedN'])) { 0 } else { ConvertTo-NeedCounter $e['usedN'] }); I = $i++; E = $e } }
     foreach ($r in @($rows | Sort-Object U, I)) { $seq++; $r.E['usedN'] = $seq }
     $seq
 }
@@ -429,8 +438,11 @@ function Enter-NeedLock([string]$Dir, [double]$Seconds = 2) {
 # the write counter of an entry's last write: no clock decides it, so a writer whose clock is wrong can neither pin entries nor get its own evicted. The 16 KB limit of an entry is
 # for its text (the key, machine and class: an entry whose text alone is that long is never kept); an entry whose samples make it longer keeps its newest samples (by `n`)
 # that fit instead of being dropped. Removed entries leave $touched too.
-function Limit-NeedEntries($entries, $touched, [int]$maxEntries, [long]$budget) {
-    $byUse = @($entries | Sort-Object -Property @{ Expression = { [int]$touched.Contains($_) }; Descending = $true }, @{ Expression = { [long]$_['usedN'] }; Descending = $true })
+# $first (default $touched): the entries that rank first, the ones this write's live samples went to; $last: entries that rank below every other one (the ones a seed made: they never push out an
+# entry learned live), each group by `usedN`.
+function Limit-NeedEntries($entries, $touched, [int]$maxEntries, [long]$budget, $first = $null, $last = $null) {
+    if ($null -eq $first) { $first = $touched }
+    $byUse = @($entries | Sort-Object -Property @{ Expression = { if ($first.Contains($_)) { 2 } elseif ($last -and $last.Contains($_)) { 0 } else { 1 } }; Descending = $true }, @{ Expression = { [long]$_['usedN'] }; Descending = $true })
     $total = 80L; $keep = New-Object 'Collections.Generic.HashSet[object]'
     foreach ($e in $byUse) {
         $base = $script:NeedEntryBase + "$($e['key'])".Length + "$($e['machine'])".Length + "$($e['class'])".Length
@@ -464,7 +476,7 @@ function Initialize-NeedWriter($sample) {
 # Adds the sample of one attempt to the entry of its exact key and to the entry of its family key (docs/needs.md). $Sample: Machine (name), Os,
 # Class, Command, Worktree (the path), Config (Get-NeedKeyConfig; also Window, MaxAgeDays, MaxEntries, MaxBytes), Outcome (ok, failed, limit, infra, stopped), Sec (the
 # command's seconds), PeakMb, AvgCores, PeakCores, CpuSec; optional Key (@{ Exact; Family }, else computed), Now (epoch ms: the sample's time), Clock (the writer's clock for the age rules, default Now; the seed sets the real one), LockSeconds, MemGb (the machine's memory: a peak
-# above 2 x MemGb is dropped with one warning, it is a measuring error). Returns $true when it was stored.
+# above 2 x MemGb is dropped with one warning, it is a measuring error; SkipIfNotNewer: a seeded attempt, dropped when the entry already holds a run that ended at or after it, checked under the lock). Returns $true when it was stored.
 # It stores only a usable sample: a measured peak, 2 s or more, and an outcome that counts: `ok` always, `failed` and `limit` only when the peak is above every one
 # the entry holds (a test that fails in 6 s must not drag down the figures of the 2-minute run), `infra` and `stopped` never. It never throws: no lock in 2 s, a
 # store that cannot be written cost this sample and nothing else. A file that exists but cannot be read (busy) or is of a schema this code does not know is never
@@ -503,7 +515,7 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
             if ($now -lt $clock - [long]$lim.MaxAgeDays * 86400000) { & $skip "older than MaxAgeDays ($($lim.MaxAgeDays) days) by this clock: no reader would count it"; continue }      # (a sample no reader would count is not added; nothing already stored is touched)
             $sample = ConvertTo-NeedDict ([ordered]@{ t = $now; outcome = $outcome; sec = [int][Math]::Round($sec); peakMemMb = $peak
                 avgCores = [Math]::Round([Math]::Max(0.0, [double]$s.AvgCores), 2); peakCores = [Math]::Round([Math]::Max(0.0, [double]$s.PeakCores), 2); cpuSec = [Math]::Round([Math]::Max(0.0, [double]$s.CpuSec), 2) })
-            [void]$items.Add(@{ Machine = "$($s.Machine)"; Class = "$($s.Class)"; Key = $key; Now = $now; Clock = $clock; Outcome = $outcome; Peak = $peak; Sample = $sample })
+            [void]$items.Add(@{ Machine = "$($s.Machine)"; Class = "$($s.Class)"; Key = $key; Now = $now; Clock = $clock; Outcome = $outcome; Peak = $peak; Sample = $sample; Seed = [bool]$s.SkipIfNotNewer })
         }
         if ($absurd) { Write-Warning "needs: dropped $absurd sample(s) with a peak above 2 x the machine's memory (the largest: $absurdTop MB on a machine with $absurdCap GB)" }
         if (-not $items.Count) { return 0 }
@@ -537,6 +549,12 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
             $entries = $model.List; $index = $model.Index; $seq = [long]$model.Seq
             if ($seq + $items.Count -ge $script:NeedCounterMax) { $seq = [long](Reset-NeedCounters $entries) }      # (a counter hand-edited that high: number the store again, so the new samples stay readable by `n`)
             $touched = New-Object 'Collections.Generic.HashSet[object]'
+            $seedNew = New-Object 'Collections.Generic.HashSet[object]'; $liveTouched = New-Object 'Collections.Generic.HashSet[object]'
+            # a seeded sample (SkipIfNotNewer) is checked against the store HERE, under the lock, so a live sample written since the seed read the store is seen: the newest `t` of the exact entry as the
+            # store holds it before this batch, not counting one dated more than a day after the later of the newest seeded attempt and the seeding clock (a store sample from a clock that stepped forward).
+            # The attempt is a reference too, so a seeding clock that is behind (2 days) does not make a live run of the same day look like one from the future
+            $seedNewest = @{}; $seedCeil = 0L; foreach ($it in $items) { if ($it.Seed) { foreach ($r in [long]$it.Now, [long]$it.Clock) { if ($r -gt $seedCeil) { $seedCeil = $r } } } }
+            $seedCeil += $script:NeedFutureMs
             $stored = 0
             $newest = $now + $script:NeedFutureMs      # (the writer's day ahead: a failed attempt is compared with the peaks a reader of this clock can see, not with ones from a clock that stepped forward)
             # No clock decides what the store keeps. Every stored sample takes the next number of the store's counter (`seq`, under the lock) as its `n`, and the entry it goes to takes it as `usedN`;
@@ -544,16 +562,29 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
             # of its samples and nothing else; readers skip the ones that are older than MaxAgeDays or from the future by their own clock.
             foreach ($it in $items) {
                 $key = $it.Key; $outcome = $it.Outcome; $peak = $it.Peak; $itAdded = $false; $n = $seq + 1
+                if ($it.Seed) {
+                    $exId = $it.Machine + $script:NeedSep + 'exact' + $script:NeedSep + "$($key.Exact)"
+                    if (-not $seedNewest.ContainsKey($exId)) {
+                        $nw = 0.0; $ex = $index[$exId]
+                        if ($ex) { foreach ($x in @($ex['samples'])) { $tt = ConvertTo-NeedNumber (Get-NeedValue $x 't'); if ($null -ne $tt -and -not [double]::IsNaN($tt) -and $tt -gt $nw -and $tt -le $seedCeil) { $nw = $tt } } }
+                        $seedNewest[$exId] = $nw
+                    }
+                    if ($seedNewest[$exId] -ge [double]$it.Now) { & $skip 'the store has newer runs of this command'; continue }
+                }
                 $targets = @(, @('exact', "$($key.Exact)")); if ("$($key.Family)") { $targets += , @('family', "$($key.Family)") }
                 foreach ($tg in $targets) {
                     $id = $it.Machine + $script:NeedSep + $tg[0] + $script:NeedSep + $tg[1]
                     $entry = $index[$id]
-                    if (-not $entry) { $entry = ConvertTo-NeedDict ([ordered]@{ machine = $it.Machine; kind = $tg[0]; key = $tg[1]; class = ''; used = $it.Now; usedN = $n; samples = (New-Object Collections.ArrayList) }); [void]$entries.Add($entry.PSObject.BaseObject); $index[$id] = $entry }
+                    $isNew = -not $entry
+                    if ($isNew) { $entry = ConvertTo-NeedDict ([ordered]@{ machine = $it.Machine; kind = $tg[0]; key = $tg[1]; class = ''; used = $it.Now; usedN = $n; samples = (New-Object Collections.ArrayList) }); [void]$entries.Add($entry.PSObject.BaseObject); $index[$id] = $entry }
                     [void]$touched.Add($entry)
+                    # a live sample puts its entry first in the cut; a seeded one does not (an old attempt must not push out what was learned live): a seed leaves the use of an entry that is there as it is,
+                    # and an entry it makes ranks last
+                    if (-not $it.Seed) { [void]$liveTouched.Add($entry) } elseif ($isNew) { [void]$seedNew.Add($entry) }
                     $entry['samples'] = (Select-NeedSamples $entry['samples']).PSObject.BaseObject      # (the samples we are about to compare with must be usable ones)
                     $top = 0; foreach ($x in $entry['samples']) { if ($x['t'] -le $newest -and $x['peakMemMb'] -gt $top) { $top = $x['peakMemMb'] } }      # (the heaviest peak a reader can see: not one from the future)
                     if ($outcome -ne 'ok' -and $entry['samples'].Count -gt 0 -and $peak -le $top) { continue }
-                    $entry['class'] = $it.Class; $entry['used'] = $it.Now; $entry['usedN'] = $n
+                    if ($isNew -or -not $it.Seed) { $entry['class'] = $it.Class; $entry['used'] = $it.Now; $entry['usedN'] = $n }
                     $it.Sample['n'] = $n
                     [void]$entry['samples'].Add($it.Sample.PSObject.BaseObject); $itAdded = $true
                 }
@@ -563,13 +594,13 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
             # the window: the entries of these samples keep the newest `Window` by n
             foreach ($e in $touched) { $e['samples'] = (Select-NeedSamples $e['samples'] $lim.Window).PSObject.BaseObject }
             # at most MaxEntries, and a store that was over the size already is cut before anything else is looked at: the least recently used (the lowest usedN) go first
-            if ($entries.Count -gt $lim.MaxEntries) { Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]::MaxValue) }
+            if ($entries.Count -gt $lim.MaxEntries) { Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]::MaxValue) $liveTouched $seedNew }
             $utf8 = New-Object Text.UTF8Encoding $false
-            if ($fileBytes -gt $lim.MaxBytes * 0.9) { Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]($lim.MaxBytes * 0.8)) }
+            if ($fileBytes -gt $lim.MaxBytes * 0.9) { Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]($lim.MaxBytes * 0.8)) $liveTouched $seedNew }
             $text = ConvertTo-NeedText (ConvertTo-NeedDict ([ordered]@{ schema = 'job-needs/1'; seq = $seq; entries = $entries }))
             # over the size after all (the estimate is rough): cut to 80%, then 60% ... of the limit until it fits, so the next writes do not cut again
             for ($frac = 0.8; $utf8.GetByteCount($text) -gt $lim.MaxBytes -and $entries.Count -gt 1 -and $frac -gt 0.1; $frac -= 0.2) {
-                Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]($lim.MaxBytes * $frac))
+                Limit-NeedEntries $entries $touched $lim.MaxEntries ([long]($lim.MaxBytes * $frac)) $liveTouched $seedNew
                 $text = ConvertTo-NeedText (ConvertTo-NeedDict ([ordered]@{ schema = 'job-needs/1'; seq = $seq; entries = $entries }))
             }
             if (-not $entries.Count) { return 0 }
@@ -706,7 +737,8 @@ function Get-SeedMemGb([string]$Dir, [string]$Name, $m) {
 # dispatcher, is not measured); $Config: Get-NeedKeyConfig's. The key is the command's (the journal keeps the command as one text and the worktree's name, not its path). Running it twice
 # adds nothing the second time, and it never pushes out what the store learned live. An attempt the runner measured (it carries cpuSec / avgCores) was sampled live when it ended, so it is not
 # imported; any other is skipped when its exact entry in the STORE holds a sample that ended at or after it (the store has newer runs of the command: the window is by write order, so an older
-# attempt written now would count as the newest), or a sample with the same peak that ended within 5 s of it (a live one whose clock differs a little from the journal's). Of the attempts left
+# attempt written now would count as the newest; Add-NeedSamples decides it under the lock, SkipIfNotNewer, and a store sample more than a day after the later of the newest attempt of the journal and the seeding clock is from a
+# clock that stepped, it does not count; an entry a seed makes ranks below every other in the cut, and a seed leaves the use of an entry that is there as it is), or a sample with the same peak that ended within 5 s of it (a live one whose clock differs a little from the journal's). Of the attempts left
 # the newest `Window` of each command are imported, the oldest first, so they number in time order (a journal longer than the window does not come back a few attempts at a time). Attempts of
 # the same batch never count against each other: two runs with the same peak minutes apart are two runs. All the samples are written in one locked batch. Returns the number of samples added.
 function Import-NeedSeed([string]$Dir, [object[]]$Entries, $Machines, $Config, [long]$Now = 0) {
@@ -715,8 +747,8 @@ function Import-NeedSeed([string]$Dir, [object[]]$Entries, $Machines, $Config, [
     if ($Config -is [hashtable] -and $Config.ContainsKey('Window')) { try { if ([int]$Config.Window -gt 0) { $window = [int]$Config.Window } } catch { } }
     $window = [Math]::Min($window, $script:NeedWindowMax)      # (the writer's: Add-NeedSamples)
     $have = @{}      # machine, exact key -> the samples (t, peak) the store holds
-    $latest = @{}    # machine, exact key -> the newest t of the store's samples that a reader of this clock can see (not one from the future: it would block every attempt for ever)
-    $note = { param($id, $t, $p) if (-not $have.ContainsKey($id)) { $have[$id] = New-Object Collections.ArrayList; $latest[$id] = 0.0 }; [void]$have[$id].Add(@($t, $p)); if ($t -le $clock + $script:NeedFutureMs -and $t -gt $latest[$id]) { $latest[$id] = [double]$t } }
+    # ("the store has newer runs" is not decided here: Add-NeedSamples checks it under the lock for every seeded sample, SkipIfNotNewer, so a live sample written meanwhile counts)
+    $note = { param($id, $t, $p) if (-not $have.ContainsKey($id)) { $have[$id] = New-Object Collections.ArrayList }; [void]$have[$id].Add(@($t, $p)) }
     $store = Read-NeedStore $Dir
     if ($store) {
         foreach ($e in @($store.entries)) {
@@ -748,10 +780,9 @@ function Import-NeedSeed([string]$Dir, [object[]]$Entries, $Machines, $Config, [
             $dup = $false
             if ($have.ContainsKey($id)) { foreach ($h in $have[$id]) { if ([Math]::Abs([double]$h[0] - [double][long]$ended) -le 5000 -and [double]$h[1] -eq [double][long]$peakMb) { $dup = $true; break } } }
             if ($dup) { & $skip 'already in the store'; continue }
-            if ($latest.ContainsKey($id) -and [double]$latest[$id] -ge [double][long]$ended) { & $skip 'the store has newer runs of this command'; continue }
             if (-not $memGb.ContainsKey($mn)) { $memGb[$mn] = Get-SeedMemGb $Dir $mn $m }
             [void]$batch.Add(@{ Id = $id; Machine = $mn; Os = $kc.Os; Class = "$($e.class)"; Command = $words; Config = $Config; Key = $key; Outcome = "$(Get-NeedValue $a 'outcome')"; MemGb = $memGb[$mn]
-                Sec = ([long]$ended - [long]$started) / 1000.0; PeakMb = [long]$peakMb; AvgCores = 0.0; PeakCores = 0.0; CpuSec = 0.0; Now = [long]$ended; Clock = $clock })
+                Sec = ([long]$ended - [long]$started) / 1000.0; PeakMb = [long]$peakMb; AvgCores = 0.0; PeakCores = 0.0; CpuSec = 0.0; Now = [long]$ended; Clock = $clock; SkipIfNotNewer = $true })
             # (the batch is not noted: two runs of one command with the same peak a few minutes apart are two runs; only what the store held before can be the same attempt)
         }
     }
