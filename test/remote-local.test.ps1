@@ -475,6 +475,41 @@ try {
     $clkBack = Get-CallLeftMs
     Remove-Item Function:\Get-Date; Remove-Variable MqCallSec
     Check "call clock (Q9t 1): Get-CallLeftMs ($clk0 ms) does not move with a wall clock 2 h forward ($clkFwd) or 2 h back ($clkBack)" ($clkFn.Count -eq 1 -and $clk0 -gt 45000 -and $clk0 -le 50000 -and [Math]::Abs($clkFwd - $clk0) -lt 2000 -and [Math]::Abs($clkBack - $clk0) -lt 2000)
+    # Q10t M1: when Add-Type cannot compile (a full %TEMP%, Constrained Language Mode) the reading is the drive's own counter, not nothing: Get-FreeBytes with Add-MqSize that throws is a number within 1 GB of
+    # GetDiskFreeSpaceEx's (nothing before: the probe's free_gb was empty, the admission skipped the disk check). A root that is no drive letter still reads nothing.
+    function Add-MqSize { throw 'test: Add-Type refused' }
+    $noAt = Get-FreeBytes $root; $noAtUnc = Get-FreeBytes '\\mq-no-such-host.invalid\share'
+    . ([scriptblock]::Create(($agentFns -join "`n")))      # the real Add-MqSize again
+    Check "disk free (Q10t M1): with Add-Type refused Get-FreeBytes ($noAt) is a number within 1 GB of GetDiskFreeSpaceEx's ($dfA); a UNC root reads nothing" ($dfOk -and $null -ne $noAt -and $noAt -is [long] -and [Math]::Abs([double]$noAt - [double]$dfA) -lt 1GB -and $null -eq $noAtUnc)
+    # ... and end to end: TEMP and TMP point at a folder that does not exist (the compile writes there): the probe's free_gb is a number within 1 GB, and the prune (whose size walks need the compile too) still ends RC-OK
+    $noDrive = [char[]]'ZYXWVUTSRQPONM' | Where-Object { -not (Test-Path -LiteralPath "${_}:\") } | Select-Object -First 1
+    $keepTmp = @($env:TEMP, $env:TMP); $env:TEMP = $env:TMP = "${noDrive}:\mq-no-such-temp"
+    try {
+        $tkv = @{}; foreach ($l in ((Invoke-Agent $m 'probe' @{} 90).Out -split "`r?`n")) { if ($l -match '^(\w+)=(.*)$') { $tkv[$Matches[1]] = $Matches[2].Trim() } }
+        Remove-Item -LiteralPath $gcMarker -Force -ErrorAction SilentlyContinue
+        $tnon = Invoke-Agent $m 'prune' (Get-PruneVars 1) 120
+    } finally { $env:TEMP = $keepTmp[0]; $env:TMP = $keepTmp[1] }
+    $tkGb = if ("$($tkv.free_gb)" -match '^\d+$') { [int]$tkv.free_gb } else { -1 }
+    Check "probe free_gb (Q10t M1): TEMP on a drive that does not exist (${noDrive}:), Add-Type cannot compile: the probe's free_gb ($($tkv.free_gb)) is a number within 1 GB of GetDiskFreeSpaceEx's ($([int]($dfA / 1GB)) GB)" ($dfOk -and $tkGb -ge 0 -and [Math]::Abs($tkGb - [int]($dfA / 1GB)) -le 1)
+    Check "prune, no compile (Q10t M1): the size walks fall back to cmdlets: the prune lists its worktrees (WT lines) and ends RC-OK with a GC line (it died at the first size walk) ($(($tnon.Out -split "`r?`n" | Where-Object { $_ -like 'GC|*' }) -join ' '); code $($tnon.Code) $($tnon.Err.Trim()))" ($tnon.Out -match '(?m)^WT\|' -and $tnon.Out -match '(?m)^GC\|' -and $tnon.Out -match 'RC-OK pruned')
+    # Q10t L1: the call's clock starts when the bootstrap started, not when the script arrived: the script is held back 8 s (a slow ssh handshake, a stalled link) in a 60 s caller (watchdog 80 s): Get-CallLeftMs says
+    # 60 - 10 - the 8 s less the PowerShell start (at most 5 s of it), not 50
+    $lateText = (Get-WatchdogText $m 80) + (Get-AgentScript $m 'probe' @{})
+    $lateCut = $lateText.IndexOf('switch ($Action) {')
+    $lateText = $lateText.Substring(0, $lateCut) + "`nOut-Line ('LEFT=' + (Get-CallLeftMs))`n"
+    $lateCall = Get-CallArgs $m $false
+    $latePsi = New-Object Diagnostics.ProcessStartInfo $lateCall.File, $lateCall.Args
+    $latePsi.RedirectStandardInput = $true; $latePsi.RedirectStandardOutput = $true; $latePsi.RedirectStandardError = $true; $latePsi.UseShellExecute = $false; $latePsi.CreateNoWindow = $true
+    $lateP = [Diagnostics.Process]::Start($latePsi)
+    $lateOut = $lateP.StandardOutput.ReadToEndAsync(); $lateErr = $lateP.StandardError.ReadToEndAsync()
+    try {
+        [void]$lateP.WaitForExit(8000)      # (the process stays: it is waiting for the script)
+        $lateBytes = (New-Object Text.UTF8Encoding $false).GetBytes($lateText) + [byte]0
+        $lateP.StandardInput.BaseStream.Write($lateBytes, 0, $lateBytes.Length); $lateP.StandardInput.Close()
+        if (-not $lateP.WaitForExit(60000)) { try { $lateP.Kill() } catch { } }
+    } finally { if (-not $lateP.HasExited) { try { $lateP.Kill() } catch { } } }
+    $lateLeft = if ($lateOut.Wait(10000) -and $lateOut.Result -match '(?m)^LEFT=(-?\d+)') { [int]$Matches[1] } else { -1 }
+    Check "call clock (Q10t L1): the script arrived 8 s late in a 60 s caller: Get-CallLeftMs ($lateLeft ms) is 30 to 47 s (about 49.7 s when the clock starts after the script arrived)" ($lateCut -gt 0 -and $lateLeft -gt 30000 -and $lateLeft -le 47000)
     & { $ErrorActionPreference = 'Continue'; git --git-dir $gcGit config --unset gc.auto *> $null }
     Remove-Item -LiteralPath "$gcGit\hooks\pre-auto-gc" -Force -ErrorAction SilentlyContinue
 
