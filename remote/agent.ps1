@@ -246,11 +246,13 @@ function Remove-OldRunRefs([bool]$apply, [int]$maxAgeHours = 24) {
 }
 # The negotiation refs (refs/mq-base/<key of the worktree>[-<key of a submodule>], docs/transport/sync.md) of worktrees that have no folder left under wt\ (a per-run folder
 # `<key>@<n>` counts for `<key>`). Called after the folders were pruned: a worktree the prune just removed loses its base at once. Returns how many there are (deleted when $apply).
-function Remove-OrphanBaseRefs([bool]$apply) {
+# $keepNames = the folder names that are leased or locked (a leased run whose folder is not made yet keeps its base: the run reads it at its first sync).
+function Remove-OrphanBaseRefs([bool]$apply, [string[]]$keepNames = @()) {
     $gd = "$Root\repo.git"; $orphans = @()
     try {
         if (-not (Test-Path "$gd\HEAD")) { return 0 }
         $have = @{}
+        foreach ($n in @($keepNames | Where-Object { $_ })) { $have[(Get-SubKey $n)] = 1; $have[(Get-SubKey ($n -replace '@\d+$', ''))] = 1 }
         foreach ($d in Get-ChildItem "$Root\wt" -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.trash-*' }) { $have[(Get-SubKey $d.Name)] = 1; $have[(Get-SubKey ($d.Name -replace '@\d+$', ''))] = 1 }
         foreach ($l in @(& git --git-dir $gd for-each-ref '--format=%(refname)' refs/mq-base 2>$null)) {
             if ("$l" -notmatch '^refs/mq-base/([0-9a-f]{16})') { continue }
@@ -259,6 +261,18 @@ function Remove-OrphanBaseRefs([bool]$apply) {
         if ($apply) { return (Remove-Refs $orphans) }
     } catch { }
     $orphans.Count
+}
+# The temporary files a gc (or a push, a repack) that was ended (the prune's bound, a full disk, a kill) leaves in repo.git: objects\pack\tmp_pack_*, tmp_idx_*, .tmp-*-pack* and objects\tmp_obj_*. Git removes
+# them only after 2 weeks, and a pack of tens of MB stays on a disk that was full. Only the ones older than an hour: a push in flight writes its own. A failure never fails the prune.
+function Remove-StaleGcTemp {
+    $gd = "$Root\repo.git"; $cut = [DateTime]::UtcNow.AddHours(-1)
+    foreach ($spec in @(@('objects\pack', 'tmp_pack_*'), @('objects\pack', 'tmp_idx_*'), @('objects\pack', '.tmp-*-pack*'), @('objects', 'tmp_obj_*'))) {
+        try {
+            foreach ($f in @(Get-ChildItem "$gd\$($spec[0])" -Force -File -Filter $spec[1] -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -lt $cut })) {
+                try { [IO.File]::Delete($f.FullName) } catch { }
+            }
+        } catch { }
+    }
 }
 # Deletes the worktree folder $name under the worktree's lock: 'deleted', 'locked' (a run holds the lock), 'failed' (not renamed: something
 # inside is open, or this process cannot name itself). The folder is renamed to wt\.trash-* first and the trash deleted after the lock is
@@ -578,6 +592,9 @@ switch ($Action) {
         # touched. A delete takes the worktree's lock first, renames the folder to wt\.trash-* (it fails when anything inside is open: the
         # folder is skipped whole) and deletes the trash; every -Apply clears leftover trash. A per-run folder `<name>@<n>` has its own lock (`lock\<name>@<n>`)
         # and is leased with its worktree `<name>`. `REFS|<n>|deleted` counts the refs of dead runs and of the older layout that -Apply deleted (Remove-OldRunRefs), `BASES|<n>|deleted` the negotiation refs of worktrees with no folder left (Remove-OrphanBaseRefs).
+        # The prune runs unattended beside jobs (the controller starts it after a job): at BelowNormal priority, and the git it starts (gc) inherits that.
+        try { (Get-Process -Id $PID).PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch { }
+        if ($TestPrunePriorityFile) { try { [IO.File]::WriteAllText($TestPrunePriorityFile, "$((Get-Process -Id $PID).PriorityClass)") } catch { } }      # test hook
         $keep = @([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($KeepB64)) -split "`n" | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
         if ($keep.Count -eq 0 -or -not $Repo -or -not $Clone) { Out-Line 'RC-FAIL no worktree list, repository id or clone: nothing is ours to judge'; exit 3 }
         $cloneNorm = "$Clone".Trim().ToLowerInvariant()
@@ -620,18 +637,26 @@ switch ($Action) {
             }
             Out-Line "WT|$($r.Name)|$($r.Mb)|$($r.Time)|$($r.Status)|$($r.Deleted)"
         }
-        $oldBases = Remove-OrphanBaseRefs ([int]$Apply -eq 1)      # after the folders: a worktree this prune just removed loses its negotiation refs now
+        $oldBases = Remove-OrphanBaseRefs ([int]$Apply -eq 1) $locked      # after the folders: a worktree this prune just removed loses its negotiation refs now
         Out-Line "BASES|$oldBases|$(if ([int]$Apply -eq 1) { 'deleted' } else { 'stale' })"
         Out-Line "REFS|$oldRefs|$(if ([int]$Apply -eq 1) { 'deleted' } else { 'stale' })"
         # -Apply: `git gc --auto` in repo.git (the pushes of every run leave loose objects; gc packs them only past git's own threshold). Bounded to 300 s or what the caller's timeout leaves, no
         # detach (a background gc would outlive the call). A failure is a line (`GC|failed|why`), never an error: the folders and refs above are already done.
+        # Beside running jobs: the agent's priority is BelowNormal (set at the start of this action; git and its children inherit it) and git packs with 2 threads, not one per core. A gc that was ended
+        # leaves temporary packs (Remove-StaleGcTemp: the old ones go first), and a gc rewrites the packs: it is skipped when the disk has less free than the objects' size + a 1 GB margin.
         if ([int]$Apply -eq 1 -and (Test-Path "$Root\repo.git\HEAD")) {
+            Remove-StaleGcTemp
             $gcMs = 300000; $left = Get-CallLeftMs; if ($left -ge 0 -and $left -lt $gcMs) { $gcMs = $left }
+            $free = $null
+            if ("$TestGcFreeMb") { $free = [long]$TestGcFreeMb * 1MB }      # test hook
+            else { try { $free = [long](New-Object IO.DriveInfo($Root.Substring(0, 1))).AvailableFreeSpace } catch { } }
+            $objBytes = if ($gcMs -gt 0 -and $null -ne $free) { Get-TreeBytes "$Root\repo.git\objects" } else { 0 }
             if ($gcMs -le 0) { Out-Line 'GC|skipped|no time left in this call' }
+            elseif ($null -ne $free -and $free -lt $objBytes + 1GB) { Out-Line "GC|skipped|low disk ($([long]($free / 1MB)) MB free, less than the objects' $([long]($objBytes / 1MB)) MB plus a 1024 MB margin)" }
             else {
                 $gcWhy = 'ok'
                 try {
-                    $gc = Invoke-GitBounded @('--git-dir', "$Root\repo.git", '-c', 'gc.autoDetach=false', 'gc', '--auto', '--quiet') '' $gcMs
+                    $gc = Invoke-GitBounded @('--git-dir', "$Root\repo.git", '-c', 'gc.autoDetach=false', '-c', 'pack.threads=2', 'gc', '--auto', '--quiet') '' $gcMs
                     if ($gc -eq -1) { $gcWhy = "failed|ended after $([int]($gcMs / 1000)) s" } elseif ($gc -ne 0) { $gcWhy = "failed|exit $gc" }
                 } catch { $gcWhy = "failed|$(($_.Exception.Message -replace '[\r\n|]+', ' '))" }
                 Out-Line "GC|$gcWhy"

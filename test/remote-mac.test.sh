@@ -1489,8 +1489,8 @@ GC="$ROOT_TMP/prune-gc"; mkdir -p "$GC/root" "$GC/blobs"; git init -q --bare "$G
 for gn in $(seq 1 3000); do echo "gc blob $gn" > "$GC/blobs/b$gn.txt"; done
 ls -d "$GC"/blobs/*.txt | git --git-dir "$GCG" hash-object -w --stdin-paths > /dev/null
 git --git-dir "$GCG" config gc.auto 1
-mkdir -p "$GCG/hooks"; printf '#!/bin/sh\necho ran > "%s"\nexit 1\n' "$GC/gc-ran" > "$GCG/hooks/pre-auto-gc"; chmod +x "$GCG/hooks/pre-auto-gc"
-gc_prune() { env ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY="$1" bash "$REMOTE_DIR/agent.sh" 2>&1; }
+mkdir -p "$GCG/hooks"; printf '#!/bin/sh\necho ran > "%s"\ngit config pack.threads > "%s"\nexit 1\n' "$GC/gc-ran" "$GC/gc-threads" > "$GCG/hooks/pre-auto-gc"; chmod +x "$GCG/hooks/pre-auto-gc"
+gc_prune() { env ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY="$1" TEST_PRUNE_NICE_FILE="$GC/nice" bash "$REMOTE_DIR/agent.sh" 2>&1; }
 gc_prune 0 > "$GC/p0.out"
 check "prune gc: without APPLY no git gc runs (no GC line, the hook did not run)" bash -c "! grep -q '^GC|' '$GC/p0.out' && [ ! -e '$GC/gc-ran' ] && grep -qx 'RC-OK pruned' '$GC/p0.out'"
 gc_prune 1 > "$GC/p1.out"
@@ -1498,6 +1498,45 @@ check "prune gc: APPLY runs git gc --auto in repo.git (the pre-auto-gc hook ran)
 git --git-dir "$GCG" config gc.auto notanumber
 gc_prune 1 > "$GC/p2.out"
 check "prune gc: a git gc that fails is a line (GC|failed|exit N) and the prune still ends RC-OK" bash -c "grep -qE '^GC\|failed\|exit [0-9]+\$' '$GC/p2.out' && grep -qx 'RC-OK pruned' '$GC/p2.out'"
+
+# Q7t S3 (load): the unattended prune runs beside jobs: the agent is niced (+10, `taskpolicy -b` too when there) and git packs with 2 threads (the hook reads the `-c` option through git's own environment).
+check "prune load (Q7t S3): the agent shell is niced by 10 or more during the prune (nice [$(cat "$GC/nice" 2>/dev/null)]) and gc ran with pack.threads=2 (hook saw [$(cat "$GC/gc-threads" 2>/dev/null)])" bash -c "[ \"\$(cat '$GC/nice')\" -ge 10 ] && [ \"\$(cat '$GC/gc-threads')\" = 2 ]"
+
+# Q7t S1 (disk): a gc that was ended leaves objects/pack/tmp_pack_* (git removes it only after 2 weeks). Before gc the prune deletes the ones older than an hour (tmp_pack_*, tmp_idx_*, .tmp-*-pack*, objects/tmp_obj_*),
+# never a younger one (a push in flight writes its own); without APPLY nothing is deleted. A disk with less free than the objects' size + 1 GB skips the gc (`GC|skipped|low disk`; the hook TEST_GC_FREE_MB is the reading).
+mkdir -p "$GCG/objects/pack"
+for f in pack/tmp_pack_old pack/tmp_idx_old pack/.tmp-1-pack-old tmp_obj_old pack/tmp_pack_new tmp_obj_new; do echo x > "$GCG/objects/$f"; done
+touch -t "$(date -v-2H +%Y%m%d%H%M)" "$GCG/objects/pack/tmp_pack_old" "$GCG/objects/pack/tmp_idx_old" "$GCG/objects/pack/.tmp-1-pack-old" "$GCG/objects/tmp_obj_old"
+git --git-dir "$GCG" config gc.auto 1
+gc_prune 0 > "$GC/p3.out"
+check "prune temp (Q7t S1): without APPLY no temporary file is deleted" bash -c "[ -e '$GCG/objects/pack/tmp_pack_old' ] && [ -e '$GCG/objects/tmp_obj_old' ]"
+gc_prune 1 > "$GC/p4.out"
+check "prune temp (Q7t S1): APPLY deletes the temporary packs, indexes and objects older than an hour and keeps the younger ones" bash -c "[ ! -e '$GCG/objects/pack/tmp_pack_old' ] && [ ! -e '$GCG/objects/pack/tmp_idx_old' ] && [ ! -e '$GCG/objects/pack/.tmp-1-pack-old' ] && [ ! -e '$GCG/objects/tmp_obj_old' ] && [ -e '$GCG/objects/pack/tmp_pack_new' ] && [ -e '$GCG/objects/tmp_obj_new' ]"
+rm -f "$GC/gc-ran"
+env TEST_GC_FREE_MB=100 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p5.out" 2>&1
+check "prune low disk (Q7t S1): 100 MB free is less than the objects + 1024 MB: GC|skipped|low disk, git gc did not run, the prune ends RC-OK" bash -c "grep -q '^GC|skipped|low disk' '$GC/p5.out' && [ ! -e '$GC/gc-ran' ] && grep -qx 'RC-OK pruned' '$GC/p5.out'"
+env TEST_GC_FREE_MB=1000000 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p6.out" 2>&1
+check "prune low disk (Q7t S1): plenty free: gc runs again (GC|ok, the hook ran)" bash -c "grep -qx 'GC|ok' '$GC/p6.out' && [ -e '$GC/gc-ran' ]"
+
+# Q7t N6 (gc bound). A pre-auto-gc hook that never ends: the gc is ended after what the caller's timeout leaves (MQ_CALL_SEC 20: 20 - 10 - the shell's seconds), `GC|failed|ended after N s`, and the hook's
+# process is gone (the group is ended); with 5 s nothing is left: `GC|skipped|no time left in this call`.
+HZG=$((900 + RANDOM % 90))
+printf '#!/bin/sh\nexec sleep %s\n' "$HZG" > "$GCG/hooks/pre-auto-gc"
+env MQ_CALL_SEC=20 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p7.out" 2>&1
+check "prune gc bound (Q7t N6): a hook that never ends and a 20 s caller: GC|failed|ended after N s, the hook's process is gone, the prune ends RC-OK" bash -c "grep -qE '^GC\|failed\|ended after [0-9]+ s\$' '$GC/p7.out' && grep -qx 'RC-OK pruned' '$GC/p7.out' && ! pgrep -f 'sleep $HZG'"
+env MQ_CALL_SEC=5 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p8.out" 2>&1
+check "prune gc bound (Q7t N6): a 5 s caller leaves nothing for the gc: GC|skipped|no time left in this call (no hook process)" bash -c "grep -qx 'GC|skipped|no time left in this call' '$GC/p8.out' && ! pgrep -f 'sleep $HZG'"
+rm -f "$GCG/hooks/pre-auto-gc"; git --git-dir "$GCG" config --unset gc.auto
+
+# Q7t N2 (base of a leased run). A run that holds a lease whose worktree folder is not made yet keeps its negotiation ref (refs/mq-base/<key>); an unleased orphan goes.
+N2="$ROOT_TMP/q7t-n2"; mkdir -p "$N2/root/wt" "$N2/root/lock"; git init -q --bare "$N2/root/repo.git"; N2G="$N2/root/repo.git"
+git -C "$Q/src" push -q "$N2G" HEAD:refs/heads/seed 2>/dev/null; N2SHA="$(git --git-dir "$N2G" rev-parse refs/heads/seed)"
+N2K="$(sub_key_of leased-wt-q7t)"; N2O="$(sub_key_of orphan-wt-q7t)"
+git --git-dir "$N2G" update-ref "refs/mq-base/$N2K" "$N2SHA"; git --git-dir "$N2G" update-ref "refs/mq-base/$N2O" "$N2SHA"
+env ACTION=prune ROOT="$N2/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c LEASED=leased-wt-q7t APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$N2/p1.out" 2>&1
+check "prune bases (Q7t N2): LEASED names a worktree with no folder: its base stays, the unleased orphan's goes (BASES|1|deleted)" bash -c "grep -qx 'BASES|1|deleted' '$N2/p1.out' && git --git-dir '$N2G' rev-parse -q --verify 'refs/mq-base/$N2K' > /dev/null && ! git --git-dir '$N2G' rev-parse -q --verify 'refs/mq-base/$N2O' > /dev/null"
+env ACTION=prune ROOT="$N2/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c LEASED= APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$N2/p2.out" 2>&1
+check "prune bases (Q7t N2): without the lease the base goes (BASES|1|deleted)" bash -c "grep -qx 'BASES|1|deleted' '$N2/p2.out' && ! git --git-dir '$N2G' rev-parse -q --verify 'refs/mq-base/$N2K' > /dev/null"
 
 # ---- 14. Q7T: the final release audit of the transport (area 1): no stall, no crash path ----
 # 14a (1). A sync call that hangs (the hook's `sleep` of 60 s is a sync call: its own `sync` file and group) with nobody polling: the heartbeat loop ends it (the run used to sit in `syncing`
@@ -1732,7 +1771,7 @@ start_with "$RSM" sm1 "bash -c 'exit 0'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_POLL
 wait_for "$RDSM/log" 'command took' 400
 printf stop > "$RDSM/stop"
 wait_for "$RDSM/exit" '^[0-9]+$' 300
-check "stop in the window (Q6T L1): a stop that is not by hand after the command's own exit 0: exit 0, no infra, result '0' with an empty reason (exit [$(cat "$RDSM/exit" 2>/dev/null)] infra [$(cat "$RDSM/infra" 2>/dev/null)] result [$(tr '\n' '|' < "$RDSM/result" 2>/dev/null)])" bash -c "grep -qx 0 '$RDSM/exit' && [ ! -s '$RDSM/infra' ] && [ \"\$(sed -n 1p '$RDSM/result')\" = 0 ] && [ -z \"\$(sed -n 2p '$RDSM/result')\" ]"
+check "stop in the window (Q6T L1): a stop that is not by hand after the command's own exit 0: exit 0, no infra, result '0' with an empty reason (exit [$(cat "$RDSM/exit" 2>/dev/null)] infra [$(cat "$RDSM/infra" 2>/dev/null)] result [$(tr '\n' '|' < "$RDSM/result" 2>/dev/null)])" bash -c "grep -qx 0 '$RDSM/exit' && [ ! -s '$RDSM/infra' ] && [ \"\$(sed -n 1p '$RDSM/result')\" = 0 ] && [ -z \"\$(sed -n 2p '$RDSM/result')\" ] && ! grep -q 'stopped by -Stop' '$RDSM/log'"      # (Q7t N5: the classification does not even record the stop: the command's code stands)
 
 # 15n (Q6T nice). A hand stop after the command ended on its own is 130, as on Windows (not the command's 0).
 RSN=20261215-130091-f191; RDSN="$W/root/run/$RSN"
