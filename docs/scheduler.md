@@ -90,8 +90,8 @@ no entry for any enabled machine fails at once with exit 3 ([Jobs that can never
 - `Get-MachineFree`: reachable, a busy flag file (`drain` or `now`, optional `until=`; a flag with no `until=` has no end and is permanent, like a disable with no end), the toolchain (when the project sets `Toolchain`, the probe's must equal the controller's), disk, AC power,
   "Free" is binary. There is **no CPU rule for jobs that share a machine**: `Free.CpuIdle` (a machine over it with none of our jobs was not free) is gone, because what the CPU does beyond our jobs is already taken off the thread
   room (`foreign` below) and a saturated machine is stopped by the CPU-full gate (`CpuFullPct`, two probes in a row). A `CpuIdle` key in an old ranking file is read without error, ignored, and `mq job -Status` warns.
-  A job of an **`Exclusive` class** (the whole machine, its timings stay as measured: a timing run's limits are 10-15 ms) has one CPU rule, a **duty cycle** (below). A learned need that is only clamped to the whole machine
-  (above an empty machine's room) takes all the memory, waits for the machine to be free of our jobs and for a heavy run to end, but has **no CPU rule**: it measures nothing. Such a need (it has no duty cycle to release its hold) cannot wait out a **run no lease explains**:
+  A job of an **`Exclusive` class** (the whole machine, its timings stay as measured: a timing run's limits are 10-15 ms) has one CPU rule, a **duty cycle** (below). A need that is only cut to the whole machine
+  (**`Whole`**: at or above the room of an empty machine, memory less reserve less `Free.OsUseGb`, whether it comes from the table or from learning) takes all the room, waits for the machine to be empty (none of our jobs, no orphan, no heavy run), then runs: **no free-memory floor** (a live machine never shows all its room free) and **no CPU rule**: it measures nothing. Such a need (it has no duty cycle to release its hold) cannot wait out a **run no lease explains**:
 beside one it keeps **no hold** (`Test-NeedHeldByForeignLoad`: the other jobs fit around the orphan, instead of the machine standing idle for the 6 h max wait) and its wait estimate is infinite, so a Split entry opens; it is admitted when the machine is empty of the orphan too.
 
   **The CPU an exclusive job needs: the duty cycle** (`Update-ExclusiveDuty`, `Test-JobFits`). Its ticket **holds its first-choice machine** (the existing hold: no new job starts there, the running ones end) so that the machine
@@ -162,9 +162,9 @@ The class table is the **first-run guess**. After a command has run on a machine
   stays the class's own setting (`Share` or `Threads`; a class with no `Needs` entry has `Jobs.Default`'s: **2 threads unless the ranking says otherwise, and that count is the grant as well as the
   reservation**). With the cargo preset `mq job -Status` warns for such a class: `class X has no Needs entry: it reserves and is granted Jobs.Default (2 threads)`; a class that lists only the dispatcher (no resource model, Grant 0) does not warn; give the class a `Needs` entry to
   size it. The lease's `threads` is the reservation; `grant` is the grant (a lease without it, an older queue version's, grants its `threads`).
-- A learned value may exceed the class table. A need above what an empty machine has room for is clamped to it and becomes `Whole`, as before (it waits for an empty machine, but only an
-  `Exclusive` class also waits for a CPU under `Free.ExclusiveCpuIdle`). An exclusive class skips all of this: the whole
-  machine, and its start floor (`MinMemGb`) stays the table's.
+- A learned value may exceed the class table. A need (learned or table) at or above what an empty machine has room for (memory less reserve less `Free.OsUseGb`, default 1) is cut to that room and becomes `Whole`: it waits for an empty
+  machine and then runs, with no free-memory floor (only an `Exclusive` class also waits for a CPU under `Free.ExclusiveCpuIdle`). A learned need never makes a machine incapable: only the class's table need does (below).
+  An exclusive class skips all of this: the whole machine, no free-memory floor; its table `MemGb` (else `Jobs.Default.MemGb`) still decides whether a machine is capable of it.
 - The ticket carries the learning key (`NeedKey`, `Get-TicketNeedKeys`), so every dispatcher that reads it looks the same history up; `Get-TicketNeed` is `Get-JobNeed` with the estimate of that key
   from `Ranking.NeedStore` (the store, read once per poll and again under the admission lock).
 
@@ -295,7 +295,7 @@ for ever. `Get-JobBlockers` decides, each round, before and after the probes.
 | disabled with no end, or an end later than the give-up window (`Jobs.BlockedSeconds`, `MQ_BLOCKED_SECONDS`, 1800 s) | `disabled: <reason>` |
 | a busy flag with no `until=` (it has no end) | `busy flag (drain, no end)` |
 | the probe says the toolchain is missing or differs from the controller's (when the project sets `Toolchain`) | `toolchain missing`, `toolchain differs from the controller` |
-| the machine's memory less its reserve is under what the class needs (the class's table need, `Needs` or `Jobs.Default.MemGb`; a whole-machine class needs its floor; an unknown memory is never refused); placement skips the machine like one that does not offer the class | `not enough memory: 8 GB with 6 GB kept free leaves 2 GB, class X needs 6 GB` |
+| the machine's memory less its reserve is under what the class needs (the class's table need, unclamped: `Classes.<class>.<machine>.MemGb`, `Needs.<class>.MemGb` or `Jobs.Default.MemGb`, never a learned one; an `Exclusive` class counts the same way, its `MemGb` or else the default; an unknown memory is never refused); placement skips the machine like one that does not offer the class | `not enough memory: 8 GB with 6 GB kept free leaves 2 GB, class X needs 6 GB (Jobs.Default.MemGb; set Classes.X.<machine>.MemGb to run it there)` |
 
 **Transient reasons** (the job waits, within the bounds below): unreachable or offline, a busy flag with an end, a CPU full in two probes (`full: CPU 97 %`), on battery, disk low, full or held (room, cap, an exclusive
 job, a hold), a maintenance window, a disable that ends within the give-up window.

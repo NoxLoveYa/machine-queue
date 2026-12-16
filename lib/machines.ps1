@@ -18,7 +18,7 @@ function ConvertTo-IsoOffset([string]$s) {
     if ([DateTimeOffset]::TryParse($s, $script:Invariant, [Globalization.DateTimeStyles]::None, [ref]$d)) { $d } else { $null }
 }
 
-# ---- the memory a machine keeps free (Get-MachineKeepFree in lib/job-lib.ps1 reads it, Test-MachineConfig and Get-RankingWarnings name it) ----
+# ---- the memory a machine keeps free (Get-MachineKeepFree in lib/job-lib.ps1 reads it; Get-RankingWarnings and `mq machine list` / `probe` name it) ----
 function Format-MemGb([double]$v) { ([Math]::Round($v, 2)).ToString($script:Invariant) }
 # The reserve of a machine's OS when neither its file nor the ranking says one: macos 2, windows 6 (another OS: 6).
 function Get-OsKeepFreeDefault([string]$Os) { if ($Os -eq 'macos') { 2.0 } else { 6.0 } }
@@ -36,7 +36,7 @@ function Resolve-MachineKeepFree($Mem, [double]$Asked, [double]$Fallback, [doubl
 function Get-MemoryReserveNote($r) {
     if (-not $r.Under -and -not $r.Short) { return '' }
     $mem = Format-MemGb $r.Mem; $job = Format-MemGb $r.JobGb; $left = Format-MemGb ([Math]::Max(0.0, [double]$r.Mem - [double]$r.Used))
-    if ($r.Under) { return "KeepFreeGb $(Format-MemGb $r.Asked) leaves under $job GB of its $mem GB: the default applies" }
+    if ($r.Under) { return "KeepFreeGb $(Format-MemGb $r.Asked) leaves under $job GB of its $mem GB: the default applies (reads $(Format-MemGb $r.Used) GB)" }
     "a reserve of $(Format-MemGb $r.Used) GB leaves $left GB of its $mem GB, under $job GB: no default-size job ($job GB) fits there, a job of that size is refused at once (lower the reserve or Jobs.Default.MemGb)"
 }
 
@@ -82,11 +82,7 @@ function Test-MachineConfig([string]$Name, $Raw, [string]$DispatcherName = 'desk
     foreach ($k in 'KeepFreeGb', 'MinFreeGb') { if ($Raw.ContainsKey($k) -and (-not (Test-MqNumber $Raw[$k]) -or $Raw[$k] -lt 0)) { $err.Add("$k must be a number, 0 or more") } }
     foreach ($k in 'Threads', 'CargoBuildJobs', 'TestThreads', 'SyncLimit') { if ($Raw.ContainsKey($k) -and (-not (Test-MqInt $Raw[$k]) -or $Raw[$k] -lt 1)) { $err.Add("$k must be a whole number, 1 or more") } }
     if ($Raw.ContainsKey('MaxJobs') -and (-not (Test-MqInt $Raw.MaxJobs) -or $Raw.MaxJobs -lt 1 -or $Raw.MaxJobs -gt 64)) { $err.Add('MaxJobs must be a whole number from 1 to 64') }
-    # (not an error: the queue reads another reserve for it, or refuses the job at once; the ranking's own Free.KeepFreeGb and Jobs.Default.MemGb are not known here: the defaults stand in)
-    if ((Test-MqNumber $Raw.KeepFreeGb) -and (Test-MqNumber $Raw.MemGb) -and $Raw.MemGb -gt 0) {
-        $note = Get-MemoryReserveNote (Resolve-MachineKeepFree ([double]$Raw.MemGb) ([double]$Raw.KeepFreeGb) (Get-OsKeepFreeDefault $os) 6.0)
-        if ($note) { $warn.Add($note) }
-    }
+    # (what a reserve leaves is judged against the project's ranking, which is not known here: `mq machine list` and `probe` print Get-MemoryReserveNote with it, Get-RankingWarnings names it for the queue)
 
     if ($Raw.ContainsKey('Classes')) {
         if (-not (Test-MqStringList $Raw.Classes)) { $err.Add('Classes must be a list of class names') }

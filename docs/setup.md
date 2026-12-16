@@ -130,5 +130,5 @@ own that the prune removes with the rest ([scheduler.md](scheduler.md)).
 | a prompt for a password or passphrase | the key is not authorised on the worker, or has a passphrase and no agent |
 | the first run fails creating `repo.git` or checking out | git is not on the PATH an ssh session gets: install it system-wide or add `PathAppend` |
 | a job says the toolchain differs | the project's `Toolchain` is set and the worker's differs ([transport/calls.md](transport/calls.md#the-toolchain-rule)) |
-| `no machine can ever take class X` | the ranking has no entry for the machine or its `os:` entry, or the machine is disabled or invalid ([scheduler.md](scheduler.md#jobs-that-can-never-be-placed)) |
+| `no machine can ever take class X` | the ranking has no entry for the machine or its `os:` entry, or the machine is disabled or invalid, or its memory less its reserve is under the class's need (`not enough memory: 8 GB with 6 GB kept free leaves 2 GB, class X needs 6 GB (Jobs.Default.MemGb; ...)`: lower the reserve, or set `Needs.X.MemGb` or `Classes.X.<machine>.MemGb`) ([scheduler.md](scheduler.md#jobs-that-can-never-be-placed)) |
 | new connections refused after hours | dead sshd sessions: apply the sshd limits above |

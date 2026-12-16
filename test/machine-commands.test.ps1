@@ -212,6 +212,25 @@ $r = Invoke-MM 'probe', 'builder'
 Assert-True ($r.Code -eq 1 -and $r.Text -match 'FAIL ssh key') 'probe: a failing check exits 1'
 $r = Invoke-MM 'probe', 'builder', '--config-only'
 Assert-True ($r.Code -eq 0 -and $r.Text -notmatch 'FAIL') 'probe --config-only never calls the machine'
+# Q11c: what a reserve leaves of the memory is judged against the PROJECT's ranking, by `list` and `probe` (the machine file alone cannot): an 8 GB machine keeping 4 free leaves 4 GB
+$tinyFile = Join-Path $mroot 'machines\tiny.psd1'
+$bigFile = Join-Path $mroot 'machines\huge.psd1'
+Write-TestFile $tinyFile "@{ Transport = 'ssh'; Alias = 'tiny'; Os = 'windows'; Root = 'C:\mq'; MemGb = 8; KeepFreeGb = 4 }"
+Write-TestFile $bigFile "@{ Transport = 'ssh'; Alias = 'huge'; Os = 'windows'; Root = 'C:\mq'; MemGb = 32; KeepFreeGb = 28 }"
+$r = Invoke-MM 'probe', 'tiny', '--config-only'
+Assert-True ($r.Code -eq 0 -and $r.Text -match 'tiny: config ok' -and $r.Text -match 'warning: a reserve of 4 GB leaves 4 GB of its 8 GB, under 6 GB: no default-size job \(6 GB\) fits there') 'Q11c probe: under the default ranking (Jobs.Default.MemGb 6) a reserve of 4 GB on 8 GB is named'
+$rkSmall = Join-Path $proj 'ranking-small.psd1'; Write-TestFile $rkSmall '@{ Jobs = @{ Default = @{ MemGb = 3 } } }'
+$projSmall = Join-Path $proj 'p-small.psd1'; Write-TestFile $projSmall "@{ Name = 'app'; Dispatcher = @{ Name = 'desk' }; Ranking = '$($rkSmall.Replace("'", "''"))' }"
+$env:MQ_PROJECT_CONFIG = $projSmall
+$r = Invoke-MM 'probe', 'tiny', '--config-only'
+$l = (Invoke-MM 'list').Text
+$env:MQ_PROJECT_CONFIG = (Join-Path $proj 'p.psd1')
+Assert-True ($r.Code -eq 0 -and $r.Text -notmatch 'warning: a reserve' -and $r.Text -notmatch 'refused at once' -and $l -notmatch 'a reserve of 4 GB') 'Q11c probe and list: under a ranking whose Jobs.Default.MemGb is 3 the same machine says nothing (4 GB left, a default-size job fits)'
+$l = (Invoke-MM 'list').Text
+Assert-True ($l -match 'huge: KeepFreeGb 28 leaves under 6 GB of its 32 GB: the default applies \(reads 6 GB\)' -and $l -match 'tiny: a reserve of 4 GB leaves 4 GB') 'Q11c list: the replaced reserve names the figure the queue reads, and each machine is named'
+$lj = ((Invoke-MM 'list', '--json').Text | ConvertFrom-Json)
+Assert-True (@(@($lj.machines | Where-Object { $_.name -eq 'tiny' })[0].warnings) -match 'a reserve of 4 GB leaves 4 GB') 'Q11c list --json: the note is in the machine''s warnings'
+Remove-Item -LiteralPath $tinyFile, $bigFile -Force
 $script:MachineAgentHook = $null
 
 # list: the last probe the queue cached, and its age

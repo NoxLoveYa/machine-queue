@@ -233,6 +233,19 @@ function Get-MachinesWriteRoot($cfg) {
     if ($cfg.Source -eq 'legacy') { throw "$($cfg.Path) is a legacy single file (read only): run: mq machine import $($cfg.Path)" }
     $cfg.Path
 }
+# Adds to each machine's warnings what its reserve leaves of the memory (Get-MemoryReserveNote), judged against the PROJECT's ranking (Jobs.Default.MemGb, Free.KeepFreeGb): the machine file
+# alone cannot say it (Test-MachineConfig). Only the memory the file states counts (no probe is read here); a project whose ranking cannot be read adds nothing.
+function Add-MachineMemoryNotes($setup) {
+    try { $rk = Import-Ranking "$($setup.Project.Ranking)" $setup.Project } catch { return }
+    foreach ($n in @($setup.Machines.Machines.Keys)) {
+        $m = $setup.Machines.Machines[$n]
+        if (Test-NoResourceModel $m) { continue }
+        $mem = Get-MachineMemGb $null $m
+        if ($null -eq $mem) { continue }
+        $note = Get-MemoryReserveNote (Get-MachineKeepFree $mem $m $rk)
+        if ($note) { $m.Warnings = @($m.Warnings) + $note }
+    }
+}
 function Show-MachineWarnings($cfg) {
     foreach ($w in $cfg.Warnings) { Write-Warning $w }
     foreach ($n in $cfg.Machines.Keys) { foreach ($w in @($cfg.Machines[$n].Warnings)) { Write-Warning "${n}: $w" } }
@@ -613,6 +626,7 @@ function Invoke-MachineMain([string[]]$ArgList = @(), [string]$Dir = '.', [datet
         $setup = Get-MqSetup -Dir $Dir -Now $Now
         $cfg = $setup.Machines
         if ($cmd -eq 'add') { return (Invoke-MachineAdd $cfg $o $Dir $Now) }
+        if ($cmd -in 'list', 'probe') { Add-MachineMemoryNotes $setup }
         if ($one) {
             $n = $o.Names[0]
             if (-not $cfg.Machines.Contains($n)) { Write-Host "mq machine ${cmd}: no machine '$n' (have: $(@($cfg.Machines.Keys) -join ', '))"; return 1 }

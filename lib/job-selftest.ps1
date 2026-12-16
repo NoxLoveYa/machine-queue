@@ -81,7 +81,7 @@ $script:SelfTestRanking = @'
     FallbackSeconds = 180
     First = @('desktop-only')
     DefaultClass = 'test'
-    Needs = @{ 'build' = @{ MemGb = 4; Share = 0.5 }; 'test' = @{ MemGb = 6; Share = 0.5 }; 'portable' = @{ MemGb = 2; Share = 0.25 }; 'gate' = @{ Exclusive = $true; MemGb = 12 } }
+    Needs = @{ 'build' = @{ MemGb = 4; Share = 0.5 }; 'test' = @{ MemGb = 6; Share = 0.5 }; 'portable' = @{ MemGb = 2; Share = 0.25 }; 'gate' = @{ Exclusive = $true; MemGb = 8 } }
     Classes = @{
         'build'        = @{ mini = @{ Run = 10; Sync = 3; Cold = 240 }; builder = @{ Run = 16; Sync = 3; Cold = 280 }; desktop = @{ Run = 12; Sync = 0; Split = $true } }
         'test'         = @{ builder = @{ Run = 100; Sync = 3; Cold = 360 }; desktop = @{ Run = 100; Sync = 0; Split = $true } }
@@ -568,8 +568,8 @@ function Invoke-JobSelfTest {
         $waitingNow = { param($r, $wt, $pat) $e = & $jrn $wt "$r\state"; [bool]($e -and $e.state -eq 'waiting' -and @($e.wait.machines)[0].why -like $pat) }
         $waitOf = { param($r, $wt, $pat) & $until { & $waitingNow $r $wt $pat } 60 }
 
-        # 5. two dispatchers race for a worker with room for one job (12 GB, 6 kept free, a test job takes 6): the lock makes the second one see the first one's lease
-        & $newRoot 'race' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 12; Threads = 16; TestThreads = 8' 12 | Out-Null
+        # 5. two dispatchers race for a worker with room for one job (14 GB, 6 kept free, a test job takes 6: room 7, so it is not a whole-machine need): the lock makes the second one see the first one's lease
+        & $newRoot 'race' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 14; Threads = 16; TestThreads = 8' 14 | Out-Null
         $rD = "$root-race"
         $hook = @{ MQ_ADMIT_DELAY_MS = 1500 }
         $sa = & $session 'RA' 'RA' 'test' (& $gateOf $rD 'go5') @() $hook $rD
@@ -577,7 +577,7 @@ function Invoke-JobSelfTest {
         $oneWaits = & $until { (@(& $logOf $rD | Where-Object { $_ -match '\|builder\|start$' }).Count -ge 1) -and ((& $waitingNow $rD 'RA' 'full:*') -or (& $waitingNow $rD 'RB' 'full:*')) } 90
         $startsNow = @(& $logOf $rD | Where-Object { $_ -match '\|builder\|start$' })
         $waiterEntry = @((& $jrn 'RA' "$rD\state"), (& $jrn 'RB' "$rD\state")) | Where-Object { $_ -and $_.state -eq 'waiting' } | Select-Object -First 1
-        Check 'admission lock: two sessions start together for a worker with room for one: one runs, the other waits with "full: 0 GB free, needs 6" in its journal' ($oneWaits -and $startsNow.Count -eq 1 -and $waiterEntry -and @($waiterEntry.wait.machines)[0].why -eq 'full: 0 GB free, needs 6')
+        Check 'admission lock: two sessions start together for a worker with room for one: one runs, the other waits with "full: 2 GB free, needs 6" in its journal' ($oneWaits -and $startsNow.Count -eq 1 -and $waiterEntry -and @($waiterEntry.wait.machines)[0].why -eq 'full: 2 GB free, needs 6')
         New-Item "$rD\go5" -ItemType File | Out-Null
         $codes5 = @((& $finish $sa), (& $finish $sb2)); $l5 = @(& $logOf $rD)
         Check "admission lock: runs.log shows the second start after the first exit ($($l5 -join ', '))" (($codes5 -join ',') -eq '0,0' -and $l5.Count -eq 4 -and $l5[0] -match '\|builder\|start$' -and $l5[1] -match '\|builder\|exit 0$' -and $l5[2] -match '\|builder\|start$' -and $l5[3] -match '\|builder\|exit 0$' -and $l5[0].Split('|')[0] -ne $l5[2].Split('|')[0])
@@ -615,12 +615,12 @@ function Invoke-JobSelfTest {
         Check 'short jump: then the first job ends and the gate runs (exit 0)' (((& $finish $uA) -eq 0) -and ((& $finish $uG) -eq 0) -and (& $logOf $rU) -contains 'UG|builder|exit 0')
 
         # 7. a session killed by pid mid-run frees its reservation: the waiting session starts
-        & $newRoot 'kill' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 12; Threads = 16; TestThreads = 8' 12 | Out-Null
+        & $newRoot 'kill' 'MaxJobs = 4; KeepFreeGb = 6; MemGb = 14; Threads = 16; TestThreads = 8' 14 | Out-Null
         $rK = "$root-kill"
         $kA = & $session 'KA' 'KA' 'test' (& $gateOf $rK 'never') @() @{} $rK
         Check 'killed holder: the first session runs' (& $until { (& $logOf $rK) -contains 'KA|builder|start' })
         $kB = & $session 'KB' 'KB' 'test' $quick @() @{} $rK
-        Check 'killed holder: the second session waits with "full: 0 GB free, needs 6"' (& $waitOf $rK 'KB' 'full: 0 GB free, needs 6')
+        Check 'killed holder: the second session waits with "full: 2 GB free, needs 6"' (& $waitOf $rK 'KB' 'full: 2 GB free, needs 6')
         & taskkill.exe /PID $kA.P.Id /T /F 2>&1 | Out-Null
         Check 'killed holder: the first session killed by pid, the OS frees its lease, the waiting session starts and ends' ((& $until { (& $logOf $rK) -contains 'KB|builder|exit 0' } 60) -and (& $finish $kB) -eq 0)
 

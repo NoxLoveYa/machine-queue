@@ -181,7 +181,7 @@ $p = Get-ProjectConfig -Path (Join-Path $ex 'project.example.psd1') -Dir $d
 Assert-Equal $p.Name 'app' 'examples/project.example.psd1 is valid'
 Assert-Equal $p.Dispatcher.Name 'desktop' 'the example dispatcher'
 Assert-Equal $p.Classify[0].Class 'script-test' 'the example Classify rule'
-Assert-Equal $p.MachineDefaults.KeepFreeGb 4 'the example MachineDefaults'
+Assert-Equal @($p.MachineDefaults.Keys).Count 0 'the example MachineDefaults sets no KeepFreeGb (a reserve of its own would override the per-OS default of every worker)'
 
 # ---- the dispatcher's program words: %NAME% is the environment variable ----
 $d = New-TestRoot

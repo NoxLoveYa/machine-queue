@@ -22,7 +22,9 @@
     # a load that is not ours comes off the thread room, and Jobs.Learn.CpuFullPct stops a saturated machine. ExclusiveCpuIdle (default 30; 101 = off): a job that needs the whole machine
     # (an Exclusive class) does not start while the foreign CPU (the probe's less what our own jobs use) is at or over this percent, because a foreign load would spoil what it measures.
     # KeepFreeGb = the memory left for the OS and the user, by the machine's Os; a machine file's KeepFreeGb wins. Whether one more job FITS is not part of "free".
-    Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; ExclusiveCpuIdle = 30; ProbeSeconds = 30 }
+    # OsUseGb (default 1) = what the OS itself uses on an idle machine: the room of an empty machine is its memory less KeepFreeGb less OsUseGb, and a need at or above that room waits for
+    # an empty machine and then runs (it is `Whole`: no free-memory floor, which a live machine could never show). A class whose table need exceeds memory less KeepFreeGb is refused at once.
+    Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; OsUseGb = 1; ExclusiveCpuIdle = 30; ProbeSeconds = 30 }
 
     # HoldSeconds: a ticket that fits nowhere and has waited that long holds its first-choice machine: later tickets are not admitted there.
     # ThreadOvercommit: the threads the jobs of a machine may reserve together = floor(logical CPUs x this). RampSeconds: a job admitted less than this before a probe
@@ -44,7 +46,7 @@
     Jobs = @{ BlockedSeconds = 1800; MaxWaitSeconds = 21600; HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Threads = 2 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300; Heavy = @{ MemGb = 8; Threads = 4 } }
 
     # What one job of a class reserves on a machine: MemGb, Share (the fraction of the machine's logical CPUs: its thread grant) or Threads (an absolute count, at most the
-    # machine's CPUs; it wins over Share), Exclusive (the whole machine: nothing else runs there meanwhile; its MemGb is the free memory above KeepFreeGb it needs to start).
+    # machine's CPUs; it wins over Share), Exclusive (the whole machine: nothing else runs there meanwhile, it starts on an empty machine; its MemGb, else Jobs.Default.MemGb, only decides which machines can ever take it: memory less KeepFreeGb must reach it).
     # A class entry of a machine may override MemGb, Share or Threads for that machine.
     Needs = @{
         'other'       = @{ MemGb = 6; Threads = 2 }
@@ -53,7 +55,7 @@
         'portable'    = @{ MemGb = 2; Share = 0.25 }
         'script-test' = @{ MemGb = 1.5; Share = 0.07 }
         'prepared'    = @{ MemGb = 4; Share = 0.5 }
-        'gate'        = @{ Exclusive = $true; MemGb = 12 }
+        'gate'        = @{ Exclusive = $true }
         'timing'      = @{ Exclusive = $true }
     }
 

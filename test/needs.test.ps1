@@ -746,14 +746,15 @@ $nClass = Get-JobNeed 'test' $mBuilder $rk
 Assert-True ($nClass.MemGb -eq 6 -and $nClass.Threads -eq 8 -and $nClass.Grant -eq 8 -and $nClass.From -eq 'class' -and $nClass.Runs -eq 0 -and -not $nClass.Whole) 'need: no estimate gives the class value (6 GB, 8 threads, the grant is the threads, from class)'
 Assert-True ((Get-JobNeed 'no-such-class' $mBuilder $rk).From -eq 'default') 'need: a class with no Needs entry is from default'
 $nL = Get-JobNeed 'test' $mBuilder $rk $null (& $est 1.8)
-Assert-True ($nL.MemGb -eq 1.8 -and $nL.MinMemGb -eq 1.8 -and $nL.Threads -eq 2 -and $nL.Grant -eq 8 -and $nL.From -eq 'history' -and $nL.Runs -eq 7 -and $nL.Match -eq 'exact' -and -not $nL.Whole -and -not $nL.Exclusive) 'need: an estimate reserves its memory and threads (1.8 GB, 2), the grant stays the class share (8), from history, 7 runs, match exact'
+Assert-True ($nL.MemGb -eq 1.8 -and $nL.Threads -eq 2 -and $nL.Grant -eq 8 -and $nL.From -eq 'history' -and $nL.Runs -eq 7 -and $nL.Match -eq 'exact' -and -not $nL.Whole -and -not $nL.Exclusive) 'need: an estimate reserves its memory and threads (1.8 GB, 2), the grant stays the class share (8), from history, 7 runs, match exact'
 Assert-Equal (Get-JobNeed 'test' $mBuilder $rk $null (& $est 9.0)).MemGb 9 'need: a learned value may exceed the class table (reserving less than a job has used is how a machine runs out of memory)'
 $nCap = Get-JobNeed 'test' $mBuilder $rk $null (& $est 40.0)
-Assert-True ($nCap.MemGb -eq 26 -and $nCap.Whole -and $nCap.MinMemGb -eq 6 -and $nCap.From -eq 'history') 'need cap: an estimate above an empty machine''s room (32 - 6 = 26 GB) is clamped and becomes Whole, with the class Default as its start floor'
+Assert-True ($nCap.MemGb -eq 25 -and $nCap.Whole -and $nCap.From -eq 'history') 'need cap: an estimate above an empty machine''s room (32 - 6 reserve - 1 OS margin = 25 GB) is cut to it and becomes Whole (it fits an empty machine, no start floor)'
+Assert-True ((Get-JobNeed 'test' $mBuilder $rk $null (& $est 25.0)).Whole -and -not (Get-JobNeed 'test' $mBuilder $rk $null (& $est 24.9)).Whole) 'need cap: a need AT the room (25 GB) is Whole, just under it (24.9) is not'
 Assert-Equal (Get-JobNeed 'test' $mBuilder $rk $null (& $est 1.8 0)).Threads 8 'need: no cores in the estimate (samples with no core figures): the grant is the reservation'
 Assert-Equal (Get-JobNeed 'test' $mBuilder $rk $null (& $est 1.8 40)).Threads 8 'need: cores above the grant are clamped to it'
 $nGateE = Get-JobNeed 'gate' $mBuilder $rk $null (& $est 1.0)
-Assert-True ($nGateE.Exclusive -and $nGateE.MemGb -eq 32 -and $nGateE.Threads -eq 16 -and $nGateE.Grant -eq 16 -and $nGateE.From -eq 'class' -and $nGateE.MinMemGb -eq 12) 'need: an exclusive class ignores the estimate (the whole machine, the table''s start floor of 12 GB)'
+Assert-True ($nGateE.Exclusive -and $nGateE.MemGb -eq 32 -and $nGateE.Threads -eq 16 -and $nGateE.Grant -eq 16 -and $nGateE.From -eq 'class') 'need: an exclusive class ignores the estimate (the whole machine)'
 $rkOff = @{} + $rk; $rkOff.Jobs = @{} + $rk.Jobs; $rkOff.Jobs.Learn = @{ Enabled = $false }
 Assert-True ((Get-JobNeed 'test' $mBuilder $rkOff $null (& $est 1.8)).From -eq 'class' -and (Get-JobNeed 'test' $mBuilder $rkOff $null (& $est 1.8)).MemGb -eq 6) 'need: Jobs.Learn.Enabled = $false gives the class table, the estimate is not read'
 Assert-True ($nL.Grant -eq 8 -and (Get-NeedGrant $nL) -eq 8 -and (Get-NeedGrant @{ Threads = 8 }) -eq 8 -and (Get-NeedGrant $null) -eq 0) 'grant: Get-NeedGrant reads Grant, else Threads'
@@ -806,7 +807,7 @@ Assert-True ($null -eq $rkQ.NeedStore) 'queue: no store file: none'
 $eF1 = Est @(New-Smp 50 1.0 ($t0 + 1000) 'failed' 3)
 Assert-True ($eF1.Runs -eq 1 -and $eF1.OkRuns -eq 0 -and (Est (New-Series @(900))).OkRuns -eq 1 -and (Est @((New-Smp 900 1.0 ($t0 + 1000) 'ok'), (New-Smp 2000 1.0 ($t0 + 2000) 'failed' 20))).OkRuns -eq 1) 'estimate: OkRuns counts the usable samples whose outcome is ok'
 $nF1 = Get-JobNeed 'test' $mBuilder $rk $null $eF1
-Assert-True ($nF1.MemGb -eq 6 -and $nF1.MinMemGb -eq 6 -and $nF1.Threads -eq 8 -and $nF1.Grant -eq 8 -and $nF1.From -eq 'class' -and -not $nF1.Whole) 'need: a failed 3 s / 50 MB first sample leaves the reservation at the class table (6 GB, 8 threads, from class), not the 0.5 GB the sample alone gives'
+Assert-True ($nF1.MemGb -eq 6 -and $nF1.Threads -eq 8 -and $nF1.Grant -eq 8 -and $nF1.From -eq 'class' -and -not $nF1.Whole) 'need: a failed 3 s / 50 MB first sample leaves the reservation at the class table (6 GB, 8 threads, from class), not the 0.5 GB the sample alone gives'
 $nF2 = Get-JobNeed 'test' $mBuilder $rk $null (Est @(New-Smp 9000 1.0 ($t0 + 1000) 'failed' 20))
 Assert-True ($nF2.MemGb -eq 12.6 -and $nF2.Threads -eq 8 -and $nF2.From -eq 'history') 'need: a failed sample heavier than the table still raises it (9000 / 1024 x 1.4 + 0.25 = 12.55, up to 12.6 GB); the threads stay the table''s'
 $nF3 = Get-JobNeed 'test' $mBuilder $rk $null (Est @((New-Smp 300 1.0 ($t0 + 1000) 'ok'), (New-Smp 50 1.0 ($t0 + 2000) 'failed' 3)))

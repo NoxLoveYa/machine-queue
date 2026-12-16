@@ -710,7 +710,7 @@ Check 'dyn fit: an exclusive job needs an empty machine (`waits for the machine 
 $bigR = Import-Ranking $rankingFile; $bigR.Needs['big'] = @{ MemGb = 40; Share = 0.5 }
 $nBig = Get-JobNeed 'big' $bldM $bigR
 $fBigEmpty = Test-JobFits $nBig (Get-MachineRoom (& $probeAt 28) @() $bldM $ranking); $fBigBusy = Test-JobFits $nBig (Get-MachineRoom (& $probeAt 28) @((& $leaseOf 1 1 ($T0 - $S10))) $bldM $ranking)
-Check 'dyn fit: a need above the capacity (40 GB on 32) is clamped to what an empty machine has (26 GB) and fits only an empty machine, with the probe an idle builder really reports (28 of 32 GB free), so it never waits for ever (M1)' ($nBig.MemGb -eq 26 -and $nBig.Whole -and $fBigEmpty.Fits -and -not $fBigBusy.Fits -and $fBigBusy.Why -eq 'waits for the machine to empty')
+Check 'dyn fit: a need above the capacity (40 GB on 32) is cut to the room of an empty machine (32 - 6 reserve - 1 OS margin = 25 GB) and fits only an empty machine, with the probe an idle builder really reports (28 of 32 GB free), so it never waits for ever (M1)' ($nBig.MemGb -eq 25 -and $nBig.Whole -and $fBigEmpty.Fits -and -not $fBigBusy.Fits -and $fBigBusy.Why -eq 'waits for the machine to empty')
 Check 'dyn fit: the desktop (no resource model) is full only by its cap; the new texts pass Get-ShortWhy whole' ((Test-JobFits (Get-JobNeed 'test' $deskM $ranking) $rd).Why -eq 'full: 1 of 1 jobs' -and (Get-ShortWhy 'full: 4 threads free, needs 8') -eq 'full: 4 threads free, needs 8' -and (Get-ShortWhy 'held for gate') -eq 'held for gate' -and (Get-ShortWhy 'waits for the machine to empty') -eq 'waits for the machine to empty')
 
 # 3. placement through Get-Assignments
@@ -1000,13 +1000,13 @@ CheckTry 'H1 probe cache: MemTotalGb and Cpus of a probe are kept (the answer an
         "$($h1p.MemTotalGb)" -eq '32' -and "$($h1p2.Cpus)" -eq '16' -and (Get-MachineCapacity $h1p2 $unkM $ranking).MemGb -eq 32 -and (Get-MachineRoom $h1p2 @() $unkM $ranking).Cap -eq 4
     } finally { Remove-Item -Recurse -Force $h1dir -ErrorAction SilentlyContinue }
 }
-# H2 (re-audit M3): an exclusive job needs its class's MemGb (the gate: 12, interim) free above KeepFreeGb on an empty machine
-CheckTry 'H2 exclusive: the gate on an empty builder with 16 GB free (KeepFreeGb 6: room 10) waits with "full: 10 GB free, needs 12"; with 20 GB free it fits; with a job there it still waits for the machine to empty' {
+# H2 (Q11c): an exclusive job starts on an EMPTY machine with no free-memory floor (a class's MemGb on it is not read): the gate fits at 16 and 20 GB free, and is placed; with a job there it waits for the machine to empty
+CheckTry 'H2 exclusive: the gate on an empty builder fits at 16 GB free (no floor) and at 20, is placed on it; with a job there it waits for the machine to empty' {
     $rH2 = Get-MachineRoom (& $probeAt 16) @() $bldM $ranking; $rH2b = Get-MachineRoom (& $probeAt 20) @() $bldM $ranking
     $fH2 = Test-JobFits (Get-JobNeed 'gate' $bldM $ranking $rH2.Capacity) $rH2; $fH2b = Test-JobFits (Get-JobNeed 'gate' $bldM $ranking $rH2b.Capacity) $rH2b
     $aH2 = Get-Assignments @((& $tkAt 'g' 0 'G' 'gate')) @((& $stateOf $bldM (& $probeAt 16)), $deskSt) $ranking $null (& $nowAt 1)
     $fBusy = Test-JobFits (Get-JobNeed 'gate' $bldM $ranking $rH2.Capacity) (& $rm 2 16 1)
-    -not $fH2.Fits -and $fH2.Why -eq 'full: 10 GB free, needs 12' -and $fH2b.Fits -and (Get-JobNeed 'gate' $bldM $ranking).MinMemGb -eq 12 -and -not $aH2.Assign.ContainsKey('g') -and $aH2.Why['g']['builder'] -eq 'full: 10 GB free, needs 12' -and $fBusy.Why -eq 'waits for the machine to empty'
+    $fH2.Fits -and $fH2b.Fits -and $aH2.Assign['g'] -eq 'builder' -and $fBusy.Why -eq 'waits for the machine to empty'
 }
 # H3: an exclusive ticket (turn 0: its group shares a turn) has waited 300 s; a turn-0 test of another worktree comes at 290 s: the hold keeps it off the builder
 $sH3 = & $stateOf $bldM (& $probeAt 28) @((& $leaseOf 6 8 ($T0 - 10 * $S10)))
@@ -1024,25 +1024,31 @@ CheckTry 'M1 old group by age: a gate (t=0, turn 1) and a test (t=100, turn 0) b
     $a1.Hold['builder'].Id -eq 'g' -and -not $a1.Assign.ContainsKey('x') -and $a1.Why['x']['builder'] -eq 'held for gate'
 }
 # re-audit M2: a hold only when the ticket would fit with none of our leases there
-CheckTry 'M2 hold vs foreign use: an empty builder, 10 GB free (the LLM server): the gate (aged 300 s) fits nowhere, even empty (room 4 < 12): no hold, and a portable ticket (t=290) is admitted' {
+CheckTry 'M2 hold vs foreign use: an empty builder, 10 GB free (the LLM server): a test ticket (6 GB, aged 300 s) fits nowhere, even empty (room 4 < 6): no hold, and a portable ticket (t=290) is admitted' {
     $stLlm = & $stateOf $bldM (& $probeAt 10)
-    $e1 = Get-Assignments @((& $tkTurn 'g' 0 'G' 'gate' 0), (& $tkTurn 'p' 290 'P' 'portable' 0)) @($stLlm, $deskSt) $ranking $null (& $nowAt 300) $longDur
+    $e1 = Get-Assignments @((& $tkTurn 'g' 0 'G' 'test' 0), (& $tkTurn 'p' 290 'P' 'portable' 0)) @($stLlm, $deskSt) $ranking $null (& $nowAt 300) $longDur
     $e1.Hold.Count -eq 0 -and $e1.Assign['p'] -eq 'builder' -and $stLlm.Room.EmptyMemGb -eq 4 -and $stLlm.Room.EmptyThreads -eq 16
+}
+CheckTry 'M2 Whole need: the same empty builder at 10 GB free: the gate (exclusive, no memory floor) is placed on it at once' {
+    $e1b = Get-Assignments @((& $tkTurn 'g' 0 'G' 'gate' 0)) @((& $stateOf $bldM (& $probeAt 10)), $deskSt) $ranking $null (& $nowAt 300) $longDur
+    $e1b.Assign['g'] -eq 'builder'
 }
 CheckTry 'M2 hold vs our jobs: one 6 GB lease and 20 GB free: the gate (aged 300 s) would fit the empty builder (20 GB room): it holds, the portable ticket waits with "held for gate"' {
     $stOne = & $stateOf $bldM (& $probeAt 20) @((& $leaseOf 6 8 ($T0 - 200 * $S10)))
     $e2 = Get-Assignments @((& $tkTurn 'g' 0 'G' 'gate' 0), (& $tkTurn 'p' 290 'P' 'portable' 0)) @($stOne, $deskSt) $ranking $null (& $nowAt 300) $longDur
     $e2.Hold['builder'].Id -eq 'g' -and -not $e2.Assign.ContainsKey('p') -and $e2.Why['p']['builder'] -eq 'held for gate' -and $stOne.Room.EmptyMemGb -eq 20
 }
-# re-audit M3: the exclusive MinMemGb is the class's MemGb (clamped to what an empty machine has room for); a thread-clamped need keeps its memory
-CheckTry 'M3 exclusive MinMemGb: the gate needs 12 on the builder; on a 16 GB machine (KeepFreeGb 6) it is clamped to 10; a class without MemGb (timing) needs Default 6' {
+# Q11c: no memory floor for a whole-machine need; but capability counts the exclusive class's table MemGb (else Default), unclamped: the gate's 12 GB is refused on a 16 GB builder keeping 6 (left 10), timing (Default 6) is capable and fits the idle empty machine at 15.9 GB free
+CheckTry 'M3 exclusive: on a 16 GB machine (KeepFreeGb 6) the gate (MemGb 12 > 10 left) is refused naming 12 GB; timing (no MemGb: Default 6) is capable, takes all 16 GB with no floor and fits an idle empty machine at 15.9 GB free' {
     $small = & $dyn 'builder' 16 16 6 4 8
-    (Get-JobNeed 'gate' $bldM $ranking).MinMemGb -eq 12 -and (Get-JobNeed 'gate' $small $ranking).MinMemGb -eq 10 -and (Get-JobNeed 'timing' $bldM $ranking).MinMemGb -eq 6 -and (Get-JobNeed 'gate' $bldM $ranking).MemGb -eq 32
+    $rS = Get-MachineRoom (& $probeAt 15.9) @() $small $ranking; $nS = Get-JobNeed 'timing' $small $ranking $rS.Capacity
+    $nS.Exclusive -and $nS.MemGb -eq 16 -and $null -eq $nS.MinMemGb -and (Test-JobFits $nS $rS).Fits -and (Get-MemoryRefusal 'timing' $small $ranking $rS.Capacity) -eq '' -and
+        (Get-MemoryRefusal 'gate' $small $ranking $rS.Capacity) -eq 'not enough memory: 16 GB with 6 GB kept free leaves 10 GB, class gate needs 12 GB (Needs.gate.MemGb; set Classes.gate.builder.MemGb to run it there)'
 }
-CheckTry 'M3 whole need clamped by threads: 10 GB with Share 2.0 (32 threads of 16) is Whole with MinMemGb 10 (not capped at 6); one clamped by memory (40 GB) keeps the Default cap 6' {
+CheckTry 'M3 whole need cut by threads: 10 GB with Share 2.0 (32 threads of 16) is Whole with its 10 GB (under the room, 25: not cut); one cut by memory (40 GB) is the room, 25' {
     $thrR = Import-Ranking $rankingFile; $thrR.Needs['thr10'] = @{ MemGb = 10; Share = 2.0 }
     $nT = Get-JobNeed 'thr10' $bldM $thrR
-    $nT.Whole -and $nT.MemGb -eq 10 -and $nT.Threads -eq 16 -and $nT.MinMemGb -eq 10 -and $nBig.MinMemGb -eq 6
+    $nT.Whole -and $nT.MemGb -eq 10 -and $nT.Threads -eq 16 -and $nBig.MemGb -eq 25
 }
 # re-audit L5: a lease admitted while the capacity was unknown (threads 0) holds every CPU once the capacity is known
 CheckTry 'L5 lease threads 0: capacity 32 GB / 16 threads, one lease with threads = 0, CpuPct 10: it counts as 16 threads, room 0' {
@@ -1078,10 +1084,11 @@ CheckTry 'L6 New-Ticket: two tickets of one worktree in group gate-1 both get Tu
         $ga.Turn -eq 0 -and $gb.Turn -eq 0 -and $gc.Turn -eq 1
     } finally { Remove-Item -Recurse -Force $gd -ErrorAction SilentlyContinue }
 }
-# M1: a clamped need fits an empty machine at 28 GB free (see "dyn fit" above); its floor is the Default's 6 GB at most
-CheckTry 'M1 whole need: MinMemGb of the clamped 40 GB need is the Default 6 GB; at 8 GB free it waits with "full: 2 GB free, needs 6"' {
+# M1: a cut need fits an empty machine at 28 GB free (see "dyn fit" above); and at 8 GB free too: a Whole need has no free-memory floor (Q11c)
+CheckTry 'M1 whole need: the cut 40 GB need has no memory floor: it fits the empty builder at 8 GB free, and waits for the machine to empty beside a lease' {
     $rH2 = Get-MachineRoom (& $probeAt 8) @() $bldM $ranking
-    $nBig.MinMemGb -eq 6 -and -not (Test-JobFits $nBig $rH2).Fits -and (Test-JobFits $nBig $rH2).Why -eq 'full: 2 GB free, needs 6'
+    $rH2l = Get-MachineRoom (& $probeAt 8) @((& $leaseOf 1 1 ($T0 - $S10))) $bldM $ranking
+    $null -eq $nBig.MinMemGb -and (Test-JobFits $nBig $rH2).Fits -and (Test-JobFits $nBig $rH2l).Why -eq 'waits for the machine to empty'
 }
 # M2: a pinned ticket (the queue -Machine builder) holds only its own machine and takes room nowhere else
 CheckTry 'M2 pinned: a build pinned to the builder (full), aged 200 s, holds the builder and not the mini; a later shell-test is placed on the mini' {
@@ -1746,7 +1753,7 @@ $capBl = { param($machines, $free = @{}) Get-JobBlockers 'x' $machines $exCap $f
 CheckTry 'Q10c blockers: the only machine has 8 GB and keeps 6 free: the job can never be placed, and the text names the machine, its memory, its reserve and the need' {
     $r = & $capBl @($mSmall)
     $b = @($r.Blockers | Where-Object { $_.Machine -eq 'small' })[0]
-    -not $r.Placeable -and $b.Permanent -and $r.Text -eq 'small: not enough memory: 8 GB with 6 GB kept free leaves 2 GB, class x needs 6 GB'
+    -not $r.Placeable -and $b.Permanent -and $r.Text -eq 'small: not enough memory: 8 GB with 6 GB kept free leaves 2 GB, class x needs 6 GB (Jobs.Default.MemGb; set Classes.x.small.MemGb to run it there)'
 }
 CheckTry 'Q10c blockers: with a machine that has room the job is placeable, and the small one is a permanent blocker; an unknown memory is never a reason' {
     $r = & $capBl @($mSmall, $mBigW, $mNoMem)
@@ -1758,14 +1765,19 @@ CheckTry 'Q10c blockers: a machine with no MemGb in its file uses the probe''s m
     $fr = { param($gb) @{ nomem = (Get-MachineFree (& $pOf $gb) 'R' 0 $exCap $nowD $mNoMem) } }
     $four = & $capBl @($mNoMem) (& $fr 4); $big = & $capBl @($mNoMem) (& $fr 32)
     $smallFile = & $capBl @($mSmall) @{ small = (Get-MachineFree (& $pOf 64) 'R' 0 $exCap $nowD $mSmall) }
-    -not $four.Placeable -and $four.Text -eq 'nomem: not enough memory: 4 GB with 6 GB kept free leaves 0 GB, class x needs 6 GB' -and $big.Placeable -and -not $smallFile.Placeable
+    -not $four.Placeable -and $four.Text -eq 'nomem: not enough memory: 4 GB with 6 GB kept free leaves 0 GB, class x needs 6 GB (Jobs.Default.MemGb; set Classes.x.nomem.MemGb to run it there)' -and $big.Placeable -and -not $smallFile.Placeable
 }
-CheckTry 'Q10c blockers: an exclusive class without MemGb needs Jobs.Default.MemGb from an empty machine too; a Needs.MemGb above the room is clamped to the Default floor, refused as well; a Needs.MemGb the machine can hold is capable' {
-    $rk = Import-Ranking ''; $rk.Needs = @{ xcl = @{ Exclusive = $true }; xbig = @{ MemGb = 40 }; xok = @{ MemGb = 2 } }
-    $rk.Classes = @{ xcl = @{ small = @{ Run = 1 } }; xbig = @{ small = @{ Run = 1 } }; xok = @{ small = @{ Run = 1 } } }
-    $ex = Expand-RankingForMachines $rk @($mSmall)
-    $cl = Get-JobBlockers 'xcl' @($mSmall) $ex @{} @() '' @() $nowD 600; $bg = Get-JobBlockers 'xbig' @($mSmall) $ex @{} @() '' @() $nowD 600; $ok = Get-JobBlockers 'xok' @($mSmall) $ex @{} @() '' @() $nowD 600
-    -not $cl.Placeable -and $cl.Text -match 'class xcl needs 6 GB' -and -not $bg.Placeable -and $ok.Placeable
+CheckTry 'Q10c blockers: an exclusive class counts its table MemGb (else Jobs.Default.MemGb), unclamped, like any class: xcl (6) and xcl20 (20) on 8 GB, xcl30 (30) on 32 GB keeping 6 are refused with their own figure; a need the machine can hold is capable' {
+    $rk = Import-Ranking ''; $rk.Needs = @{ xcl = @{ Exclusive = $true }; xcl20 = @{ Exclusive = $true; MemGb = 20 }; xcl30 = @{ Exclusive = $true; MemGb = 30 }; xcl2 = @{ Exclusive = $true; MemGb = 2 }; xbig = @{ MemGb = 40 }; xok = @{ MemGb = 2 } }
+    $rk.Classes = @{}; foreach ($cn in $rk.Needs.Keys) { $rk.Classes[$cn] = @{ small = @{ Run = 1 }; big = @{ Run = 1 } } }
+    $ex = Expand-RankingForMachines $rk @($mSmall, $mBigW)
+    $gb = { param($cn, $m) Get-JobBlockers $cn @($m) $ex @{} @() '' @() $nowD 600 }
+    $cl = & $gb 'xcl' $mSmall; $c20 = & $gb 'xcl20' $mSmall; $c30 = & $gb 'xcl30' $mBigW; $c2 = & $gb 'xcl2' $mSmall
+    $bg = & $gb 'xbig' $mSmall; $ok = & $gb 'xok' $mSmall; $c30s = & $gb 'xcl30' $mSmall
+    -not $cl.Placeable -and $cl.Text -match 'class xcl needs 6 GB \(Jobs\.Default\.MemGb; set Classes\.xcl\.small\.MemGb to run it there\)$' -and
+        -not $c20.Placeable -and $c20.Text -match 'class xcl20 needs 20 GB \(Needs\.xcl20\.MemGb; set Classes\.xcl20\.small\.MemGb to run it there\)$' -and
+        -not $c30.Placeable -and $c30.Text -match '^big: not enough memory: 32 GB with 6 GB kept free leaves 26 GB, class xcl30 needs 30 GB' -and
+        $c2.Placeable -and -not $bg.Placeable -and $bg.Text -match 'class xbig needs 40 GB \(Needs\.xbig\.MemGb; set Classes\.xbig\.small\.MemGb to run it there\)$' -and $ok.Placeable -and -not $c30s.Placeable
 }
 CheckTry 'Q10c placement: Get-Assignments never gives the ticket the small machine, says why, and treats it as gone (not unreachable-for-others); the big machine takes it' {
     $mk = { param($m, $total) $p = [pscustomobject]@{ Ok = $true; MemTotalGb = $total; MemFreeGb = $total - 0.5; Cpus = 8; CpuPct = 1; Runners = 0; ProbeStart = $T0 }; $room = Get-MachineRoom $p @() $m $exCap
@@ -1774,6 +1786,19 @@ CheckTry 'Q10c placement: Get-Assignments never gives the ticket the small machi
     $both = Get-Assignments @((& $tkAt 'a' 0 'A' 'x')) @($sS, $sB) $exCap @('small', 'big') (& $nowAt 300)
     $only = Get-Assignments @((& $tkAt 'a' 0 'A' 'x')) @($sS) $exCap @('small') (& $nowAt 300)      # (300 s old: past the hold time, a ticket with a first choice would hold it)
     $both.Assign['a'] -eq 'big' -and $both.Why['a']['small'] -match '^not enough memory: 8 GB' -and -not $only.Assign.ContainsKey('a') -and $only.Why['a']['small'] -match 'class x needs 6 GB' -and -not $only.Hold.ContainsKey('small') -and $sS.Reachable
+}
+CheckTry 'Q11c learned: Needs.unit 1.5 GB (capable: memory less reserve is 2), learned 2.7 GB on an 8 GB Windows and a 4 GB Mac (room 1): cut to the room, Whole, not refused, and it fits the idle empty machine (it stalled for 6 h on the floor min(2.7, 6))' {
+    $mac4 = & $mach 'air' 'macos' @{ MemGb = 4 }
+    $rkL = Import-Ranking ''; $rkL.Needs = @{ unit = @{ MemGb = 1.5; Threads = 1 } }; $rkL.Classes = @{ unit = @{ small = @{ Run = 1 }; air = @{ Run = 1 } } }
+    $exL = Expand-RankingForMachines $rkL @($mSmall, $mac4)
+    $estL = @{ From = 'history'; Match = 'exact'; Runs = 7; OkRuns = 7; MemGb = 2.7; Cores = 1 }
+    $okL = $true
+    foreach ($mm in $mSmall, $mac4) {
+        $prL = [pscustomobject]@{ Ok = $true; MemTotalGb = $mm.MemGb; MemFreeGb = [double]$mm.MemGb - 0.2; Cpus = 8; CpuPct = 1; Runners = 0; ProbeStart = $T0 }
+        $capL = Get-MachineCapacity $prL $mm $exL; $nL = Get-JobNeed 'unit' $mm $exL $capL $estL
+        $okL = $okL -and $nL.Whole -and $nL.MemGb -eq 1 -and $nL.From -eq 'history' -and (Get-MemoryRefusal 'unit' $mm $exL $capL) -eq '' -and (Test-JobFits $nL (Get-MachineRoom $prL @() $mm $exL)).Fits
+    }
+    $okL
 }
 
 # ---- the queue loop with machines from a config: the fallback at once, the fail at once, the wait ----
@@ -1815,10 +1840,16 @@ CheckTry "loop: an invalid worker file reads as absent: the rest of the queue wo
 
 $script:qCalls = @()
 $code = & $runLoop 'q10small' 'x' @($mSmall) $pUp $okAttempt @{} $exCap
-CheckTry "Q10c loop: the only machine has 8 GB and keeps 6 free, class x needs 6: exit 3 at once, nothing ran, the line names the machine, its memory, its reserve and the need (exit $code)" { $code -eq 3 -and $script:qCalls.Count -eq 0 -and $script:qTurns -le 3 -and @($script:qLines | Where-Object { $_ -eq 'job: no machine can ever take class x: small: not enough memory: 8 GB with 6 GB kept free leaves 2 GB, class x needs 6 GB' }).Count -eq 1 }
+CheckTry "Q10c loop: the only machine has 8 GB and keeps 6 free, class x needs 6: exit 3 at once, nothing ran, the line names the machine, its memory, its reserve and the need (exit $code)" { $code -eq 3 -and $script:qCalls.Count -eq 0 -and $script:qTurns -le 3 -and @($script:qLines | Where-Object { $_ -eq 'job: no machine can ever take class x: small: not enough memory: 8 GB with 6 GB kept free leaves 2 GB, class x needs 6 GB (Jobs.Default.MemGb; set Classes.x.small.MemGb to run it there)' }).Count -eq 1 }
 $script:qCalls = @()
 $code = & $runLoop 'q10both' 'x' @($mSmall, $mBigW) $pUp $okAttempt @{} $exCap
 CheckTry "Q10c loop: a machine with room beside the small one takes the job, the small one is never asked (calls: $($script:qCalls -join ','), exit $code)" { $code -eq 0 -and ($script:qCalls -join ',') -eq 'big' }
+# Q11c, through the loop: class y needs 2 GB, the 8 GB machine keeping 6 free has memory less reserve = 2 (capable) and room 1 (Whole): on an idle machine whose probe shows 7 GB free it runs, not "full: 1 GB free, needs 2"
+$script:qCalls = @()
+$rkY = Import-Ranking ''; $rkY.Needs = @{ y = @{ MemGb = 2; Threads = 1 } }; $rkY.Classes = @{ y = @{ small = @{ Run = 1; Sync = 0; Cold = 0 } } }
+$exY = Expand-RankingForMachines $rkY @($mSmall)
+$code = & $runLoop 'q11whole' 'y' @($mSmall) { $r = & $pUp; $r.MemFreeGb = 7; $r } $okAttempt @{} $exY
+CheckTry "Q11c loop: a need at the room of an 8 GB machine (2 GB, room 1) runs on the idle empty machine (7 GB free), it does not wait for a floor (calls: $($script:qCalls -join ','), exit $code)" { $code -eq 0 -and ($script:qCalls -join ',') -eq 'small' -and $script:qTurns -le 20 }
 
 $script:qCalls = @()
 $code = & $runLoop 'win' 'window' (& $mcSet @('mini')) $pUp $okAttempt
@@ -2072,7 +2103,7 @@ CheckTry 'needs table: the raw value with its key and the metric: the machine''s
 }
 CheckTry 'needs table: an Exclusive class has no value and says "whole machine" (not Get-JobNeed''s floor); the dispatcher and a machine the files do not know have no value and no key' {
     $ex = Get-NeedTableEntry 'c-excl' $mMini $ntRank; $dsp = Get-NeedTableEntry 'c-over' $mDesk $ntRank; $none = Get-NeedTableEntry 'c-over' $null $ntRank
-    $ex.Gb -eq $null -and $ex.Key -eq 'whole machine' -and $ex.Whole -and $ex.Metric -eq 'rss' -and $dsp.Gb -eq $null -and $dsp.Key -eq '-' -and $none.Gb -eq $null -and $none.Key -eq '-' -and $none.Metric -eq '-' -and (Get-JobNeed 'c-excl' $mMini $ntRank).MinMemGb -eq 12
+    $ex.Gb -eq $null -and $ex.Key -eq 'whole machine' -and $ex.Whole -and $ex.Metric -eq 'rss' -and $dsp.Gb -eq $null -and $dsp.Key -eq '-' -and $none.Gb -eq $null -and $none.Key -eq '-' -and $none.Metric -eq '-' -and (Get-JobNeed 'c-excl' $mMini $ntRank).Exclusive
 }
 
 # ---- the guard of the queue's own self test ----
@@ -2113,14 +2144,14 @@ CheckTry 'threads: Threads = 2 is 2 on 28 and on 10 CPUs; Threads beats Share (i
         (& $n 'half' $c28).Threads -eq 14 -and (& $n 'half' $c10).Threads -eq 5 -and (& $n 'ovr' $c28).Threads -eq 14 -and (& $n 'ovs' $c28).Threads -eq 3 -and $dEx.Threads -eq 28 -and $dSh.Threads -eq 4 -and
         (& $n 't2' $c28).Grant -eq 2 -and -not (& $n 't2' $c28).Whole
 }
-CheckTry 'threads: the built-in Jobs.Default (and a Default with no thread key) is 6 GB and 2 threads whatever the CPUs; a class with no Needs entry takes it; DefaultClass names a class with Threads = 2; an Exclusive class is unchanged (the whole machine, floor = its MemGb); Threads above the CPUs is capped at them' {
+CheckTry 'threads: the built-in Jobs.Default (and a Default with no thread key) is 6 GB and 2 threads whatever the CPUs; a class with no Needs entry takes it; DefaultClass names a class with Threads = 2; an Exclusive class is unchanged (the whole machine); Threads above the CPUs is capped at them' {
     $c28 = @{ Cpus = 28; MemGb = 64; KeepFreeGb = 2 }; $c10 = @{ Cpus = 10; MemGb = 64; KeepFreeGb = 2 }; $c8 = @{ Cpus = 8; MemGb = 16; KeepFreeGb = 2 }
     $dr = Import-Ranking; $dr.Needs['other'] = @{ MemGb = 6; Threads = 2 }; $dr.Needs['x'] = @{ Exclusive = $true; MemGb = 12 }; $dr.Needs['w'] = @{ MemGb = 4; Threads = 64 }; $dr.DefaultClass = 'other'
     $nm = Get-JobNeed 'nothing' $mBuilder $dr $c28; $nm12 = Get-JobNeed 'nothing' $mBuilder $dr $c10; $oc = Get-JobNeed (Get-JobClass @('make') $dr).Class $mBuilder $dr $c28
     $noThr = Get-JobNeed 'nothing' $mBuilder @{ Jobs = @{ Default = @{ MemGb = 3 } }; Needs = @{}; Classes = @{}; Free = @{ MinFreeMemGb = 8 } } $c10
     $x = Get-JobNeed 'x' $mBuilder $dr $c28; $w = Get-JobNeed 'w' $mBuilder $dr $c8
     $nm.MemGb -eq 6 -and $nm.Threads -eq 2 -and $nm12.Threads -eq 2 -and $nm.From -eq 'default' -and $oc.MemGb -eq 6 -and $oc.Threads -eq 2 -and $noThr.MemGb -eq 3 -and $noThr.Threads -eq 2 -and
-        $x.Exclusive -and $x.Threads -eq 28 -and $x.MemGb -eq 64 -and $x.MinMemGb -eq 12 -and -not $w.Exclusive -and $w.Threads -eq 8 -and -not $w.Whole -and $w.MinMemGb -eq 4 -and $w.MemGb -eq 4
+        $x.Exclusive -and $x.Threads -eq 28 -and $x.MemGb -eq 64 -and -not $w.Exclusive -and $w.Threads -eq 8 -and -not $w.Whole -and $w.MemGb -eq 4
 }
 CheckTry 'threads (QH M2): a class with no Needs entry reserves AND is granted Jobs.Default''s 2 threads (Get-NeedGrant), and with the cargo preset Get-RankingWarnings says so; a Needs entry or a thread setting of the class''s own does not warn; no preset, no warning' {
     $c28 = @{ Cpus = 28; MemGb = 64; KeepFreeGb = 2 }
@@ -2235,8 +2266,8 @@ $lp = { param([hashtable]$o = @{}) $b = @{ Ok = $true; MemFreeGb = 28; CpuPct = 
 $ru = { param($id, $mem, $peak, $cores, $sec = 150) @{ Id = $id; MemMb = $mem; PeakMb = $peak; Cores30 = $cores; RunSec = $sec } }
 $ll = { param($mem, $thr, $adm, $run = '', $from = 'class', $ex = $false, $runs = 0) [pscustomobject]@{ pid = 1; memGb = $mem; threads = $thr; exclusive = $ex; admitted = $adm; class = ''; run = $run; from = $from; runs = $runs } }
 $near = { param($a, $b) [Math]::Abs([double]$a - [double]$b) -lt 1e-6 }
-$needS = @{ MemGb = 1; MinMemGb = 1; Threads = 1; Exclusive = $false; Whole = $false }
-$needS0 = @{ MemGb = 1; MinMemGb = 1; Threads = 0; Exclusive = $false; Whole = $false }      # (no threads asked: the CPU gate is under test, and at 97 % of 16 CPUs no thread is left)
+$needS = @{ MemGb = 1; Threads = 1; Exclusive = $false; Whole = $false }
+$needS0 = @{ MemGb = 1; Threads = 0; Exclusive = $false; Whole = $false }      # (no threads asked: the CPU gate is under test, and at 97 % of 16 CPUs no thread is left)
 
 # 5.1: the effective reservation of a running job, case by case (R = 6 GB, 8 threads)
 $ef = { param($mem, $thr, $u, $learned, $rk = $ranking) Get-EffectiveReservation $mem $thr $u $learned $rk }
@@ -2553,7 +2584,7 @@ CheckTry 'N1: a process whose ranking has no such class steps the duty cycle for
     $late = & $lookB $dN 40 906 $tk $rkB -ps 902
     (Read-ExclusiveDuty $dN).Empty.ContainsKey('builder') -and -not (Test-Path (Join-Path $dO 'exclusive-duty.json')) -and $early.Hold -and -not $early.T2 -and (Read-ExclusiveDuty $dN).Backoff.ContainsKey('builder') -and -not $late.Hold -and $late.T2 }
 CheckTry 'N3: a need for the whole machine (no exclusive class) beside a run no lease explains keeps no hold, the other jobs fit around the orphan and its wait is unbounded, so a Split entry opens; with a job of ours there (no orphan) it holds as before' {
-    $rkW = & $rkCopy $ranking; $rkW.Needs['big'] = @{ MemGb = 40 }; $rkW.Classes['big'] = @{ builder = @{ Run = 300; Sync = 3 }; desktop = @{ Run = 100; Sync = 0; Split = $true } }
+    $rkW = & $rkCopy $ranking; $rkW.Needs['big'] = @{ MemGb = 26 }; $rkW.Classes['big'] = @{ builder = @{ Run = 300; Sync = 3 }; desktop = @{ Run = 100; Sync = 0; Split = $true } }
     $nBig = Get-JobNeed 'big' $bldM $rkW
     $tk = @((& $tkN 'W' -1000 'big'), (& $tkN 'S' -5 'stress' @('builder')))
     $stO = & $stN $rkW $bldM $true 0 1; $stJ = & $stN $rkW $bldM $true 1 0
@@ -2769,7 +2800,7 @@ CheckTry 'duty (M1): a hand-made room with no ExclusiveDuty, and a need with no 
     $loud = @{} + $room2; $loud.CpuPct = 45.0
     $busy = @{} + $room2; $busy.Jobs = 1
     $txt = 'cpu 41 % on the empty machine for 10 min: other jobs run for 30 min, then it holds again'
-    (Test-JobFits $nTim $room).Fits -and (Test-JobFits $nTim $room2).Fits -and -not (Test-JobFits $nTim $loud).Fits -and (Test-JobFits $nTim $loud).Why -eq $txt -and -not (Test-JobFits $nTim $busy).Fits -and (Test-JobFits $nTim $busy).Why -eq $txt -and (Test-JobFits @{ MemGb = 1; MinMemGb = 1; Threads = 1; Exclusive = $true; Whole = $true } $room2).Fits -and (Test-NeedHeldByForeignLoad $nTim $room2 0) -and -not (Test-NeedHeldByForeignLoad $nTim $room 0) }
+    (Test-JobFits $nTim $room).Fits -and (Test-JobFits $nTim $room2).Fits -and -not (Test-JobFits $nTim $loud).Fits -and (Test-JobFits $nTim $loud).Why -eq $txt -and -not (Test-JobFits $nTim $busy).Fits -and (Test-JobFits $nTim $busy).Why -eq $txt -and (Test-JobFits @{ MemGb = 1; Threads = 1; Exclusive = $true; Whole = $true } $room2).Fits -and (Test-NeedHeldByForeignLoad $nTim $room2 0) -and -not (Test-NeedHeldByForeignLoad $nTim $room 0) }
 CheckTry 'duty: Get-JobNeed gives an exclusive need its class (the room keeps the duty cycle per class); the need of a shared class has none' {
     $nTim.Class -eq 'timing' -and -not $needS.ContainsKey('Class') -and -not (Get-JobNeed 'test' $bldM $ranking).ContainsKey('Class') }
 CheckTry 'duty: the tail of a job that ended (50 % for 150 s, then 5 %) costs the wait for the tail, not the hold: refused with the CPU, held, no back-off, then admitted' {
@@ -2785,7 +2816,7 @@ CheckTry 'room (F3): a seen lease older than RampSeconds whose run has no line y
     $pr = & $lp @{ MemFreeGb = 20; CommitFreeGb = 30; CpuPct = 3; Runners = 1 }
     $wait = Get-MachineRoom $pr @(& $ll 10 4 $old200 'r-wait') $bldM $ranking
     $noRun = Get-MachineRoom $pr @(& $ll 10 4 $old200 '') $bldM $ranking
-    $n10 = @{ MemGb = 10; MinMemGb = 10; Threads = 4; Exclusive = $false; Whole = $false; From = 'class'; Runs = 0 }
+    $n10 = @{ MemGb = 10; Threads = 4; Exclusive = $false; Whole = $false; From = 'class'; Runs = 0 }
     [Math]::Abs($wait.MemGb - 4) -lt 1e-6 -and -not (Test-JobFits $n10 $wait).Fits -and [Math]::Abs($noRun.MemGb - 14) -lt 1e-6 -and (Test-JobFits $n10 $noRun).Fits
 }
 CheckTry 'room (F3): the same lease once its run has a line counts only what the line leaves of the reservation (the run uses 9 of 10 GB: the room is well over the 4 GB of the line-less lease)' {
@@ -2844,7 +2875,7 @@ CheckTry 'orphans: two runs with 0.5 GB and 1 core sampled reserve 2 x 0.575 GB 
     $m6 = & $dyn 'builder' 32 16 6 6 8
     $s = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 2; Runs = $o2 }) @() $m6 $ranking
     $u = Get-MachineRoom (& $lp @{ MemFreeGb = 40; Runners = 2 }) @() $m6 $ranking
-    $job = @{ MemGb = 1; MinMemGb = 1; Threads = 2; Exclusive = $false; Whole = $false }
+    $job = @{ MemGb = 1; Threads = 2; Exclusive = $false; Whole = $false }
     (& $near $s.MemGb 24.85) -and $s.Threads -eq 12 -and $s.Orphans -eq 2 -and $s.Jobs -eq 2 -and (Test-JobFits $job $s).Fits -and -not (Test-JobFits $job $u).Fits -and
         (& { $room = @{} + $s; $ok = $true; 1..4 | ForEach-Object { if (-not (Test-JobFits $job $room).Fits) { $ok = $false }; $room.MemGb -= 1; $room.Threads -= 2; $room.Jobs++ }; $ok }) }
 CheckTry 'orphans: one sampled and one not: 0.575 + 6 GB and 2 + 8 threads (32 - 6 - 6.575 = 19.425 GB, 6 threads)' {
@@ -2966,7 +2997,7 @@ CheckTry 'parity: Get-TicketNeed with an empty store, or with no store, is Get-J
     $bad = @()
     foreach ($cls in 'test', 'build', 'portable', 'gate', 'timing', 'no-such-class') { foreach ($m in $bldM, $miniM, $deskM) {
         $a = Get-JobNeed $cls $m $ranking; $b = Get-TicketNeed ([pscustomobject]@{ Id = 'x'; Class = $cls; Command = 'cargo test' }) $m $rkE; $c = Get-TicketNeed ([pscustomobject]@{ Id = 'x'; Class = $cls; Command = 'cargo test' }) $m $ranking
-        foreach ($k in 'MemGb', 'MinMemGb', 'Threads', 'Exclusive', 'Whole') { if ("$($a[$k])" -ne "$($b[$k])" -or "$($a[$k])" -ne "$($c[$k])") { $bad += "$cls/$($m.Name) $k" } }
+        foreach ($k in 'MemGb', 'Threads', 'Exclusive', 'Whole') { if ("$($a[$k])" -ne "$($b[$k])" -or "$($a[$k])" -ne "$($c[$k])") { $bad += "$cls/$($m.Name) $k" } }
         if ($a.Grant -ne $a.Threads -or $b.From -eq 'history') { $bad += "$cls/$($m.Name) grant/from" } } }
     $bad.Count -eq 0 }
 CheckTry 'parity: Get-Assignments with an empty store assigns and says the same as with none (a mix of classes on the builder and the dispatcher)' {
@@ -3033,7 +3064,7 @@ CheckTry 'admit (MA 3): the room counts only leases of a size that is not known 
     $h.Admitted -eq 0 -and (Test-JobFits $needS $h).Fits -and $m.Admitted -eq 2 -and -not (Test-JobFits $needS $m).Fits -and $o.Admitted -eq 2 -and -not (Test-JobFits $needS $o).Fits }
 CheckTry 'admit (MA 3): a job of known size is not refused by the limit after two first runs (a 1 GB need from 3 runs fits; the same need from 2 runs is refused); the Test-NeedKnown rule: history and 3 runs' {
     $m = Get-MachineRoom (& $lp) @((& $ll 1 1 ($T0 + 1 * $S10) 'a' 'class'), (& $ll 1 1 ($T0 + 2 * $S10) 'b' 'class')) $bld8 $ranking
-    $known = @{ MemGb = 1; MinMemGb = 1; Threads = 1; Exclusive = $false; Whole = $false; From = 'history'; Runs = 3 }; $two = @{} + $known; $two.Runs = 2; $cls = @{} + $known; $cls.From = 'class'
+    $known = @{ MemGb = 1; Threads = 1; Exclusive = $false; Whole = $false; From = 'history'; Runs = 3 }; $two = @{} + $known; $two.Runs = 2; $cls = @{} + $known; $cls.From = 'class'
     (Test-JobFits $known $m).Fits -and (Test-JobFits $two $m).Why -eq 'full: 2 jobs since the last probe' -and -not (Test-JobFits $cls $m).Fits -and (Test-NeedKnown 'history' 3) -and (Test-NeedKnown 'history' '5') -and -not (Test-NeedKnown 'history' 2) -and -not (Test-NeedKnown 'class' 9) -and -not (Test-NeedKnown 'history' $null) }
 $tblPR = @{} + $ranking.Classes['script-test']; $tblPR['builder'] = @{} + $tblPR['builder']; $tblPR['builder'].Checkout = 'per-run'
 $rkPR = @{} + $ranking; $rkPR.Classes = @{} + $ranking.Classes; $rkPR.Classes['script-test'] = $tblPR
