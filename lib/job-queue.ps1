@@ -553,17 +553,18 @@ function Get-DutyStaleSeconds { 120 }
 # (the empty time, the back-off and its `Clamped` stamp) moves by it, both ways, before the stale and clamp rules: what was left of a back-off stays what was left, an empty time keeps its age. A process
 # that was not looking (no look, or the last one 2 minutes ago or more) has no measure and keeps the rules for a record it cannot explain (a stamp ahead of the clock is cut to its length from now, a
 # large step restarts the empty time once). The look is per machine: $script:DutyClockLook[machine] = @{ ClockT; MonoT; Gen }. Every process of the jobs folder measures the same step, so a record carries
-# a generation per machine (`Gen` in the file): a process shifts only while the generation it saw at its last look is still the file's, and counts it up (the process that comes second finds it moved).
+# a generation per machine (`Gen` in the file): a process shifts only while the generation it saw at its last look is still the file's (equal), and gives the machine a fresh one (the process that comes second finds it moved). The look takes the file's generation only after the file was written.
 # $script:DutyClockLookOn = $false turns the measure off (the tests of the rules for a process that was not looking).
 $script:DutyClockLook = @{}
 $script:DutyClockLookOn = $true
 # ($script:DutyMonoTicks: the tests' simulated Stopwatch, in ticks; $null = the real one)
 function Get-DutyMonoT { if ($null -ne $script:DutyMonoTicks) { return [long]$script:DutyMonoTicks }; [long]([Diagnostics.Stopwatch]::GetTimestamp() / [double][Diagnostics.Stopwatch]::Frequency * 1e7) }
 # machine -> @{ T (the step in ticks, 0 = none or not measured); Gen (the generation seen at the last look) }; this is the look: it is refreshed for every machine named.
-function Get-DutyClockSteps([string[]]$machines, [long]$nowT) {
+# $monoT: the Stopwatch as read where $nowT was (Invoke-JobQueue reads both at the round's start, before the probes); none given = read now.
+function Get-DutyClockSteps([string[]]$machines, [long]$nowT, $monoT = $null) {
     $steps = @{}
     if (-not $script:DutyClockLookOn) { return $steps }
-    $mono = Get-DutyMonoT; $slackT = [long]((Get-DutySlackSeconds) * 1e7)
+    $mono = $(if ($null -ne $monoT) { [long]$monoT } else { Get-DutyMonoT }); $slackT = [long]((Get-DutySlackSeconds) * 1e7)
     foreach ($n in @($machines)) {
         $lk = $script:DutyClockLook["$n"]; $t = [long]0; $gen = [long]0
         if ($lk) {
@@ -672,11 +673,12 @@ function Step-ExclusiveDuty($rec, [object[]]$states, [object[]]$pairs, $Ranking,
     if ($rec.Gen -isnot [hashtable]) { $rec.Gen = @{} }
     foreach ($mn in @($steps.Keys)) {
         $stp = [long]$steps[$mn].T
-        if ($stp -ne 0 -and [long]$rec.Gen[$mn] -le [long]$steps[$mn].Gen) {
+        if ($stp -ne 0 -and [long]$rec.Gen[$mn] -eq [long]$steps[$mn].Gen) {
             $em0 = $rec.Empty[$mn]; $bo0 = $rec.Backoff[$mn]
             if ($em0) { $em0.Since = [long]$em0.Since + $stp; $em0.Seen = [long]$em0.Seen + $stp }
             if ($bo0) { $bo0.Until = [long]$bo0.Until + $stp; if ([long]$bo0.Clamped -gt 0) { $bo0.Clamped = [long]$bo0.Clamped + $stp } }
-            if ($em0 -or $bo0) { $rec.Gen[$mn] = [long]$rec.Gen[$mn] + 1; $changed = $true }
+            # (a fresh value, never a count: the file goes when no record is left and its generation with it, and a count that starts again would meet the one another process still has from before)
+            if ($em0 -or $bo0) { $rec.Gen[$mn] = [long](Get-Random -Minimum 1 -Maximum 1000000000000000000); $changed = $true }
         }
         if ($script:DutyClockLook.ContainsKey("$mn")) { $script:DutyClockLook["$mn"].Gen = [long]$rec.Gen[$mn] }
     }
@@ -760,7 +762,12 @@ function Set-RoomExclusiveDuty($room, $rec, [string]$machine, [string[]]$classes
 }
 # The round's look at the duty cycle (Invoke-JobQueue): steps the state file with the machines' rooms and puts the answer on each room. A process with no waiting exclusive ticket changes only the records
 # nobody looks after (Step-ExclusiveDuty); the file goes when nothing is left. Never throws on a file it cannot use.
-function Update-ExclusiveDuty([string]$dir, [object[]]$states, [object[]]$tickets, $Ranking, [long]$nowT) {
+# $monoT: the Stopwatch as read with $nowT (Get-DutyClockSteps); none given = read now.
+# The look keeps the generation the FILE has (Set-DutyLookGen): Step-ExclusiveDuty puts its own local one there, which stands only when the write below succeeds.
+function Set-DutyLookGen($gens, $steps) {
+    foreach ($mn in @($steps.Keys)) { if ($script:DutyClockLook.ContainsKey("$mn")) { $script:DutyClockLook["$mn"].Gen = [long]$gens["$mn"] } }
+}
+function Update-ExclusiveDuty([string]$dir, [object[]]$states, [object[]]$tickets, $Ranking, [long]$nowT, $monoT = $null) {
     $classes = @(Get-WaitingExclusiveClasses $tickets $Ranking)
     # the waiting tickets that carry their hold (Get-TicketCarriedOrder: not one older than the max wait): whatever this ranking says of their class, every process that holds a machine for them also steps
     # its duty cycle, so a ticket whose own process is stuck or gone (a blocked console, a suspended process, a ticket made by hand with a live pid) cannot hold a machine for ever with nobody to start a back-off
@@ -769,23 +776,29 @@ function Update-ExclusiveDuty([string]$dir, [object[]]$states, [object[]]$ticket
     if (-not $classes.Count -and -not $carried.Count -and -not (Test-Path -LiteralPath $path)) { return }
     $pairs = @(); foreach ($s in @($states)) { foreach ($cls in $classes) { if ($Ranking.Classes[$cls] -is [hashtable] -and $Ranking.Classes[$cls].ContainsKey("$($s.Name)")) { $pairs += [pscustomobject]@{ Machine = "$($s.Name)"; Class = $cls } } } }
     foreach ($t in $carried) { foreach ($n in @(Get-TicketCarriedOrder $t $Ranking $nowT)) { if (@($states | Where-Object { "$($_.Name)" -eq $n }).Count) { $pairs += [pscustomobject]@{ Machine = "$n"; Class = "$($t.Class)" } } } }
-    $steps = Get-DutyClockSteps @($states | ForEach-Object { "$($_.Name)" }) $nowT      # (once per round: the step is the same for the look under the lock)
+    $steps = Get-DutyClockSteps @($states | ForEach-Object { "$($_.Name)" }) $nowT $monoT      # (once per round: the step is the same for the look under the lock)
     $rec = Read-ExclusiveDuty $dir
+    $fileGen = @{} + $rec.Gen
     $ch = Step-ExclusiveDuty $rec $states $pairs $Ranking $nowT (Get-DutyLastAdmitted $dir $rec $nowT) $steps
     if ($ch) {
+        $saved = $false
         $lock = $null
         try { $lock = New-Object IO.FileStream (Join-Path $dir 'exclusive-duty.lock'), 'OpenOrCreate', 'ReadWrite', 'None' } catch { $lock = $null }
         if ($lock) {
             try {
                 # read again under the lock and step again: the other processes' changes are not lost
                 $rec = Read-ExclusiveDuty $dir
+                $fileGen = @{} + $rec.Gen
                 [void](Step-ExclusiveDuty $rec $states $pairs $Ranking $nowT (Get-DutyLastAdmitted $dir $rec $nowT) $steps)
                 try {
-                    if ($rec.Empty.Count -eq 0 -and $rec.Backoff.Count -eq 0) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue } else { Write-ExclusiveDuty $dir $rec }
+                    if ($rec.Empty.Count -eq 0 -and $rec.Backoff.Count -eq 0) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue; Set-DutyLookGen @{} $steps } else { Write-ExclusiveDuty $dir $rec }
+                    $saved = $true
                     $script:DutyWriteError = ''
                 } catch { Write-DutyWriteFailure $path $_ }
             } finally { $lock.Dispose() }
         }
+        # no lock, or a write that failed: the file still has the generation it had, and the look keeps that one (not the local shift's)
+        if (-not $saved) { Set-DutyLookGen $fileGen $steps }
     }
     foreach ($s in @($states)) { Set-RoomExclusiveDuty $s.Room $rec "$($s.Name)" $classes $Ranking $nowT }
 }
@@ -1097,6 +1110,7 @@ function Invoke-JobQueue([hashtable]$c) {
                 try { Save-Ticket $dir $ticket } catch { & $stateFail $_; return 3 }
             }
             $now = & $c.Now
+            $monoNow = Get-DutyMonoT      # (the Stopwatch beside the clock: the probes below take minutes when a worker stalls, and that time is no clock step: Get-DutyClockSteps)
             # the machines as they are now: a disabled or invalid machine is absent (its classes fall back to the dispatcher at once), a disable that ran out is over
             $all = if ($c.MachinesNow) { @(& $c.MachinesNow $now $reloadNow) } else { @($c.Machines) }
             $reloadNow = $false
@@ -1172,7 +1186,7 @@ function Invoke-JobQueue([hashtable]$c) {
                 $states += $mstate
             }
             # the duty cycle of an exclusive class (Update-ExclusiveDuty): the empty times and the back-offs of the machines, put on their rooms. A state file it cannot use is no back-off: the hold stays, which the max wait bounds.
-            try { Update-ExclusiveDuty $dir $states $tickets $c.Ranking $nowT }
+            try { Update-ExclusiveDuty $dir $states $tickets $c.Ranking $nowT $monoNow }
             catch { if (-not $dutyWarned) { $dutyWarned = $true; Write-StateWarning "the exclusive duty cycle's state file cannot be used: $(Format-MqOneLine $_.Exception.Message)" } }
             # the machines placement may use this round: enabled, and not blocked for good by their probe (a busy flag with no end): the others are absent, so a class's Fallback or Split
             # dispatcher entry takes over at once. From the SHARED view ($fs, no toolchain rule of this dispatcher's): `$names` serves every ticket of the round, and the tickets of other

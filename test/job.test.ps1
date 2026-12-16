@@ -2573,12 +2573,51 @@ CheckTry 'duty (Q8e L1): a process that was looking measures a clock step by its
         $recN = @{ Empty = @{}; Backoff = @{ builder = @{ Until = $real + 1800 * $S10; Cpu = 80.0; Len = 1800.0; Orphan = $false; Clamped = [long]0 } } }
         [void](Step-ExclusiveDuty $recN @($st) $pairs $rk $tb); $lN = & $left $recN $tb
         $script:DutyClockLook = @{}
-        [Math]::Abs($l1 - 1200) -lt 1 -and [Math]::Abs($l2 - 1200) -lt 1 -and $genA -eq 1 -and [Math]::Abs($lA - 1200) -lt 1 -and [Math]::Abs($lB - 1200) -lt 1 -and [Math]::Abs($lN - 1800) -lt 1 -and $recN.Backoff.builder.Clamped -eq $tb
+        [Math]::Abs($l1 - 1200) -lt 1 -and [Math]::Abs($l2 - 1200) -lt 1 -and $genA -gt 0 -and [Math]::Abs($lA - 1200) -lt 1 -and [Math]::Abs($lB - 1200) -lt 1 -and [Math]::Abs($lN - 1800) -lt 1 -and $recN.Backoff.builder.Clamped -eq $tb
     } finally { $script:DutyClockLookOn = $false; $script:DutyClockLook = @{} } }
 CheckTry 'duty (Q8e L1): the generation is in the file (Gen), read back, and a file without it reads as none' {
     $d = & $dutyDir; Write-ExclusiveDuty $d @{ Empty = @{ builder = @{ Since = [long]$T0; Seen = [long]$T0 } }; Backoff = @{}; Gen = @{ builder = [long]3 } }
     $r = Read-ExclusiveDuty $d; $d2 = & $dutyDir; Write-ExclusiveDuty $d2 @{ Empty = @{ builder = @{ Since = [long]$T0; Seen = [long]$T0 } }; Backoff = @{} }
     $r.Gen['builder'] -eq 3 -and (Read-ExclusiveDuty $d2).Gen.Count -eq 0 }
+# Q9e G1: two processes (A, B: each its own look) measure one clock step; the file goes when the machine gets busy (no record left, its Gen with it) and is made again: the step is shifted once, not twice
+# (the counted generation began again at 1 and met the 1 that B still had from before; compared with <= a smaller one shifted as well)
+CheckTry 'duty (Q9e G1): a clock step that two processes measure is shifted once when the duty file was removed (no record left) and made again between their looks (the empty time is 15 s old, not 315 s)' {
+    $script:DutyClockLookOn = $true
+    try {
+        $d = & $dutyDir; $looks = @{ A = @{}; B = @{} }; $off = [long]0; $mono0 = [long]$T0 + 1000 * $S10
+        $round = { param([string]$who, [double]$t, $leases = @())
+            $script:DutyClockLook = $looks[$who]; $script:DutyMonoTicks = $mono0 + [long]($t * $S10); $now = [long]($T0 + [long]($t * $S10) + $off)
+            $st = & $stateOf $bldM (& $lp @{ CpuPct = 80; ProbeStart = $now }) @($leases)
+            Update-ExclusiveDuty $d @($st) $tkTim2 $ranking $now
+            $looks[$who] = $script:DutyClockLook; $now }
+        [void](& $round 'A' 0); [void](& $round 'B' 5)
+        $off = [long](-300 * $S10)                                  # step 1: back 300 s
+        [void](& $round 'A' 15); [void](& $round 'B' 20); [void](& $round 'B' 25)
+        [void](& $round 'A' 30 @(& $ll 2 8 $old200 'ra'))           # the machine is busy: no record left, the file goes
+        $gone = -not (Test-Path (Join-Path $d 'exclusive-duty.json'))
+        [void](& $round 'A' 35)                                     # empty again: a new empty time
+        $off = [long](-600 * $S10)                                  # step 2: back 300 s more
+        [void](& $round 'A' 45)                                     # A measures it and shifts
+        $nowB = & $round 'B' 50                                     # B measured the same step: the file is shifted already
+        $em = (Read-ExclusiveDuty $d).Empty['builder']; $age = ($nowB - [long]$em.Since) / $S10
+        $gone -and [Math]::Abs($age - 15) -lt 2
+    } finally { $script:DutyClockLookOn = $false; $script:DutyClockLook = @{}; $script:DutyMonoTicks = $null } }
+# the look takes the file's generation only after the file was written: a round whose write was skipped (the lock busy) shifted its local copy only, and keeps the generation the file has
+CheckTry 'duty (Q9e G1): a round that could not write the duty file (the lock is busy) leaves the generation in its look as the file has it (it took the local shift''s)' {
+    $script:DutyClockLookOn = $true
+    try {
+        $d = & $dutyDir; $script:DutyClockLook = @{}; $mono0 = [long]$T0 + 1000 * $S10; $off = [long]0
+        $round = { param([double]$t)
+            $script:DutyMonoTicks = $mono0 + [long]($t * $S10); $now = [long]($T0 + [long]($t * $S10) + $off)
+            Update-ExclusiveDuty $d @((& $stateOf $bldM (& $lp @{ CpuPct = 80; ProbeStart = $now }) @())) $tkTim2 $ranking $now }
+        & $round 0; $off = [long](-300 * $S10)
+        $lock = New-Object IO.FileStream (Join-Path $d 'exclusive-duty.lock'), 'OpenOrCreate', 'ReadWrite', 'None'
+        try { & $round 10 } finally { $lock.Dispose() }
+        $busyGen = [long]$script:DutyClockLook['builder'].Gen; $fileGen = (Read-ExclusiveDuty $d).Gen.Count
+        $off = [long](-600 * $S10); & $round 20      # (a second step, now the file can be written: this one is shifted, and the look has the generation written)
+        $rec = Read-ExclusiveDuty $d
+        $busyGen -eq 0 -and $fileGen -eq 0 -and $rec.Gen['builder'] -gt 0 -and [long]$script:DutyClockLook['builder'].Gen -eq [long]$rec.Gen['builder']
+    } finally { $script:DutyClockLookOn = $false; $script:DutyClockLook = @{}; $script:DutyMonoTicks = $null } }
 CheckTry 'carried (Q7e): a ticket that is already running (it holds a lease) is no waiting carried ticket: it makes no duty file; a waiting one does' {
     $dR = & $dutyDir; $dW = & $dutyDir
     $run = & $tkCarry 't1' 0 'wt'; $run | Add-Member -NotePropertyName Running -NotePropertyValue $true

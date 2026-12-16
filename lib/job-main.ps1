@@ -505,9 +505,10 @@ function Invoke-JobPrune($S) {
         }
         if ($summaryFile) { Write-AtomicText $summaryFile ($sum | ConvertTo-Json -Compress) }
     }
-    # housekeeping of the shared state: old probe files, and the stamps of the automatic prune (prune-<machine>-<8 hex>.json) of clones that were moved or deleted (a live clone's is written at least daily)
+    # housekeeping of the shared state: old probe files, and the stamps of the automatic prune (prune-<machine>-<8 hex>.json) of clones that were moved or deleted (a stamp is kept for 30 days, or twice EveryHours when that is longer: a live clone is pruned about every EveryHours, and a stamp that goes early makes the next job prune at once)
+    $stampKeepHours = [Math]::Min(87600.0, [Math]::Max(720.0, 2 * (Get-PruneConfig $S.Ranking).EveryHours))      # (10 years at most: AddHours throws past the date range)
     Get-ChildItem $S.Dir -Filter 'probe-*.json' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } | Remove-Item -Force -ErrorAction SilentlyContinue
-    Get-ChildItem $S.Dir -Filter 'prune-*.json' -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^prune-.+-[0-9a-f]{8}\.json$' -and $_.LastWriteTime -lt (Get-Date).AddDays(-30) } | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem $S.Dir -Filter 'prune-*.json' -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^prune-.+-[0-9a-f]{8}\.json$' -and $_.LastWriteTime -lt (Get-Date).AddHours(-$stampKeepHours) } | Remove-Item -Force -ErrorAction SilentlyContinue
     if ($bad) { 3 } else { 0 }
 }
 
