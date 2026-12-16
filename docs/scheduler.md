@@ -125,7 +125,7 @@ beside one it keeps **no hold** (`Test-NeedHeldByForeignLoad`: the other jobs fi
 
   **The ticket carries its hold.** The hold used to be worked out from the ranking of each waiting process, so another project's process (a ranking with no such class: `Get-FirstChoice` was `$null`) never kept the machine free for the exclusive ticket and
   filled it for ever (the exclusive job was admitted 2 times in 6000 s against 8 with one ranking). The ticket of an exclusive class now has `Exclusive = $true`, `FirstChoice = <machine>` and `HoldOrder = [<machine>, ...]` (`New-Ticket`: the class's machines by Run + Sync, lowest first, among the entries that are no
-  Fallback or Split, within `-Machine`; none for `-Local`). **Every** process that reads such a ticket (`Get-TicketHoldOrder`), the queuing one included, holds for it the first machine of its `HoldOrder` that is free, reachable, not dropped by the ticket, within its `-Machine` pins and not refused for its toolchain,
+  Fallback or Split, within `-Machine`; none for `-Local`; a machine the class can never use is left out when the ticket is made: its memory under the class's need, known from the machines file's `MemGb` or else from the cached probe, or a toolchain that differs in a probe no older than 2 minutes). **Every** process that reads such a ticket (`Get-TicketHoldOrder`), the queuing one included, holds for it the first machine of its `HoldOrder` that is free, reachable, not dropped by the ticket, within its `-Machine` pins and not refused for its toolchain,
   whatever its own ranking says of the class (a ranking that is recomputed every round, or another project's that ranks the machines otherwise, would hold another machine and fill the one the ticket drains: all of them hold the same one; a ticket with only `FirstChoice` is a one-entry order). A reader's wait estimates count the held ticket
   on that machine too (`Test-TicketLeansOn`). The jump rules are the same (a short job may jump a drain, never the empty machine); the hold is let go while the machine's back-off stands (`MachineBackoff` of the room, read from
   `exclusive-duty.json` by every process whatever its classes, also in the admission's own look) and comes back when it ends. A ticket of an older version without the fields works as before.
@@ -301,7 +301,7 @@ for ever. `Get-JobBlockers` decides, each round, before and after the probes.
 job, a hold), a maintenance window, a disable that ends within the give-up window.
 
 A machine blocked for good by its config or probe is also removed from the machines placement may use (`Get-PlacementNames`), so a class's `Fallback` or `Split` dispatcher entry takes
-over at once instead of waiting for it. If every machine is blocked for good, `Placeable` is false and the job fails. A job that waits only for a transient reason is bounded too:
+over at once instead of waiting for it. If every machine is blocked for good, `Placeable` is false and the job fails. A machine blocked for good is not one the job waits for, so it does not count in `BlockedSeconds` either: the job ends once the others have been blocked for a reason that is not load for that long. A job that waits only for a transient reason is bounded too:
 [Nothing waits for ever](#nothing-waits-for-ever).
 
 ## Direct runs hold a lease

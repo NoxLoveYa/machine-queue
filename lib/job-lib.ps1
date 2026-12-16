@@ -1780,7 +1780,7 @@ function Format-WaitMinutes([double]$seconds, [bool]$up = $false) {
 # $FirstChoice: the ticket's first choice when the caller has worked it out already (Get-Assignments: once per ticket and round); '?' = work it out here. $NowT: the clock for Get-FirstChoice.
 # A ticket that carries its hold (Get-TicketCarriedOrder) leans on the machine it holds whatever this ranking says of its class: the table is the queuing process's, and a reader without the class
 # must count the held ticket in its estimates all the same.
-function Test-TicketLeansOn($a, [string]$n, [object[]]$states, $Ranking, [string]$FirstChoice = '?', [long]$NowT = 0) {
+function Test-TicketLeansOn($a, [string]$n, [object[]]$states, $Ranking, [string]$FirstChoice = '?', [long]$NowT = 0, $MemCache = $null) {
     if ("$($a.Only)") { return $false }
     if (@(Get-TicketCarriedOrder $a $Ranking $NowT).Count -eq 0) {
         $tb = $Ranking.Classes["$($a.Class)"]
@@ -1791,7 +1791,7 @@ function Test-TicketLeansOn($a, [string]$n, [object[]]$states, $Ranking, [string
     # a ticket that skips the machine for its toolchain does not wait on it (Get-TicketToolchainRefusal)
     $ns = @($states | Where-Object { $_.Name -eq $n }) | Select-Object -First 1
     if ($ns -and (Get-TicketToolchainRefusal $a $ns)) { return $false }
-    if ($ns -and (Get-TicketMemoryRefusal $a $ns $Ranking)) { return $false }      # (nor one whose memory could never hold its class)
+    if ($ns -and (Get-TicketMemoryRefusal $a $ns $Ranking $MemCache)) { return $false }      # (nor one whose memory could never hold its class; $MemCache: the round's, Get-Assignments')
     $fc = if ($FirstChoice -eq '?') { Get-FirstChoice $a $states $Ranking $NowT } else { $FirstChoice }
     "$fc" -eq $n
 }
@@ -1905,7 +1905,7 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
                 if ($skip.ContainsKey("$mn")) { continue }
                 $ms = $copy | Where-Object { $_.Name -eq $mn } | Select-Object -First 1
                 if (-not $ms) { continue }
-                $ahead = @($waitingAhead | Where-Object { Test-TicketLeansOn $_ $mn $copy $Ranking $fcOf["$($_.Id)"] $nowT })
+                $ahead = @($waitingAhead | Where-Object { Test-TicketLeansOn $_ $mn $copy $Ranking $fcOf["$($_.Id)"] $nowT $memRefused })
                 $sec = Get-MachineWaitSeconds $t $ms $ahead $Ranking $Durations $now $round
                 # a machine the job cannot fit even empty (a load that is not ours holds the memory) gives no estimate: that load passes, the job waits for it
                 # (except a machine a gate of its own load shuts and none of our jobs is on: nothing of ours can end that, so it is an unbounded wait, not "the load will pass")
@@ -2019,21 +2019,22 @@ function Get-TicketCarriedOrder($t, $Ranking, [long]$NowT = 0) {
     $order
 }
 # The class's machines in the order a ticket of it holds them, from the ranking alone (no states): by Run + Sync, lowest first (a tie by name), the entries that are not Fallback or Split only, within
-# the machines in $pinned when there are any. Empty = none. What a ticket writes as its `HoldOrder`.
-function Get-ClassHoldOrder([string]$class, $Ranking, [string[]]$pinned = @()) {
+# the machines in $pinned when there are any, without those in $refused (machines the class can never use: Get-ClassRefusedMachines). Empty = none. What a ticket writes as its `HoldOrder`.
+function Get-ClassHoldOrder([string]$class, $Ranking, [string[]]$pinned = @(), [string[]]$refused = @()) {
     $table = $Ranking.Classes[$class]
     if (-not $table) { return @() }
     $pinned = @($pinned | Where-Object { $_ })
     $rows = @(foreach ($n in @($table.Keys | Sort-Object { "$_" })) {
         if ($pinned.Count -and $pinned -notcontains $n) { continue }
+        if ($refused -contains "$n") { continue }
         if (Test-FallbackEntry $class "$n" $Ranking) { continue }
         [pscustomobject]@{ Name = "$n"; Score = [double](Get-ClassRunScore $table[$n]) }
     })
     @($rows | Sort-Object { $_.Score }, { $_.Name } | ForEach-Object { $_.Name })
 }
 # The class's first-choice machine from the ranking alone: the first of Get-ClassHoldOrder. '' = none. What a ticket writes as its `FirstChoice`.
-function Get-ClassFirstChoice([string]$class, $Ranking, [string[]]$pinned = @()) {
-    $o = @(Get-ClassHoldOrder $class $Ranking $pinned)
+function Get-ClassFirstChoice([string]$class, $Ranking, [string[]]$pinned = @(), [string[]]$refused = @()) {
+    $o = @(Get-ClassHoldOrder $class $Ranking $pinned $refused)
     if ($o.Count) { $o[0] } else { '' }
 }
 

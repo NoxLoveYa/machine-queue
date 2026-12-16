@@ -184,6 +184,29 @@ CheckTry "H1: a CPU full in two probes in a row is load, not a block: BlockedSec
     $t.Code -eq 3 -and $t.Sec -ge 3 -and $t.Sec -lt 25 -and $script:calls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -match 'blocked for' }).Count -eq 0 -and
         $script:jlog[$script:jlog.Count - 1] -match '^complete exit=3 outcome=infra reason=waited \d+ s without a turn \(limit 3 s\): builder: full: '
 }
+# Q11e: a machine blocked for good (its memory under the class's need, a toolchain that differs) is no machine the job waits for: with the other one unreachable the job ends at
+# BlockedSeconds, not at MaxWaitSeconds (60 s here: a run that waits for it takes far longer than the bound below)
+$mSmallQ = & $mach 'small' 'windows' @{ MemGb = 8 }; $mBigQ = & $mach 'big' 'windows' @{ MemGb = 32 }
+$rkQ = Import-Ranking $rankingFile
+$rkQ.Needs = @{ x = @{ MemGb = 6 }; y = @{ MemGb = 1 }; xcl = @{ Exclusive = $true } }
+$rkQ.Classes = @{ x = @{ small = @{ Run = 1 }; big = @{ Run = 2 } }; y = @{ small = @{ Run = 1 }; big = @{ Run = 2 } }; xcl = @{ small = @{ Run = 1 }; big = @{ Run = 2 } } }
+$exQ = Expand-RankingForMachines $rkQ @($mSmallQ, $mBigQ)
+$script:calls = @()
+$t = & $timed { & $runLoop 'q11-mem' 'x' @($mSmallQ, $mBigQ) ({ param($m) if ($m.Name -eq 'big') { & $pDown } else { & $probeWith @{ MemTotalGb = 8 } } }) $neverRuns ($jx + @{ BlockedSeconds = 2; MaxWaitSeconds = 60; Ranking = $exQ }) }
+CheckTry "Q11e: small is refused for its memory and big is unreachable: the job ends at BlockedSeconds with exit 3 and says big is unreachable, not at MaxWaitSeconds (exit $($t.Code) after $([int]$t.Sec) s)" {
+    $t.Code -eq 3 -and $t.Sec -ge 2 -and $t.Sec -lt 30 -and $script:calls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -eq 'job: big unreachable for 2 s: giving up (infrastructure, exit 3)' }).Count -eq 1 -and
+        $script:jlog[$script:jlog.Count - 1] -eq 'complete exit=3 outcome=infra reason=big unreachable for 2 s'
+}
+$t = & $timed { & $runLoop 'q11-tc' 'y' @($mSmallQ, $mBigQ) ({ param($m) if ($m.Name -eq 'big') { & $pDown } else { & $probeWith @{ Rustc = 'other' } } }) $neverRuns ($jx + @{ BlockedSeconds = 2; MaxWaitSeconds = 60; Ranking = $exQ }) }
+CheckTry "Q11e: small's toolchain differs for good and big is unreachable: the same, exit 3 at BlockedSeconds (exit $($t.Code) after $([int]$t.Sec) s)" {
+    $t.Code -eq 3 -and $t.Sec -ge 2 -and $t.Sec -lt 30 -and $script:calls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -eq 'job: big unreachable for 2 s: giving up (infrastructure, exit 3)' }).Count -eq 1
+}
+# the ticket of an exclusive class names only the machines its own job can use (another project's reader holds those): small (8 GB) cannot take class xcl, so its HoldOrder is big alone
+$script:tkSeen = $null
+$t = & $timed { & $runLoop 'q11-hold' 'xcl' @($mSmallQ, $mBigQ) ({ param($m) if ($null -eq $script:tkSeen) { $script:tkSeen = @(Get-Tickets $script:qDir)[0] }; & $probeWith @{} }) $neverRuns ($jx + @{ MaxWaitSeconds = 2; Ranking = $exQ }) }
+CheckTry 'Q11e: an exclusive ticket for class xcl, with small (8 GB) and big, is queued with HoldOrder = big and FirstChoice = big' {
+    $script:tkSeen -and $script:tkSeen.Exclusive -eq $true -and "$($script:tkSeen.FirstChoice)" -eq 'big' -and (@($script:tkSeen.HoldOrder) -join ',') -eq 'big'
+}
 # Q7F1: an attempt that is given back every time (the admission hook says yes, then no just before the run) used to skip the cap: the round ended in `continue` before the check
 $script:calls = @()
 $giveBack = { param($m) $script:calls += $m.Name; if ($script:calls.Count -gt 300) { throw 'given back for ever: the cap never fired' }; @{ Code = 3; Abandoned = $true; Requeue = $true; Reason = 'dispatcher busy' } }

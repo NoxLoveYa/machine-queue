@@ -1776,6 +1776,55 @@ CheckTry 'Q10c placement: Get-Assignments never gives the ticket the small machi
     $both.Assign['a'] -eq 'big' -and $both.Why['a']['small'] -match '^not enough memory: 8 GB' -and -not $only.Assign.ContainsKey('a') -and $only.Why['a']['small'] -match 'class x needs 6 GB' -and -not $only.Hold.ContainsKey('small') -and $sS.Reachable
 }
 
+# ---- Q11e: an exclusive hold, the dispatcher entries and a pin, against a machine that is refused for its memory (class xcl and y: small and big; sp: small and a Split desktop; fb: Fallback) ----
+$rk11 = Import-Ranking ''; $rk11.Needs = @{ xcl = @{ Exclusive = $true }; y = @{ MemGb = 1 } }
+$rk11.Classes = @{ xcl = @{ small = @{ Run = 1 }; big = @{ Run = 2 } }; y = @{ small = @{ Run = 1 }; big = @{ Run = 2 } }
+    sp = @{ small = @{ Run = 1 }; desktop = @{ Run = 2; Split = $true } }; fb = @{ small = @{ Run = 1 }; desktop = @{ Run = 2; Fallback = $true } } }
+$ex11 = Expand-RankingForMachines $rk11 @($mSmall, $mBigW)
+CheckTry 'Q11e placement: an exclusive ticket whose first HoldOrder machine (small) is refused for its memory holds the next one (big, which runs a small job), never small; a younger ticket of another class takes small' {
+    $mk = { param($m, $total, $leases) $p = [pscustomobject]@{ Ok = $true; MemTotalGb = $total; MemFreeGb = $total - 0.5; Cpus = 8; CpuPct = 1; Runners = @($leases).Count; ProbeStart = $T0 }; $room = Get-MachineRoom $p @($leases) $m $ex11
+        [pscustomobject]@{ Name = $m.Name; Free = $true; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $true; Worktrees = @(); Machine = $m; Room = $room; Leases = @($leases) } }
+    $lease = [pscustomobject]@{ class = 'y'; memGb = 1; threads = 1; exclusive = $false; admitted = $T0 - 600 * $S10; run = '' }
+    $sS = & $mk $mSmall 8 @(); $sB = & $mk $mBigW 32 @($lease)
+    $tX = & $tkAt 'tx' -300 'A' 'xcl'; $tX | Add-Member -NotePropertyName Exclusive -NotePropertyValue $true; $tX | Add-Member -NotePropertyName FirstChoice -NotePropertyValue 'small'; $tX | Add-Member -NotePropertyName HoldOrder -NotePropertyValue @('small', 'big')
+    $r = Get-Assignments @($tX, (& $tkAt 'ty' -10 'B' 'y')) @($sS, $sB) $ex11 @('small', 'big') (& $nowAt 0)
+    $r.Hold.ContainsKey('big') -and -not $r.Hold.ContainsKey('small') -and $r.Assign['ty'] -eq 'small'
+}
+CheckTry 'Q11e hold order: the machines the class can never use are left out of HoldOrder and FirstChoice (class xcl: small has 8 GB, so the order is big); from the machines file''s MemGb, else the cached probe''s MemTotalGb (no probe: unknown, never a reason)' {
+    $d = New-TestRoot; Initialize-JobsDir $d
+    $mNoMem2 = [pscustomobject]@{ Name = 'nomem'; Transport = 'ssh'; Os = 'windows'; Threads = 16; MaxJobs = 4; Classes = @() }
+    $rk = Import-Ranking ''; $rk.Needs = @{ xcl = @{ Exclusive = $true } }; $rk.Classes = @{ xcl = @{ small = @{ Run = 1 }; nomem = @{ Run = 2 }; big = @{ Run = 3 } } }
+    $ex = Expand-RankingForMachines $rk @($mSmall, $mNoMem2, $mBigW)
+    $ms = @($mSmall, $mNoMem2, $mBigW)
+    $none = @(Get-ClassRefusedMachines 'xcl' $ex $ms $d '' '')
+    @{ Ok = $true; Time = [DateTime]::UtcNow.Ticks; MemTotalGb = 4 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $d 'probe-nomem.json')
+    $withProbe = @(Get-ClassRefusedMachines 'xcl' $ex $ms $d '' '')
+    ($none -join ',') -eq 'small' -and ($withProbe -join ',') -eq 'small,nomem' -and (@(Get-ClassHoldOrder 'xcl' $ex @() $withProbe) -join ',') -eq 'big' -and (Get-ClassFirstChoice 'xcl' $ex @() $withProbe) -eq 'big' -and
+        (@(Get-ClassHoldOrder 'xcl' $ex) -join ',') -eq 'small,nomem,big' -and (@(Get-ClassHoldOrder 'xcl' $ex @('small') $withProbe)).Count -eq 0
+}
+CheckTry 'Q11e hold order: a probe whose toolchain differs (or is missing) leaves its machine out too, when it is no older than the probe trust time; an older probe, or one that did not answer, says nothing' {
+    $d = New-TestRoot; Initialize-JobsDir $d
+    $rk = Import-Ranking ''; $rk.Needs = @{ xcl = @{ Exclusive = $true } }; $rk.Classes = @{ xcl = @{ big = @{ Run = 1 }; big2 = @{ Run = 2 } } }
+    $b2 = & $mach 'big2' 'windows' @{ MemGb = 32 }
+    $ex = Expand-RankingForMachines $rk @($mBigW, $b2)
+    $put = { param($n, $over) $o = @{ Ok = $true; Time = [DateTime]::UtcNow.Ticks; Rustc = 'R' }; foreach ($k in $over.Keys) { $o[$k] = $over[$k] }; $o | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $d "probe-$n.json") }
+    & $put 'big' @{ Rustc = 'other' }; & $put 'big2' @{ Rustc = 'R' }
+    $differs = @(Get-ClassRefusedMachines 'xcl' $ex @($mBigW, $b2) $d 'R' '')
+    & $put 'big2' @{ Rustc = '' }; $missing = @(Get-ClassRefusedMachines 'xcl' $ex @($b2) $d 'R' '')
+    & $put 'big' @{ Rustc = 'other'; Time = [DateTime]::UtcNow.Ticks - 600 * $S10 }; & $put 'big2' @{ Ok = $false; Rustc = 'other' }
+    $old = @(Get-ClassRefusedMachines 'xcl' $ex @($mBigW, $b2) $d 'R' ''); $noRule = @(Get-ClassRefusedMachines 'xcl' $ex @($mBigW, $b2) $d '' '')
+    ($differs -join ',') -eq 'big' -and ($missing -join ',') -eq 'big2' -and $old.Count -eq 0 -and $noRule.Count -eq 0
+}
+CheckTry 'Q11e speed: Test-TicketLeansOn asks the round''s memory cache (Get-Assignments'' $memRefused) instead of working the need out again, and fills it' {
+    $mk = { param($m, $total) $p = [pscustomobject]@{ Ok = $true; MemTotalGb = $total; MemFreeGb = $total - 0.5; Cpus = 8; CpuPct = 1; Runners = 0; ProbeStart = $T0 }; $room = Get-MachineRoom $p @() $m $ex11
+        [pscustomobject]@{ Name = $m.Name; Free = $true; FreeSlots = 4; Reachable = $true; Worktrees = @(); Machine = $m; Room = $room; Leases = @() } }
+    $st = @((& $mk $mSmall 8), (& $mk $mBigW 32)); $t = & $tkAt 'a' 0 'A' 'y'
+    $plain = Test-TicketLeansOn $t 'big' $st $ex11 'big'
+    $fake = @{ 'y|big' = 'not enough memory: cached' }; $viaFake = Test-TicketLeansOn $t 'big' $st $ex11 'big' 0 $fake
+    $fill = @{}; $t2 = & $tkAt 'b' 0 'B' 'xcl'; $null = Test-TicketLeansOn $t2 'small' $st $ex11 'big' 0 $fill
+    $plain -and -not $viaFake -and $fill.ContainsKey('xcl|small') -and "$($fill['xcl|small'])" -match '^not enough memory'
+}
+
 # ---- the queue loop with machines from a config: the fallback at once, the fail at once, the wait ----
 $qroot = New-TestRoot
 $pUp = { $n = [DateTime]::UtcNow.Ticks; [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemFreeGb = 32; CpuPct = 5; Busy = 'none'; Ac = 'yes'; Runners = 0; Time = $n; DownSince = 0 } }
@@ -1819,6 +1868,14 @@ CheckTry "Q10c loop: the only machine has 8 GB and keeps 6 free, class x needs 6
 $script:qCalls = @()
 $code = & $runLoop 'q10both' 'x' @($mSmall, $mBigW) $pUp $okAttempt @{} $exCap
 CheckTry "Q10c loop: a machine with room beside the small one takes the job, the small one is never asked (calls: $($script:qCalls -join ','), exit $code)" { $code -eq 0 -and ($script:qCalls -join ',') -eq 'big' }
+foreach ($kind in 'sp', 'fb') {
+    $script:qCalls = @()
+    $code = & $runLoop "q11$kind" $kind @($mSmall, $mDesk) $pUp $okAttempt @{} $ex11
+    CheckTry "Q11e loop: class $kind ($(if ($kind -eq 'sp') { 'Split' } else { 'Fallback' }) dispatcher entry) has one remote machine and it is refused for memory: the dispatcher takes the job at once (calls: $($script:qCalls -join ','), exit $code, $($script:qTurns) turns)" { $code -eq 0 -and ($script:qCalls -join ',') -eq 'desktop' -and $script:qTurns -le 6 }
+}
+$script:qCalls = @()
+$code = & $runLoop 'q11pin' 'x' @($mSmall, $mBigW) $pUp $okAttempt @{ Pinned = @('small') } $exCap
+CheckTry "Q11e loop: a job pinned (-Machine) to the one machine that is refused for memory fails at once with its reason, nothing ran (exit $code, $($script:qTurns) turns)" { $code -eq 3 -and $script:qCalls.Count -eq 0 -and $script:qTurns -le 3 -and @($script:qLines | Where-Object { $_ -match '^job: no machine can ever take class x: .*small: not enough memory: 8 GB' }).Count -eq 1 }
 
 $script:qCalls = @()
 $code = & $runLoop 'win' 'window' (& $mcSet @('mini')) $pUp $okAttempt
