@@ -52,7 +52,7 @@ $usage = { param($peak, $cores = 1) @{ MQ_FAKE_USAGE = "peakMb=$peak;avgCores=$c
 $learnOnce = {
     param([string]$r, [string]$tag, [string]$gateName, [string]$class = 'test', $peak = 500)
     New-Item "$r\$gateName" -ItemType File -Force | Out-Null
-    $s = & $session "SEED$tag" "SEED$tag" $class (& $gateOf $r $gateName) @() (& $usage $peak) $r
+    $s = & $session "ONCE$tag" "ONCE$tag" $class (& $gateOf $r $gateName) @() (& $usage $peak) $r
     $c = & $finish $s
     Remove-Item "$r\$gateName" -ErrorAction SilentlyContinue
     $c

@@ -20,7 +20,6 @@ Assert-True ((@($a.Machines) -join ',') -eq 'a,b,c' -and $a.Force -and $a.FailFi
 Assert-True ((ConvertFrom-JobArgs @('-Force', '--', 'x')).Force) 'args: -Force is --force'
 $a = ConvertFrom-JobArgs @('-History', '-Needs', '-Machine', 'mini', '-Class', 'build')
 Assert-True ($a.History -and $a.Needs -and $a.Machines[0] -eq 'mini' -and $a.Class -eq 'build' -and $a.Command.Count -eq 0) 'args: -History -Needs with its filters'
-Assert-True ((ConvertFrom-JobArgs @('-History', '-Needs', '-Seed')).Seed -and -not (ConvertFrom-JobArgs @('-History', '-Needs')).Seed) 'args: -Seed (with -History -Needs) is a switch'
 Assert-Match (ConvertFrom-JobArgs @('-Nope', '--', 'x')).Error '^unknown switch -Nope$' 'args: an unknown switch is an error that names it'
 Assert-Match (ConvertFrom-JobArgs @('-Limit', 'abc', '--', 'x')).Error "-Limit wants a number of seconds, got 'abc'" 'args: -Limit takes a whole number'
 Assert-Match (ConvertFrom-JobArgs @('-Poll')).Error '-Poll wants a value' 'args: a switch with no value at the end is an error'
@@ -67,6 +66,8 @@ Write-TestFile $proj "@{ Name = 'app'; Ranking = '$($rankingFile.Replace("'", "'
 $env1 = @{ MQ_MACHINES = $mhome; MQ_PROJECT_CONFIG = $proj; MQ_JOBS_DIR = (Join-Path $jobs 'state'); MQ_REMOTE_RUN = '' }
 $r = Invoke-Main @('-Machine', 'mini', '-Class', 'build', '--', 'make') $env1
 Assert-True ($r.Code -eq 1 -and $r.OneInt -and $r.Text -match "job: machine 'mini' is disabled: moved to another desk \(until 2099-01-.*\); --force runs it there anyway") 'job -Machine <disabled>: refused, exit 1, the reason and the end of the disable and --force are said'
+$r = Invoke-Main @('-History', '-Needs', '-Seed') $env1
+Assert-True ($r.Code -eq 2 -and $r.OneInt -and $r.Text -ceq 'job: -Seed is not in v0.1: learned sizes come from real runs') 'job -History -Needs -Seed: not in v0.1, exit 2 and one line, nothing thrown'
 $r = Invoke-Main @('-Machine', 'broken', '--force', '-Class', 'build', '--', 'make') $env1
 Assert-True ($r.Code -eq 1 -and $r.Text -match "job: machine 'broken' is invalid: .*Os must be") 'job -Machine <invalid> --force: still refused, exit 1'
 $r = Invoke-Main @('-Machine', 'builder,ci-box', '-Class', 'build', '--', 'make') $env1
