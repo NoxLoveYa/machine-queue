@@ -511,6 +511,28 @@ PG="$ROOT_TMP/q11t-autogc"; mkdir -p "$PG"
 env ACTION=prepare ROOT="$PG/new" bash "$REMOTE_DIR/agent.sh" > "$PG/prepare1.out" 2>&1; env ACTION=prepare ROOT="$PG/new" bash "$REMOTE_DIR/agent.sh" > "$PG/prepare2.out" 2>&1
 check "prepare (Q11t 2): receive.autogc is false in the repo.git it created (and after a second prepare), and in the one that was there" bash -c "[ \"\$(git --git-dir '$PG/new/repo.git' config --get receive.autogc)\" = false ] && [ \"\$(git --git-dir '$W/root/repo.git' config --get receive.autogc)\" = false ] && [ \"\$(git --git-dir '$PG/new/repo.git' config --get-all receive.autogc | wc -l | tr -d ' ')\" = 1 ]"
 
+# Q12t 4: a second prepare does not rewrite repo.git/config (a rewrite makes a new file: its inode changes) when receive.autogc is false already; a changed value is set to false again
+CFG="$W/root/repo.git/config"; CFG_A="$(stat -f '%i %m' "$CFG")"
+env ACTION=prepare ROOT="$W/root" bash "$REMOTE_DIR/agent.sh" > "$W/prepare-q12.out" 2>&1
+CFG_B="$(stat -f '%i %m' "$CFG")"
+git --git-dir "$W/root/repo.git" config receive.autogc true
+env ACTION=prepare ROOT="$W/root" bash "$REMOTE_DIR/agent.sh" > "$W/prepare-q12.out" 2>&1
+check "prepare (Q12t 4): a second prepare leaves repo.git/config as it is ($CFG_A / $CFG_B), a changed receive.autogc is set to false again" bash -c "[ '$CFG_A' = '$CFG_B' ] && [ \"\$(git --git-dir '$W/root/repo.git' config --get receive.autogc)\" = false ]"
+# Q12t 3: `stop` is written whole (temp, then rename): a hand stop over a `stop` that stands is never seen empty by a reader looping on the file meanwhile (bounded: 3 stops, 20000 reads each at most)
+Q12E=0; Q12R=0
+for n in 1 2 3; do
+  Q12=20261216-100001-ccc$n; Q12D="$W/root/run/$Q12"; mkdir -p "$Q12D"
+  sh -c 'echo $$' > "$Q12D/pid"; printf stop > "$Q12D/stop"      # a pid that is gone (no start recorded: not a live runner)
+  env ACTION=stop ROOT="$W/root" RUN_ID="$Q12" WHY=hand bash "$REMOTE_DIR/agent.sh" > "$W/stop-$Q12.out" 2>&1 &
+  Q12P=$!; track "$Q12P"; i=0
+  while kill -0 "$Q12P" 2>/dev/null && [ $i -lt 20000 ]; do
+    if [ -f "$Q12D/stop" ]; then Q12R=$((Q12R + 1)); [ -s "$Q12D/stop" ] || Q12E=$((Q12E + 1)); fi
+    i=$((i + 1))
+  done
+  wait "$Q12P" 2>/dev/null
+done
+check "stop file (Q12t 3): $Q12R reads of it while 3 hand stops rewrote it, none empty ($Q12E), it says hand, the stop closed the run (exit 130), no stop.tmp is left" bash -c "[ $Q12R -gt 0 ] && [ $Q12E -eq 0 ] && [ \"\$(cat '$Q12D/stop')\" = hand ] && [ \"\$(cat '$Q12D/exit')\" = 130 ] && [ ! -e '$Q12D/stop.tmp' ] && grep -q '^RC-STOPPED .* not a live runner' '$W/stop-$Q12.out'"
+
 # ---- 9b. prune judges a folder by the marker of its prefix: a folder of this clone whose controller worktree is gone is `stale`, any other marker is `foreign` ----
 mkdir -p "$W/root/wt/pn"
 printf 'repo=R1\npath=/p/one\nclone=/c\nname=pn\n' > "$W/root/wt/pn/.zz-owner"

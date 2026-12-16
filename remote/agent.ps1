@@ -88,16 +88,32 @@ function Get-RunnerState([string]$text, [string]$rd) {
     if ("$($c.CommandLine)".IndexOf($rd, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'live' } else { 'gone' }
 }
 # A run file the runner reads or writes too (`polled`, `stop`): its reader may hold it for an instant and the share mode refuses this writer, so the write is tried again for up to 2 s.
-function Write-RunFile([string]$path, [string]$text) {
+# A run file a reader must never see empty (`stop`): -Atomic writes a per-process temp and renames it over the file (the retry covers the rename too).
+function Write-RunFile([string]$path, [string]$text, [switch]$Atomic) {
     for ($i = 0; ; $i++) {
-        try { [IO.File]::WriteAllText($path, $text); return } catch [IO.IOException] { if ($i -ge 20) { throw }; Start-Sleep -Milliseconds 100 }
+        try {
+            if ($Atomic) { $tmp = "$path.$PID.tmp"; [IO.File]::WriteAllText($tmp, $text); Move-Item -Force -LiteralPath $tmp -Destination $path } else { [IO.File]::WriteAllText($path, $text) }
+            return
+        } catch [IO.IOException] { if ($i -ge 20) { throw }; Start-Sleep -Milliseconds 100 }
     }
 }
-# `exit` appears whole (rename) and only once; `infra` (why the infrastructure, not the command, ended the run) comes first.
+# One line appended to a run's `log`, which the runner and an agent `poll` hold open too: a failed append loses the line, never the call (a bare Add-Content throws "being used by another process").
+function Add-RunLog([string]$path, [string]$line) {
+    try { $f = New-Object IO.FileStream($path, 'Append', 'Write', 'ReadWrite'); try { $b = (New-Object Text.UTF8Encoding $false).GetBytes("$line`n"); $f.Write($b, 0, $b.Length) } finally { $f.Dispose() } } catch { }
+}
+# `exit` appears whole (rename) and only once; `infra` (why the infrastructure, not the command, ended the run) comes first. Two closers of one dead run may meet here: each renames
+# its own temp, and the one that fails after the other's `exit` stands returns quietly.
 function Write-Exit([string]$rd, [int]$code, [string]$infra) {
     if (Test-Path "$rd\exit") { return }
-    if ($infra) { [IO.File]::WriteAllText("$rd\infra", $infra) }
-    [IO.File]::WriteAllText("$rd\exit.tmp", "$code"); Move-Item -Force "$rd\exit.tmp" "$rd\exit"
+    $tmp = "$rd\exit.$PID.tmp"
+    try {
+        if ($infra) { Write-RunFile "$rd\infra" $infra }
+        [IO.File]::WriteAllText($tmp, "$code"); Move-Item -Force -LiteralPath $tmp -Destination "$rd\exit"
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        if (Test-Path "$rd\exit") { return }
+        throw
+    }
 }
 # Closes a run whose runner cannot write its own `exit` (killed by pid, gone, found dead by prepare). One order, the runner's own: a stop by hand (the `stop` file says `hand`)
 # is 130; else the result the runner already classified (`result` = `<code>\n<infra>`; a file that does not parse is ignored); else a standing `hung`/`limit` is 124 with that
@@ -381,7 +397,8 @@ switch ($Action) {
         foreach ($d in 'wt', 'run', 'bin', 'slot', 'lock') { New-Item -ItemType Directory -Force "$Root\$d" | Out-Null }
         if (-not (Test-Path "$Root\repo.git\HEAD")) { git init --bare -q "$Root\repo.git" }
         # A push never runs its own `gc --auto` (unbounded, normal priority, inside the controller's push): the prune's gc is the one, bounded and at BelowNormal (idempotent).
-        try { git --git-dir "$Root\repo.git" config receive.autogc false 2>$null } catch { }
+        # (set only when it is not yet: a rewrite of `config` on every prepare is load for nothing)
+        try { if ("$(git --git-dir "$Root\repo.git" config --get receive.autogc 2>$null)".Trim() -ne 'false') { git --git-dir "$Root\repo.git" config receive.autogc false 2>$null } } catch { }
         # A run folder with no `exit` whose runner is gone (the machine restarted, the runner was killed) and whose heartbeat is older than twice its poll limit is closed here:
         # exit 3, infrastructure. Otherwise it stays for ever, is counted by every probe and is never pruned. A runner that lives, or that cannot be told apart (`unknown`), is left alone.
         foreach ($dd in @(Get-ChildItem "$Root\run" -Directory -ErrorAction SilentlyContinue)) {
@@ -399,7 +416,7 @@ switch ($Action) {
                 $pt2 = Read-Small "$r2\pid"
                 if ((Get-RunnerState $pt2 $r2) -ne 'gone') { continue }
                 Remove-RunLocks $r2 $pt2
-                Add-Content "$r2\log" 'remote: the runner is gone (machine restarted or runner killed); the run is closed by the next prepare'
+                Add-RunLog "$r2\log" 'remote: the runner is gone (machine restarted or runner killed); the run is closed by the next prepare'
                 Close-Run $r2 'stopped by hand: -Stop (the runner is gone)' 'runner gone (machine restarted or runner killed)'
                 Remove-RunRefsOf $dd.Name      # after the exit: the run is closed whatever the repository's hooks do; the deletions of this whole prepare share ~30 s (the prune deletes what is left)
             } catch { }
@@ -526,7 +543,7 @@ switch ($Action) {
             $w = Wait-RunnerPid 40
             if (-not $w) {
                 # `stop` first: a runner that starts after this (the task is only late) sees it before it does any work and ends; then the task goes
-                try { Write-RunFile "$rd\stop" 'stop' } catch { }
+                try { Write-RunFile "$rd\stop" 'stop' -Atomic } catch { }
                 try { Stop-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue } catch { }
                 try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false } catch { }
                 Out-Line 'RC-FAIL the runner did not start in the logged-on session within 40 s (is the user logged on?)'; exit 3
@@ -593,7 +610,7 @@ switch ($Action) {
         # `Why` = hand: a person ran `mq remote -Stop`. The run then ends with exit 130, not 3: a stop by hand is not infrastructure, the queue does
         # not retry it. The follower's own limit stop and every internal stop send no Why and stay exit 3.
         $hand = ("$Why" -eq 'hand')
-        Write-RunFile "$rd\stop" $(if ($hand) { 'hand' } else { 'stop' })
+        Write-RunFile "$rd\stop" $(if ($hand) { 'hand' } else { 'stop' }) -Atomic      # whole at once: a runner reading in between must not see `stop` empty (a hand stop read as a plain one)
         $st = Get-RunnerState $pt $rd
         if ($st -eq 'unknown') {
             # The pid lives and the process list does not tell whose it is: it may be the runner. Close nothing, kill nothing, free no lock.
@@ -607,7 +624,7 @@ switch ($Action) {
             if (-not (Test-Path "$rd\exit")) {
                 if ((Get-RunnerState $pt $rd) -eq 'live') { Stop-Process -Id $rid -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }   # its job objects close with it and take the command's tree, or the sync's git calls, down
                 Remove-RunLocks $rd $pt
-                Add-Content "$rd\log" 'remote: the runner did not answer -Stop; ended by pid'
+                Add-RunLog "$rd\log" 'remote: the runner did not answer -Stop; ended by pid'
                 Close-Run $rd 'stopped by hand: -Stop (the runner was ended by pid)' 'stopped by -Stop (the runner was ended by pid)'
                 Remove-RunRefsOf $RunId      # after the exit: a hook that never ends (up to 50 s) holds up nothing the run's end waits for
             }
@@ -615,7 +632,7 @@ switch ($Action) {
         } else {
             # No such runner any more (it died, or its pid now belongs to a stranger): kill nothing, close the run as infrastructure.
             Remove-RunLocks $rd $pt
-            Add-Content "$rd\log" 'remote: -Stop found no live runner for this run (it died); nothing was killed'
+            Add-RunLog "$rd\log" 'remote: -Stop found no live runner for this run (it died); nothing was killed'
             Close-Run $rd 'stopped by hand: -Stop (the runner is gone)' 'the runner is gone (died without writing an exit)'
             Remove-RunRefsOf $RunId      # after the exit (see above)
             Out-Line "RC-STOPPED $rid not a live runner"

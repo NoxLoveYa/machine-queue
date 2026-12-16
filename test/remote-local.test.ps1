@@ -1739,6 +1739,54 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     $autoGc = "$(& git --git-dir "$root\repo.git" config --get receive.autogc 2>$null)".Trim()
     Check "receive.autogc (Q11t): with $loose17 loose objects in objects\17 and a push of one more, the push starts no gc of its own ($deepWrites objects written below it, exit $($h7.Code)) and repo.git says receive.autogc = '$autoGc'" ($h7.Code -eq 0 -and $loose17 -ge 27 -and $deepWrites -lt 10 -and $autoGc -eq 'false')
 
+    # Q12t: `stop` of a run whose runner died (the pid names a process that is gone), against readers and a second closer.
+    function New-DeadRun([string]$id) {
+        $q = "$root\run\$id"; New-Item -ItemType Directory -Force $q | Out-Null
+        $v = Start-Ping 60 "-l $mk6"; $ticks = Get-StartTicks $v.Id; $v.Kill(); [void]$v.WaitForExit(10000)
+        [IO.File]::WriteAllText("$q\pid", "$($v.Id) $ticks"); [IO.File]::WriteAllText("$q\log", "x`n"); $q
+    }
+    # (1) the run's log is held open for reading while `stop` appends to it: the append is not refused, the call does not throw before the exit file
+    $q1 = New-DeadRun '20260101-000011-aa01'
+    $q1Held = [IO.File]::Open("$q1\log", 'Open', 'Read', 'ReadWrite')
+    try { $q1s = Invoke-Agent $m 'stop' ([ordered]@{ RunId = '20260101-000011-aa01'; Why = 'hand' }) 60 } finally { $q1Held.Dispose() }
+    Check "stop with the log held open (Q12t 1): RC-STOPPED 'not a live runner', an exit file (130), the log line appended (exit $($q1s.Code): $($q1s.Out.Trim()))" ($q1s.Code -eq 0 -and $q1s.Out -match 'RC-STOPPED \d+ not a live runner' -and (Read-File "$q1\exit") -eq '130' -and (Read-File "$q1\log") -match 'found no live runner')
+    # (2) two closers of one dead run, started together: both answer RC-STOPPED, one exit file, no temp file left
+    $q2Bad = 0
+    foreach ($n in 1..3) {
+        $q2Id = "20260101-000012-bb0$n"; $q2 = New-DeadRun $q2Id
+        $q2v = Join-Path $work "q12-stop-$n.xml"; Export-Clixml -Path $q2v -InputObject ([ordered]@{ RunId = $q2Id; Why = 'hand' })
+        $q2a = Start-Ps $agentCall "stop `"$q2v`" `"$work\q12-stop-$n-a.txt`" 90" $repo @{ MQ_TEST_REPO = $repo }
+        $q2b = Start-Ps $agentCall "stop `"$q2v`" `"$work\q12-stop-$n-b.txt`" 90" $repo @{ MQ_TEST_REPO = $repo }
+        [void](Wait-Remote $q2a 120); [void](Wait-Remote $q2b 120)
+        $oa = Get-Content -Raw "$work\q12-stop-$n-a.txt" -ErrorAction SilentlyContinue; $ob = Get-Content -Raw "$work\q12-stop-$n-b.txt" -ErrorAction SilentlyContinue
+        if (-not ($oa -match 'CODE=0' -and $ob -match 'CODE=0' -and $oa -match 'RC-STOPPED' -and $ob -match 'RC-STOPPED' -and (Read-File "$q2\exit") -eq '130' -and @(Get-ChildItem $q2 -Filter 'exit*').Count -eq 1 -and @(Get-ChildItem $q2 -Filter '*.tmp').Count -eq 0)) { $q2Bad++; Write-Host "  (two stops, round ${n}: a=$oa b=$ob)" }
+    }
+    Check "two stops of one dead run together (Q12t 2): both RC-STOPPED, one exit file (130), no temp file, in 3 rounds ($q2Bad bad)" ($q2Bad -eq 0)
+    # (3) `stop` is written whole: a hand stop over a `stop` that stands is never seen empty by a reader polling the file meanwhile (bounded by the call)
+    $q3Empty = 0; $q3Reads = 0
+    foreach ($n in 1..3) {
+        $q3Id = "20260101-000013-cc0$n"; $q3 = New-DeadRun $q3Id; [IO.File]::WriteAllText("$q3\stop", 'stop')
+        $q3v = Join-Path $work "q12-stop3-$n.xml"; Export-Clixml -Path $q3v -InputObject ([ordered]@{ RunId = $q3Id; Why = 'hand' })
+        $q3p = Start-Ps $agentCall "stop `"$q3v`" `"$work\q12-stop3-$n.txt`" 90" $repo @{ MQ_TEST_REPO = $repo }
+        $q3t = Get-Date
+        while (-not $q3p.P.HasExited -and ((Get-Date) - $q3t).TotalSeconds -lt 120) {
+            try { $f = New-Object IO.FileStream("$q3\stop", 'Open', 'Read', 'ReadWrite,Delete'); try { $q3Reads++; if ($f.Length -eq 0) { $q3Empty++ } } finally { $f.Dispose() } } catch { }
+        }
+        [void](Wait-Remote $q3p 120)
+    }
+    Check "stop file (Q12t 3): $q3Reads reads of it while 3 hand stops rewrote it, none empty ($q3Empty), and it says hand" ($q3Reads -gt 0 -and $q3Empty -eq 0 -and (Read-File "$q3\stop") -eq 'hand')
+    # (4) prepare does not rewrite repo.git\config when receive.autogc is false already; it does set it when it is not
+    $cfg = "$root\repo.git\config"; $prepVars = Join-Path $work 'q12-prep.xml'; Export-Clixml -Path $prepVars -InputObject ([ordered]@{})
+    $prepOut = Join-Path $work 'q12-prep.txt'
+    [void](Wait-Remote (Start-Ps $agentCall "prepare `"$prepVars`" `"$prepOut`" 120" $repo @{ MQ_TEST_REPO = $repo }) 150)
+    $cfgT0 = (Get-Item $cfg).LastWriteTimeUtc
+    [void](Wait-Remote (Start-Ps $agentCall "prepare `"$prepVars`" `"$prepOut`" 120" $repo @{ MQ_TEST_REPO = $repo }) 150)
+    $cfgT1 = (Get-Item $cfg).LastWriteTimeUtc
+    & git --git-dir "$root\repo.git" config receive.autogc true
+    [void](Wait-Remote (Start-Ps $agentCall "prepare `"$prepVars`" `"$prepOut`" 120" $repo @{ MQ_TEST_REPO = $repo }) 150)
+    $cfgAuto = "$(& git --git-dir "$root\repo.git" config --get receive.autogc 2>$null)".Trim()
+    Check "prepare (Q12t 4): a second prepare leaves repo.git\config as it is ($cfgT0 / $cfgT1), a changed receive.autogc is set to false again ('$cfgAuto')" ($cfgT1 -eq $cfgT0 -and $cfgAuto -eq 'false')
+
     # MBF2 (nice 2): a `reference-transaction` hook that never ends for the base refs: the command still starts, the update is ended after 20 s with the hook, the run ends with exit 0
     $hookSleep = 600 + (Get-Random -Maximum 300); $hookFile = "$root\repo.git\hooks\reference-transaction"
     New-Item -ItemType Directory -Force "$root\repo.git\hooks" | Out-Null

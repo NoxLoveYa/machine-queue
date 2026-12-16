@@ -377,7 +377,8 @@ prepare)
   stop_stale_agent_calls
   [ -f "$ROOT/repo.git/HEAD" ] || git init --bare -q "$ROOT/repo.git"
   # A push never runs its own `gc --auto` (unbounded, normal priority, inside the controller's push): the prune's gc is the one, bounded and at low priority (idempotent).
-  git --git-dir "$ROOT/repo.git" config receive.autogc false 2>/dev/null
+  # (set only when it is not yet: a rewrite of `config` on every prepare is load for nothing)
+  [ "$(git --git-dir "$ROOT/repo.git" config --get receive.autogc 2>/dev/null)" = false ] || git --git-dir "$ROOT/repo.git" config receive.autogc false 2>/dev/null
   # A run folder with no `exit` whose runner is gone (the machine restarted, the runner was killed) and whose heartbeat is older than twice its poll limit is closed here: its
   # command is ended if it still lives (kill_child), its locks are freed and the run ends as infrastructure (exit 3). Otherwise it stays for ever, every probe counts it and
   # it is never pruned. A runner that lives, or that ps cannot tell apart (runner_state 2), is left alone.
@@ -512,7 +513,8 @@ stop)
   # first, whatever the runner turns out to be: a live runner reads it, and nothing below can undo it. WHY=hand: a person ran `mq remote -Stop`; the
   # run then ends with exit 130, not 3 (not infrastructure: the queue does not retry it). The follower's own limit stop and every internal stop send no WHY.
   HAND=; [ "${WHY:-}" = hand ] && HAND=1
-  if [ -n "$HAND" ]; then echo hand > "$RD/stop"; else echo stop > "$RD/stop"; fi
+  # written whole (temp, then rename): a runner reading in between must not see `stop` empty (a hand stop read as a plain one)
+  if [ -n "$HAND" ]; then printf hand > "$RD/stop.tmp" && mv -f "$RD/stop.tmp" "$RD/stop"; else printf stop > "$RD/stop.tmp" && mv -f "$RD/stop.tmp" "$RD/stop"; fi
   runner_state "$pt" "$RD"; rs=$?
   if [ "$rs" -eq 2 ]; then
     # the runner may live and ps cannot prove it: close nothing, kill nothing, take no lock away
