@@ -1554,7 +1554,7 @@ for st in -30 30 0; do
   env TEST_SECONDS_STEP=$st TEST_NO_PERL=$([ "$st" = 0 ] && echo 1) MQ_CALL_SEC=16 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p7s.out" 2>&1
   GCS1=$((SECONDS - GCS0))
   GCSN="$(sed -n 's/^GC|failed|ended after \([0-9]*\) s$/\1/p' "$GC/p7s.out")"
-  check "prune gc bound (Q9t 1): a clock step of [$st] s: the gc ended after [$GCSN] s (4 to 6), the wall time $GCS1 s is within 8 and not under N-1, the hook's process is gone" bash -c "[ -n '$GCSN' ] && [ '$GCSN' -ge 4 ] && [ '$GCSN' -le 6 ] && [ '$GCS1' -le 8 ] && [ '$GCS1' -ge \$(( '$GCSN' - 1 )) ] && grep -qx 'RC-OK pruned' '$GC/p7s.out' && ! pgrep -f 'sleep $HZG'"
+  check "prune gc bound (Q9t 1): a clock step of [$st] s: the gc ended after [$GCSN] s (4 to 6), the wall time $GCS1 s is within 8 and not under N-1, the hook's process is gone" bash -c "[ -n '$GCSN' ] && [ '$GCSN' -ge 4 ] && [ '$GCSN' -le 6 ] && [ '$GCS1' -le 8 ] && [ '$GCS1' -ge \$(( $GCSN - 1 )) ] && grep -qx 'RC-OK pruned' '$GC/p7s.out' && ! pgrep -f 'sleep $HZG'"
 done
 # Q9t 4: free space that cannot be read (the hook) is no licence to gc unchecked: GC|skipped|free space unreadable, the hook (a gc that never ends) did not run
 env TEST_GC_FREE_MB=none MQ_CALL_SEC=20 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p7n.out" 2>&1
