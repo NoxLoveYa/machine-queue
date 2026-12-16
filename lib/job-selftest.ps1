@@ -577,7 +577,7 @@ function Invoke-JobSelfTest {
         $oneWaits = & $until { (@(& $logOf $rD | Where-Object { $_ -match '\|builder\|start$' }).Count -ge 1) -and ((& $waitingNow $rD 'RA' 'full:*') -or (& $waitingNow $rD 'RB' 'full:*')) } 90
         $startsNow = @(& $logOf $rD | Where-Object { $_ -match '\|builder\|start$' })
         $waiterEntry = @((& $jrn 'RA' "$rD\state"), (& $jrn 'RB' "$rD\state")) | Where-Object { $_ -and $_.state -eq 'waiting' } | Select-Object -First 1
-        Check 'admission lock: two sessions start together for a worker with room for one: one runs, the other waits with "full: 2 GB free, needs 6" in its journal' ($oneWaits -and $startsNow.Count -eq 1 -and $waiterEntry -and @($waiterEntry.wait.machines)[0].why -eq 'full: 2 GB free, needs 6')
+        Check 'admission lock: two sessions start together for a worker with room for one: one runs, the other waits with "full: 1 GB free, needs 6" in its journal' ($oneWaits -and $startsNow.Count -eq 1 -and $waiterEntry -and @($waiterEntry.wait.machines)[0].why -eq 'full: 1 GB free, needs 6')
         New-Item "$rD\go5" -ItemType File | Out-Null
         $codes5 = @((& $finish $sa), (& $finish $sb2)); $l5 = @(& $logOf $rD)
         Check "admission lock: runs.log shows the second start after the first exit ($($l5 -join ', '))" (($codes5 -join ',') -eq '0,0' -and $l5.Count -eq 4 -and $l5[0] -match '\|builder\|start$' -and $l5[1] -match '\|builder\|exit 0$' -and $l5[2] -match '\|builder\|start$' -and $l5[3] -match '\|builder\|exit 0$' -and $l5[0].Split('|')[0] -ne $l5[2].Split('|')[0])
@@ -620,7 +620,7 @@ function Invoke-JobSelfTest {
         $kA = & $session 'KA' 'KA' 'test' (& $gateOf $rK 'never') @() @{} $rK
         Check 'killed holder: the first session runs' (& $until { (& $logOf $rK) -contains 'KA|builder|start' })
         $kB = & $session 'KB' 'KB' 'test' $quick @() @{} $rK
-        Check 'killed holder: the second session waits with "full: 2 GB free, needs 6"' (& $waitOf $rK 'KB' 'full: 2 GB free, needs 6')
+        Check 'killed holder: the second session waits with "full: 1 GB free, needs 6"' (& $waitOf $rK 'KB' 'full: 1 GB free, needs 6')
         & taskkill.exe /PID $kA.P.Id /T /F 2>&1 | Out-Null
         Check 'killed holder: the first session killed by pid, the OS frees its lease, the waiting session starts and ends' ((& $until { (& $logOf $rK) -contains 'KB|builder|exit 0' } 60) -and (& $finish $kB) -eq 0)
 

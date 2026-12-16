@@ -230,7 +230,28 @@ $l = (Invoke-MM 'list').Text
 Assert-True ($l -match 'huge: KeepFreeGb 28 leaves under 6 GB of its 32 GB: the default applies \(reads 6 GB\)' -and $l -match 'tiny: a reserve of 4 GB leaves 4 GB') 'Q11c list: the replaced reserve names the figure the queue reads, and each machine is named'
 $lj = ((Invoke-MM 'list', '--json').Text | ConvertFrom-Json)
 Assert-True (@(@($lj.machines | Where-Object { $_.name -eq 'tiny' })[0].warnings) -match 'a reserve of 4 GB leaves 4 GB') 'Q11c list --json: the note is in the machine''s warnings'
-Remove-Item -LiteralPath $tinyFile, $bigFile -Force
+# Q12c: `mq machine add` writes no MemGb: `probe` judges the reserve against the memory the agent reports; `list` (no agent) does not
+$noMemFile = Join-Path $mroot 'machines\nomem.psd1'
+Write-TestFile $noMemFile "@{ Transport = 'ssh'; Alias = 'nomem'; Os = 'windows'; Root = 'C:\mq' }"
+$script:MachineAgentHook = { param($name) @{ Code = 0; Out = "host=h-$name`nmem_total_gb=8.0`nrunners=0`n"; Err = ''; GitCode = 0; GitOut = 'git version 2' } }
+$r = Invoke-MM 'probe', 'nomem'
+Assert-True ($r.Code -eq 0 -and $r.Text -match 'ok   agent shell: host h-nomem' -and $r.Text -match 'warning: a reserve of 6 GB leaves 2 GB of its 8 GB, under 6 GB: no default-size job \(6 GB\) fits there') 'Q12c probe: a machine with no MemGb in its file is judged against the agent''s mem_total_gb (an 8 GB worker keeping 6 free leaves 2 GB)'
+$pj = ((Invoke-MM 'probe', 'nomem', '--json').Text | ConvertFrom-Json)
+Assert-True (@(@($pj)[0].warnings) -match 'a reserve of 6 GB leaves 2 GB of its 8 GB') 'Q12c probe --json: the same note is in the machine''s warnings'
+$r = Invoke-MM 'probe', 'nomem', '--config-only'
+Assert-True ($r.Text -notmatch 'a reserve of') 'Q12c probe --config-only: no agent, no figure, no note'
+$l = (Invoke-MM 'list').Text
+Assert-True ($l -notmatch 'nomem: a reserve') 'Q12c list: judges the file''s MemGb only (none here: nothing said)'
+$script:MachineAgentHook = { param($name) @{ Code = 0; Out = "host=h-$name`nrunners=0`n"; Err = ''; GitCode = 0; GitOut = 'git version 2' } }
+$r = Invoke-MM 'probe', 'nomem'
+Assert-True ($r.Code -eq 0 -and $r.Text -notmatch 'a reserve of') 'Q12c probe: an agent that reports no memory says nothing'
+# Q12c: a ranking that does not read drops the notes, and says so once
+$projBad = Join-Path $proj 'p-bad.psd1'; Write-TestFile $projBad "@{ Name = 'app'; Dispatcher = @{ Name = 'desk' }; Ranking = '$((Join-Path $proj 'no-such-ranking.psd1').Replace("'", "''"))' }"
+$env:MQ_PROJECT_CONFIG = $projBad
+$lb = (Invoke-MM 'list').Text; $pb = (Invoke-MM 'probe', 'tiny', '--config-only').Text
+$env:MQ_PROJECT_CONFIG = (Join-Path $proj 'p.psd1')
+Assert-True (([regex]::Matches($lb, 'ranking not read \(.*not found.*\): the memory notes are skipped')).Count -eq 1 -and $lb -notmatch 'a reserve of' -and ([regex]::Matches($pb, 'warning: ranking not read \(')).Count -eq 1) 'Q12c list and probe: a ranking that cannot be read adds one warning saying the memory notes are skipped'
+Remove-Item -LiteralPath $tinyFile, $bigFile, $noMemFile -Force
 $script:MachineAgentHook = $null
 
 # list: the last probe the queue cached, and its age

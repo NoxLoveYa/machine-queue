@@ -207,6 +207,34 @@ $t = & $timed { & $runLoop 'q11-hold' 'xcl' @($mSmallQ, $mBigQ) ({ param($m) if 
 CheckTry 'Q11e: an exclusive ticket for class xcl, with small (8 GB) and big, is queued with HoldOrder = big and FirstChoice = big' {
     $script:tkSeen -and $script:tkSeen.Exclusive -eq $true -and "$($script:tkSeen.FirstChoice)" -eq 'big' -and (@($script:tkSeen.HoldOrder) -join ',') -eq 'big'
 }
+# Q12c: a cached probe's memory refuses a machine at queue time only while it is a day old at most (the machine may have been changed since); older, only the machines file's MemGb counts
+$mNoMemQ = [pscustomobject]@{ Name = 'nomem'; Transport = 'ssh'; Os = 'windows'; Threads = 16; MaxJobs = 4; Classes = @() }
+$rkD = Import-Ranking $rankingFile; $rkD.Needs = @{ xcl = @{ Exclusive = $true } }; $rkD.Classes = @{ xcl = @{ nomem = @{ Run = 1 }; big = @{ Run = 2 } } }
+$exD = Expand-RankingForMachines $rkD @($mNoMemQ, $mBigQ)
+$dD = New-TestRoot
+Write-TestFile (Join-Path $dD 'probe-nomem.json') (@{ Ok = $true; Time = ([DateTime]::UtcNow.AddHours(-1).Ticks); MemTotalGb = 4 } | ConvertTo-Json); $freshRef = @(Get-ClassRefusedMachines 'xcl' $exD @($mNoMemQ, $mBigQ) $dD '' '')
+Write-TestFile (Join-Path $dD 'probe-nomem.json') (@{ Ok = $true; Time = ([DateTime]::UtcNow.AddDays(-30).Ticks); MemTotalGb = 4 } | ConvertTo-Json); $oldRef = @(Get-ClassRefusedMachines 'xcl' $exD @($mNoMemQ, $mBigQ) $dD '' '')
+CheckTry "Q12c: a cached probe of 4 GB one hour old refuses the machine with no MemGb at queue time (refused: $($freshRef -join ',')); one 30 days old does not (refused: $($oldRef -join ',') )" {
+    ($freshRef -join ',') -eq 'nomem' -and $oldRef.Count -eq 0 -and (@(Get-ClassHoldOrder 'xcl' $exD @() $oldRef) -join ',') -eq 'nomem,big'
+}
+# Q12c: an idle 32 GB builder shows 28 GB free (the OS uses 4): a need of 23 (table, or learned on a 4 GB class) never stalled "full" now: it is whole, the empty machine takes it, the loop runs it (MaxWaitSeconds 8 stands for the 6 h)
+$rkA = Import-Ranking $rankingFile; $rkA.Needs = @{ c23 = @{ MemGb = 23 }; c4 = @{ MemGb = 4 } }
+$rkA.Classes = @{ c23 = @{ builder = @{ Run = 1 } }; c4 = @{ builder = @{ Run = 1 } } }
+$exA = Expand-RankingForMachines $rkA @($mBuilder)
+$pIdle28 = & $probeWith @{ MemTotalGb = 32; MemFreeGb = 28; ProbeStart = [DateTime]::UtcNow.Ticks - 10 * 10000000L }
+$roomA = Get-MachineRoom $pIdle28 @() $mBuilder $exA
+$needA = Get-JobNeed 'c23' $mBuilder $exA $roomA.Capacity
+$needAL = Get-JobNeed 'c4' $mBuilder $exA $roomA.Capacity ([pscustomobject]@{ From = 'history'; Match = 'exact'; Runs = 5; OkRuns = 5; MemGb = 23.0; Cores = 4 })
+CheckTry "Q12c: an idle builder with 28 of 32 GB free: a table need of 23 and a learned 23 (class table 4) fit the empty machine (not `"full: 22 GB free`"); with one lease of ours they wait for it to empty" {
+    $lease = [pscustomobject]@{ class = 'c4'; admitted = ([DateTime]::UtcNow.Ticks - 600 * 10000000L); memGb = 0.5; threads = 1; exclusive = $false }
+    $busy = Get-MachineRoom (& $probeWith @{ MemTotalGb = 32; MemFreeGb = 27.5; Runners = 1; ProbeStart = [DateTime]::UtcNow.Ticks - 10 * 10000000L }) @($lease) $mBuilder $exA
+    (Test-JobFits $needA $roomA).Fits -and (Test-JobFits $needAL $roomA).Fits -and (Test-JobFits $needA $busy).Why -eq 'waits for the machine to empty' -and (Test-JobFits $needAL $busy).Why -eq 'waits for the machine to empty'
+}
+$script:calls = @()
+$t = & $timed { & $runLoop 'q12-band' 'c23' @($mBuilder) ({ param($m) & $probeWith @{ MemTotalGb = 32; MemFreeGb = 28 } }) $neverRuns ($jx + @{ BlockedSeconds = 2; MaxWaitSeconds = 8; Ranking = $exA }) }
+CheckTry "Q12c: the loop runs the 23 GB class on the idle builder with 28 GB free: exit 0 (it was exit 3 `"full: 22 GB free, needs 23`" after the wait; exit $($t.Code) after $([int]$t.Sec) s, calls $($script:calls -join ','))" {
+    $t.Code -eq 0 -and ($script:calls -join ',') -eq 'builder'
+}
 # Q7F1: an attempt that is given back every time (the admission hook says yes, then no just before the run) used to skip the cap: the round ended in `continue` before the check
 $script:calls = @()
 $giveBack = { param($m) $script:calls += $m.Name; if ($script:calls.Count -gt 300) { throw 'given back for ever: the cap never fired' }; @{ Code = 3; Abandoned = $true; Requeue = $true; Reason = 'dispatcher busy' } }

@@ -14,7 +14,7 @@ $script:RankingTableKeys = @('Free', 'Jobs', 'Limit')
 # What a ranking file may hold (Get-RankingWarnings names every other key: a typo is never silently ignored). A project's own keys go under `Project`, which the queue never reads.
 $script:RankingFileKeys = @('Free', 'Jobs', 'Limit', 'Needs', 'Classes', 'First', 'Unforced', 'DefaultClass', 'FallbackSeconds', 'Kinds', 'Project', 'DesktopPenalty', 'DesktopWaitMinutes', 'Dispatcher')
 # The keys Import-Ranking adds to the table from the project config (a ranking made by hand has them too).
-$script:RankingAddedKeys = @('Classify', 'Presets', 'CargoClasses', 'Cargo', 'Toolchain', 'Hooks', 'ProjectName', 'NeedKey', 'NeedStore', 'FileKeys', 'ShapeProblems')
+$script:RankingAddedKeys = @('Classify', 'Presets', 'CargoClasses', 'Cargo', 'Toolchain', 'Hooks', 'ProjectName', 'NeedKey', 'NeedStore', 'FileKeys', 'ShapeProblems', 'EntryOrigin')
 $script:RankingSubKeys = @{
     'Free' = @('MinFreeGb', 'MinFreeMemGb', 'KeepFreeGb', 'OsUseGb', 'ExclusiveCpuIdle', 'ExclusiveQuietSeconds', 'ExclusiveBackoffSeconds', 'ProbeSeconds', 'IdleCpuTrustSeconds', 'SettleSeconds', 'CpuIdle')
     'Jobs' = @('BlockedSeconds', 'MaxWaitSeconds', 'HoldSeconds', 'ThreadOvercommit', 'RampSeconds', 'Default', 'ShortJobSeconds', 'JumpBudgetSeconds', 'Heavy', 'Learn', 'Prune')
@@ -113,24 +113,24 @@ function Import-Ranking([string]$Path = '', $Config = $null) {
 function Expand-RankingForMachines($Ranking, [object[]]$Machines) {
     $out = @{}; foreach ($k in $Ranking.Keys) { $out[$k] = $Ranking[$k] }
     $disp = Get-DispatcherName $Ranking
-    $classes = @{}
+    $classes = @{}; $origin = @{}      # $origin[class][machine] = 'os:<os>' for an entry copied from the class's os entry (the key a refusal names)
     foreach ($cn in $Ranking.Classes.Keys) {
-        $tbl = $Ranking.Classes[$cn]; $new = @{}
+        $tbl = $Ranking.Classes[$cn]; $new = @{}; $origin[$cn] = @{}
         if ($tbl -isnot [hashtable]) { $classes[$cn] = $new; continue }
         foreach ($k in $tbl.Keys) { if ("$k" -notlike 'os:*') { $new[$k] = $tbl[$k] } }
         foreach ($m in @($Machines | Where-Object { $_ })) {
             $n = "$($m.Name)"; $os = "$(Get-MachineProp $m 'Os')"
             if ($n -eq $disp -or -not $os -or $new.ContainsKey($n)) { continue }
             $e = $tbl["os:$os"]
-            if ($e -is [hashtable]) { $new[$n] = @{} + $e }
+            if ($e -is [hashtable]) { $new[$n] = @{} + $e; $origin[$cn][$n] = "os:$os" }
         }
         foreach ($m in @($Machines | Where-Object { $_ })) {
             $n = "$($m.Name)"; $allow = Get-MachineClassList $m
-            if ($n -ne $disp -and $allow.Count -and $allow -notcontains $cn) { $new.Remove($n) }
+            if ($n -ne $disp -and $allow.Count -and $allow -notcontains $cn) { $new.Remove($n); $origin[$cn].Remove($n) }
         }
         $classes[$cn] = $new
     }
-    $out.Classes = $classes
+    $out.Classes = $classes; $out.EntryOrigin = $origin
     $out
 }
 # The class names a machine's Classes key allows (an empty list: every class). A hand-made machine object may have none.
@@ -318,8 +318,11 @@ function Get-RankingWarnings($Ranking, [object[]]$Machines, $Probes = $null) {  
         if (Test-NoResourceModel $mm) { continue }
         $pr = if ($Probes -is [hashtable]) { $Probes["$($mm.Name)"] } else { $null }
         $memG = Get-MachineMemGb $pr $mm
-        $note = Get-MemoryReserveNote (Get-MachineKeepFree $memG $mm $Ranking)
+        $kf = Get-MachineKeepFree $memG $mm $Ranking
+        $note = Get-MemoryReserveNote $kf
         if ($note) { $w += "machine $($mm.Name): $note" }
+        # memory less the reserve less Free.OsUseGb is nothing: every need is cut to 0 and is Whole, so every job takes the whole machine (one at a time)
+        if ($null -ne $memG -and ([double]$memG - [double]$kf.Used) -gt 0 -and (Get-EmptyRoomGb @{ MemGb = $memG; KeepFreeGb = [double]$kf.Used } $Ranking) -le 0) { $w += "machine $($mm.Name): its $(Format-MemGb $memG) GB less the reserve ($(Format-MemGb $kf.Used) GB) and Free.OsUseGb ($(Format-MemGb (Get-OsUseGb $Ranking)) GB) leave no room: every job takes the whole machine" }
     }
     # a machine's Classes list names a class the ranking lacks (a typo takes the machine out of every class)
     if ($Ranking.Classes -is [hashtable] -and $Ranking.Classes.Count) { $w += @(Get-MachineClassWarnings $Machines @($Ranking.Classes.Keys | ForEach-Object { "$_" })) }
@@ -909,13 +912,15 @@ function Get-MachineKeepFree($mem, $m, $Ranking) {
     if ($osListed) { $osKeep = ConvertTo-BoundedNumber $byOs[$os] 0 1e6 }
     $keep = ConvertTo-BoundedNumber (Get-MachineProp $m 'KeepFreeGb') 0 1e6
     $fromFile = $null -ne $keep
+    $askedName = 'KeepFreeGb'
     if ($null -eq $keep) {
-        $keep = if ($osListed) { if ($null -ne $osKeep) { $osKeep } else { Get-OsKeepFreeDefault $os } } else { $mf = ConvertTo-BoundedNumber $Ranking.Free.MinFreeMemGb 0 1e6; if ($null -ne $mf) { $mf } else { 8 } }
+        if ($osListed) { $askedName = "Free.KeepFreeGb.$os"; $keep = if ($null -ne $osKeep) { $osKeep } else { Get-OsKeepFreeDefault $os } }
+        else { $mf = ConvertTo-BoundedNumber $Ranking.Free.MinFreeMemGb 0 1e6; if ($null -ne $mf) { $askedName = 'Free.MinFreeMemGb'; $keep = $mf } else { $askedName = 'the default reserve'; $keep = 8 } }
     }
     # the ranking's reserve for the OS stands in for a machine's own that leaves too little, unless it is too big for the machine as well (or it is the reserve being replaced): then the OS default
     $jobGb = Get-DefaultJobGb $Ranking
     $fallback = if ($fromFile -and $null -ne $osKeep -and ($osKeep -le 6 -or $null -eq $mem -or ([double]$mem - $osKeep) -ge $jobGb - 1e-9)) { $osKeep } else { Get-OsKeepFreeDefault $os }
-    Resolve-MachineKeepFree $mem ([double]$keep) ([double]$fallback) $jobGb
+    Resolve-MachineKeepFree $mem ([double]$keep) ([double]$fallback) $jobGb $askedName
 }
 # The threads of a need: $threads (an absolute count, at most the machine's CPUs) when given, else max(1, floor($share x the machine's CPUs)).
 function Get-ThreadShare([double]$share, $cap, $threads = $null) {
@@ -1028,7 +1033,7 @@ function Get-TicketMemoryRefusal($t, $s, $Ranking, $cache = $null) {
     $r
 }
 # Where the memory of one job of $class on machine $m comes from, as the files say it (mq job -History -Needs prints it): @{ Gb; Key; Metric; Whole; Default }.
-# Gb is the RAW table value (not Get-JobNeed's, which clamps it to the machine and gives an Exclusive class a floor), Key the place to edit it:
+# Gb is the RAW table value (not Get-JobNeed's, which clamps it to the room of an empty machine and gives an Exclusive class the whole machine), Key the place to edit it:
 # Classes.<class>.<machine>.MemGb (the machine's override), Needs.<class>.MemGb, else Jobs.Default.MemGb (Default true: the class has no value of its own).
 # Exclusive: no value (Gb $null, Whole true, Key 'whole machine'); a machine without the resource model (the dispatcher): Gb $null, Key '-'.
 # Metric is what the runner measures there: 'commit' (Windows: the job object's peak committed memory), 'rss' (macOS: the resident size of the process group).
@@ -1041,6 +1046,12 @@ function Get-NeedTableEntry([string]$class, $m, $Ranking) {
     $t = Get-NeedTableMem $class $m $Ranking
     @{ Gb = $t.Gb; Key = $t.Key; Metric = $metric; Whole = $false; Default = $t.Default }
 }
+# The key of a class entry as the file names it: the machine's name, or `os:<os>` when Expand-RankingForMachines copied the entry from the class's os entry.
+function Get-EntryOriginName($Ranking, [string]$class, [string]$name) {
+    $o = Get-Field (Get-Field $Ranking 'EntryOrigin') $class
+    $v = Get-Field $o $name
+    if ($v) { "$v" } else { $name }
+}
 # The memory the TABLE gives a class on machine $m, unclamped, whatever the class is (an Exclusive class too): @{ Gb; Key; Default }. Classes.<class>.<machine>.MemGb, else Needs.<class>.MemGb,
 # else Jobs.Default.MemGb. Get-NeedTableEntry (the display) and Get-MemoryRefusal (capability) read it.
 function Get-NeedTableMem([string]$class, $m, $Ranking) {
@@ -1050,7 +1061,7 @@ function Get-NeedTableMem([string]$class, $m, $Ranking) {
     if ($entry -and $entry.ContainsKey('MemGb')) { $gb = ConvertTo-MemNeedGb $entry.MemGb $gb; $key = "Needs.$class.MemGb"; $isDefault = $false }
     $table = $null; if ($Ranking.Classes -is [hashtable] -and $Ranking.Classes.ContainsKey($class)) { $table = $Ranking.Classes[$class] }
     $name = Get-MachineProp $m 'Name'
-    if ($table -is [hashtable] -and $name -and $table.ContainsKey($name) -and $table[$name] -is [hashtable] -and $table[$name].ContainsKey('MemGb')) { $gb = ConvertTo-MemNeedGb $table[$name].MemGb $gb; $key = "Classes.$class.$name.MemGb"; $isDefault = $false }
+    if ($table -is [hashtable] -and $name -and $table.ContainsKey($name) -and $table[$name] -is [hashtable] -and $table[$name].ContainsKey('MemGb')) { $gb = ConvertTo-MemNeedGb $table[$name].MemGb $gb; $key = "Classes.$class.$(Get-EntryOriginName $Ranking $class $name).MemGb"; $isDefault = $false }
     @{ Gb = $gb; Key = $key; Default = $isDefault }
 }
 # The live-run lines of a probe (L1: `Runs`, [{ Id; MemMb; MemMax60Mb; PeakMb; Cores30; RunSec }]) as plain numbers: @{ Id; MemMb; PeakMb; Cores30; RunSec }. A line with no id, or
@@ -1185,7 +1196,9 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
     $headroom = 0.0; foreach ($r in $seen) { $headroom += $(if ($r.U) { [Math]::Max(0.0, $r.EffMem - [double]$r.U.MemMb / 1024.0) } elseif ($r.Adm -gt $rampFrom -or ($learn.Live -and $r.RunId)) { $r.Mem } else { 0.0 }) }
     $unseenMem = (& $sum $unseen 'Mem')
     $terms = @()
-    if ($null -ne $cap.MemGb) { $terms += ([double]$cap.MemGb - $cap.KeepFreeGb - (& $sum $rows 'EffMem') - $orphMem - $gh.MemGb) }
+    # (the ledger's room leaves the OS margin too: its empty value is Get-EmptyRoomGb, so a job beside a lease cut to that room finds none left)
+    $osUse = Get-OsUseGb $Ranking
+    if ($null -ne $cap.MemGb) { $terms += ([double]$cap.MemGb - $cap.KeepFreeGb - $osUse - (& $sum $rows 'EffMem') - $orphMem - $gh.MemGb) }
     if ($null -ne $room.MemFreeGb) { $terms += ($room.MemFreeGb - $cap.KeepFreeGb - $unseenMem - $headroom) }
     $commitFree = $null; if ($probeTerms) { $commitFree = ConvertTo-BoundedNumber (Get-MachineProp $probe 'CommitFreeGb') 0 1e6 }
     if ($null -ne $commitFree) { $terms += ($commitFree - $cap.KeepFreeGb - $unseenMem - $headroom) }
@@ -1193,7 +1206,7 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
     # the room the machine would have with none of OUR leases (the orphans stay): what a hold may count on, since a ticket that would not fit
     # an emptied machine (a load that is not ours holds the memory) must not hold it against jobs that do fit. The same eff values as above.
     $emptyTerms = @()
-    if ($null -ne $cap.MemGb) { $emptyTerms += ([double]$cap.MemGb - $cap.KeepFreeGb - $orphMem - $gh.MemGb) }
+    if ($null -ne $cap.MemGb) { $emptyTerms += ([double]$cap.MemGb - $cap.KeepFreeGb - $osUse - $orphMem - $gh.MemGb) }
     if ($null -ne $room.MemFreeGb) { $emptyTerms += ($room.MemFreeGb - $cap.KeepFreeGb + (& $sum $seen 'EffMem')) }
     if ($null -ne $commitFree) { $emptyTerms += ($commitFree - $cap.KeepFreeGb + (& $sum $seen 'EffMem')) }
     if ($emptyTerms.Count) { $room.EmptyMemGb = [double]($emptyTerms | Measure-Object -Minimum).Minimum }
@@ -1212,22 +1225,32 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
     $room.Known = ($null -ne $room.MemGb) -or ($null -ne $room.Threads)
     $room
 }
+# Does $need take the whole machine here? An exclusive or Whole need does. So does a need the machine could not hold even with none of our jobs ($room.EmptyMemGb, when known: the probe
+# shows the OS using more than Free.OsUseGb, so the room Get-JobNeed cut the need to is not there): it waits for the machine to empty and runs with no memory floor, as a Whole need does.
+function Test-NeedTakesWholeMachine($need, $room) {
+    if (-not $need) { return $false }
+    if ($need.Exclusive -or $need.Whole) { return $true }
+    # not beside an orphan or a heavy run: EmptyMemGb holds their memory by name, so a need over it is a real "full" there (they end, or not, on their own)
+    if ([int](Get-Field $room 'Orphans') -gt 0 -or (Get-Field $room 'Heavy')) { return $false }
+    $e = ConvertTo-BoundedNumber (Get-Field $room 'EmptyMemGb') (-1e6) 1e6
+    $null -ne $e -and [double]$need.MemGb -gt 0 -and [double]$need.MemGb -gt $e + 1e-9
+}
 # Does a job with $need fit the room? @{ Fits; Why } (Why: the short text of the journal's wait and skipped lists, at most 60 characters). Order: the
 # machine's exclusive job, the cap, memory, threads. An exclusive (or whole-machine) job needs an empty machine (no memory floor and no comparison of its cut need with the
 # room: an empty machine has room for that by definition), and no thread test.
 function Test-JobFits($need, $room) {
     if (-not $room -or -not $need) { return @{ Fits = $true; Why = '' } }
     $no = { param($w) @{ Fits = $false; Why = $w } }
-    $whole = $need.Exclusive -or $need.Whole
+    $whole = Test-NeedTakesWholeMachine $need $room
     if ($whole) {
         # a job of an exclusive class measures the machine (a timing run's limits are 10-15 ms), so it starts only on an EMPTY machine (none of our jobs, no heavy run) whose probe reads a CPU under
-        # Free.ExclusiveCpuIdle: no guess whose CPU it is. A need that is only clamped to the whole machine (a learned size above an empty machine's room) takes all its memory but measures nothing: no CPU
+        # Free.ExclusiveCpuIdle: no guess whose CPU it is. A need that is only whole (a size above an empty machine's room or above what the empty machine shows free, Test-NeedTakesWholeMachine) takes all its memory but measures nothing: no CPU
         # gate (the memory, the machine's emptiness and a heavy run still apply). While the duty cycle backs off (the CPU has not read quiet for Free.ExclusiveQuietSeconds on the empty machine:
         # Update-ExclusiveDuty) the back-off only lets the hold go (Test-NeedHeldByForeignLoad): the same gates apply, so an empty machine whose probe reads quiet still takes the job; the reasons name the back-off.
         $off = $need.Exclusive -and (Test-RoomExclusiveBackoff $room $need)
         # a run no lease explains (an orphan: another session's, a dead controller's) is no job of ours that ends by itself, so for an exclusive class it is not "the machine is not empty yet" (the drain):
         # the duty cycle counts the machine as empty and its quiet time runs (Step-ExclusiveDuty), but the job still does not start beside it
-        $orph = $(if ($need.Exclusive) { [int](Get-Field $room 'Orphans') } else { 0 })
+        $orph = [int](Get-Field $room 'Orphans')      # (a whole-machine need that is no exclusive class has no duty cycle: beside an orphan it says so, Test-NeedHeldByForeignLoad gives it no hold)
         if ([int]$room.Jobs - $orph -gt 0) { return (& $no $(if ($off) { Get-ExclusiveBackoffWhy $room $need } else { 'waits for the machine to empty' })) }
         if ($room.Heavy) { return (& $no 'a heavy run is there') }      # only a job that needs the whole machine waits for the heavy run
         # a lease of ours closed after this probe started: the CPU it shows may be its: wait for a probe that started after (at most ProbeSeconds), the hold stays
@@ -1302,7 +1325,7 @@ function Test-NeedHeldByForeignLoad($need, $room, [int]$ours) {
     # A need for the whole machine that is no exclusive class has no duty cycle to release its hold, and a run no lease explains (an orphan) is no job of ours that ends by itself: the need cannot
     # start beside it (Test-JobFits), so it keeps no hold and its wait is unbounded (a Split entry opens, the other jobs fit around the orphan) for as long as the orphan is there. Whether our own
     # leases are there or not does not matter: the orphan stays when they have ended.
-    if ($need -and $need.Whole -and -not $need.Exclusive -and [int](Get-Field $room 'Orphans') -gt 0) { return $true }
+    if ($need -and -not $need.Exclusive -and (Test-NeedTakesWholeMachine $need $room) -and [int](Get-Field $room 'Orphans') -gt 0) { return $true }
     [bool]($need -and $need.Exclusive -and (Test-RoomExclusiveBackoff $room $need))
 }
 # The variables that carry an attempt's thread grant, from the presets the project lists (cargo: CARGO_BUILD_JOBS and RUST_TEST_THREADS, at most the machine's own
@@ -1582,7 +1605,7 @@ function Test-JobBesideHolder($need, $room, $holder, $m, $Ranking) {
     if ((Get-Field $holder 'Exclusive') -eq $true) { return $false }      # (a hold carried in its ticket is an exclusive class's, whatever this ranking says of the class)
     $ht = Get-Field $holder 'Ticket'
     $hn = if ($ht) { Get-TicketNeed $ht $m $Ranking $room.Capacity } else { Get-JobNeed "$(Get-Field $holder 'Class')" $m $Ranking $room.Capacity }
-    if ($hn.Exclusive -or $hn.Whole) { return $false }
+    if (Test-NeedTakesWholeMachine $hn $room) { return $false }
     $left = @{} + $room
     $left.Jobs = [int]$room.Jobs + 1
     if ($null -ne $room.MemGb) { $left.MemGb = [double]$room.MemGb - [double]$hn.MemGb }
@@ -1608,7 +1631,7 @@ function Test-ShortJobMayJump([string]$class, $s, $holder, $Ranking, $Durations 
     $m = if ($s.PSObject.Properties['Machine']) { $s.Machine } else { $null }
     $cap1 = $(if ($room) { $room.Capacity } else { $null })
     $need = if ($ticket) { Get-TicketNeed $ticket $m $Ranking $cap1 } else { Get-JobNeed $class $m $Ranking $cap1 }
-    if ($need.Exclusive -or $need.Whole) { return $no }
+    if (Test-NeedTakesWholeMachine $need $room) { return $no }
     # the machine is already empty (nothing of ours there; the holder waits for a fresh probe, for the CPU to read quiet, or for the back-off): jumps fill the DRAIN, not the quiet time. A jump now would
     # put a job there that ends the empty time (the quiet window of the duty cycle starts over, and the holder never reaches its back-off) or that a fresh probe has to see leave again, and the
     # budget does not count that: the holder goes first once it fits, and a back-off lets every job run
@@ -1755,7 +1778,7 @@ function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durati
         if ($room -and $null -ne $room.EmptyMemGb) { $mem = [double]$room.EmptyMemGb }
         if ($room -and $null -ne $room.EmptyThreads) { $thr = [int]$room.EmptyThreads }
         foreach ($r in $run) { if ($null -ne $mem) { $mem -= [double]$r.Need.MemGb }; if ($null -ne $thr) { $thr -= [int]$r.Need.Threads }; if ($r.Need.Exclusive) { $ex = $true } }
-        @{ Jobs = $run.Count; Cap = $cap1; Exclusive = $ex; MemGb = $mem; Threads = $thr; Heavy = [bool]($room -and $room.Heavy) }      # (a running heavy job stays: an exclusive job never starts beside it, so its wait there is infinite)
+        @{ Jobs = $run.Count; Cap = $cap1; Exclusive = $ex; MemGb = $mem; EmptyMemGb = $(if ($room) { $room.EmptyMemGb } else { $null }); Threads = $thr; Heavy = [bool]($room -and $room.Heavy) }      # (EmptyMemGb: a need above it waits for the machine to empty, Test-NeedTakesWholeMachine; a running heavy job stays: an exclusive job never starts beside it, so its wait there is infinite)
     }
     $queue = @(@($ahead | Where-Object { $_ }) + @($ticket))
     $t = 0.0
@@ -1765,14 +1788,15 @@ function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durati
         foreach ($q in $queue) {
             if ($stop -or $blocked) { $left += $q; continue }
             $need = & $needOf "$($q.Class)" $q
-            if ((Test-JobFits $need (& $roomAt)).Fits) {
+            $ra = & $roomAt; $qWhole = Test-NeedTakesWholeMachine $need $ra
+            if ((Test-JobFits $need $ra).Fits) {
                 if ("$($q.Id)" -eq "$($ticket.Id)") {
                     # a job that needs the whole machine waits for a probe that started after a lease of ours closed (Test-JobFits, 'waits for a fresh probe'): at most ProbeSeconds
-                    if (($need.Exclusive -or $need.Whole) -and $room -and [int](Get-Field $room 'ClosedAfterProbe') -gt 0) { $pw = 30.0; if ($Ranking.Free -is [hashtable] -and $null -ne (ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds)) { $pw = [double](ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds) }; return [Math]::Max($t, $pw) }
+                    if ($qWhole -and $room -and [int](Get-Field $room 'ClosedAfterProbe') -gt 0) { $pw = 30.0; if ($Ranking.Free -is [hashtable] -and $null -ne (ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds)) { $pw = [double](ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds) }; return [Math]::Max($t, $pw) }
                     return $t
                 }
                 [void]$run.Add(@{ End = $t + [double](& $statsOf "$($q.Class)").Median; Need = $need })
-            } else { $left += $q; if ($need.Exclusive -or $need.Whole) { $stop = $true } }
+            } else { $left += $q; if ($qWhole) { $stop = $true } }
         }
         $queue = $left
         if ($run.Count -eq 0) { return [double]::PositiveInfinity }
@@ -1965,8 +1989,8 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
                 if ($fs -and $fs.Room) {
                     # (a class or a machine this ranking has no entry for: the need is the ticket's own, the whole machine, whatever this ranking says of the class: a Default-sized need would let a hold stand against a heavy run)
                     $tbl = $Ranking.Classes["$($t.Class)"]
-                    $need = $(if ($carried -and -not ($tbl -and $tbl.ContainsKey($fc))) { @{ MemGb = 0.0; MinMemGb = 0.0; Threads = 0; Grant = 0; Exclusive = $true; Whole = $true; From = 'class'; Runs = 0; Match = ''; Class = "$($t.Class)" } } else { Get-TicketNeed $t $fs.Machine $Ranking $fs.Room.Capacity })
-                    $could = (Test-JobFits $need @{ Jobs = 0; Cap = $fs.Room.Cap; Exclusive = $false; Heavy = $fs.Room.Heavy; MemGb = $fs.Room.EmptyMemGb; Threads = $fs.Room.EmptyThreads }).Fits
+                    $need = $(if ($carried -and -not ($tbl -and $tbl.ContainsKey($fc))) { @{ MemGb = 0.0; Threads = 0; Grant = 0; Exclusive = $true; Whole = $true; From = 'class'; Runs = 0; Match = ''; Class = "$($t.Class)" } } else { Get-TicketNeed $t $fs.Machine $Ranking $fs.Room.Capacity })
+                    $could = (Test-JobFits $need @{ Jobs = 0; Cap = $fs.Room.Cap; Exclusive = $false; Heavy = $fs.Room.Heavy; Orphans = $(if ($need.Exclusive) { 0 } else { $fs.Room.Orphans }); MemGb = $fs.Room.EmptyMemGb; EmptyMemGb = $fs.Room.EmptyMemGb; Threads = $fs.Room.EmptyThreads }).Fits
                     # a gate of the machine's own load (CPU over CpuFullPct in two probes, memory pressure) with none of our leases there, or the back-off of an exclusive class's duty cycle: a hold would
                     # only idle the machine
                     if ($could -and (Test-NeedHeldByForeignLoad $need $fs.Room @($fs.Leases).Count)) { $could = $false }

@@ -102,8 +102,8 @@ Remove-Item "$rL2off\busy\builder"
 [void](& $until { @(& $heldOf $rL2off).Count -ge 1 } 40); if (@(& $heldOf $rL2off).Count -lt 1) { $e = & $jrn 'L2O1' "$rL2off\state"; Write-Host "  no lease in $rL2off : journal state $($e.state), why $(@($e.wait.machines)[0].why)" }
 # with the class value (6 GB of 10 GB of room) one job fits: the lease says what it reserved and another ticket's journal says why it waits; nothing is sampled on a clock
 $lOff = @(& $heldOf $rL2off)
-$whyOff = & $until { @(1..6 | Where-Object { & $waitingNow $rL2off "L2O$_" 'full: 4 GB free, needs 6' }).Count -ge 1 } 60
-Check "learned 2: with Learn.Enabled = `$false the same six reserve the class value (6 GB): one job holds the room and another waits with `"full: 4 GB free, needs 6`" (leases: $($lOff.Count))" ($whyOff -and $lOff.Count -eq 1 -and $lOff[0].from -eq 'class' -and $lOff[0].memGb -eq 6)
+$whyOff = & $until { @(1..6 | Where-Object { & $waitingNow $rL2off "L2O$_" 'full: 3 GB free, needs 6' }).Count -ge 1 } 60
+Check "learned 2: with Learn.Enabled = `$false the same six reserve the class value (6 GB): one job holds the room and another waits with `"full: 3 GB free, needs 6`" (leases: $($lOff.Count))" ($whyOff -and $lOff.Count -eq 1 -and $lOff[0].from -eq 'class' -and $lOff[0].memGb -eq 6)
 New-Item "$rL2off\g2" -ItemType File | Out-Null
 $c2o = @($s2o | ForEach-Object { & $finish $_ 120 })
 Check 'learned 2: and they all end with exit 0, one after the other' (($c2o | Where-Object { $_ -ne 0 }).Count -eq 0)
@@ -114,7 +114,7 @@ $a3 = & $session 'L3A' 'L3A' 'test' (& $gateOf $rL3 'g3a') @() @{} $rL3
 [void](& $until { @(& $heldOf $rL3).Count -eq 1 })
 $id3 = "$(@(& $heldOf $rL3)[0].run)"
 $b3 = & $session 'L3B' 'L3B' 'mid' (& $gateOf $rL3 'g3b') @() @{} $rL3
-Check 'learned 3/5: a probe without Runs gives today''s decision: the 5 GB job waits (6 GB reserved, 4 GB free)' (& $waitOf $rL3 'L3B' 'full: 4 GB free, needs 5')
+Check 'learned 3/5: a probe without Runs gives today''s decision: the 5 GB job waits (6 GB reserved, 3 GB free)' (& $waitOf $rL3 'L3B' 'full: 3 GB free, needs 5')
 & $setProbe $rL3 0 1 (& $runLine $id3 300 300 0.5 150)
 Check 'learned 3: the first-run job reports 0.3 GB after its ramp: it counts 3 GB (half its 6), and the waiting 5 GB job is admitted at the next probe' (& $until { (& $logOf $rL3) -contains 'L3B|builder|start' } 30)
 New-Item "$rL3\g3a" -ItemType File | Out-Null; New-Item "$rL3\g3b" -ItemType File | Out-Null
