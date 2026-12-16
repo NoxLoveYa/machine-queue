@@ -18,6 +18,28 @@ function ConvertTo-IsoOffset([string]$s) {
     if ([DateTimeOffset]::TryParse($s, $script:Invariant, [Globalization.DateTimeStyles]::None, [ref]$d)) { $d } else { $null }
 }
 
+# ---- the memory a machine keeps free (Get-MachineKeepFree in lib/job-lib.ps1 reads it, Test-MachineConfig and Get-RankingWarnings name it) ----
+function Format-MemGb([double]$v) { ([Math]::Round($v, 2)).ToString($script:Invariant) }
+# The reserve of a machine's OS when neither its file nor the ranking says one: macos 2, windows 6 (another OS: 6).
+function Get-OsKeepFreeDefault([string]$Os) { if ($Os -eq 'macos') { 2.0 } else { 6.0 } }
+# The reserve the queue reads. $Asked: the file's (or the ranking's) reserve; $Fallback: the ranking's Free.KeepFreeGb.<os>, else the OS default; $JobGb: Jobs.Default.MemGb.
+# A reserve over 6 that leaves the machine ($Mem, $null = unknown) under $JobGb is replaced by $Fallback, but only when that leaves enough ($Mem - $Fallback at least $JobGb) (Under);
+# otherwise the reserve stays as written and the machine is reported. One of 6 or less stays as written.
+# Short: what is left after the reserve actually used is under $JobGb, so no default-size job ever fits.
+function Resolve-MachineKeepFree($Mem, [double]$Asked, [double]$Fallback, [double]$JobGb) {
+    $under = $null -ne $Mem -and $Asked -gt 6 -and $Fallback -lt $Asked -and ([double]$Mem - $Asked) -lt $JobGb - 1e-9 -and ([double]$Mem - $Fallback) -ge $JobGb - 1e-9
+    $used = if ($under) { $Fallback } else { $Asked }
+    $short = $null -ne $Mem -and ([double]$Mem - $used) -lt $JobGb - 1e-9
+    @{ Mem = $Mem; Asked = $Asked; Used = $used; Under = [bool]$under; Short = [bool]$short; JobGb = $JobGb }
+}
+# The warning for a machine whose reserve ($r: Resolve-MachineKeepFree's) is replaced or leaves under a default-size job, '' when it says nothing.
+function Get-MemoryReserveNote($r) {
+    if (-not $r.Under -and -not $r.Short) { return '' }
+    $mem = Format-MemGb $r.Mem; $job = Format-MemGb $r.JobGb; $left = Format-MemGb ([Math]::Max(0.0, [double]$r.Mem - [double]$r.Used))
+    if ($r.Under) { return "KeepFreeGb $(Format-MemGb $r.Asked) leaves under $job GB of its $mem GB: the default applies" }
+    "a reserve of $(Format-MemGb $r.Used) GB leaves $left GB of its $mem GB, under $job GB: no default-size job ($job GB) fits there, a job of that size is refused at once (lower the reserve or Jobs.Default.MemGb)"
+}
+
 # ---- validation ----
 # Checks the raw hashtable of one machine file. @{ Ok; Errors; Warnings }. $KnownClasses (the class names of the project's ranking) adds a
 # warning for a Classes entry the ranking lacks. Nothing is read from disk or the network.
@@ -60,7 +82,11 @@ function Test-MachineConfig([string]$Name, $Raw, [string]$DispatcherName = 'desk
     foreach ($k in 'KeepFreeGb', 'MinFreeGb') { if ($Raw.ContainsKey($k) -and (-not (Test-MqNumber $Raw[$k]) -or $Raw[$k] -lt 0)) { $err.Add("$k must be a number, 0 or more") } }
     foreach ($k in 'Threads', 'CargoBuildJobs', 'TestThreads', 'SyncLimit') { if ($Raw.ContainsKey($k) -and (-not (Test-MqInt $Raw[$k]) -or $Raw[$k] -lt 1)) { $err.Add("$k must be a whole number, 1 or more") } }
     if ($Raw.ContainsKey('MaxJobs') -and (-not (Test-MqInt $Raw.MaxJobs) -or $Raw.MaxJobs -lt 1 -or $Raw.MaxJobs -gt 64)) { $err.Add('MaxJobs must be a whole number from 1 to 64') }
-    if ((Test-MqNumber $Raw.KeepFreeGb) -and (Test-MqNumber $Raw.MemGb) -and $Raw.MemGb -gt 0 -and $Raw.KeepFreeGb -ge $Raw.MemGb) { $warn.Add("KeepFreeGb $($Raw.KeepFreeGb) leaves under Jobs.Default.MemGb of its $($Raw.MemGb) GB: the default applies") }      # (not an error: the queue reads the OS default, 6, for it)
+    # (not an error: the queue reads another reserve for it, or refuses the job at once; the ranking's own Free.KeepFreeGb and Jobs.Default.MemGb are not known here: the defaults stand in)
+    if ((Test-MqNumber $Raw.KeepFreeGb) -and (Test-MqNumber $Raw.MemGb) -and $Raw.MemGb -gt 0) {
+        $note = Get-MemoryReserveNote (Resolve-MachineKeepFree ([double]$Raw.MemGb) ([double]$Raw.KeepFreeGb) (Get-OsKeepFreeDefault $os) 6.0)
+        if ($note) { $warn.Add($note) }
+    }
 
     if ($Raw.ContainsKey('Classes')) {
         if (-not (Test-MqStringList $Raw.Classes)) { $err.Add('Classes must be a list of class names') }

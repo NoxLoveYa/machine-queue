@@ -295,6 +295,7 @@ for ever. `Get-JobBlockers` decides, each round, before and after the probes.
 | disabled with no end, or an end later than the give-up window (`Jobs.BlockedSeconds`, `MQ_BLOCKED_SECONDS`, 1800 s) | `disabled: <reason>` |
 | a busy flag with no `until=` (it has no end) | `busy flag (drain, no end)` |
 | the probe says the toolchain is missing or differs from the controller's (when the project sets `Toolchain`) | `toolchain missing`, `toolchain differs from the controller` |
+| the machine's memory less its reserve is under what the class needs (the class's table need, `Needs` or `Jobs.Default.MemGb`; a whole-machine class needs its floor; an unknown memory is never refused); placement skips the machine like one that does not offer the class | `not enough memory: 8 GB with 6 GB kept free leaves 2 GB, class X needs 6 GB` |
 
 **Transient reasons** (the job waits, within the bounds below): unreachable or offline, a busy flag with an end, a CPU full in two probes (`full: CPU 97 %`), on battery, disk low, full or held (room, cap, an exclusive
 job, a hold), a maintenance window, a disable that ends within the give-up window.
