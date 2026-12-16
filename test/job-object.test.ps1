@@ -164,4 +164,61 @@ try {
     Assert-True ($r.Out -match '(?m)^STRESS cycles 300 refused 0 retries \d+') "stress: 300 start/stop cycles, no start refused ($($r.Out.Trim() -replace '\s+', ' ') $($r.Err.Trim()))"
 } finally { Stop-MarkedProcesses $marker; Stop-MarkedProcesses "-l $psize 127.0.0.1" }
 
+# ---- the detached start (Start-DetachedHidden, the automatic prune's child) leaves the job of its starter (Q7e M3) ----
+# The starter runs in a job object made HERE (kill-on-close; with or without JOB_OBJECT_LIMIT_BREAKAWAY_OK, 0x800): closing it ends the starter, as a harness's job does when its command
+# ends. A child started with CREATE_BREAKAWAY_FROM_JOB outlives it; where the job forbids breakaway (error 5) the start is retried without it, says so once, and the child ends with the job.
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class AuJob {
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr a, string n);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr j, int c, IntPtr i, uint l);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    public static IntPtr Make(uint flags) {
+        IntPtr j = CreateJobObject(IntPtr.Zero, null); int size = IntPtr.Size == 8 ? 144 : 112; IntPtr mem = Marshal.AllocHGlobal(size);
+        try { for (int i = 0; i < size; i++) Marshal.WriteByte(mem, i, 0); Marshal.WriteInt32(mem, 16, (int)flags); if (!SetInformationJobObject(j, 9, mem, (uint)size)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); }
+        finally { Marshal.FreeHGlobal(mem); }
+        return j;
+    }
+    public static bool Assign(IntPtr j, IntPtr p) { return AssignProcessToJobObject(j, p); }
+    public static void Close(IntPtr j) { CloseHandle(j); }
+}
+'@
+$pingExe = "$env:SystemRoot\System32\PING.EXE"
+function Invoke-JobbedStarter([string]$name, [uint32]$flags) {
+    $dir = Join-Path $scratch $name; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $go = Join-Path $dir 'go'; $pids = Join-Path $dir 'pids'; $out = Join-Path $dir 'out.txt'
+    $text = @"
+. '$repo\lib\job-object.ps1'
+`$i = 0; while (-not (Test-Path '$go') -and `$i -lt 600) { Start-Sleep -Milliseconds 50; `$i++ }
+& { `$a = Start-DetachedHidden '$pingExe' '-n 120 127.0.0.1' '$dir' '$dir\c1.log'; `$b = Start-DetachedHidden '$pingExe' '-n 120 127.0.0.1' '$dir' '$dir\c2.log'; [IO.File]::WriteAllText('$pids', "`$a `$b") } *> '$out'
+`$i = 0; while (`$i -lt 1200) { Start-Sleep -Milliseconds 50; `$i++ }
+"@
+    $f = Join-Path $dir 'starter.ps1'; [IO.File]::WriteAllText($f, $text)
+    $job = [AuJob]::Make($flags)
+    $psi = New-Object Diagnostics.ProcessStartInfo $hostExe, "-NoProfile -ExecutionPolicy Bypass -File `"$f`""
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $sp = [Diagnostics.Process]::Start($psi)
+    if (-not [AuJob]::Assign($job, $sp.Handle)) { throw 'cannot put the starter in the test job' }
+    [IO.File]::WriteAllText($go, 'go')
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path $pids) -and $sw.Elapsed.TotalSeconds -lt 90) { Start-Sleep -Milliseconds 100 }
+    $cp = if (Test-Path $pids) { @((Get-Content $pids -Raw).Trim() -split ' ' | ForEach-Object { [int]$_ }) } else { @() }
+    [AuJob]::Close($job)      # the job closes: the starter, and a child that did not break away, end
+    [void]$sp.WaitForExit(20000)
+    # a child that broke away lives on: it is looked at for a few seconds (it ends early when it did not break away)
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $dead = $false
+    while ($cp.Count -and $sw.Elapsed.TotalSeconds -lt 6 -and -not $dead) {
+        try { $dead = [Diagnostics.Process]::GetProcessById($cp[0]).HasExited } catch { $dead = $true }
+        if (-not $dead) { Start-Sleep -Milliseconds 100 }
+    }
+    foreach ($c in $cp) { try { Stop-Process -Id $c -Force -ErrorAction SilentlyContinue } catch { } }      # (our own children, by pid)
+    @{ Pids = $cp; ChildDied = $dead; Out = $(if (Test-Path $out) { Get-Content $out -Raw } else { '' }) }
+}
+$brk = Invoke-JobbedStarter 'breakaway' 0x2800          # KILL_ON_JOB_CLOSE | BREAKAWAY_OK
+Assert-True ($brk.Pids.Count -eq 2 -and -not $brk.ChildDied -and "$($brk.Out)" -notmatch 'warning') 'detached start: in a kill-on-close job that allows breakaway the child survives the job (CREATE_BREAKAWAY_FROM_JOB), and nothing is warned'
+$nobrk = Invoke-JobbedStarter 'nobreakaway' 0x2000      # KILL_ON_JOB_CLOSE only: breakaway is refused with error 5
+$warns = @([regex]::Matches("$($nobrk.Out)", 'job: warning: the job object this process runs in does not allow a child to break away')).Count
+Assert-True ($nobrk.Pids.Count -eq 2 -and $nobrk.ChildDied -and $warns -eq 1) "detached start: in a job that forbids breakaway the start is retried without it (a child is made), it is warned ONCE for two starts ($warns), and the child ends with the job"
+
 Complete-Tests
