@@ -83,7 +83,8 @@ $rows = @(
     @{ S = @{ KeepFreeGb = -1 }; Err = 'KeepFreeGb must be a number, 0 or more' }
     @{ S = @{ KeepFreeGb = 0 }; Ok = $true }
     @{ S = @{ MinFreeGb = -2 }; Err = 'MinFreeGb must' }
-    @{ S = @{ MemGb = 8; KeepFreeGb = 8 }; Err = 'KeepFreeGb must be below MemGb' }
+    @{ S = @{ MemGb = 8; KeepFreeGb = 8 }; Ok = $true; Warn = 'KeepFreeGb 8 leaves under Jobs\.Default\.MemGb of its 8 GB: the default applies' }
+    @{ S = @{ MemGb = 8; KeepFreeGb = 40 }; Ok = $true; Warn = 'KeepFreeGb 40 leaves under Jobs\.Default\.MemGb of its 8 GB: the default applies' }
     @{ S = @{ MemGb = 8; KeepFreeGb = 3 }; Ok = $true }
     @{ S = @{ Classes = @('win build') }; Err = "'win build' is not a class name" }
     @{ S = @{ Classes = @(1) }; Err = 'Classes must be a list' }

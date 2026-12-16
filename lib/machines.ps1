@@ -60,7 +60,7 @@ function Test-MachineConfig([string]$Name, $Raw, [string]$DispatcherName = 'desk
     foreach ($k in 'KeepFreeGb', 'MinFreeGb') { if ($Raw.ContainsKey($k) -and (-not (Test-MqNumber $Raw[$k]) -or $Raw[$k] -lt 0)) { $err.Add("$k must be a number, 0 or more") } }
     foreach ($k in 'Threads', 'CargoBuildJobs', 'TestThreads', 'SyncLimit') { if ($Raw.ContainsKey($k) -and (-not (Test-MqInt $Raw[$k]) -or $Raw[$k] -lt 1)) { $err.Add("$k must be a whole number, 1 or more") } }
     if ($Raw.ContainsKey('MaxJobs') -and (-not (Test-MqInt $Raw.MaxJobs) -or $Raw.MaxJobs -lt 1 -or $Raw.MaxJobs -gt 64)) { $err.Add('MaxJobs must be a whole number from 1 to 64') }
-    if ((Test-MqNumber $Raw.KeepFreeGb) -and (Test-MqNumber $Raw.MemGb) -and $Raw.MemGb -gt 0 -and $Raw.KeepFreeGb -ge $Raw.MemGb) { $err.Add('KeepFreeGb must be below MemGb') }
+    if ((Test-MqNumber $Raw.KeepFreeGb) -and (Test-MqNumber $Raw.MemGb) -and $Raw.MemGb -gt 0 -and $Raw.KeepFreeGb -ge $Raw.MemGb) { $warn.Add("KeepFreeGb $($Raw.KeepFreeGb) leaves under Jobs.Default.MemGb of its $($Raw.MemGb) GB: the default applies") }      # (not an error: the queue reads the OS default, 6, for it)
 
     if ($Raw.ContainsKey('Classes')) {
         if (-not (Test-MqStringList $Raw.Classes)) { $err.Add('Classes must be a list of class names') }

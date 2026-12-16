@@ -414,7 +414,6 @@ function Show-JobStatus($S) {
     $tickets = @(Get-Tickets $S.Dir)
     Set-RankingNeedStore $S.Ranking $S.Dir      # (the holds below are worked out with what each waiting command used before)
     Write-JobLine "project $($S.Project.Name)$(if ($S.Project.Source) { " ($($S.Project.Source))" }); dispatcher $($S.DispatcherName)$(if (@((Get-DispatcherInfo $S.Ranking).Wrapper).Count) { ', wrapper set' } else { ', no wrapper' })"
-    foreach ($w in @(Get-RankingWarnings $S.Ranking $S.Machines)) { Write-JobLine "job: warning: $w" }
     # every machine: probe, leases, room (the reservations of the live leases against the capacity and the probe)
     $rows = @()
     foreach ($m in $S.Machines) {
@@ -426,6 +425,8 @@ function Show-JobStatus($S) {
         $room = Get-MachineRoom $p $held $m $S.Ranking @(Get-ClosedLeases $S.Dir $m.Name)
         $rows += [pscustomobject]@{ M = $m; Absent = $null; Held = $held; P = $p; F = $f; Room = $room }
     }
+    $probeByName = @{}; foreach ($pRow in $rows) { if ($pRow.P) { $probeByName["$($pRow.M.Name)"] = $pRow.P } }
+    foreach ($w in @(Get-RankingWarnings $S.Ranking $S.Machines $probeByName)) { Write-JobLine "job: warning: $w" }      # (after the probes: a machine's KeepFreeGb is checked against the memory the probe found)
     $live = @($rows | Where-Object { -not $_.Absent })
     # which machine a waiting ticket holds (it fits nowhere and has waited HoldSeconds)
     $stStates = @($live | ForEach-Object { [pscustomobject]@{ Name = $_.M.Name; Free = $_.F.Free; FreeSlots = [Math]::Max(0, [int]$_.Room.Cap - [int]$_.Room.Jobs); Reachable = $true; Worktrees = @(Get-SharedWorktrees $_.Held $_.M.Name $S.Ranking); Machine = $_.M; Room = $_.Room } })

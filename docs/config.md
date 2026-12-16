@@ -37,7 +37,7 @@ machine's file or loses your comments.
 | `Root` | build root on the machine, absolute for its OS (`C:\mq`, `/opt/mq` or `~/mq`); required except for `fake`; no `..` |
 | `MaxJobs` | most jobs at once, 1 to 64. The memory and threads a job reserves decide below it |
 | `MemGb`, `Threads` | the machine's capacity; they win over what a probe reports. Without both the machine runs one job at a time |
-| `KeepFreeGb` | memory left for the OS and the user, 0 or more, below `MemGb` |
+| `KeepFreeGb` | memory left for the OS and the user, 0 or more. One that leaves the machine less than `Jobs.Default.MemGb` (6) of its memory (a `KeepFreeGb` at or above `MemGb`; no job could ever fit) reads as the OS default, 6, with a warning |
 | `BudgetGb`, `MinFreeGb` | disk budget of the build root (default 120 GB: the worktree folders over it are deleted, least recently used first, by the [automatic prune](#the-automatic-prune)), and the free disk below which the machine takes no job (default `Free.MinFreeGb` of the ranking, 20) |
 | `CargoBuildJobs`, `TestThreads` | caps on the thread count handed to a job |
 | `SyncLimit` | seconds a run may stay in `syncing` on this machine before the poller stops it (a whole number, 1 or more; default 600; wins over a class row's `SyncLimit` and `MQ_REMOTE_SYNC_LIMIT`) |
@@ -70,7 +70,7 @@ Every load checks every machine file. A file that cannot be read or fails a rule
 - the name rule above, and not the dispatcher's name; an ssh `Alias` is required, unique, made of letters, digits and `. _ @ -`,
   and does not start with `-`;
 - `Os` is `windows` or `macos`; `Root` is absolute for that OS;
-- numbers are positive (`KeepFreeGb` and `MinFreeGb` may be 0); `MaxJobs` 1 to 64; `KeepFreeGb < MemGb`;
+- numbers are positive (`KeepFreeGb` and `MinFreeGb` may be 0); `MaxJobs` 1 to 64 (a `KeepFreeGb` at or above `MemGb` is a warning, not an error: the OS default applies);
 - `Maintenance` entries have a valid `Day`, `Time` (`HH:mm`) and `Minutes`;
 - `Enabled = $false` needs a `DisabledReason`; `DisabledUntil` parses with an offset.
 
@@ -120,6 +120,8 @@ a `Jobs.Learn` that is not a table, and a `Needs` entry, a class or a class's ma
 `Jobs = @{ Learn = $false }` does not turn the learning off (the warning says so): write `Learn = @{ Enabled = $false }`. An unknown key is a warning. None of these stops a command.
 A free-space or memory floor out of range reads as its default, with a warning that names the bound: `Free.MinFreeGb` below 0 or over 1e9 (default 20), `Free.MinFreeMemGb` below 0 or over 1e6 (8),
 `Free.KeepFreeGb.<os>` below 0 or over 1e6 (6). A machine's own `MinFreeGb` below 0 makes that machine invalid (the machine check says so); over 1e9 it is ignored and the ranking's applies, with a warning.
+A memory reserve that leaves a machine less than `Jobs.Default.MemGb` (a `Free.KeepFreeGb.<os>` or machine `KeepFreeGb` of 32 on a 32 GB machine: no job fits, every one would wait `Jobs.MaxWaitSeconds` and fail as "full") reads as the OS default, 6 (one that is 6 or less stays as it is);
+`mq job -Status` names the machine, using its `MemGb` or the memory its cached probe found. A machine's `KeepFreeGb` over 1e6 reads as the default, with a warning.
 
 ### The automatic prune
 
