@@ -418,6 +418,43 @@ try {
     Check "prune gc bound (Q7t N6): no hook process (sleep $hzg) is left" (Wait-Until { @(Get-CimInstance Win32_Process -Filter "Name='sleep.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match "sleep(\.exe)?""?\s+$hzg" }).Count -eq 0 } 30)
     $gs = Invoke-Agent $m 'prune' (Get-PruneVars 1) 10
     Check 'prune gc bound (Q7t N6): a 10 s caller leaves nothing for the gc: GC|skipped|no time left in this call' ($gs.Out -match '(?m)^GC\|skipped\|no time left in this call\r?$' -and $gs.Out -match 'RC-OK pruned')
+    # Q8t 1: the size walk's time is not the gc's: the walk is delayed 8 s (TestGcWalkMs) in a 30 s call (20 s less the call's age at the walk), so the gc bound is what is left after it, at most 12 s.
+    $wv = Get-PruneVars 1; $wv['TestGcWalkMs'] = 8000
+    $gw = Invoke-Agent $m 'prune' $wv 30
+    $gwN = if ($gw.Out -match '(?m)^GC\|failed\|ended after (\d+) s\r?$') { [int]$Matches[1] } else { -1 }
+    Check "prune gc bound (Q8t 1): the gc's bound is computed after the size walk (a walk of 8 s in a 30 s call: ended after $gwN s, 0 to 12)" ($gwN -ge 0 -and $gwN -le 12 -and $gw.Out -match 'RC-OK pruned')
+    Check "prune gc bound (Q8t 1): no hook process (sleep $hzg) is left after the walk case" (Wait-Until { @(Get-CimInstance Win32_Process -Filter "Name='sleep.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match "sleep(\.exe)?""?\s+$hzg" }).Count -eq 0 } 30)
+    # Q8t 2: the lock files a killed gc left (gc.pid.lock, objects\info\commit-graph.lock, objects\info\commit-graphs\*.lock, objects\pack\multi-pack-index.lock) are swept when older than an hour, never a younger
+    # one. The hook lets the gc go on (exit 0), so a stale gc.pid.lock would make it fail with 128 (git dies on a lock file that exists). The gc packs the 3000 blobs: this is the last case that needs them.
+    $lkOld = @("$gcGit\gc.pid.lock", "$gcGit\objects\info\commit-graph.lock", "$gcGit\objects\info\commit-graphs\graph-old.lock", "$gcGit\objects\pack\multi-pack-index.lock")
+    New-Item -ItemType Directory -Force "$gcGit\objects\info\commit-graphs" | Out-Null
+    foreach ($f in $lkOld) { [IO.File]::WriteAllText($f, 'x'); [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow.AddHours(-2)) }
+    [IO.File]::WriteAllText("$gcGit\hooks\pre-auto-gc", "#!/bin/sh`necho ran > '$($gcMarker -replace '\\', '/')'`nexit 0`n")
+    Remove-Item -LiteralPath $gcMarker -Force -ErrorAction SilentlyContinue
+    $lk = Invoke-Agent $m 'prune' (Get-PruneVars 1) 120
+    Check "prune gc locks (Q8t 2): aged gc.pid.lock, commit-graph.lock, commit-graphs\*.lock and multi-pack-index.lock are swept, the hook ran and the gc is GC|ok ($(($lk.Out -split "`r?`n" | Where-Object { $_ -like 'GC|*' }) -join ' '))" (@($lkOld | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0 -and (Test-Path $gcMarker) -and $lk.Out -match '(?m)^GC\|ok\r?$')
+    # (the gc packed the blobs: new loose ones make the next auto gc needed again)
+    $blob2 = foreach ($bn in 1..3000) { $bp = "$blobDir\c$bn.txt"; [IO.File]::WriteAllText($bp, "gc blob again $bn"); $bp }
+    [IO.File]::WriteAllText("$work\gcblobs2.lst", (($blob2 -join "`n") + "`n"))
+    & { $ErrorActionPreference = 'Continue'; cmd /c "git --git-dir `"$gcGit`" hash-object -w --stdin-paths < `"$work\gcblobs2.lst`" > nul" *> $null }
+    [IO.File]::WriteAllText("$gcGit\gc.pid.lock", 'x')
+    Remove-Item -LiteralPath $gcMarker -Force -ErrorAction SilentlyContinue
+    $lk2 = Invoke-Agent $m 'prune' (Get-PruneVars 1) 120
+    Check "prune gc locks (Q8t 2): a young gc.pid.lock stays (git refuses the gc: GC|failed|exit N, the prune ends RC-OK) ($(($lk2.Out -split "`r?`n" | Where-Object { $_ -like 'GC|*' }) -join ' '))" ((Test-Path -LiteralPath "$gcGit\gc.pid.lock") -and $lk2.Out -match '(?m)^GC\|failed\|exit \d+\r?$' -and $lk2.Out -match 'RC-OK pruned')
+    Remove-Item -LiteralPath "$gcGit\gc.pid.lock" -Force -ErrorAction SilentlyContinue
+    # Q8t 4: the free space is read with GetDiskFreeSpaceEx on the Root itself (a mounted folder reads its own volume, a UNC path is no drive letter): the agent's function, compiled from its text,
+    # reads what an independent GetDiskFreeSpaceEx call reads for this machine's root (within 512 MB: other processes write), and an unreachable UNC path gives nothing, never an error.
+    $agentAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repo 'remote\agent.ps1'), [ref]$null, [ref]$null)
+    $agentFns = @($agentAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Add-MqSize', 'Get-FreeBytes' }, $true) | ForEach-Object { $_.Extent.Text })
+    . ([scriptblock]::Create(($agentFns -join "`n")))
+    Add-Type -Namespace MqTest -Name Disk -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool GetDiskFreeSpaceEx(string d, out ulong a, out ulong t, out ulong f);'
+    [uint64]$dfA = 0; [uint64]$dfT = 0; [uint64]$dfF = 0
+    $dfOk = [MqTest.Disk]::GetDiskFreeSpaceEx("$root\", [ref]$dfA, [ref]$dfT, [ref]$dfF)
+    $dfAgent = Get-FreeBytes $root
+    Check "disk free (Q8t 4): the agent's reading for the test root ($dfAgent) equals GetDiskFreeSpaceEx's ($dfA) within 512 MB" ($agentFns.Count -eq 2 -and $dfOk -and $null -ne $dfAgent -and [Math]::Abs([double]$dfAgent - [double]$dfA) -lt 512MB)
+    $uncThrew = $false; $uncVal = 'none'
+    try { $uncVal = Get-FreeBytes '\\mq-no-such-host.invalid\share' } catch { $uncThrew = $true }
+    Check 'disk free (Q8t 4): a UNC path that cannot be reached gives no reading and no error' (-not $uncThrew -and $null -eq $uncVal)
     & { $ErrorActionPreference = 'Continue'; git --git-dir $gcGit config --unset gc.auto *> $null }
     Remove-Item -LiteralPath "$gcGit\hooks\pre-auto-gc" -Force -ErrorAction SilentlyContinue
 

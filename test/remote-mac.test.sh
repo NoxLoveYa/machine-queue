@@ -803,6 +803,17 @@ wait_for "$RDQM/exit" '^[0-9]+$' 600
 wait_for "$RDQM/tickdone" '.' 300      # the stalled tick (a final line that did not wait for it is overwritten by it) has finished: the hook says so
 check "final line vs the last tick (M4): the run ended with exit 0 and the usage's last word is the final line (final=1), nothing left over" bash -c "[ \"\$(cat '$RDQM/exit')\" = 0 ] && grep -q '^v=1 final=1 ' '$RDQM/usage' && [ ! -e '$RDQM/ulock' ] && [ ! -e '$RDQM/usage.tmp' ]"
 
+# 12f2. (Q8t 3) a command that ended on its own keeps its code: the first heartbeat round stalls in its tick (3 s, test hook) after it saw the child; the command ends meanwhile (exit 0) and the busy flag is
+# set meanwhile, so the round that wakes writes `preempted` AFTER the wait. The run is exit 0 with no infra, not 3 (a retry on another machine of a job that had passed).
+QB=20261214-180007-ddd8; RDQB="$W/root/run/$QB"
+start_with "$QB" qb1 "bash -c 'i=0; while [ ! -d \"\$1/ulock\" ] && [ \$i -lt 300 ]; do sleep 0.1; i=\$((i + 1)); done' x '$RDQB'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_TEST_DELAY_IN_TICK_MS=3000')"
+w=0; while [ ! -d "$RDQB/ulock" ] && [ "$w" -lt 300 ]; do sleep 0.1; w=$((w + 1)); done      # the stalled tick holds the lock: the round is asleep in it
+printf 'now' > "$W/root/busy"
+wait_for "$RDQB/exit" '^[0-9]+$' 600
+rm -f "$W/root/busy"
+wait_for "$RDQB/tickdone" '.' 300
+check "a command that ended on its own (Q8t 3): the busy flag set while the first round stalls does not turn exit 0 into 3 (exit 0, no infra)" bash -c "[ \"\$(cat '$RDQB/exit')\" = 0 ] && [ ! -s '$RDQB/infra' ]"
+
 # 12g. peak_cores counts only from a full 10 s window: every usage line of a run younger than 10 s has peak_cores 0.00 although the command burns CPU, and an older one has it above 0
 QW=20261214-180006-ddd7; RDQW="$W/root/run/$QW"; GOW="$W/go-qw"
 start_with "$QW" qw1 "perl -e '\$e = time + 150; 1 while !-e \$ARGV[0] && time < \$e;' '$GOW'" "JOB_IDLE_SECONDS=0"
@@ -1522,11 +1533,35 @@ check "prune low disk (Q7t S1): plenty free: gc runs again (GC|ok, the hook ran)
 # process is gone (the group is ended); with 5 s nothing is left: `GC|skipped|no time left in this call`.
 HZG=$((900 + RANDOM % 90))
 printf '#!/bin/sh\nexec sleep %s\n' "$HZG" > "$GCG/hooks/pre-auto-gc"
+GCT0=$SECONDS
 env MQ_CALL_SEC=20 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p7.out" 2>&1
+GCT1=$((SECONDS - GCT0))
 check "prune gc bound (Q7t N6): a hook that never ends and a 20 s caller: GC|failed|ended after N s, the hook's process is gone, the prune ends RC-OK" bash -c "grep -qE '^GC\|failed\|ended after [0-9]+ s\$' '$GC/p7.out' && grep -qx 'RC-OK pruned' '$GC/p7.out' && ! pgrep -f 'sleep $HZG'"
+# Q8t 1: the bound is wall time: the whole agent call ends within the caller's 20 s (it was a count of 0.1 s ticks: under `taskpolicy -b` 20 nominal seconds took 54)
+check "prune gc bound (Q8t 1): the agent's wall time ($GCT1 s) is at most the caller's MQ_CALL_SEC (20)" [ "$GCT1" -le 20 ]
+# ... and the size walk's time is not the gc's: the walk is delayed 6 s (hook) in a 25 s caller, so the gc gets 25 - 10 - the call's seconds - 6 = 9 at most (not 15)
+GCW0=$SECONDS
+env TEST_GC_WALK_SLEEP=6 MQ_CALL_SEC=25 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p7w.out" 2>&1
+GCW1=$((SECONDS - GCW0))
+GCWN="$(sed -n 's/^GC|failed|ended after \([0-9]*\) s$/\1/p' "$GC/p7w.out")"
+check "prune gc bound (Q8t 1): the gc's bound is computed after the size walk (a walk of 6 s in a 25 s call: ended after [$GCWN] s, 9 at most; wall $GCW1 s, at most 25)" bash -c "[ -n '$GCWN' ] && [ '$GCWN' -le 9 ] && [ '$GCW1' -le 25 ] && grep -qx 'RC-OK pruned' '$GC/p7w.out' && ! pgrep -f 'sleep $HZG'"
 env MQ_CALL_SEC=5 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p8.out" 2>&1
 check "prune gc bound (Q7t N6): a 5 s caller leaves nothing for the gc: GC|skipped|no time left in this call (no hook process)" bash -c "grep -qx 'GC|skipped|no time left in this call' '$GC/p8.out' && ! pgrep -f 'sleep $HZG'"
-rm -f "$GCG/hooks/pre-auto-gc"; git --git-dir "$GCG" config --unset gc.auto
+
+# Q8t 2: the lock files a killed gc left (gc.pid.lock, objects/info/commit-graph.lock, objects/info/commit-graphs/*.lock, objects/pack/multi-pack-index.lock) are swept when older than an hour, never a
+# younger one. The hook lets the gc go on (exit 0), so a stale gc.pid.lock would make it fail with 128 (git dies on a lock file that exists). The gc packs the blobs: the last case that needs them.
+rm -f "$GC/gc-ran"
+printf '#!/bin/sh\necho ran > "%s"\nexit 0\n' "$GC/gc-ran" > "$GCG/hooks/pre-auto-gc"
+mkdir -p "$GCG/objects/info/commit-graphs"
+for f in gc.pid.lock objects/info/commit-graph.lock objects/info/commit-graphs/graph-old.lock objects/pack/multi-pack-index.lock; do echo x > "$GCG/$f"; touch -t "$(date -v-2H +%Y%m%d%H%M)" "$GCG/$f"; done
+gc_prune 1 > "$GC/p9.out"
+check "prune gc locks (Q8t 2): aged gc.pid.lock, commit-graph.lock, commit-graphs/*.lock and multi-pack-index.lock are swept, the hook ran and the gc is GC|ok ($(grep '^GC|' "$GC/p9.out" | tr '\n' ' '))" bash -c "[ -e '$GC/gc-ran' ] && grep -qx 'GC|ok' '$GC/p9.out' && [ ! -e '$GCG/gc.pid.lock' ] && [ ! -e '$GCG/objects/info/commit-graph.lock' ] && [ ! -e '$GCG/objects/info/commit-graphs/graph-old.lock' ] && [ ! -e '$GCG/objects/pack/multi-pack-index.lock' ]"
+for gn in $(seq 1 3000); do echo "gc blob again $gn" > "$GC/blobs/c$gn.txt"; done
+ls -d "$GC"/blobs/c*.txt | git --git-dir "$GCG" hash-object -w --stdin-paths > /dev/null
+echo x > "$GCG/gc.pid.lock"
+gc_prune 1 > "$GC/p10.out"
+check "prune gc locks (Q8t 2): a young gc.pid.lock stays (git refuses the gc: GC|failed|exit N, the prune ends RC-OK) ($(grep '^GC|' "$GC/p10.out" | tr '\n' ' '))" bash -c "[ -e '$GCG/gc.pid.lock' ] && grep -qE '^GC\|failed\|exit [0-9]+\$' '$GC/p10.out' && grep -qx 'RC-OK pruned' '$GC/p10.out'"
+rm -f "$GCG/gc.pid.lock" "$GCG/hooks/pre-auto-gc"; git --git-dir "$GCG" config --unset gc.auto
 
 # Q7t N2 (base of a leased run). A run that holds a lease whose worktree folder is not made yet keeps its negotiation ref (refs/mq-base/<key>); an unleased orphan goes.
 N2="$ROOT_TMP/q7t-n2"; mkdir -p "$N2/root/wt" "$N2/root/lock"; git init -q --bare "$N2/root/repo.git"; N2G="$N2/root/repo.git"

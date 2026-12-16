@@ -195,16 +195,16 @@ remove_run_refs_of() {
 # Runs the command `$3...` with stdin from the file $2 (/dev/null for none) in a process group of its own, and ends it with what it started when it is still there after $1 seconds.
 # Returns its exit code, 124 when it was ended.
 run_bounded() {
-  local secs=$1 in=$2 p i=0 max timed=0; shift 2
-  max=$((secs * 10))
+  local secs=$1 in=$2 p end timed=0; shift 2
+  end=$((SECONDS + secs))      # a wall-clock deadline: a count of 0.1 s ticks runs long when the process is throttled (taskpolicy -b) and each `ps` / `sleep` takes more than it should
   set -m
   ( "$@" ) <"$in" >/dev/null 2>&1 &
   p=$!
   set +m
   while :; do
     case "$(ps -o stat= -p "$p" 2>/dev/null)" in ''|Z*) break ;; esac      # gone, or a zombie not reaped yet
-    [ "$i" -ge "$max" ] && { timed=1; break; }
-    sleep 0.1; i=$((i + 1))
+    [ "$SECONDS" -ge "$end" ] && { timed=1; break; }
+    sleep 0.1
   done
   if [ "$timed" = 1 ]; then kill -KILL -- "-$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; wait "$p" 2>/dev/null; return 124; fi
   wait "$p"
@@ -395,12 +395,12 @@ start)
   # The runner's pid (the first word of its `pid` file) once it has written the line `<pid> <start>`; '' when it did not within $1 x 0.3 s, or a
   # stop or an exit came first.
   wait_runner_pid() {
-    local n=0 w re='^([0-9]+) '
-    while [ "$n" -lt "$1" ]; do
+    local end=$((SECONDS + $1)) w re='^([0-9]+) '      # $1 = seconds (wall time)
+    while [ "$SECONDS" -lt "$end" ]; do
       w="$(small "$RD/pid")"
       if [[ $w =~ $re ]]; then echo "${BASH_REMATCH[1]}"; return 0; fi
       [ -f "$RD/stop" ] || [ -f "$RD/exit" ] && return 1
-      sleep 0.3; n=$((n + 1))
+      sleep 0.3
     done
     return 1
   }
@@ -432,9 +432,9 @@ start)
     if [ ! -d "$RD/claim" ]; then rmdir "$RD" 2>/dev/null; echo "RC-FAIL cannot write the run folder $RD (no room or no permission)"; exit 3; fi
     # M1: the claim is another JOB's when its job file is not this one (two controllers drew one run id): this start must never answer that run's pid. The first start writes the
     # job file within a moment of its claim: waited for up to 10 s; the job file is compared whole (the retry of a lost answer sends the very same one).
-    n=0; while [ ! -s "$RD/job.sh" ] && [ "$n" -lt 33 ] && [ ! -f "$RD/exit" ]; do sleep 0.3; n=$((n + 1)); done
+    jend=$((SECONDS + 10)); while [ ! -s "$RD/job.sh" ] && [ "$SECONDS" -lt "$jend" ] && [ ! -f "$RD/exit" ]; do sleep 0.3; done
     if [ -s "$RD/job.sh" ] && ! job_is_ours; then echo 'RC-FAIL run id taken by another job'; exit 3; fi
-    if w="$(wait_runner_pid 150)"; then echo "RC-STARTED $w"; exit 0; fi
+    if w="$(wait_runner_pid 45)"; then echo "RC-STARTED $w"; exit 0; fi
     echo 'RC-FAIL this run id was claimed by an earlier start that got no runner going (stopped, or no pid within 45 s)'; exit 3
   fi
   # One runner copy per run, written to a temp file and renamed in: bash reads a script by byte offset from the open file, so a runner that
@@ -456,7 +456,7 @@ start)
   nohup caffeinate -i bash "$RD/bin/runner.sh" "$RD" </dev/null >"$RD/runner.out" 2>&1 &
   started=$!
   # Answer with the pid the runner records (the same one a repeated start answers with); the process just started when it writes none in time.
-  if w="$(wait_runner_pid 150)"; then echo "RC-STARTED $w"; else echo "RC-STARTED $started"; fi
+  if w="$(wait_runner_pid 45)"; then echo "RC-STARTED $w"; else echo "RC-STARTED $started"; fi
   ;;
 poll)
   if [ ! -d "$RD" ]; then echo 'RC|missing||0|0||'; exit 0; fi
@@ -504,8 +504,8 @@ stop)
     # The runner's own worst case after TERM: the command's tree 5 s (TERM, then KILL) + the usage lock 2 s + the git sync's tree 5 s + the run's refs 20 s (remove_run_refs, a hook
     # that never ends) + the exit file = 32 s; 40 s covers it with room (the call's own timeout is 60 s).
     kill -TERM "$p" 2>/dev/null
-    wmax=$(( $(time_left 40) * 2 ))      # (40 s, or what the caller's timeout leaves)
-    i=0; while [ "$i" -lt "$wmax" ] && [ ! -f "$RD/exit" ]; do sleep 0.5; i=$((i + 1)); done
+    wend=$(( SECONDS + $(time_left 40) ))      # (40 s, or what the caller's timeout leaves; wall time, not a count of sleeps)
+    while [ "$SECONDS" -lt "$wend" ] && [ ! -f "$RD/exit" ]; do sleep 0.5; done
     if [ ! -f "$RD/exit" ]; then
       if is_runner "$pt" "$RD"; then
         cf="$(small "$RD/child")"; c="${cf%% *}"; cs=; [ "$cf" != "$c" ] && cs="${cf#* }"      # `child` is `<pid> <start>`
@@ -646,10 +646,19 @@ EOF
   if [ "${APPLY:-0}" = 1 ] && [ -f "$ROOT/repo.git/HEAD" ]; then
     find "$ROOT/repo.git/objects/pack" -maxdepth 1 -type f \( -name 'tmp_pack_*' -o -name 'tmp_idx_*' -o -name '.tmp-*-pack*' \) -mmin +60 -delete 2>/dev/null
     find "$ROOT/repo.git/objects" -maxdepth 1 -type f -name 'tmp_obj_*' -mmin +60 -delete 2>/dev/null
+    # (what a gc that was killed left: its lock files, the same one-hour rule; a stale `gc.pid` lock or commit-graph lock makes every later `gc --auto` fail with 128)
+    find "$ROOT/repo.git" -maxdepth 1 -type f -name 'gc.pid.lock' -mmin +60 -delete 2>/dev/null
+    find "$ROOT/repo.git/objects/info" -maxdepth 1 -type f -name 'commit-graph.lock' -mmin +60 -delete 2>/dev/null
+    find "$ROOT/repo.git/objects/info/commit-graphs" -maxdepth 1 -type f -name '*.lock' -mmin +60 -delete 2>/dev/null
+    find "$ROOT/repo.git/objects/pack" -maxdepth 1 -type f -name 'multi-pack-index.lock' -mmin +60 -delete 2>/dev/null
     GC_SECS="$(time_left 300)"
     GC_FREE_MB="${TEST_GC_FREE_MB:-$(df -k "$ROOT" 2>/dev/null | awk 'NR==2 {print int($4 / 1024)}')}"
     GC_OBJ_MB=0
-    if [ "$GC_SECS" -gt 0 ] && [ -n "$GC_FREE_MB" ]; then GC_OBJ_KB="$(du -sk "$ROOT/repo.git/objects" 2>/dev/null | awk '{print $1}')"; GC_OBJ_MB=$(( ${GC_OBJ_KB:-0} / 1024 )); fi
+    if [ "$GC_SECS" -gt 0 ] && [ -n "$GC_FREE_MB" ]; then
+      GC_OBJ_KB="$(du -sk "$ROOT/repo.git/objects" 2>/dev/null | awk '{print $1}')"; GC_OBJ_MB=$(( ${GC_OBJ_KB:-0} / 1024 ))
+      [ -z "$TEST_GC_WALK_SLEEP" ] || sleep "$TEST_GC_WALK_SLEEP"      # test hook: a slow walk
+      GC_SECS="$(time_left 300)"      # after the walk: its time is not the gc's
+    fi
     if [ "$GC_SECS" -le 0 ]; then echo 'GC|skipped|no time left in this call'
     elif [ -n "$GC_FREE_MB" ] && [ "$GC_FREE_MB" -lt $(( GC_OBJ_MB + 1024 )) ]; then echo "GC|skipped|low disk ($GC_FREE_MB MB free, less than the objects' $GC_OBJ_MB MB plus a 1024 MB margin)"
     else
