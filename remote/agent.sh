@@ -16,7 +16,10 @@
 # wall clock in bash: a step backward would lengthen every wait of this call (the answer lost to the watchdog), a step forward shorten it (a repeated `start` answering "no pid within 45 s" at once).
 # Both are seconds since the start, so a reading that falls back to $SECONDS is still comparable with one taken from perl.
 mono_perl() { /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%d", clock_gettime(CLOCK_MONOTONIC)' 2>/dev/null; }
-MONO0=; [ -n "$TEST_NO_PERL" ] || MONO0="$(mono_perl)"
+# The call's clock starts when this shell started, not when the script arrived (the watchdog, the prelude and the bash read of stdin came before): MONO0 is perl's now less the seconds
+# bash has run ($SECONDS counts from the shell's start; a step of the wall clock in the few seconds before this line is not seen).
+MONO0=; [ -n "$TEST_NO_PERL" ] || { MONO0="$(mono_perl)"; [ -z "$MONO0" ] || MONO0=$((MONO0 - SECONDS)); }
+[ -z "$TEST_SECONDS_STEP" ] || SECONDS=$((SECONDS + TEST_SECONDS_STEP))      # test hook: the wall clock steps here too (run_bounded steps it again, while its command runs): `elapsed` must not notice
 elapsed() {
   local t
   if [ -n "$MONO0" ] && t="$(mono_perl)" && [ -n "$t" ]; then echo $((t - MONO0)); else echo "$SECONDS"; fi

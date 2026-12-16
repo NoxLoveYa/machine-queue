@@ -13,7 +13,8 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 # The time this call has run: a Stopwatch (monotonic), not the wall clock minus the process's start time (a step of the machine's clock would lengthen or shorten every bound of this call).
-$script:CallClock = [Diagnostics.Stopwatch]::StartNew()
+# The bootstrap's own Stopwatch ($rcT, started before it read this script from stdin, same scope through Invoke-Expression) when there is one: the caller's clock runs while the script is on its way too.
+$script:CallClock = if ($rcT -is [Diagnostics.Stopwatch]) { $rcT } else { [Diagnostics.Stopwatch]::StartNew() }
 if (-not $MQ_PREFIX) { $MQ_PREFIX = 'mq' }
 # the prefix becomes part of file and task names: only these characters
 if ($MQ_PREFIX -cnotmatch '^[A-Za-z0-9_-]+$') { [Console]::Out.WriteLine('RC-FAIL bad prefix'); exit 3 }
@@ -151,9 +152,24 @@ public static class MqSize {
 '@
     }
 }
-function Get-TreeBytes([string]$path) { Add-MqSize; [MqSize]::Walk($path) }
+function Get-TreeBytes([string]$path) {
+    try { Add-MqSize; return [MqSize]::Walk($path) } catch { }
+    # no compile (a full or missing %TEMP%, Constrained Language Mode): the same walk with cmdlets, slower, still never into a junction or symlink; a folder that cannot be listed counts 0
+    $total = [long]0; $stack = New-Object Collections.Stack; $stack.Push($path)
+    while ($stack.Count) {
+        foreach ($i in @(Get-ChildItem -LiteralPath $stack.Pop() -Force -ErrorAction SilentlyContinue)) {
+            if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            if ($i.PSIsContainer) { $stack.Push($i.FullName) } else { $total += $i.Length }
+        }
+    }
+    $total
+}
 # Free bytes on the volume of $path (GetDiskFreeSpaceEx: right for a mounted folder and a UNC path too); $null when it cannot be read.
-function Get-FreeBytes([string]$path) { try { Add-MqSize; $n = [MqSize]::Free($path); if ($n -ge 0) { $n } } catch { } }
+# Add-Type compiles into %TEMP% (a full volume or Constrained Language Mode refuses it): then the drive's own counter, which needs no compile.
+function Get-FreeBytes([string]$path) {
+    try { Add-MqSize; $n = [MqSize]::Free($path); if ($n -ge 0) { return $n } } catch { }
+    if ($path -match '^[A-Za-z]:') { $d = Get-PSDrive -Name $path.Substring(0, 1) -ErrorAction SilentlyContinue; if ($d -and $null -ne $d.Free) { return [long]$d.Free } }
+}
 # A lock is a folder made atomically with its owner `<pid> <start>` inside (the same as the runner's). Taken over when its owner is gone.
 $me = "$PID $(Get-StartTicks $PID)"
 function Lock-Dir([string]$dir) {

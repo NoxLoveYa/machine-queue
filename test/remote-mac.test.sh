@@ -1753,6 +1753,22 @@ check "poll clock (Q2T 2): the reading failed once while the run is polled (hook
 wait_for "$RDMO/exit" '^[0-9]+$' 300
 check "poll clock (Q2T 2): the run ends with its own exit 0" bash -c "grep -qx 0 '$RDMO/exit' && [ ! -e '$RDMO/nopoller' ]"
 
+# 15b2 (Q10t M2). The watcher's limits are time that passed, not the wall clock: the machine's clock steps 700 s forward (a `date` stub in front of PATH adds it once the trigger file exists; the runner's own
+# readings of its limits go through perl's monotonic clock) while a command that uses no CPU runs under a hang rule of 600 s: it was ended as `hung` (124, never retried) at the next tick.
+mkdir -p "$W/stubdate"
+cat > "$W/stubdate/date" <<EOS
+#!/bin/bash
+if [ "\$*" = '+%s' ] && [ -f "$W/date-step" ]; then echo \$(( \$(/bin/date +%s) + 700 )); else exec /bin/date "\$@"; fi
+EOS
+chmod +x "$W/stubdate/date"
+RDS=20261216-040103-f1a3; RDDS="$W/root/run/$RDS"
+START_PATH="$W/stubdate"; start_with "$RDS" ds1 "bash -c 'sleep 12 # clockstep-$TAG'" "$(printf 'JOB_IDLE_SECONDS=600\nJOB_LIMIT=300')"; START_PATH=
+wait_for "$RDDS/usage" 'run_sec=' 300
+: > "$W/date-step"
+wait_for "$RDDS/exit" '^[0-9]+$' 300
+check "watcher clock (Q10t M2): the wall clock stepped 700 s forward under a 600 s hang rule and a 300 s limit: the run ends with its own exit 0 (exit $(val "$RDDS/exit"); no hung ($(val "$RDDS/hung")), no limit ($(val "$RDDS/limit")))" bash -c "grep -qx 0 '$RDDS/exit' && [ ! -e '$RDDS/hung' ] && [ ! -e '$RDDS/limit' ] && [ ! -e '$RDDS/nopoller' ]"
+rm -f "$W/date-step"
+
 # 15c (Low 3). The 30 s takeover of a dead start's claim must not take a LIVE start's claim: `claim/owner` holds the claiming call's `<pid> <start>`. A claim older than 30 s whose owner lives stays
 # (the start answers that the claim is another's; the `stop` file ends its wait at once); the same claim with a dead owner is taken over and the run starts and ends with exit 0.
 RCL=20261215-130002-f103; RDCL="$W/root/run/$RCL"; mkdir -p "$RDCL/claim"
@@ -1875,6 +1891,23 @@ NW0=$SECONDS
 { dog 35 15; cat "$REMOTE_DIR/agent.sh"; } | env ACTION=stop ROOT="$W/root" RUN_ID="$RNW" bash -s > "$W/stop-$RNW.out" 2>&1
 NWT=$((SECONDS - NW0))
 check "stop wait (Q4T N2): a runner that ignores TERM and a 15 s caller: RC-STOPPED within the 15 s ($NWT s), the runner killed by pid, the run closed (exit 3)" bash -c "grep -q '^RC-STOPPED' '$W/stop-$RNW.out' && grep -qx 3 '$RDNW/exit' && grep -q 'killed by pid' '$RDNW/log' && [ $NWT -le 14 ] && ! kill -0 $NWL 2>/dev/null"
+
+# 15j2 (Q10t L1, L2). The call's clock starts when the shell started, not when the script arrived: stdin is held back 6 s before the agent text, so a 20 s caller leaves 20 - 10 - 6 = 4 s of wait (10 on the old
+# clock, which began after the read): the stop's call lasts about 6 + 4 + the 1 s after the kill and the closing (12 or so), not 18. And the wait reads `elapsed`, not $SECONDS: the same stop of a 30 s caller under a +100 s step still waits
+# 30 - 10 = 20 s (on $SECONDS it would be at once).
+stop_timed() {     # $1 run id, $2 the caller's seconds, $3 seconds stdin is held back, $4 TEST_SECONDS_STEP ('' = none); sets STT = the call's seconds, STP = the runner's pid
+  local id="$1" rd="$W/root/run/$1" t0
+  mkrun "$id" "x" 10
+  bash -c 'trap "" TERM INT HUP; while :; do sleep 1; done' "$rd/bin/runner.sh" & STP=$!; track "$STP"
+  printf '%s %s' "$STP" "$(pstart_of "$STP")" > "$rd/pid"
+  t0=$SECONDS
+  { dog 45 "$2"; sleep "$3"; cat "$REMOTE_DIR/agent.sh"; } | env TEST_SECONDS_STEP="$4" ACTION=stop ROOT="$W/root" RUN_ID="$id" bash -s > "$W/stop-$id.out" 2>&1
+  STT=$((SECONDS - t0))
+}
+RLD=20261216-040101-f1a1; stop_timed "$RLD" 20 6 ""
+check "call clock (Q10t L1): the script arrives 6 s late in a 20 s caller: the stop's wait is 4 s, the call lasts $STT s (10 to 15; 17 or more on a clock that starts after the read)" bash -c "grep -q '^RC-STOPPED' '$W/stop-$RLD.out' && grep -qx 3 '$W/root/run/$RLD/exit' && [ $STT -ge 10 ] && [ $STT -le 15 ] && ! kill -0 $STP 2>/dev/null"
+RLS=20261216-040102-f1a2; stop_timed "$RLS" 30 0 100
+check "wait under a step (Q10t L2): a 30 s caller and the wall clock stepped by +100 s: the stop still waits its 20 s, the call lasts $STT s (19 to 24)" bash -c "grep -q '^RC-STOPPED' '$W/stop-$RLS.out' && grep -qx 3 '$W/root/run/$RLS/exit' && [ $STT -ge 19 ] && [ $STT -le 24 ] && ! kill -0 $STP 2>/dev/null"
 
 # 15k (Q5T L1). A closer that cannot let the runner write its own `exit` (the agent's -Stop killing a runner that ignores TERM, a stop that finds the runner gone, prepare finding it dead) decides in the
 # runner's own order: a stop by hand 130; else the `result` the runner already wrote (`<code>\n<infra>`, a torn one ignored); else a standing `hung`/`limit` 124 with its text; else 3.

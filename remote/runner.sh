@@ -307,6 +307,11 @@ poll_tick() {
   if [ -z "$POLL_AT" ] || [ -z "$s" ] || [ "$s" != "$POLL_STAMP" ]; then POLL_STAMP="$s"; POLL_AT="$m"; fi
   POLL_AGE=$((m - POLL_AT)); [ "$POLL_AGE" -ge 0 ] || POLL_AGE=0
 }
+# The waits for the worktree, a slot and a per-run folder: wait_start takes the start (mono_s), wait_over N is true once more than N s passed since. A reading that failed is no verdict
+# (a start that failed is taken at the first good reading).
+WAIT_T0=
+wait_start() { WAIT_T0="$(mono_s)"; }
+wait_over() { local m; m="$(mono_s)"; [ -n "$m" ] || return 1; [ -n "$WAIT_T0" ] || { WAIT_T0="$m"; return 1; }; [ $((m - WAIT_T0)) -gt "$1" ]; }
 poll_tick      # the first reading is the runner's start (the stamp it wrote itself): the age counts from here, not from the first time somebody asks
 # Heartbeat: its own loop, so a silent compile still beats; the poller reads the file's age (the machine's own clock).
 # The same loop is the watchdog: while the command runs it stops the command's whole process tree within 2 s when the flag says `now`
@@ -333,7 +338,10 @@ sample_ps() { [ -n "$JOB_TEST_SAMPLE_PS_FAIL" ] && return 1; lps -axo pid=,ppid=
     if [ -f "$RUNDIR/child" ]; then
       why=
       cf="$(cat "$RUNDIR/child" 2>/dev/null)"; pg="${cf%% *}"; cs=; [ "$cf" != "$pg" ] && cs="${cf#* }"      # `child` is `<pid> <start>`: the group is the pid
-      now=$(date +%s); [ -z "$t0" ] && t0=$now
+      # every limit below is time that passed, not the wall clock (a step of 10 minutes forward would read as `hung`, one of JOB_LIMIT as `time limit`): the runner's own mono_s; a tick whose reading
+      # failed is skipped. t0, blind0, UT[], ST[] and the usage's run_sec are all on this clock.
+      now="$(mono_s)"; if [ -z "$now" ]; then sleep 2; continue; fi
+      [ -z "$t0" ] && t0=$now
       # ONE sample of the command's tree per loop (2 s) serves the usage file and the hang rule, whether the rule is on or not: the union of the process group
       # (what `ps -g` lists) and every descendant of its leader (a child that left the group), from one `ps` call; one row per process:
       # pid ppid pgid rss(KB) time lstart(5 words) comm
@@ -621,21 +629,21 @@ mkdir -p "$JOB_ROOT/lock" "$JOB_ROOT/slot"
 if [ "$JOB_CHECKOUT" != per-run ]; then
   # One run per worktree at a time: the runs of a worktree share its one folder (its build output, kept between runs).
   state waiting-worktree
-  t0=$(date +%s)
+  wait_start
   until lock_dir "$JOB_ROOT/lock/$JOB_WORKTREE"; do
     check_poller
-    [ $(( $(date +%s) - t0 )) -gt 600 ] && fail "the worktree is busy with another run for 10 minutes"
+    wait_over 600 && fail "the worktree is busy with another run for 10 minutes"
     sleep 2
   done
 fi
 state waiting-slot
-slot=0; told=0; t0=$(date +%s)
+slot=0; told=0; wait_start
 while [ "$slot" = 0 ]; do
   i=1
   while [ "$i" -le "$JOB_SLOTS" ] && [ "$slot" = 0 ]; do lock_dir "$JOB_ROOT/slot/$i" && slot=$i; i=$((i + 1)); done
   if [ "$slot" = 0 ]; then
     check_poller
-    [ $(( $(date +%s) - t0 )) -gt "$SLOT_LIMIT" ] && fail "no free slot for $SLOT_LIMIT s (of $JOB_SLOTS); the machine is busy with other runs"
+    wait_over "$SLOT_LIMIT" && fail "no free slot for $SLOT_LIMIT s (of $JOB_SLOTS); the machine is busy with other runs"
     [ "$told" = 0 ] && { log "waiting for a free slot (of $JOB_SLOTS)"; told=1; }
     sleep 2
   fi
@@ -643,13 +651,13 @@ done
 if [ "$JOB_CHECKOUT" = per-run ]; then
   # A folder of this run's own: the lowest n whose lock is free (a run that ended frees its n, so the number of folders stays at the most runs that were ever side by side).
   # Every run holds a slot, so at most JOB_SLOTS run at once: the few more tried leave room for the agent's prune, which takes a folder's lock for an instant.
-  t0=$(date +%s); folder=
+  wait_start; folder=
   while [ -z "$folder" ]; do
     n=1
     while [ "$n" -le $((JOB_SLOTS + 8)) ] && [ -z "$folder" ]; do lock_dir "$JOB_ROOT/lock/$JOB_WORKTREE@$n" && folder="$JOB_WORKTREE@$n"; n=$((n + 1)); done
     if [ -z "$folder" ]; then
       check_poller
-      [ $(( $(date +%s) - t0 )) -gt 600 ] && fail "no per-run folder of this worktree was free for 10 minutes"
+      wait_over 600 && fail "no per-run folder of this worktree was free for 10 minutes"
       sleep 2
     fi
   done

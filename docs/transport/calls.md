@@ -63,7 +63,7 @@ Actions and their answers (every answer is `RC...` lines; exit 3 with `RC-FAIL <
 `peak` (8th, may be missing or empty) is the command's peak memory in MB; `usage` (9th, may be missing or empty) is the tokens of the final usage line
 ([Usage](limits-and-usage.md#usage)) joined by `,`, once the run has ended. A reader ignores fields it does not know, and a worker of before sends 8 fields: nothing is measured then.
 
-**Probe lines:** `host`, `rustc` (only with a `Channel`), `msvc` / `xwin` (only when asked), `free_gb` (the free space of `Root` itself; Windows: `GetDiskFreeSpaceEx`, a mounted folder and a UNC root included), `mem_free_gb`, `mem_total_gb`, `cpus`, `ac`,
+**Probe lines:** `host`, `rustc` (only with a `Channel`), `msvc` / `xwin` (only when asked), `free_gb` (the free space of `Root` itself; Windows: `GetDiskFreeSpaceEx`, a mounted folder and a UNC root included; when `Add-Type` cannot compile it (a full `%TEMP%`, Constrained Language Mode) the drive's `Get-PSDrive` counter of a drive-letter `Root`, so the line is not empty and the admission and the prune's disk check still see the disk; the prune's folder-size walks fall back to a cmdlet walk too), `mem_free_gb`, `mem_total_gb`, `cpus`, `ac`,
 `busy`, `runners` (runs alive here), `run` (one line per live run that has a usage file, [Usage](limits-and-usage.md#usage)), `commit_free_gb` (Windows) and `mem_pressure` (macOS),
 `heavy`, `heavy_heap`, `heavy_cpu`, `cpu_pct`. A reader must not rely on the order..
 
