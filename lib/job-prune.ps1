@@ -151,22 +151,22 @@ function Invoke-AutoPruneChild($S) {
     if ($ms.Count -ne 1) { Write-JobError '-Auto prunes exactly one worker: give -Machine <worker>'; return 1 }
     $name = "$($ms[0].Name)"
     $lock = Enter-PruneLock $S.Dir $name
-    if (-not $lock) { Write-JobLine "prune: $name: another prune of it is running; nothing to do"; return 0 }
+    if (-not $lock) { Write-JobLine "prune: ${name}: another prune of it is running; nothing to do"; return 0 }
     $cap = if ($S.ContainsKey('PruneCapSeconds') -and [int]$S.PruneCapSeconds -gt 0) { [int]$S.PruneCapSeconds } else { Get-PruneCapSeconds }
     $before = Read-PruneStamp $S.Dir $name
     $ok = $false; $result = ''
     try {
-        Write-JobLine "prune: $name: started $((Get-Date).ToString('s')), cap $cap s"
+        Write-JobLine "prune: ${name}: started $((Get-Date).ToString('s')), cap $cap s"
         $w = Invoke-PruneWorker $S $name $cap
         if ($w.TimedOut) { $result = "ended after the $cap s cap" }
         elseif ($w.Code -ne 0) { $result = "failed (exit $($w.Code)); see $(Split-Path -Leaf (Get-PrunePath $S.Dir $name 'out.log'))" }
         else { $result = Format-PruneResult $w.Summary; $ok = $true }
     } catch { $result = "failed ($(Format-MqOneLine $_.Exception.Message))" }
     finally {
-        try { Write-PruneStamp $S.Dir $name $result $ok } catch { Write-JobLine "prune: $name: cannot write the stamp ($(Format-MqOneLine $_.Exception.Message))" }
+        try { Write-PruneStamp $S.Dir $name $result $ok } catch { Write-JobLine "prune: ${name}: cannot write the stamp ($(Format-MqOneLine $_.Exception.Message))" }
         Add-PruneLogLine $S.Dir "$name`: $result$(if ($before) { " (the one before: $($before.Last.ToString('yyyy-MM-ddTHH:mm:ssZ')))" })"
         $lock.Dispose()
     }
-    Write-JobLine "prune: $name: $result"
+    Write-JobLine "prune: ${name}: $result"
     0
 }
