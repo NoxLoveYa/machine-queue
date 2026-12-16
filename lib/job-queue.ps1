@@ -776,6 +776,7 @@ function Update-ExclusiveDuty([string]$dir, [object[]]$states, [object[]]$ticket
     if (-not $classes.Count -and -not $carried.Count -and -not (Test-Path -LiteralPath $path)) { return }
     $pairs = @(); foreach ($s in @($states)) { foreach ($cls in $classes) { if ($Ranking.Classes[$cls] -is [hashtable] -and $Ranking.Classes[$cls].ContainsKey("$($s.Name)")) { $pairs += [pscustomobject]@{ Machine = "$($s.Name)"; Class = $cls } } } }
     foreach ($t in $carried) { foreach ($n in @(Get-TicketCarriedOrder $t $Ranking $nowT)) { if (@($states | Where-Object { "$($_.Name)" -eq $n }).Count) { $pairs += [pscustomobject]@{ Machine = "$n"; Class = "$($t.Class)" } } } }
+    $lookBefore = @{} + $script:DutyClockLook      # (Get-DutyClockSteps puts a new entry per machine: the old ones stay here, for a round that cannot write)
     $steps = Get-DutyClockSteps @($states | ForEach-Object { "$($_.Name)" }) $nowT $monoT      # (once per round: the step is the same for the look under the lock)
     $rec = Read-ExclusiveDuty $dir
     $fileGen = @{} + $rec.Gen
@@ -798,7 +799,11 @@ function Update-ExclusiveDuty([string]$dir, [object[]]$states, [object[]]$ticket
             } finally { $lock.Dispose() }
         }
         # no lock, or a write that failed: the file still has the generation it had, and the look keeps that one (not the local shift's)
-        if (-not $saved) { Set-DutyLookGen $fileGen $steps }
+        if (-not $saved) {
+            Set-DutyLookGen $fileGen $steps
+            # a measured step that no file has was not shifted: the look goes back to where it was (with the file's generation), so the next round measures the step again
+            foreach ($mn in @($steps.Keys)) { if ([long]$steps["$mn"].T -ne 0 -and $lookBefore.ContainsKey("$mn")) { $script:DutyClockLook["$mn"] = @{ ClockT = [long]$lookBefore["$mn"].ClockT; MonoT = [long]$lookBefore["$mn"].MonoT; Gen = [long]$fileGen["$mn"] } } }
+        }
     }
     foreach ($s in @($states)) { Set-RoomExclusiveDuty $s.Room $rec "$($s.Name)" $classes $Ranking $nowT }
 }

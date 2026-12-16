@@ -2618,6 +2618,28 @@ CheckTry 'duty (Q9e G1): a round that could not write the duty file (the lock is
         $rec = Read-ExclusiveDuty $d
         $busyGen -eq 0 -and $fileGen -eq 0 -and $rec.Gen['builder'] -gt 0 -and [long]$script:DutyClockLook['builder'].Gen -eq [long]$rec.Gen['builder']
     } finally { $script:DutyClockLookOn = $false; $script:DutyClockLook = @{}; $script:DutyMonoTicks = $null } }
+# Q10e L1: the step a round measured but could not write (the lock busy) is not used up: the look goes back, the next round (the lock free, no new step) measures it again and shifts the records
+CheckTry 'duty (Q10e L1): a clock step measured by a round that could not write (the lock is busy) is measured again by the next round: a free round after it keeps the empty time''s age (510 s) and the back-off''s remainder (1190 s)' {
+    $script:DutyClockLookOn = $true
+    try {
+        $day = [long](86400 * $S10); $mono0 = [long]$T0 + 1000 * $S10
+        $case = { param([string]$kind)
+            $d = & $dutyDir; $script:DutyClockLook = @{}; $off = [long]0
+            if ($kind -eq 'backoff') { Write-ExclusiveDuty $d @{ Empty = @{ builder = @{ Since = $mono0 - 700 * $S10; Seen = $mono0 } }; Backoff = @{ builder = @{ Until = $mono0 + 1200 * $S10; Cpu = 80.0; Len = 1800.0; Orphan = $false; Clamped = [long]0 } }; Gen = @{} } }
+            else { Write-ExclusiveDuty $d @{ Empty = @{ builder = @{ Since = $mono0 - 500 * $S10; Seen = $mono0 } }; Backoff = @{}; Gen = @{} } }
+            $round = { param([double]$t, [bool]$hold)
+                $script:DutyMonoTicks = $mono0 + [long]($t * $S10); $now = [long]($mono0 + [long]($t * $S10) + $off)
+                $lk = $null; if ($hold) { $lk = New-Object IO.FileStream (Join-Path $d 'exclusive-duty.lock'), 'OpenOrCreate', 'ReadWrite', 'None' }
+                try { Update-ExclusiveDuty $d @((& $stateOf $bldM (& $lp @{ CpuPct = 80; ProbeStart = $now }) @())) $tkTim2 $ranking $now } finally { if ($lk) { $lk.Dispose() } }
+                $now }
+            [void](& $round 0 $false); $off = -$day
+            [void](& $round 5 $true)               # the step is measured while the lock is busy
+            $now = & $round 10 $false              # the lock is free, no new step
+            $rec = Read-ExclusiveDuty $d
+            if ($kind -eq 'backoff') { ((Get-DutyBackoffUntil $rec 'builder' $now $ranking) - $now) / $S10 } else { ($now - (Get-DutyWindowStart $rec 'builder' $now)) / $S10 } }
+        $left = & $case 'backoff'; $age = & $case 'empty'
+        [Math]::Abs($left - 1190) -lt 2 -and [Math]::Abs($age - 510) -lt 2
+    } finally { $script:DutyClockLookOn = $false; $script:DutyClockLook = @{}; $script:DutyMonoTicks = $null } }
 CheckTry 'carried (Q7e): a ticket that is already running (it holds a lease) is no waiting carried ticket: it makes no duty file; a waiting one does' {
     $dR = & $dutyDir; $dW = & $dutyDir
     $run = & $tkCarry 't1' 0 'wt'; $run | Add-Member -NotePropertyName Running -NotePropertyValue $true
