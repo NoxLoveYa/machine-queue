@@ -46,18 +46,20 @@ function Read-PruneStamp($S, [string]$machine) {
     if (-not $j) { return $null }
     $last = ConvertTo-PruneTime $j.Last; $tried = ConvertTo-PruneTime $j.Tried
     if (-not $last -and -not $tried) { return $null }
-    @{ Last = $last; Tried = $tried; Result = "$($j.Result)"; Ok = [bool]($j.Ok -eq $true) }
+    $freed = $null; if ($j.PSObject.Properties['FreedMb']) { $freed = ConvertTo-BoundedNumber $j.FreedMb 0 1e12 }
+    @{ Last = $last; Tried = $tried; Result = "$($j.Result)"; Ok = [bool]($j.Ok -eq $true); FreedMb = $freed }
 }
 # Written whole or not at all (Write-AtomicText). $counted: the prune ran to its end (Last = now); one that failed or was skipped (the machine was not available) keeps the old Last and
 # sets Tried = now, so the next trigger tries again after an hour and not after a day (Get-PruneDue). Default: $ok.
-function Write-PruneStamp($S, [string]$machine, [string]$result, [bool]$ok, [datetime]$nowUtc = [DateTime]::UtcNow, $counted = $null) {
+# $freedMb: what the prune that ran to its end freed (the disk trigger waits an hour after one that freed under 1 GB, Get-PruneDue); a failed or skipped try keeps the one stored with the old Last.
+function Write-PruneStamp($S, [string]$machine, [string]$result, [bool]$ok, [datetime]$nowUtc = [DateTime]::UtcNow, $counted = $null, $freedMb = $null) {
     if ($null -eq $counted) { $counted = $ok }
     $now = $nowUtc.ToUniversalTime()
     $rec = [ordered]@{ At = $now.ToString('yyyy-MM-ddTHH:mm:ssZ'); Ok = $ok; Result = (Format-MqOneLine $result) }
-    if ($counted) { $rec.Last = $now.Ticks }
+    if ($counted) { $rec.Last = $now.Ticks; if ($null -ne $freedMb) { $rec.FreedMb = [Math]::Round([double]$freedMb, 1) } }
     else {
         $old = Read-PruneStamp $S $machine
-        if ($old -and $old.Last) { $rec.Last = $old.Last.Ticks }
+        if ($old -and $old.Last) { $rec.Last = $old.Last.Ticks; if ($null -ne $old.FreedMb) { $rec.FreedMb = $old.FreedMb } }
         $rec.Tried = $now.Ticks
     }
     Write-AtomicText (Get-PruneStampPath $S $machine) ($rec | ConvertTo-Json -Compress)
@@ -80,25 +82,25 @@ function Enter-PruneLock([string]$dir, [string]$machine, [int]$waitMs = 2000) {
     $fs
 }
 function Test-PruneRunning([string]$dir, [string]$machine) { Test-LeaseFileHeld (Get-PrunePath $dir $machine 'lock') }
-# One line per automatic prune in prune.log (best effort: a log that cannot be written is no error). The line is APPENDED in one write (two children that end together, of two machines, both
-# keep their line); only past 400 lines the file is cut to the newest 200, written whole (Write-AtomicText) under `prune.log.lock` (a process that does not get it leaves the cut to the next).
+# One line per automatic prune in prune.log (best effort: a log that cannot be written is no error). EVERY writer takes `prune.log.lock` (2 s, 25-ms steps) around the append and the cut: the cut
+# reads the lines under the lock, so a line appended meanwhile is never lost (a writer that does not get the lock in 2 s drops its line). Only past 400 lines the file is cut to the newest 200, written
+# whole (Write-AtomicText).
 function Add-PruneLogLine([string]$dir, [string]$text, [datetime]$nowUtc = [DateTime]::UtcNow) {
     try {
         $path = Join-Path $dir 'prune.log'
         $bytes = (New-Object Text.UTF8Encoding $false).GetBytes("$($nowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')) $(Format-MqOneLine $text)`n")
-        $fs = $null; $sw = [Diagnostics.Stopwatch]::StartNew()
-        while (-not $fs) {
-            # (only the AppendData right: the OS puts every write at the end of the file, whoever else appends; FileMode.Append with FileAccess.Write would write at the position it found at open)
-            try { $fs = New-Object IO.FileStream $path, ([IO.FileMode]::Append), ([Security.AccessControl.FileSystemRights]::AppendData), ([IO.FileShare]::ReadWrite), 4096, ([IO.FileOptions]::None) }
+        $lock = $null; $sw = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $lock) {
+            try { $lock = New-Object IO.FileStream "$path.lock", 'OpenOrCreate', 'ReadWrite', 'None' }
             catch { if (-not (Test-FileContention $_) -or $sw.ElapsedMilliseconds -ge 2000) { throw }; Start-Sleep -Milliseconds 25 }
         }
-        try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
-        $lines = @(); $rd = New-Object IO.FileStream $path, 'Open', 'Read', 'ReadWrite'
-        try { $lines = @((New-Object IO.StreamReader($rd, [Text.Encoding]::UTF8)).ReadToEnd() -split "`n" | Where-Object { $_ }) } finally { $rd.Dispose() }
-        if ($lines.Count -gt 400) {
-            $lock = $null; try { $lock = New-Object IO.FileStream "$path.lock", 'OpenOrCreate', 'ReadWrite', 'None' } catch { $lock = $null }
-            if ($lock) { try { Write-AtomicText $path ((@($lines | Select-Object -Last 200) -join "`n") + "`n") } finally { $lock.Dispose() } }
-        }
+        try {
+            $fs = New-Object IO.FileStream $path, ([IO.FileMode]::Append), ([Security.AccessControl.FileSystemRights]::AppendData), ([IO.FileShare]::ReadWrite), 4096, ([IO.FileOptions]::None)
+            try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+            $lines = @(); $rd = New-Object IO.FileStream $path, 'Open', 'Read', 'ReadWrite'
+            try { $lines = @((New-Object IO.StreamReader($rd, [Text.Encoding]::UTF8)).ReadToEnd() -split "`n" | Where-Object { $_ }) } finally { $rd.Dispose() }
+            if ($lines.Count -gt 400) { Write-AtomicText $path ((@($lines | Select-Object -Last 200) -join "`n") + "`n") }
+        } finally { $lock.Dispose() }
     } catch { }
 }
 # For -Status: "never", "2026-12-16 10:00 (3 folders, 1.2 GB freed)", "tried 2026-12-16 10:00 (failed ...); last done: never" or "running now (pid N)": this clone's stamp.
@@ -134,7 +136,9 @@ function Get-PruneDue($S, $m, [datetime]$nowUtc = [DateTime]::UtcNow) {
     if (($null -eq $ageMin -or $ageMin -ge $cfg.EveryHours * 60) -and ($null -eq $triedMin -or $triedMin -ge $script:PruneRetryMinutes)) {
         return @{ Due = $true; Why = $(if ($null -eq $ageMin) { 'no earlier prune' } else { "last prune $([int]($ageMin / 60)) h ago" }) }
     }
-    if (($null -eq $ageMin -or $ageMin -ge $script:PruneLowDiskMinutes) -and ($null -eq $triedMin -or $triedMin -ge $script:PruneLowDiskMinutes)) {
+    # a prune that freed under 1 GB while the disk stays low frees little again: the disk trigger waits the retry floor (an hour) after it, not 10 minutes
+    $diskMin = if ($st -and $null -ne $st.FreedMb -and [double]$st.FreedMb -lt 1024) { $script:PruneRetryMinutes } else { $script:PruneLowDiskMinutes }
+    if (($null -eq $ageMin -or $ageMin -ge $diskMin) -and ($null -eq $triedMin -or $triedMin -ge $script:PruneLowDiskMinutes)) {
         # the last probe of the machine (the file the queue keeps; read here, never asked for: a probe costs a call)
         $probe = Read-JsonFile (Join-Path $S.Dir "probe-$($m.Name).json")
         $free = if ($probe -and $probe.Ok) { ConvertTo-BoundedNumber $probe.FreeGb 0 1e9 } else { $null }
@@ -256,16 +260,27 @@ function Invoke-AutoPruneChild($S) {
     if (-not $lock) { Write-JobLine "prune: ${name}: another prune of it is running; nothing to do"; return 0 }
     $cap = if ($S.ContainsKey('PruneCapSeconds') -and [int]$S.PruneCapSeconds -gt 0) { [int]$S.PruneCapSeconds } else { Get-PruneCapSeconds }
     $before = Read-PruneStamp $S $name
-    $ok = $false; $counted = $false; $result = ''
+    # A prune of this machine and clone that ended after this child started (it held the lock first) did what this one was started for: nothing to do. The child's own start is the process's
+    # (MQ_PRUNE_CHILD=1 is set only for the child the trigger starts); a caller in a test gives $S.ChildStartUtc; any other has none.
+    $startUtc = if ($S.ContainsKey('ChildStartUtc') -and $S.ChildStartUtc) { ([datetime]$S.ChildStartUtc).ToUniversalTime() }
+                elseif ("$env:MQ_PRUNE_CHILD" -eq '1') { [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime() } else { $null }
+    $newer = { param($t) [bool]($t -and $t -gt $startUtc -and $t -le [DateTime]::UtcNow.AddMinutes(5)) }      # (a stamp from the future says nothing, as in Get-PruneDue)
+    if ($startUtc -and $before -and ((& $newer $before.Last) -or (& $newer $before.Tried))) {
+        $lock.Dispose()
+        Write-JobLine "prune: ${name}: pruned meanwhile (the stamp is newer than this child); nothing to do"
+        Add-PruneLogLine $S.Dir "$name`: pruned meanwhile; nothing to do"
+        return 0
+    }
+    $ok = $false; $counted = $false; $result = ''; $freed = $null
     try {
         Write-JobLine "prune: ${name}: started $((Get-Date).ToString('s')), cap $cap s"
         $w = Invoke-PruneWorker $S $name $cap
         if ($w.TimedOut) { $result = "ended after the $cap s cap" }
         elseif ($w.Code -ne 0) { $result = "failed (exit $($w.Code)); see $(Split-Path -Leaf (Get-PrunePath $S.Dir $name 'out.log'))" }
-        else { $result = Format-PruneResult $w.Summary; $ok = $true; $counted = -not "$($w.Summary.skipped)" }      # (a skipped prune, the machine not available, did nothing: it is tried again within the hour)
+        else { $result = Format-PruneResult $w.Summary; $ok = $true; $counted = -not "$($w.Summary.skipped)"; if ($counted -and $w.Summary) { $freed = ConvertTo-BoundedNumber $w.Summary.freedMb 0 1e12 } }      # (a skipped prune, the machine not available, did nothing: it is tried again within the hour)
     } catch { $result = "failed ($(Format-MqOneLine $_.Exception.Message))" }
     finally {
-        try { Write-PruneStamp $S $name $result $ok ([DateTime]::UtcNow) $counted } catch { Write-JobLine "prune: ${name}: cannot write the stamp ($(Format-MqOneLine $_.Exception.Message))" }
+        try { Write-PruneStamp $S $name $result $ok ([DateTime]::UtcNow) $counted $freed } catch { Write-JobLine "prune: ${name}: cannot write the stamp ($(Format-MqOneLine $_.Exception.Message))" }
         Add-PruneLogLine $S.Dir "$name`: $result$(if ($before -and $before.Last) { " (the one before: $($before.Last.ToString('yyyy-MM-ddTHH:mm:ssZ')))" })"
         $lock.Dispose()
     }

@@ -504,8 +504,9 @@ function Invoke-JobPrune($S) {
         }
         if ($summaryFile) { Write-AtomicText $summaryFile ($sum | ConvertTo-Json -Compress) }
     }
-    # housekeeping of the shared state: old probe files
+    # housekeeping of the shared state: old probe files, and the stamps of the automatic prune (prune-<machine>-<8 hex>.json) of clones that were moved or deleted (a live clone's is written at least daily)
     Get-ChildItem $S.Dir -Filter 'probe-*.json' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem $S.Dir -Filter 'prune-*.json' -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^prune-.+-[0-9a-f]{8}\.json$' -and $_.LastWriteTime -lt (Get-Date).AddDays(-30) } | Remove-Item -Force -ErrorAction SilentlyContinue
     if ($bad) { 3 } else { 0 }
 }
 
@@ -574,7 +575,9 @@ function Invoke-JobMainCore($o) {
 
     # The automatic prune's child starts in the jobs folder, not in a job's worktree (a process that runs for up to 30 minutes with a worktree as its working folder makes `git worktree remove`
     # fail on Windows): the clone is named by MQ_PRUNE_TOP (lib/job-prune.ps1, Get-PruneCloneTop). Any worktree of the clone gives the same keep list and the same stamp key.
-    if ($o.Auto -and "$env:MQ_PRUNE_TOP" -and (Test-Path -LiteralPath $env:MQ_PRUNE_TOP -PathType Container)) { Set-Location -LiteralPath $env:MQ_PRUNE_TOP }
+    # The worker the child starts (`-Prune -Apply`, no -Auto) inherits the child's process folder (the jobs folder) and the same two variables, so it moves to the clone as well.
+    $pruneChild = [bool]($o.Auto -or ($o.Prune -and "$env:MQ_PRUNE_CHILD" -eq '1'))      # (the child, or the real prune it starts: both inherit MQ_PRUNE_CHILD, MQ_PRUNE_TOP and MQ_PRUNE_PREFIX)
+    if ($pruneChild -and "$env:MQ_PRUNE_TOP" -and (Test-Path -LiteralPath $env:MQ_PRUNE_TOP -PathType Container)) { Set-Location -LiteralPath $env:MQ_PRUNE_TOP }
     $gitTop = $null
     try { $gitOut = & git rev-parse --show-toplevel 2>$null; if ($LASTEXITCODE -eq 0 -and $gitOut) { $gitTop = "$(@($gitOut)[0])" } } catch { $gitTop = $null }
     $needsWorktree = (-not $o.Status -and -not $o.Plan) -or $o.Prune
@@ -596,8 +599,8 @@ function Invoke-JobMainCore($o) {
     }
     if ($cfgError -and -not $Local -and -not $o.Plan) { Write-JobError "cannot read the machines config ($cfgError): nothing can run remotely, and the dispatcher runs a job only as a fallback while the workers are unreachable or with -Local"; return 3 }
     $project = $setup.Project; $cfg = $setup.Machines
-    # the prune child takes the Prefix of the job that started it (MQ_PRUNE_PREFIX, lib/job-prune.ps1), not the one of the clone's main worktree
-    if ($o.Auto -and "$env:MQ_PRUNE_PREFIX") { $project.Prefix = "$env:MQ_PRUNE_PREFIX" }
+    # the prune child, and the real prune it starts (the one that names the folders), take the Prefix of the job that started them (MQ_PRUNE_PREFIX, lib/job-prune.ps1), not the one of the clone's main worktree
+    if ($pruneChild -and "$env:MQ_PRUNE_PREFIX") { $project.Prefix = "$env:MQ_PRUNE_PREFIX" }
     try { Set-RemotePrefix $project.Prefix } catch { Write-JobError $_.Exception.Message; return 1 }
     foreach ($w in @($cfg.Warnings)) { if ($w -notlike 'no machines folder*') { Write-JobLine "job: warning: $w" } }
     $ranking0 = $null
