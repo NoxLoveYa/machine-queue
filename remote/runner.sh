@@ -291,8 +291,8 @@ MONO_PERL=; [ -n "$JOB_TEST_NO_PERL" ] || [ -z "$(mono_perl)" ] || MONO_PERL=1
 mono_s() {
   local t
   [ -n "$MONO_PERL" ] || { date +%s; return 0; }
-  # test hook: the first reading after the command started fails (one `perl` that did not answer)
-  if [ -n "$JOB_TEST_MONO_FAIL_ONCE" ] && [ -f "$RUNDIR/child" ] && mkdir "$RUNDIR/mono-failed" 2>/dev/null; then return 1; fi
+  # test hook: the first reading after the command started fails (one `perl` that did not answer), in the reader the hook names ($1 of the call: `poll` = poll_tick; the others pass none)
+  if [ -n "$JOB_TEST_MONO_FAIL_ONCE" ] && [ "$JOB_TEST_MONO_FAIL_ONCE" = "$1" ] && [ -f "$RUNDIR/child" ] && mkdir "$RUNDIR/mono-failed" 2>/dev/null; then return 1; fi
   t="$(mono_perl)"; [ -n "$t" ] && echo "$t"
 }
 # Sets POLL_AGE: seconds since somebody polled this run. The agent's `poll` rewrites <rundir>/polled; what counts is that its stamp CHANGED, and the time since it did is read on
@@ -302,7 +302,7 @@ mono_s() {
 POLL_STAMP=; POLL_AT="$(mono_s)"; POLL_AGE=0
 poll_tick() {
   local s m
-  m="$(mono_s)"; [ -n "$m" ] || return 0
+  m="$(mono_s poll)"; [ -n "$m" ] || return 0
   s="$(stat -f %m "$RUNDIR/polled" 2>/dev/null)"
   if [ -z "$POLL_AT" ] || [ -z "$s" ] || [ "$s" != "$POLL_STAMP" ]; then POLL_STAMP="$s"; POLL_AT="$m"; fi
   POLL_AGE=$((m - POLL_AT)); [ "$POLL_AGE" -ge 0 ] || POLL_AGE=0
@@ -508,12 +508,12 @@ stop_leftovers() {
   done
 }
 fail() { log "runner error: $*"; infra "runner error: $*"; finish 3; }
-# Milliseconds since the epoch, to the millisecond where perl is (macOS has it), else to the second. The command's seconds are two readings of this around the command itself
-# (bash's $SECONDS counts from a whole second, and from where it was set: it counted the test hook's delay, and a sub-second command as 0 or 1).
+# Milliseconds on perl's CLOCK_MONOTONIC (the clock mono_s chose: a step of the machine's clock is not part of the command's seconds), else the wall clock to the second. The command's
+# seconds are two readings of this around the command itself (bash's $SECONDS counts from a whole second, and from where it was set: it counted the test hook's delay, and a sub-second
+# command as 0 or 1). A perl reading that fails prints nothing (the two clocks are not comparable): the caller takes the command's seconds as 0.
 now_ms() {
-  local t
-  [ -n "$JOB_TEST_NO_PERL" ] || t="$(/usr/bin/perl -MTime::HiRes=time -e 'printf "%d", time * 1000' 2>/dev/null)"      # the hook forces the `date` fallback
-  [ -n "$t" ] && echo "$t" || echo $(( $(date +%s) * 1000 ))
+  [ -n "$MONO_PERL" ] || { echo $(( $(date +%s) * 1000 )); return 0; }
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%d", clock_gettime(CLOCK_MONOTONIC) * 1000' 2>/dev/null
 }
 # The usage file's final line (docs/transport/limits-and-usage.md, "Usage"), written once the command has ended and `child` is gone, before the exit file. $1 = the command's
 # milliseconds. cpu_sec is exact: bash `times` (line 2 = the user + sys time of the children this shell has reaped, grandchildren that ended inside the tree
@@ -537,7 +537,9 @@ final_usage() {
 end_command() {
   times > "$RUNDIR/times.1" 2>/dev/null
   rm -f "$RUNDIR/child"
-  RUN_MS=$(( $(now_ms) - T_RUN0 )); [ "$RUN_MS" -ge 0 ] || RUN_MS=0
+  local t1; t1="$(now_ms)"
+  if [ -n "$t1" ] && [ -n "$T_RUN0" ]; then RUN_MS=$(( t1 - T_RUN0 )); else RUN_MS=0; fi
+  [ "$RUN_MS" -ge 0 ] || RUN_MS=0
   final_usage "$RUN_MS"
 }
 check_poller() {

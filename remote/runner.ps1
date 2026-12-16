@@ -465,7 +465,7 @@ if (Test-Path "$RunDir\stop") {
     $log.Dispose(); exit $c0
 }
 try {
-    [IO.File]::WriteAllText("$RunDir\polled", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())")     # the poller's clock starts now
+    Write-RunFile 'polled' "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"     # the poller's clock starts now (the agent's `poll` writes this file too: tried again on a collision)
     Set-State 'starting'
 } catch { Exit-Early "cannot write the run folder ($($_.Exception.Message))" }
 

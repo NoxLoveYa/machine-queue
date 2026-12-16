@@ -87,6 +87,12 @@ function Get-RunnerState([string]$text, [string]$rd) {
     if (-not $c) { return 'gone' }
     if ("$($c.CommandLine)".IndexOf($rd, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'live' } else { 'gone' }
 }
+# A run file the runner reads or writes too (`polled`, `stop`): its reader may hold it for an instant and the share mode refuses this writer, so the write is tried again for up to 2 s.
+function Write-RunFile([string]$path, [string]$text) {
+    for ($i = 0; ; $i++) {
+        try { [IO.File]::WriteAllText($path, $text); return } catch [IO.IOException] { if ($i -ge 20) { throw }; Start-Sleep -Milliseconds 100 }
+    }
+}
 # `exit` appears whole (rename) and only once; `infra` (why the infrastructure, not the command, ended the run) comes first.
 function Write-Exit([string]$rd, [int]$code, [string]$infra) {
     if (Test-Path "$rd\exit") { return }
@@ -154,7 +160,7 @@ public static class MqSize {
 }
 function Get-TreeBytes([string]$path) {
     try { Add-MqSize; return [MqSize]::Walk($path) } catch { }
-    # no compile (a full or missing %TEMP%, Constrained Language Mode): the same walk with cmdlets, slower, still never into a junction or symlink; a folder that cannot be listed counts 0
+    # no compile (a full or missing %TEMP%; Constrained Language Mode is not supported at all, the bootstrap refuses it): the same walk with cmdlets, slower, still never into a junction or symlink; a folder that cannot be listed counts 0
     $total = [long]0; $stack = New-Object Collections.Stack; $stack.Push($path)
     while ($stack.Count) {
         foreach ($i in @(Get-ChildItem -LiteralPath $stack.Pop() -Force -ErrorAction SilentlyContinue)) {
@@ -165,7 +171,8 @@ function Get-TreeBytes([string]$path) {
     $total
 }
 # Free bytes on the volume of $path (GetDiskFreeSpaceEx: right for a mounted folder and a UNC path too); $null when it cannot be read.
-# Add-Type compiles into %TEMP% (a full volume or Constrained Language Mode refuses it): then the drive's own counter, which needs no compile.
+# Add-Type compiles into %TEMP% (a full or missing volume refuses it): then the drive's own counter, which needs no compile. It reads the HOST drive of a drive-letter root: for a
+# root inside a mounted folder (a volume mounted below C:\) it says the free space of that letter's volume, not of the mounted one (GetDiskFreeSpaceEx above is right).
 function Get-FreeBytes([string]$path) {
     try { Add-MqSize; $n = [MqSize]::Free($path); if ($n -ge 0) { return $n } } catch { }
     if ($path -match '^[A-Za-z]:') { $d = Get-PSDrive -Name $path.Substring(0, 1) -ErrorAction SilentlyContinue; if ($d -and $null -ne $d.Free) { return [long]$d.Free } }
@@ -373,6 +380,8 @@ switch ($Action) {
         $script:RefClock = [Diagnostics.Stopwatch]::StartNew(); $script:RefBudgetMs = 30000
         foreach ($d in 'wt', 'run', 'bin', 'slot', 'lock') { New-Item -ItemType Directory -Force "$Root\$d" | Out-Null }
         if (-not (Test-Path "$Root\repo.git\HEAD")) { git init --bare -q "$Root\repo.git" }
+        # A push never runs its own `gc --auto` (unbounded, normal priority, inside the controller's push): the prune's gc is the one, bounded and at BelowNormal (idempotent).
+        try { git --git-dir "$Root\repo.git" config receive.autogc false 2>$null } catch { }
         # A run folder with no `exit` whose runner is gone (the machine restarted, the runner was killed) and whose heartbeat is older than twice its poll limit is closed here:
         # exit 3, infrastructure. Otherwise it stays for ever, is counted by every probe and is never pruned. A runner that lives, or that cannot be told apart (`unknown`), is left alone.
         foreach ($dd in @(Get-ChildItem "$Root\run" -Directory -ErrorAction SilentlyContinue)) {
@@ -517,7 +526,7 @@ switch ($Action) {
             $w = Wait-RunnerPid 40
             if (-not $w) {
                 # `stop` first: a runner that starts after this (the task is only late) sees it before it does any work and ends; then the task goes
-                try { [IO.File]::WriteAllText("$rd\stop", 'stop') } catch { }
+                try { Write-RunFile "$rd\stop" 'stop' } catch { }
                 try { Stop-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue } catch { }
                 try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false } catch { }
                 Out-Line 'RC-FAIL the runner did not start in the logged-on session within 40 s (is the user logged on?)'; exit 3
@@ -535,7 +544,7 @@ switch ($Action) {
         $rd = "$Root\run\$RunId"
         if (-not (Test-Path $rd)) { Out-Line 'RC|missing||0|0||'; exit 0 }
         # Somebody still follows this run: the runner stops a run nobody has polled for 5 minutes.
-        try { [IO.File]::WriteAllText("$rd\polled", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())") } catch { }
+        try { Write-RunFile "$rd\polled" "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" } catch { }
         $hb = "$rd\heartbeat"
         $age = -1
         if (Test-Path $hb) { $age = [int](Get-AgeSeconds ([DateTime]::UtcNow) ([IO.File]::GetLastWriteTimeUtc($hb))) }
@@ -584,7 +593,7 @@ switch ($Action) {
         # `Why` = hand: a person ran `mq remote -Stop`. The run then ends with exit 130, not 3: a stop by hand is not infrastructure, the queue does
         # not retry it. The follower's own limit stop and every internal stop send no Why and stay exit 3.
         $hand = ("$Why" -eq 'hand')
-        [IO.File]::WriteAllText("$rd\stop", $(if ($hand) { 'hand' } else { 'stop' }))
+        Write-RunFile "$rd\stop" $(if ($hand) { 'hand' } else { 'stop' })
         $st = Get-RunnerState $pt $rd
         if ($st -eq 'unknown') {
             # The pid lives and the process list does not tell whose it is: it may be the runner. Close nothing, kill nothing, free no lock.
