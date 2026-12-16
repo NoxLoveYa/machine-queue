@@ -80,8 +80,7 @@ function Get-PruneDue($S, $m, [datetime]$nowUtc = [DateTime]::UtcNow) {
         # the last probe of the machine (the file the queue keeps; read here, never asked for: a probe costs a call)
         $probe = Read-JsonFile (Join-Path $S.Dir "probe-$($m.Name).json")
         $free = if ($probe -and $probe.Ok) { ConvertTo-BoundedNumber $probe.FreeGb 0 1e9 } else { $null }
-        $own = ConvertTo-OptionalNumber (Get-MachineProp $m 'MinFreeGb')
-        $min = if ($null -ne $own -and -not [double]::IsNaN($own)) { $own } elseif ($S.Ranking.Free -is [hashtable]) { ConvertTo-NumberOrDefault $S.Ranking.Free.MinFreeGb 20 } else { 20 }
+        $min = Get-MachineMinFreeGb $m $S.Ranking      # (the line admission uses: lib/job-lib.ps1)
         if ($null -ne $free -and $free -lt $min + $script:PruneLowDiskMarginGb) { return @{ Due = $true; Why = "disk: $free GB free, under $($min + $script:PruneLowDiskMarginGb) GB" } }
     }
     & $no 'not due'
@@ -119,6 +118,26 @@ function Invoke-AutoPruneAfterJob($S) {
             } catch { Write-JobLine "job: warning: the automatic prune of $n could not start ($(Format-MqOneLine $_.Exception.Message)); the job is not affected" }
         }
     } catch { try { Write-JobLine "job: warning: the automatic prune check failed ($(Format-MqOneLine $_.Exception.Message)); the job is not affected" } catch { } }
+}
+
+# While a job waits: a worker the queue refuses for its disk (`disk: N GB free`) gets no job, so no job ends there and Invoke-AutoPruneAfterJob never sees it. The wait loop calls this for it
+# (through ctx.PruneDisk, set by job-main): the same due check, lock and stamp as the trigger after a job, and at most one start per $script:PruneLowDiskMinutes per machine in this process (the
+# stamp and the lock keep the other processes to the same). A check that finds nothing due is not repeated for 30 s. It never throws, writes nothing to the pipeline, and costs the round
+# a stat and a file read at most (the child is detached).
+$script:PruneDiskNext = @{}      # machine -> the Stopwatch second before which this process does not look again
+function Get-PruneClockSeconds { [Diagnostics.Stopwatch]::GetTimestamp() / [double][Diagnostics.Stopwatch]::Frequency }
+function Invoke-AutoPruneOnDisk($S, $m) {
+    try {
+        if ($S.Fake -or $env:MQ_REMOTE_RUN -or -not $m -or $m.Transport -notin 'ssh', 'local') { return }
+        $name = "$($m.Name)"; $at = Get-PruneClockSeconds
+        if ($script:PruneDiskNext.ContainsKey($name) -and $at -lt [double]$script:PruneDiskNext[$name]) { return }
+        $script:PruneDiskNext[$name] = $at + 30
+        $due = Get-PruneDue $S $m
+        if (-not $due.Due) { return }
+        $script:PruneDiskNext[$name] = $at + 60 * $script:PruneLowDiskMinutes
+        [void](Start-AutoPrune $S $m)
+        Write-JobLine "job: $name is refused for its disk ($($due.Why)): its automatic prune is started in the background"
+    } catch { try { Write-JobLine "job: warning: the automatic prune of $($m.Name) could not start ($(Format-MqOneLine $_.Exception.Message)); the job is not affected" } catch { } }
 }
 
 # ---- the child: `mq job -Prune -Apply -Auto -Machine <m>` ----

@@ -85,9 +85,14 @@ clock times (epoch ms) kept for people and for readers; **the store decides noth
   is not counted, so the estimate only ever counts samples of the last `MaxAgeDays` by the real age, whatever the file holds; such samples stay in the file until the counter pushes them out.
   The one age rule left is the seed's: an attempt older than `MaxAgeDays` by the writer's own clock is not imported (no reader would count it), and `-Seed` says how many attempts it left out and why.
   The seed's samples take the next numbers like any write, so the seed never imports an attempt that ended before a sample the store already holds for the command ("the store has newer runs
-  of this command"), imports at most the newest `Window` attempts of a command, oldest first, and a second import adds nothing.
+  of this command"), imports at most the newest `Window` attempts of a command, oldest first, and a second import adds nothing. That check is made **under the lock** (`SkipIfNotNewer` of
+  each seeded sample, in `Add-NeedSamples`), so a live sample written while the seed waits for the lock counts. A store sample dated more than a day after the later of the newest attempt of the journal and the seeding clock
+  is from a clock that stepped and does not count (the later of the journal's newest attempt and the seeding clock is the reference, so a seeding clock that is behind does not hide a live run of the same day). A seed never pushes out what was learned live: an entry it makes ranks below
+  every other in the cut to `MaxEntries` or to the size, and it leaves the `usedN` of an entry that is there as it is.
   **A counter at or above 9e15** (a hand edit: `usedN` 9223372036854775807, `n` 2^53+1) is not trusted: the write numbers the store again from 1 in the same order, so `seq` never overflows and readers keep ordering by `n`.
-  A sample that is not exactly the writer's shape (an unknown key in the place of a known one, a number at 9e15 or more, an outcome other than `ok`, `failed` or `limit`) is rebuilt or, when unusable, dropped when its file is read for a write.
+  Only the samples a reader can use are numbered; an unusable one that is kept (see below) loses a `n` that is no counter, and the renumber never throws on it.
+  A sample that is not exactly the writer's shape (an unknown key in the place of a known one, a number at 9e15 or more, an outcome other than `ok`, `failed` or `limit`) is rebuilt when usable. An unusable one
+  (no number, no time, no known outcome) is dropped when it is oversized (a text over 64 characters, a nested value) and otherwise when its own entry is written (readers skip it meanwhile).
   **The counter of an old file.** A file with no `seq` (an older version wrote it) is upgraded by the next write, once and with no loss: its samples get `n` in the order they are stored (oldest
   first), its entries get `usedN` in the order of their `used`, above every counter the file holds, and `seq` is at least the largest counter present (a counter edited down never goes back).
   A file an older version wrote may hold `swept` and `sweptAt` fields: they are ignored and the next write leaves them out.

@@ -1090,6 +1090,7 @@ function Invoke-JobQueue([hashtable]$c) {
                 $inMaint = $false
                 if (-not $probe.Ok) { $pst = Get-PlacementState $m $now; if ($pst.State -eq 'maintenance') { $inMaint = $true; $f = [pscustomobject]@{ Free = $false; Reason = "maintenance: $($pst.Why)"; Permanent = $false }; $fs = $f } }
                 $why[$m.Name] = $f.Reason
+                if ($c.PruneDisk -and "$($f.Reason)" -like 'disk:*') { try { & $c.PruneDisk $m } catch { } }      # (a worker refused for its disk gets no job, so none ends there to prune it: lib/job-prune.ps1)
                 $freeMap[$m.Name] = $f
                 $freeShared[$m.Name] = $fs
                 $probes[$m.Name] = $probe

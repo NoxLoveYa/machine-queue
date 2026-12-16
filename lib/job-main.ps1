@@ -692,6 +692,7 @@ function Invoke-JobMainCore($o) {
         WorktreeLabel = $(if ($o.Worktree) { $o.Worktree } elseif ($gitTop) { Split-Path $top -Leaf } else { $worktreeName })
     }
     $ctx.MachinesNow = $machinesNow
+    $ctx.PruneDisk = { param($m) Invoke-AutoPruneOnDisk $S $m }.GetNewClosure()      # (the wait loop, for a worker refused for its disk: lib/job-prune.ps1)
     if ($o.Fake) {
         $ctx.DispatcherAdmission = $S.Admission
         # (the self test's hook, once: while the file <fake dir>\dispatcher-busy-after-read exists, the admission deletes it and creates <fake dir>\dispatcher-busy: another session

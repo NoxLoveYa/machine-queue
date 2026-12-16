@@ -1371,6 +1371,50 @@ $he = [ordered]@{ machine = 'builder'; kind = 'exact'; key = 'h'; class = 'c'; u
 $hm = ConvertTo-NeedEntries ([ordered]@{ schema = 'job-needs/1'; seq = 2L; entries = [object[]]@($he) })
 Assert-True ($hm.List.Count -eq 1 -and [object]::ReferenceEquals($hm.List[0], $he) -and [object]::ReferenceEquals($he['samples'][0], $hs) -and $hm.Seq -eq 2) 'shortcut: an entry and a sample of the writer''s shape held as hashtables are the model itself (no rebuild: what PowerShell 7 gets from -AsHashtable)'
 
+# ---- Q7c ----
+# M1: a store whose counter is near 9e15 is renumbered on a write; a short unusable sample with a `n` that is no counter ("zz", 1e19) must not make the renumber throw (every write failed, for good)
+foreach ($nv in '"zz"', '1e19') {
+    $dq = New-TestRoot
+    $junk = '{"t":"x","outcome":"ok","sec":3,"peakMemMb":5,"n":' + $nv + '}'
+    $goodS = '{"t":' + $t0 + ',"outcome":"ok","sec":30,"peakMemMb":700,"avgCores":1,"peakCores":1,"cpuSec":30,"n":2}'
+    $jsonQ = '{"schema":"job-needs/1","seq":8999999999999999,"entries":[{"machine":"builder","kind":"exact","key":"k1","class":"unit","used":1,"usedN":3,"samples":[' + $goodS + ',' + $junk + ']},{"machine":"builder","kind":"exact","key":"kj","class":"unit","used":1,"usedN":4,"samples":[' + $goodS + ',' + $junk + ']}]}'
+    [IO.File]::WriteAllText((Join-Path $dq 'needs.json'), $jsonQ)
+    $r1 = Add-Clk $dq 'k1' ($t0 + 1000) 800 3>$null
+    $r2 = Add-Clk $dq 'k2' ($t0 + 2000) 900 3>$null
+    $stQ = Get-Store $dq
+    $nums = @($stQ.seq) + @($stQ.entries | ForEach-Object { $_.usedN; $_.samples | ForEach-Object { $_.n } } | Where-Object { $null -ne $_ })
+    $kjQ = @($stQ.entries | Where-Object { $_.key -ceq 'kj' })[0]
+    Assert-True ($r1 -eq $true -and $r2 -eq $true -and @($nums | Where-Object { [double]$_ -ge 100 }).Count -eq 0 -and $stQ.seq -lt 100) "renumber M1 (n = $nv): the first write after a counter near 9e15 and the next one are stored, every counter is under 100"
+    Assert-True ((@(Get-Samples5 $dq 'k1' | ForEach-Object { $_.peakMemMb }) -join ',') -eq '700,800' -and @($kjQ.samples).Count -eq 2 -and $null -eq $kjQ.samples[1].PSObject.Properties['n'] -and $kjQ.samples[0].n -ge 1) "renumber M1 (n = $nv): the good sample is kept and numbered; the unusable one of the written entry is dropped, the one of an entry not written is kept without its counter"
+}
+# L1: a seed into a full store does not push out the entries learned live (a seeded entry ranks last, a seed leaves the use of an entry that is there as it is)
+$dq1 = New-TestRoot; $cfgQ1 = @{ Presets = @('cargo'); MaxEntries = 4 }
+[void](Add-NeedSample $dq1 @{ Machine = 'builder'; Os = 'windows'; Class = 'unit'; Command = @('cargo', 'test', '-p', 'live'); Config = $cfgQ1; Outcome = 'ok'; Sec = 30; PeakMb = 800; AvgCores = 1.0; PeakCores = 1.5; CpuSec = 30; Now = $t0 })
+$attQ = { param($ended) [pscustomobject]@{ machine = 'builder'; started = $ended - 60000; ended = $ended; outcome = 'ok'; peakMemMb = 900 } }
+$jeQ1 = @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p seeda'; attempts = @(& $attQ ($t0 - 7200000)) },
+         [pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p seedb'; attempts = @(& $attQ ($t0 - 7100000)) })
+[void](Import-NeedSeed $dq1 $jeQ1 $seedMachines $cfgQ1 $seedNow)
+$keysQ1 = @((Get-Store $dq1).entries | ForEach-Object { "$($_.kind):$($_.key)" })
+Assert-True ($keysQ1.Count -eq 4 -and $keysQ1 -ccontains 'exact:cargo test -p live' -and $keysQ1 -ccontains 'family:cargo test -p live') "seed L1: MaxEntries 4, a live command (2 entries) and a seed of two commands (4 entries): both live entries stay ($($keysQ1 -join ', '))"
+# L2: the "store has newer runs" check sees a store sample that is up to a day after the newest attempt of the journal, whatever the seeding clock says (a clock 2 days behind imported an older attempt over a newer live run)
+$dq2 = New-TestRoot; $cfgQ2 = @{ Presets = @('cargo'); Window = 1 }
+[void](Add-NeedSample $dq2 @{ Machine = 'builder'; Os = 'windows'; Class = 'unit'; Command = @('cargo', 'test', '-p', 'clk'); Config = $cfgQ2; Outcome = 'ok'; Sec = 30; PeakMb = 4000; AvgCores = 1.0; PeakCores = 1.5; CpuSec = 30; Now = $t0 })
+$jeQ2 = @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = 'cargo test -p clk'; attempts = @(& $attQ ($t0 - 3600000)) })
+$addQ2 = Import-NeedSeed $dq2 $jeQ2 $seedMachines $cfgQ2 ($t0 - 2 * $day)
+$exQ2 = @((Get-Store $dq2).entries | Where-Object { $_.kind -eq 'exact' })[0]
+Assert-True ($addQ2 -eq 0 -and @($exQ2.samples).Count -eq 1 -and $exQ2.samples[0].peakMemMb -eq 4000) 'seed L2: with the seeding clock 2 days behind, a live 4000 MB run newer than the attempt still blocks it (the live sample stays, nothing is imported)'
+# a live sample written between the seed's read of the store and its lock (the 'locked' hook) is seen: the check is made under the lock
+$dq3 = New-TestRoot; $script:hookedQ3 = $false
+$jeQ3 = @([pscustomobject]@{ kind = 'test'; class = 'unit'; command = $kM2; attempts = @(& $attQ ($t0 - 3600000)) })
+$script:NeedHook = { param($n, $a) if ($n -eq 'locked' -and -not $script:hookedQ3) { $script:hookedQ3 = $true; Write-Store5 $dq3 @([ordered]@{ machine = 'builder'; kind = 'exact'; key = $kM2; class = 'unit'; used = $t0; usedN = 1; samples = @(& $sm $t0 6000 1) }) 1 } }
+try { $addQ3 = Import-NeedSeed $dq3 $jeQ3 $seedMachines $seedCfg $seedNow } finally { $script:NeedHook = $null }
+$exQ3 = @((Get-Store $dq3).entries | Where-Object { $_.kind -eq 'exact' })[0]
+Assert-True ($script:hookedQ3 -and $addQ3 -eq 0 -and @($exQ3.samples).Count -eq 1 -and $exQ3.samples[0].peakMemMb -eq 6000) 'seed L2: a live sample written while the seed waits for the lock is not pushed out by an older attempt (the check is under the lock)'
+# a store sample more than a day after the newest attempt is from a clock that stepped: it does not block (the clock of the seed is no reference)
+$dq4 = New-TestRoot
+[void](Add-Clk $dq4 $kM2 ($t0 + 40 * $day) 700)
+Assert-True ((Import-NeedSeed $dq4 $jeQ3 $seedMachines $seedCfg ($t0 - 5 * $day)) -eq 1) 'seed L2: a store sample 40 days after the attempt is no newer run (and a seeding clock far behind does not change it)'
+
 # N1: the seed reads the probe file with Read-JsonFile
 Assert-True ((Get-Content -LiteralPath (Join-Path $root 'lib\job-needs.ps1') -Raw) -match 'Read-JsonFile \(Join-Path \$Dir "probe-\$Name\.json"\)') 'N1: Get-SeedMemGb reads the probe with Read-JsonFile'
 
