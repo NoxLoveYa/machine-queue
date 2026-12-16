@@ -805,7 +805,7 @@ check "final line vs the last tick (M4): the run ended with exit 0 and the usage
 
 # 12f2. (Q8t 3) a command that ended on its own keeps its code: the first heartbeat round stalls in its tick (3 s, test hook) after it saw the child; the command ends meanwhile (exit 0) and the busy flag is
 # set meanwhile, so the round that wakes writes `preempted` AFTER the wait. The run is exit 0 with no infra, not 3 (a retry on another machine of a job that had passed).
-QB=20261214-180007-ddd8; RDQB="$W/root/run/$QB"
+QB=20261214-180099-ddd9; RDQB="$W/root/run/$QB"
 start_with "$QB" qb1 "bash -c 'i=0; while [ ! -d \"\$1/ulock\" ] && [ \$i -lt 300 ]; do sleep 0.1; i=\$((i + 1)); done' x '$RDQB'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_TEST_DELAY_IN_TICK_MS=3000')"
 w=0; while [ ! -d "$RDQB/ulock" ] && [ "$w" -lt 300 ]; do sleep 0.1; w=$((w + 1)); done      # the stalled tick holds the lock: the round is asleep in it
 printf 'now' > "$W/root/busy"
