@@ -446,7 +446,7 @@ function Show-JobStatus($S) {
         if ($m.State -eq 'maintenance') { $res += "  [maintenance: $($m.Why)]" }
         Write-JobLine ("  {0,-8} {1,-7} jobs {2}/{3}{4}  {5}" -f $m.Name, $m.Os, $room.Jobs, $room.Cap, $res, $line)
         foreach ($h in $r.Held) { Write-JobLine ("             held: slot {0} by {1} (pid {2}), class {3}, since {4}: {5}" -f $h.slot, $h.worktree, $h.pid, $h.class, $h.since, $h.command) }
-        if ($m.Transport -in 'ssh', 'local') { Write-JobLine "             prune: $(Get-PruneStatusText $S.Dir $m.Name)" }
+        if ($m.Transport -in 'ssh', 'local') { Write-JobLine "             prune: $(Get-PruneStatusText $S $m.Name)" }
     }
     Write-JobLine "queue ($($tickets.Count)):"
     $n = 0
@@ -514,6 +514,8 @@ function Invoke-JobMain([string[]]$ArgList = @()) {
     $ErrorActionPreference = 'Continue'
     $o = ConvertFrom-JobArgs $ArgList
     if ($o.Error) { Write-JobError $o.Error; return 1 }
+    # -Auto is the automatic prune's own child (lib/job-prune.ps1 sets MQ_PRUNE_CHILD): by hand, `-Prune -Auto` would delete without -Apply, and a job with -Auto is no job
+    if ($o.Auto -and -not ($o.Prune -and $o.Apply -and "$env:MQ_PRUNE_CHILD" -eq '1')) { Write-JobError '-Auto is only for the automatic prune''s own child (mq job -Prune -Apply -Auto -Machine <m>, started by mq job itself): refused'; return 2 }
     $names = 'MQ_JOBS_DIR', 'MQ_MACHINES', 'MQ_PROJECT_CONFIG'
     $envBefore = @{}; foreach ($n in $names) { $envBefore[$n] = [Environment]::GetEnvironmentVariable($n) }
     $where = (Get-Location).Path

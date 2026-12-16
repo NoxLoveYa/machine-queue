@@ -117,9 +117,12 @@ Check 'sim: a clock that steps a day FORWARD in the middle of a back-off: no bac
 $backSim = Invoke-DutySim { param($x) 40 } 7000 500 @{ At = 3000; Delta = -3600 }; & $report 'constant 40 %, the clock steps back an hour at 3000 s' $backSim
 Check 'sim: a clock that steps an hour BACK in the middle of a back-off: no back-off is longer than its length (1800 s + the clock slack) either, and the cycle goes on; at most 1300 s with no job in any 40 minutes (once per clock step)' ($backSim.MaxRemain -le 1860 -and $backSim.Backoffs -ge 2 -and $backSim.MaxIdle -le 1300)
 # N4 (Q6e): a clock that keeps stepping back (300 s every 900 s: it still moves forward by two thirds of a second a second): a back-off cut to its length once is not cut again at every step, so it ends and the hold comes back.
-# (A clock that steps back more often than the quiet time, 10 minutes, restarts the quiet time at every step: no back-off begins and the hold stands until the max wait; docs/scheduler.md.)
 $keepStep = Invoke-DutySim { param($x) 40 } 12000 500 @{ At = 900; Delta = -300; Every = 900 }; & $report 'constant 40 %, the clock steps back 300 s every 900 s' $keepStep
 Check 'sim N4: a clock that steps back 300 s every 900 s does not keep the back-off renewed: 2 or more back-offs in 12000 s and the hold comes back at the end of each (2 or more times; no back-off is longer than its length), the machine stands with no job at most 1300 s in any 40 minutes' ($keepStep.Backoffs -ge 2 -and $keepStep.Returns -ge 2 -and $keepStep.MaxRemain -le 1860 -and $keepStep.MaxIdle -le 1300)
+# Q7e: a clock that steps back 300 s every 600 s (more often than the quiet time, 10 minutes): a small step moves the empty time back instead of restarting it, so the quiet time completes and the back-off begins
+# (before: every step restarted it, so no back-off ever began and the hold stood until the max wait).
+$often = Invoke-DutySim { param($x) 40 } 7000 500 @{ At = 600; Delta = -300; Every = 600 }; & $report 'constant 40 %, the clock steps back 300 s every 600 s' $often
+Check 'sim Q7e: a clock that steps back 300 s every 600 s (a step under the quiet time) still lets the quiet time complete: 1 or more back-offs in 7000 s, and the machine stands with no job at most 1300 s in any 40 minutes' ($often.Backoffs -ge 1 -and $often.MaxIdle -le 1300)
 Write-Host "  (the simulations took $([int]$swAll.Elapsed.TotalSeconds) s)"
 
 # ---- round 4: the cycle among other users of the machine (docs/scheduler.md "The CPU an exclusive job needs"): another project's process on the same jobs folder, short jobs that jump the hold,

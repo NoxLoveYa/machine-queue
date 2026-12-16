@@ -1,7 +1,8 @@
 # The automatic disk cleanup of the workers (docs/scheduler.md "Disk", docs/config.md `Jobs.Prune`): a machine's remote folders are pruned (`mq job -Prune -Apply`) without anyone asking.
-#   - After a `mq job` that ran on a worker, Invoke-AutoPruneAfterJob looks at that machine's stamp (`prune-<machine>.json` in the jobs folder: Last = UTC ticks, At, Result, Ok). The prune is
-#     due when the last one is older than Jobs.Prune.EveryHours (default 24), or when the last probe of the machine shows free disk under MinFreeGb + 10 GB and the last prune is older than
-#     10 minutes. (The stamp is in the jobs folder, not in queue\: every *.json of queue\ is read as a ticket.)
+#   - After a `mq job` that ran on a worker, Invoke-AutoPruneAfterJob looks at that machine's stamp for this clone (`prune-<machine>-<8 hex of the clone's git dir>.json` in the jobs
+#     folder: Last = UTC ticks of the last prune that ran to its end, Tried = one that failed or was skipped, At, Result, Ok). The prune is due when the last one is older than
+#     Jobs.Prune.EveryHours (default 24) (and a failed or skipped try is older than an hour), or when the last probe of the machine shows free disk under MinFreeGb + 10 GB and the last
+#     prune and try are older than 10 minutes. (The stamp is in the jobs folder, not in queue\: every *.json of queue\ is read as a ticket.)
 #   - It never delays or changes the job: the prune is a detached child with no window (node lib/hidden-run.js, started by Start-DetachedHidden: it holds none of this process's pipes), and a
 #     trigger that fails only warns. The child is `mq job -Prune -Apply -Auto -Machine <m>`: Invoke-AutoPruneChild. It takes `prune-<m>.lock` (a file held open by the owner, with its pid and start
 #     inside: the OS frees it when the owner dies, so a dead owner's lock is taken over and a live one makes the second trigger do nothing), runs the real prune (`mq job -Prune -Apply -Machine <m>`)
@@ -9,30 +10,66 @@
 # Dot-source it from lib/job-main.ps1 (it needs job-lib.ps1, job-queue.ps1 and job-object.ps1).
 $script:PruneLowDiskMarginGb = 10        # a machine whose free disk is under MinFreeGb + this is pruned before the day is out
 $script:PruneLowDiskMinutes = 10         # ... but not more often than this
+$script:PruneRetryMinutes = 60           # a prune that failed or was skipped is tried again after this (not after EveryHours)
 function Get-PruneCapSeconds { 1800 }
 # (the config, Get-PruneConfig = Jobs.Prune in the ranking, is in lib/job-lib.ps1 with the rest of the ranking)
 
 # ---- the stamp, the lock, the log (all in the jobs folder) ----
 function Get-PrunePath([string]$dir, [string]$machine, [string]$kind) { Join-Path $dir "prune-$machine.$kind" }
-# The last automatic prune of a machine: @{ Last (UTC DateTime); Result; Ok } or $null (none, or a file that is not a stamp).
-function Read-PruneStamp([string]$dir, [string]$machine) {
-    $j = Read-JsonFile (Get-PrunePath $dir $machine 'json')
-    if (-not $j -or "$($j.Last)" -notmatch '^\d{1,18}$') { return $null }
-    $t = [long]"$($j.Last)"
+# The stamp is per machine AND clone: the agent's prune handles one repository and clone's folders on the machine, and the jobs folder is shared by every project on this controller, so project A's
+# prune says nothing of B's folders. The key is the first 8 hex of the SHA-1 of the clone's normalised git dir (the worktree's path when git cannot say), cached per worktree path.
+$script:PruneCloneKeys = @{}
+function Get-PruneCloneKey($S) {
+    $top = "$($S.Top)"
+    if ($script:PruneCloneKeys.ContainsKey($top)) { return $script:PruneCloneKeys[$top] }
+    $c = ''; try { $c = "$(Get-CloneDir $top)" } catch { $c = '' }
+    if (-not $c) { $c = Get-NormPath $top }
+    $sha = [Security.Cryptography.SHA1]::Create()
+    $key = (($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($c)) | Select-Object -First 4 | ForEach-Object { '{0:x2}' -f $_ }) -join '')
+    $script:PruneCloneKeys[$top] = $key
+    $key
+}
+function Get-PruneStampPath($S, [string]$machine) { Join-Path $S.Dir "prune-$machine-$(Get-PruneCloneKey $S).json" }
+function ConvertTo-PruneTime($v) {
+    if ("$v" -notmatch '^\d{1,18}$') { return $null }
+    $t = [long]"$v"
     if ($t -le 0 -or $t -gt [DateTime]::MaxValue.Ticks) { return $null }
-    @{ Last = (New-Object DateTime $t, ([DateTimeKind]::Utc)); Result = "$($j.Result)"; Ok = [bool]($j.Ok -eq $true) }
+    New-Object DateTime $t, ([DateTimeKind]::Utc)
 }
-# Written whole or not at all (Write-AtomicText).
-function Write-PruneStamp([string]$dir, [string]$machine, [string]$result, [bool]$ok, [datetime]$nowUtc = [DateTime]::UtcNow) {
-    $rec = [ordered]@{ Last = $nowUtc.ToUniversalTime().Ticks; At = $nowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); Ok = $ok; Result = (Format-MqOneLine $result) }
-    Write-AtomicText (Get-PrunePath $dir $machine 'json') ($rec | ConvertTo-Json -Compress)
+# The last automatic prune of a machine for this clone: @{ Last (UTC DateTime: the last prune that ran to its end, $null = none); Tried (UTC DateTime: the last one that failed or was skipped,
+# $null = none); Result; Ok } or $null (no file, or one that is not a stamp: neither time).
+function Read-PruneStamp($S, [string]$machine) {
+    $j = Read-JsonFile (Get-PruneStampPath $S $machine)
+    if (-not $j) { return $null }
+    $last = ConvertTo-PruneTime $j.Last; $tried = ConvertTo-PruneTime $j.Tried
+    if (-not $last -and -not $tried) { return $null }
+    @{ Last = $last; Tried = $tried; Result = "$($j.Result)"; Ok = [bool]($j.Ok -eq $true) }
 }
-# The lock: the file is opened for writing with FileShare.Read and held for the life of the owner (the same trick as a lease), so a second opener fails while the owner lives and the OS
-# drops the hold when it dies however it dies. Returns the open stream, or $null while another process holds it. The owner's pid and start (UTC ticks) are written inside.
-function Enter-PruneLock([string]$dir, [string]$machine) {
+# Written whole or not at all (Write-AtomicText). $counted: the prune ran to its end (Last = now); one that failed or was skipped (the machine was not available) keeps the old Last and
+# sets Tried = now, so the next trigger tries again after an hour and not after a day (Get-PruneDue). Default: $ok.
+function Write-PruneStamp($S, [string]$machine, [string]$result, [bool]$ok, [datetime]$nowUtc = [DateTime]::UtcNow, $counted = $null) {
+    if ($null -eq $counted) { $counted = $ok }
+    $now = $nowUtc.ToUniversalTime()
+    $rec = [ordered]@{ At = $now.ToString('yyyy-MM-ddTHH:mm:ssZ'); Ok = $ok; Result = (Format-MqOneLine $result) }
+    if ($counted) { $rec.Last = $now.Ticks }
+    else {
+        $old = Read-PruneStamp $S $machine
+        if ($old -and $old.Last) { $rec.Last = $old.Last.Ticks }
+        $rec.Tried = $now.Ticks
+    }
+    Write-AtomicText (Get-PruneStampPath $S $machine) ($rec | ConvertTo-Json -Compress)
+}
+# The lock (per machine: two clones' prunes of one machine run one after the other): the file is opened for writing with FileShare.Read and held for the life of the owner (the same trick as a
+# lease), so a second opener fails while the owner lives and the OS drops the hold when it dies however it dies. Returns the open stream, or $null while another process holds it. The owner's
+# pid and start (UTC ticks) are written inside. A contention is waited out for $waitMs (every 50 ms, as Enter-AdmitLock): Test-PruneRunning opens the file for an instant, and a child that
+# met that must not give up as if a prune ran.
+function Enter-PruneLock([string]$dir, [string]$machine, [int]$waitMs = 2000) {
     $path = Get-PrunePath $dir $machine 'lock'
-    try { $fs = New-Object IO.FileStream $path, 'OpenOrCreate', 'ReadWrite', 'Read' }
-    catch { if (Test-FileContention $_) { return $null }; throw }
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $fs = $null
+    while (-not $fs) {
+        try { $fs = New-Object IO.FileStream $path, 'OpenOrCreate', 'ReadWrite', 'Read' }
+        catch { if (-not (Test-FileContention $_)) { throw }; if ($sw.ElapsedMilliseconds -ge $waitMs) { return $null }; Start-Sleep -Milliseconds 50 }
+    }
     try {
         $bytes = (New-Object Text.UTF8Encoding $false).GetBytes((@{ pid = $PID; start = (Get-ProcessStart $PID) } | ConvertTo-Json -Compress))
         $fs.Position = 0; $fs.Write($bytes, 0, $bytes.Length); $fs.SetLength($bytes.Length); $fs.Flush()
@@ -40,20 +77,35 @@ function Enter-PruneLock([string]$dir, [string]$machine) {
     $fs
 }
 function Test-PruneRunning([string]$dir, [string]$machine) { Test-LeaseFileHeld (Get-PrunePath $dir $machine 'lock') }
-# One line per automatic prune in prune.log (the newest 200 are kept; best effort: a log that cannot be written is no error).
+# One line per automatic prune in prune.log (best effort: a log that cannot be written is no error). The line is APPENDED in one write (two children that end together, of two machines, both
+# keep their line); only past 400 lines the file is cut to the newest 200, written whole (Write-AtomicText) under `prune.log.lock` (a process that does not get it leaves the cut to the next).
 function Add-PruneLogLine([string]$dir, [string]$text, [datetime]$nowUtc = [DateTime]::UtcNow) {
     try {
         $path = Join-Path $dir 'prune.log'
-        $lines = @(); if (Test-Path -LiteralPath $path) { $lines = @([IO.File]::ReadAllLines($path)) }
-        $lines += "$($nowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')) $(Format-MqOneLine $text)"
-        if ($lines.Count -gt 200) { $lines = @($lines | Select-Object -Last 200) }
-        Write-AtomicText $path ((@($lines) -join "`n") + "`n")
+        $bytes = (New-Object Text.UTF8Encoding $false).GetBytes("$($nowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')) $(Format-MqOneLine $text)`n")
+        $fs = $null; $sw = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $fs) {
+            # (only the AppendData right: the OS puts every write at the end of the file, whoever else appends; FileMode.Append with FileAccess.Write would write at the position it found at open)
+            try { $fs = New-Object IO.FileStream $path, ([IO.FileMode]::Append), ([Security.AccessControl.FileSystemRights]::AppendData), ([IO.FileShare]::ReadWrite), 4096, ([IO.FileOptions]::None) }
+            catch { if (-not (Test-FileContention $_) -or $sw.ElapsedMilliseconds -ge 2000) { throw }; Start-Sleep -Milliseconds 25 }
+        }
+        try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+        $lines = @(); $rd = New-Object IO.FileStream $path, 'Open', 'Read', 'ReadWrite'
+        try { $lines = @((New-Object IO.StreamReader($rd, [Text.Encoding]::UTF8)).ReadToEnd() -split "`n" | Where-Object { $_ }) } finally { $rd.Dispose() }
+        if ($lines.Count -gt 400) {
+            $lock = $null; try { $lock = New-Object IO.FileStream "$path.lock", 'OpenOrCreate', 'ReadWrite', 'None' } catch { $lock = $null }
+            if ($lock) { try { Write-AtomicText $path ((@($lines | Select-Object -Last 200) -join "`n") + "`n") } finally { $lock.Dispose() } }
+        }
     } catch { }
 }
-# For -Status: "never", "2026-12-16 10:00 (3 folders, 1.2 GB freed)" or "running now (pid N)".
-function Get-PruneStatusText([string]$dir, [string]$machine) {
-    $st = Read-PruneStamp $dir $machine
-    $last = if ($st) { "$($st.Last.ToLocalTime().ToString('yyyy-MM-dd HH:mm')) ($($st.Result))" } else { 'never' }
+# For -Status: "never", "2026-12-16 10:00 (3 folders, 1.2 GB freed)", "tried 2026-12-16 10:00 (failed ...); last done: never" or "running now (pid N)": this clone's stamp.
+function Get-PruneStatusText($S, [string]$machine) {
+    $dir = $S.Dir
+    $st = Read-PruneStamp $S $machine
+    $fmt = { param($t) $t.ToLocalTime().ToString('yyyy-MM-dd HH:mm') }
+    $last = if (-not $st) { 'never' }
+            elseif (-not $st.Tried) { "$(& $fmt $st.Last) ($($st.Result))" }
+            else { "tried $(& $fmt $st.Tried) ($($st.Result)); last done: $(if ($st.Last) { & $fmt $st.Last } else { 'never' })" }
     if (Test-PruneRunning $dir $machine) {
         # (the owner holds the file open for writing: it is read with a share that allows that)
         $o = $null
@@ -70,13 +122,16 @@ function Get-PruneDue($S, $m, [datetime]$nowUtc = [DateTime]::UtcNow) {
     $cfg = Get-PruneConfig $S.Ranking
     if (-not $cfg.Auto) { return (& $no 'off') }
     if (Test-PruneRunning $S.Dir $m.Name) { return (& $no 'running') }
-    $st = Read-PruneStamp $S.Dir $m.Name
+    $st = Read-PruneStamp $S $m.Name
     $nowUtc = $nowUtc.ToUniversalTime()
     # a stamp from the future (the clock stepped back by more than a few minutes) says nothing: the prune is due
-    $ageMin = if ($st -and $st.Last -le $nowUtc.AddMinutes(5)) { [Math]::Max(0.0, ($nowUtc - $st.Last).TotalMinutes) } else { $null }
-    if ($null -eq $ageMin) { return @{ Due = $true; Why = 'no earlier prune' } }
-    if ($ageMin -ge $cfg.EveryHours * 60) { return @{ Due = $true; Why = "last prune $([int]($ageMin / 60)) h ago" } }
-    if ($ageMin -ge $script:PruneLowDiskMinutes) {
+    $age = { param($t) if ($t -and $t -le $nowUtc.AddMinutes(5)) { [Math]::Max(0.0, ($nowUtc - $t).TotalMinutes) } else { $null } }
+    $ageMin = & $age $(if ($st) { $st.Last } else { $null }); $triedMin = & $age $(if ($st) { $st.Tried } else { $null })
+    # a prune that failed or was skipped (Tried) is tried again after an hour (the day-long wait is for one that ran), and not within 10 minutes whatever the disk says
+    if (($null -eq $ageMin -or $ageMin -ge $cfg.EveryHours * 60) -and ($null -eq $triedMin -or $triedMin -ge $script:PruneRetryMinutes)) {
+        return @{ Due = $true; Why = $(if ($null -eq $ageMin) { 'no earlier prune' } else { "last prune $([int]($ageMin / 60)) h ago" }) }
+    }
+    if (($null -eq $ageMin -or $ageMin -ge $script:PruneLowDiskMinutes) -and ($null -eq $triedMin -or $triedMin -ge $script:PruneLowDiskMinutes)) {
         # the last probe of the machine (the file the queue keeps; read here, never asked for: a probe costs a call)
         $probe = Read-JsonFile (Join-Path $S.Dir "probe-$($m.Name).json")
         $free = if ($probe -and $probe.Ok) { ConvertTo-BoundedNumber $probe.FreeGb 0 1e9 } else { $null }
@@ -102,8 +157,12 @@ function Start-AutoPrune($S, $m) {
     $line = Get-PruneChildLine $S $m
     # the child's output file is kept small: a log older than 2 MB starts over
     try { $fi = New-Object IO.FileInfo $line.Log; if ($fi.Exists -and $fi.Length -gt 2MB) { $fi.Delete() } } catch { }
-    if ($S.ContainsKey('PruneStart') -and $S.PruneStart) { return (& $S.PruneStart $line) }
-    Start-DetachedHidden $line.Exe $line.Args $line.Cwd $line.Log
+    # MQ_PRUNE_CHILD=1 in the child's environment is what lets `mq job -Prune -Apply -Auto` run (Invoke-Main refuses -Auto otherwise: by hand it would delete with no listing and no -Apply asked)
+    $old = $env:MQ_PRUNE_CHILD; $env:MQ_PRUNE_CHILD = '1'
+    try {
+        if ($S.ContainsKey('PruneStart') -and $S.PruneStart) { return (& $S.PruneStart $line) }
+        Start-DetachedHidden $line.Exe $line.Args $line.Cwd $line.Log
+    } finally { if ($null -eq $old) { Remove-Item Env:MQ_PRUNE_CHILD -ErrorAction SilentlyContinue } else { $env:MQ_PRUNE_CHILD = $old } }
 }
 # After the job: for each worker it ran on, start the prune when it is due. Never throws and never writes to the pipeline: the job's exit code is not touched. A failure is one warning line.
 function Invoke-AutoPruneAfterJob($S) {
@@ -172,18 +231,18 @@ function Invoke-AutoPruneChild($S) {
     $lock = Enter-PruneLock $S.Dir $name
     if (-not $lock) { Write-JobLine "prune: ${name}: another prune of it is running; nothing to do"; return 0 }
     $cap = if ($S.ContainsKey('PruneCapSeconds') -and [int]$S.PruneCapSeconds -gt 0) { [int]$S.PruneCapSeconds } else { Get-PruneCapSeconds }
-    $before = Read-PruneStamp $S.Dir $name
-    $ok = $false; $result = ''
+    $before = Read-PruneStamp $S $name
+    $ok = $false; $counted = $false; $result = ''
     try {
         Write-JobLine "prune: ${name}: started $((Get-Date).ToString('s')), cap $cap s"
         $w = Invoke-PruneWorker $S $name $cap
         if ($w.TimedOut) { $result = "ended after the $cap s cap" }
         elseif ($w.Code -ne 0) { $result = "failed (exit $($w.Code)); see $(Split-Path -Leaf (Get-PrunePath $S.Dir $name 'out.log'))" }
-        else { $result = Format-PruneResult $w.Summary; $ok = $true }
+        else { $result = Format-PruneResult $w.Summary; $ok = $true; $counted = -not "$($w.Summary.skipped)" }      # (a skipped prune, the machine not available, did nothing: it is tried again within the hour)
     } catch { $result = "failed ($(Format-MqOneLine $_.Exception.Message))" }
     finally {
-        try { Write-PruneStamp $S.Dir $name $result $ok } catch { Write-JobLine "prune: ${name}: cannot write the stamp ($(Format-MqOneLine $_.Exception.Message))" }
-        Add-PruneLogLine $S.Dir "$name`: $result$(if ($before) { " (the one before: $($before.Last.ToString('yyyy-MM-ddTHH:mm:ssZ')))" })"
+        try { Write-PruneStamp $S $name $result $ok ([DateTime]::UtcNow) $counted } catch { Write-JobLine "prune: ${name}: cannot write the stamp ($(Format-MqOneLine $_.Exception.Message))" }
+        Add-PruneLogLine $S.Dir "$name`: $result$(if ($before -and $before.Last) { " (the one before: $($before.Last.ToString('yyyy-MM-ddTHH:mm:ssZ')))" })"
         $lock.Dispose()
     }
     Write-JobLine "prune: ${name}: $result"

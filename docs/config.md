@@ -138,12 +138,15 @@ last prune is older than 10 minutes. `MinFreeGb` is the one the queue admits by:
 
 | File | Holds |
 |---|---|
-| `prune-<machine>.json` | the stamp, written whole when a prune ends: `Last` (UTC ticks), `At` (the same as text), `Ok`, `Result` (`3 folders, 1.2 GB freed`, or why it failed) |
-| `prune-<machine>.lock` | held open by the running prune (its pid and start inside); a second trigger while it runs does nothing, a dead owner's lock is taken over |
+| `prune-<machine>-<key>.json` | the stamp **of one clone** on the machine, written whole when a prune ends: `Last` (UTC ticks of the last prune that ran to its end), `Tried` (UTC ticks of the last one that failed or was skipped, with no `Last` change), `At` (the same as text), `Ok`, `Result` (`3 folders, 1.2 GB freed`, or why it failed). `<key>` is the first 8 hex of the SHA-1 of the clone's normalised git dir (the worktree's path when git cannot say): the agent prunes one repository's and one clone's folders, and the jobs folder is shared by every project of this controller, so one project's prune never makes another's "not due" |
+| `prune-<machine>.lock` | held open by the running prune of the machine (its pid and start inside); a second trigger while it runs does nothing (one that meets the instant a due-check looks at the file waits it out, 2 s), a dead owner's lock is taken over |
 | `prune-<machine>.out.log` | what the child printed (the listing of `-Prune`); restarted when it passes 2 MB |
-| `prune.log` | one line per automatic prune of any machine (the newest 200) |
+| `prune.log` | one line per automatic prune of any machine, appended (cut to the newest 200 only past 400 lines) |
 
-The child ends the real prune (`mq job -Prune -Apply -Machine <m>`) and its whole process tree after 30 minutes. `mq job -Status` shows each worker's last prune and result, and whether one runs now.
+A prune that fails, is cut by the cap or is skipped (the machine is not available) keeps the clone's `Last` and sets `Tried`: it is tried again after an hour, not after `EveryHours`, and the disk trigger waits 10 minutes
+after a try as after a prune. The child ends the real prune (`mq job -Prune -Apply -Machine <m>`) and its whole process tree after 30 minutes. `-Auto` is the child's own switch (`mq job -Prune -Apply -Auto -Machine <m>`): it runs
+only with `-Prune`, `-Apply` and `MQ_PRUNE_CHILD=1` in the environment, which the trigger sets for the child; otherwise it is refused (exit 2). The child starts with `CREATE_BREAKAWAY_FROM_JOB`: it does not end with the job
+of whatever started it; a job that forbids breakaway gets one warning line and the child then lives as long as that job. `mq job -Status` shows each worker's last prune and result for this clone, and whether one runs now.
 `-Apply` also runs `git gc --auto` in the worker's `repo.git` ([calls.md](transport/calls.md#the-agent)). The stamp is in the jobs folder, not in `queue\`: every `*.json` there is read as a ticket.
 
 ## The snapshot

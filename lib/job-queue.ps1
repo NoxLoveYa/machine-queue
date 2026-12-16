@@ -541,7 +541,7 @@ function Get-ProbeCached([string]$dir, $m, $Ranking, [scriptblock]$probeFn, [scr
 # ranking of the process that began it: another project's ranking may have another length, and every reader checks the record against its own), `Orphan` = it began for a run no lease explains
 # (the machine counts as empty while only such runs are there), `Clamped` = when it was first cut to its length (below). A missing, torn or corrupt file is no back-off and no empty time; a stamp ahead of the clock (the clock stepped back) is no empty time,
 # and a back-off further ahead than its length is cut to its length from now (Get-DutyBackoffUntil), once (a second cut within one length of the first is not made: a clock that keeps stepping back must not renew it for ever) (a step forward ends it early):
-# the empty time counts afresh once per clock step or damaged file. The window after a back-off counts from its end. The file is shared by every project of the jobs folder: a process creates,
+# the empty time counts afresh once per large clock step (a small one, under ExclusiveQuietSeconds, moves it back by the step) or damaged file. The window after a back-off counts from its end. The file is shared by every project of the jobs folder: a process creates,
 # refreshes and clears the records of a machine only while ITS ranking has a waiting exclusive ticket for it (the machine's other users must not erase the quiet time that counts for it); any process drops
 # a record nobody looks after (an empty time that is stale, an expired back-off with no empty time). The admission of an exclusive job ends the machine's empty time (Remove-ExclusiveEmptyTime). The file is
 # written atomically, under `exclusive-duty.lock` (no waiting: a process that does not get it works from its own reading this round); one that cannot be written is said once (Write-DutyWriteFailure).
@@ -650,8 +650,14 @@ function Step-ExclusiveDuty($rec, [object[]]$states, [object[]]$pairs, $Ranking,
     # a back-off further ahead than its length (a clock that stepped back, a file made by hand) is cut to its length from now, never dropped: it stands, but no longer than its own length.
     # The first cut is stamped (`Clamped`) and a back-off is not cut again within one length of that stamp: a clock that steps back every few minutes would otherwise renew the back-off at every step
     # (until = now + length each time) and the hold would never come back.
+    # A stamp ahead of the clock is a clock that stepped back AFTER the first cut: the back-off and its stamp move back by the step (what was left at the cut stays, nothing is renewed beyond it; the
+    # length cap applies after), or the readers would take `length from now` at every round for as long as the step.
     $clamp = { param($b)
         $lenT = [long]((Get-DutyBackoffLength $b $Ranking) * 1e7)
+        if ([long]$b.Clamped -gt $nowT + $slackT) {
+            $b.Until = [Math]::Min([long]$b.Until - ([long]$b.Clamped - $nowT), $nowT + $lenT); $b.Clamped = $nowT
+            return $true
+        }
         if ([long]$b.Until -le $nowT + $lenT + $slackT) { return $false }
         if ([long]$b.Clamped -gt 0 -and $nowT -lt [long]$b.Clamped + $lenT) { return $false }
         $b.Until = $nowT + $lenT; $b.Clamped = $nowT; $true }
@@ -670,6 +676,10 @@ function Step-ExclusiveDuty($rec, [object[]]$states, [object[]]$pairs, $Ranking,
         $empty = ([int]$room.Jobs - $orphans -eq 0 -and -not $room.Heavy)
         if (-not $empty) { if ($rec.Empty.ContainsKey($n)) { $rec.Empty.Remove($n); $changed = $true }; continue }
         $em = $rec.Empty[$n]
+        # a small step back (under the quiet time): the empty time moves back by the step and goes on, a clock that steps back often must not restart it every time; a large one restarts it once (stale)
+        if ($em -and [long]$em.Seen -gt $nowT + $slackT -and [long]$em.Since -le [long]$em.Seen -and ([long]$em.Seen - $nowT) -lt $quietT) {
+            $stp = [long]$em.Seen - $nowT; $em.Since = [long]$em.Since - $stp; $em.Seen = $nowT; $changed = $true
+        }
         if (& $stale $em $n) { $rec.Empty[$n] = @{ Since = $nowT; Seen = $nowT }; $changed = $true }
         elseif (($nowT - [long]$em.Seen) / 1e7 -ge (Get-DutySeenSeconds)) { $em.Seen = $nowT; $changed = $true }
         if (Test-DutyBackoffOn $rec $n $nowT $Ranking) { continue }
@@ -710,7 +720,7 @@ function Update-ExclusiveDuty([string]$dir, [object[]]$states, [object[]]$ticket
     $classes = @(Get-WaitingExclusiveClasses $tickets $Ranking)
     # the waiting tickets that carry their hold (Get-TicketCarriedOrder: not one older than the max wait): whatever this ranking says of their class, every process that holds a machine for them also steps
     # its duty cycle, so a ticket whose own process is stuck or gone (a blocked console, a suspended process, a ticket made by hand with a live pid) cannot hold a machine for ever with nobody to start a back-off
-    $carried = @($tickets | Where-Object { $_ -and @(Get-TicketCarriedOrder $_ $Ranking $nowT).Count })
+    $carried = @($tickets | Where-Object { $_ -and -not $_.Running -and @(Get-TicketCarriedOrder $_ $Ranking $nowT).Count })
     $path = Get-DutyPath $dir
     if (-not $classes.Count -and -not $carried.Count -and -not (Test-Path -LiteralPath $path)) { return }
     $pairs = @(); foreach ($s in @($states)) { foreach ($cls in $classes) { if ($Ranking.Classes[$cls] -is [hashtable] -and $Ranking.Classes[$cls].ContainsKey("$($s.Name)")) { $pairs += [pscustomobject]@{ Machine = "$($s.Name)"; Class = $cls } } } }

@@ -350,6 +350,8 @@ Assert-True ($sp.ExitCode -eq 1 -and $spOut -match 'job self test: \d+ checks, 1
 
 # ---- the automatic prune (QP, lib/job-prune.ps1) ----
 $pruneHost = (Get-Process -Id $PID).Path
+# (machine-queue's own runner sets MQ_REMOTE_RUN, and the triggers start nothing inside a worker's runner: the trigger tests run with it cleared, and it is put back after them)
+$savedRemoteRun = $env:MQ_REMOTE_RUN; Remove-Item Env:MQ_REMOTE_RUN -ErrorAction SilentlyContinue
 function New-PruneState([string]$rankingBody = '') {
     $rf = Join-Path (New-TestRoot) 'r.psd1'; Write-TestFile $rf "@{ $rankingBody }"
     $rk = Import-Ranking $rf; $rk.Dispatcher.Node = $pruneHost      # (a program that exists: only the command line is looked at)
@@ -363,18 +365,18 @@ $S = New-PruneState
 $m1 = $S.Machines[0]
 $d = Get-PruneDue $S $m1 $now
 Assert-True ($d.Due -and $d.Why -match 'no earlier prune') 'prune due: a machine that was never pruned is due'
-Write-PruneStamp $S.Dir 'ssh1' '3 folders, 1.0 GB freed' $true $now.AddHours(-2)
+Write-PruneStamp $S 'ssh1' '3 folders, 1.0 GB freed' $true $now.AddHours(-2)
 Assert-True (-not (Get-PruneDue $S $m1 $now).Due) 'prune due: a prune 2 h ago, no probe: not due'
-Write-PruneStamp $S.Dir 'ssh1' 'x' $true $now.AddHours(-25)
+Write-PruneStamp $S 'ssh1' 'x' $true $now.AddHours(-25)
 $d = Get-PruneDue $S $m1 $now
 Assert-True ($d.Due -and $d.Why -match 'last prune 25 h ago') 'prune due: the last one 25 h ago is older than 24 h: due, by age'
-Write-PruneStamp $S.Dir 'ssh1' 'x' $true $now.AddHours(-23.9)
+Write-PruneStamp $S 'ssh1' 'x' $true $now.AddHours(-23.9)
 Assert-True (-not (Get-PruneDue $S $m1 $now).Due) 'prune due: 23.9 h ago: not yet'
 $S48 = New-PruneState 'Jobs = @{ Prune = @{ EveryHours = 48 } }'
-Write-PruneStamp $S48.Dir 'ssh1' 'x' $true $now.AddHours(-30)
+Write-PruneStamp $S48 'ssh1' 'x' $true $now.AddHours(-30)
 Assert-True (-not (Get-PruneDue $S48 $S48.Machines[0] $now).Due) 'prune due: EveryHours = 48 and the last one 30 h ago: not due'
 # low disk: free under MinFreeGb (20) + 10 and the last prune older than 10 minutes
-Write-PruneStamp $S.Dir 'ssh1' 'x' $true $now.AddMinutes(-30)
+Write-PruneStamp $S 'ssh1' 'x' $true $now.AddMinutes(-30)
 Write-TestProbe $S 'ssh1' 25
 $d = Get-PruneDue $S $m1 $now
 Assert-True ($d.Due -and $d.Why -match 'disk: 25 GB free, under 30 GB') 'prune due: 25 GB free is under MinFreeGb + 10 (30) and the last prune is 30 min old: due, by disk'
@@ -383,25 +385,25 @@ Assert-True (-not (Get-PruneDue $S $m1 $now).Due) 'prune due: 31 GB free is over
 Write-TestProbe $S 'ssh1' 25 $false
 Assert-True (-not (Get-PruneDue $S $m1 $now).Due) 'prune due: a probe that failed says nothing about the disk: not due'
 Write-TestProbe $S 'ssh1' 25
-Write-PruneStamp $S.Dir 'ssh1' 'x' $true $now.AddMinutes(-5)
+Write-PruneStamp $S 'ssh1' 'x' $true $now.AddMinutes(-5)
 Assert-True (-not (Get-PruneDue $S $m1 $now).Due) 'prune due: low disk but the last prune is only 5 min old: not due (not within 10 min)'
-Write-PruneStamp $S.Dir 'ssh1' 'x' $true $now.AddMinutes(-11)
+Write-PruneStamp $S 'ssh1' 'x' $true $now.AddMinutes(-11)
 Assert-True ((Get-PruneDue $S $m1 $now).Due) 'prune due: low disk and the last prune 11 min old: due'
 $mOwn = [pscustomobject]@{ Name = 'ssh1'; Transport = 'ssh'; MinFreeGb = 5 }
 Assert-True (-not (Get-PruneDue $S $mOwn $now).Due) 'prune due: the machine''s own MinFreeGb (5, so 15 GB is the line) is used before the ranking''s'
-Write-TestFile (Join-Path $S.Dir 'prune-ssh1.json') '{ not json'
-Assert-True ((Get-PruneDue $S $m1 $now).Due -and $null -eq (Read-PruneStamp $S.Dir 'ssh1')) 'prune due: a stamp that is not JSON reads as none: due'
-Write-PruneStamp $S.Dir 'ssh1' 'x' $true $now.AddDays(3)
+Write-TestFile (Get-PruneStampPath $S 'ssh1') '{ not json'
+Assert-True ((Get-PruneDue $S $m1 $now).Due -and $null -eq (Read-PruneStamp $S 'ssh1')) 'prune due: a stamp that is not JSON reads as none: due'
+Write-PruneStamp $S 'ssh1' 'x' $true $now.AddDays(3)
 Assert-True ((Get-PruneDue $S $m1 $now).Due) 'prune due: a stamp from the future (the clock stepped back) says nothing: due'
 $SOff = New-PruneState 'Jobs = @{ Prune = @{ Auto = $false } }'
 Assert-True (-not (Get-PruneDue $SOff $SOff.Machines[0] $now).Due -and (Get-PruneDue $SOff $SOff.Machines[0] $now).Why -eq 'off') 'prune due: Auto = $false: never, even when the machine was never pruned'
 
 # the stamp is written whole (a temp file and a swap): no temp file is left and the file is JSON with Last (UTC ticks), At, Ok and Result
-Write-PruneStamp $S.Dir 'ssh1' "2 folders, 0.5 GB freed`nmore" $true $now
-$raw = [IO.File]::ReadAllText((Join-Path $S.Dir 'prune-ssh1.json')) | ConvertFrom-Json
-$st = Read-PruneStamp $S.Dir 'ssh1'
+Write-PruneStamp $S 'ssh1' "2 folders, 0.5 GB freed`nmore" $true $now
+$raw = [IO.File]::ReadAllText((Get-PruneStampPath $S 'ssh1')) | ConvertFrom-Json
+$st = Read-PruneStamp $S 'ssh1'
 Assert-True ($raw.Ok -eq $true -and "$($raw.Last)" -match '^\d{18}$' -and $raw.At -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$' -and $raw.Result -eq '2 folders, 0.5 GB freed more' -and $st.Last.Kind -eq 'Utc' -and [Math]::Abs(($st.Last - $now).TotalSeconds) -lt 1) 'prune stamp: Last (UTC ticks), At, Ok, Result (one line), read back as a UTC time'
-Assert-Equal @(Get-ChildItem $S.Dir -Filter 'prune-ssh1.json*' | ForEach-Object { $_.Name }) @('prune-ssh1.json') 'prune stamp: no temp file is left beside it'
+Assert-Equal @(Get-ChildItem $S.Dir -Filter 'prune-ssh1-*.json*' | ForEach-Object { $_.Name }) @((Split-Path -Leaf (Get-PruneStampPath $S 'ssh1'))) 'prune stamp: no temp file is left beside it'
 # the lock: a live owner holds it, a dead owner's is taken over
 $S = New-PruneState
 Assert-True (-not (Test-PruneRunning $S.Dir 'ssh1')) 'prune lock: none held at first'
@@ -409,7 +411,7 @@ $l1 = Enter-PruneLock $S.Dir 'ssh1'
 Assert-True ($null -ne $l1 -and (Test-PruneRunning $S.Dir 'ssh1')) 'prune lock: the first owner gets it, and it reads as running'
 $l2 = Enter-PruneLock $S.Dir 'ssh1'
 Assert-True ($null -eq $l2) 'prune lock: a second one while the owner lives gets nothing'
-Assert-Match (Get-PruneStatusText $S.Dir 'ssh1') "^running now \(pid $PID\); last: never$" 'prune status: a running prune says so with its pid, and "never" when there is no stamp'
+Assert-Match (Get-PruneStatusText $S 'ssh1') "^running now \(pid $PID\); last: never$" 'prune status: a running prune says so with its pid, and "never" when there is no stamp'
 $d = Get-PruneDue $S $S.Machines[0] $now
 Assert-True (-not $d.Due -and $d.Why -eq 'running') 'prune due: while one runs, not due'
 $S.Attempted['ssh1'] = $true
@@ -447,7 +449,7 @@ $SNo.Fake = ''
 $old = $env:MQ_REMOTE_RUN; $env:MQ_REMOTE_RUN = '20261214-120000-ab12'
 try { [void](@(& { Invoke-AutoPruneAfterJob $SNo } 6>&1)) } finally { if ($null -eq $old) { Remove-Item Env:MQ_REMOTE_RUN -ErrorAction SilentlyContinue } else { $env:MQ_REMOTE_RUN = $old } }
 Assert-True ($calls2.Count -eq 0) 'prune trigger: inside a worker''s runner (MQ_REMOTE_RUN) none starts'
-Write-PruneStamp $SNo.Dir 'ssh2' 'x' $true ([DateTime]::UtcNow.AddHours(-1))
+Write-PruneStamp $SNo 'ssh2' 'x' $true ([DateTime]::UtcNow.AddHours(-1))
 [void](@(& { Invoke-AutoPruneAfterJob $SNo } 6>&1))
 Assert-True ($calls2.Count -eq 0) 'prune trigger: pruned an hour ago: none'
 $SOff.Attempted['ssh1'] = $true; $calls3 = New-Object Collections.ArrayList
@@ -468,7 +470,7 @@ Assert-True ($txt -match "could not start \('no-such-node-program-qp' was not fo
 # Q7c M3: admission and the prune measure a machine's disk by the same floor (the machine's own MinFreeGb, else the ranking's, else 20)
 $S3 = New-PruneState 'Free = @{ MinFreeGb = 20 }'
 $mLow = [pscustomobject]@{ Name = 'ssh1'; Transport = 'ssh'; MinFreeGb = 5 }; $mHigh = [pscustomobject]@{ Name = 'ssh1'; Transport = 'ssh'; MinFreeGb = 50 }
-Write-PruneStamp $S3.Dir 'ssh1' 'x' $true $now.AddMinutes(-30)
+Write-PruneStamp $S3 'ssh1' 'x' $true $now.AddMinutes(-30)
 Write-TestProbe $S3 'ssh1' 17
 $f = Get-MachineFree ([pscustomobject]@{ Ok = $true; FreeGb = 17; Busy = ''; Ac = 'yes' }) '' 0 $S3.Ranking $now $mLow
 Assert-True ($f.Free -and -not (Get-PruneDue $S3 $mLow $now).Due) 'disk floor: a machine with its own MinFreeGb 5 (ranking 20) at 17 GB free: admitted, and the prune is not due (one floor)'
@@ -486,7 +488,7 @@ Assert-True ($cD.Count -eq 1 -and $cD[0].Args -match '"-Machine" "ssh1"$') 'disk
 Assert-True ($cD.Count -eq 1) 'disk prune: the next round does not start a second one (at most one per 10 minutes per machine)'
 $script:PruneDiskNext = @{}
 $SD2 = New-PruneState; Write-TestProbe $SD2 'ssh1' 100; $cD2 = New-DiskPrune $SD2
-Write-PruneStamp $SD2.Dir 'ssh1' 'x' $true ([DateTime]::UtcNow.AddHours(-1))
+Write-PruneStamp $SD2 'ssh1' 'x' $true ([DateTime]::UtcNow.AddHours(-1))
 [void](@(& { Invoke-AutoPruneOnDisk $SD2 $SD2.Machines[0] } 6>&1))
 Assert-True ($cD2.Count -eq 0) 'disk prune: a machine that is not due (pruned an hour ago, disk fine) starts none'
 $script:PruneDiskNext = @{}
@@ -513,6 +515,7 @@ $ctxL = @{ Dir = $qdL; Worktree = 'w-disk'; Class = 'shell-test'; Command = @('x
     PruneDisk = { param($m) [void]$pruned.Add("$($m.Name)") }.GetNewClosure() }
 $codeL = -99; try { $codeL = [int]@(Invoke-JobQueue $ctxL)[-1] } catch { }
 Assert-True ($codeL -eq 3 -and $pruned.Count -ge 1 -and @($pruned | Where-Object { $_ -ne 'builder' }).Count -eq 0) "wait loop: a worker refused for its disk (5 GB free, floor 20) is handed to ctx.PruneDisk (exit $codeL, $($pruned.Count) call(s))"
+if ($null -ne $savedRemoteRun) { $env:MQ_REMOTE_RUN = $savedRemoteRun }
 
 # the detached start: no window, and none of the caller's pipes (a caller that reads this process's output to the end does not wait for the child)
 . (Join-Path $repo 'lib\job-object.ps1')
@@ -542,35 +545,114 @@ $S = New-PruneState; $S.Machines = @($S.Machines[0])
 $S.PruneWorker = New-WorkerStub '[IO.File]::WriteAllText($env:MQ_PRUNE_SUMMARY, ''{"folders":3,"freedMb":2048,"refs":2,"bases":1,"gc":"ok"}''); exit 0'
 $o = @(& { Invoke-AutoPruneChild $S } 6>&1)
 $code = @($o | Where-Object { $_ -is [int] })[-1]
-$st = Read-PruneStamp $S.Dir 'ssh1'
+$st = Read-PruneStamp $S 'ssh1'
 Assert-True ($code -eq 0 -and $st.Ok -and $st.Result -eq '3 folders, 2.0 GB freed') 'prune child: the worker''s summary becomes the stamp''s result (3 folders, 2.0 GB freed), exit 0'
 Assert-True (-not (Test-PruneRunning $S.Dir 'ssh1') -and -not (Test-Path (Join-Path $S.Dir 'prune-ssh1.summary.json'))) 'prune child: the lock is released and the summary file is gone'
 Assert-Match ([IO.File]::ReadAllText((Join-Path $S.Dir 'prune.log'))) '(?m)^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ssh1: 3 folders, 2\.0 GB freed$' 'prune child: one line in prune.log'
 $S.PruneWorker = New-WorkerStub '[IO.File]::WriteAllText($env:MQ_PRUNE_SUMMARY, ''{"folders":0,"freedMb":0,"refs":0,"bases":0,"gc":"failed|exit 128"}''); exit 0'
 [void](@(& { Invoke-AutoPruneChild $S } 6>&1))
-Assert-Equal (Read-PruneStamp $S.Dir 'ssh1').Result '0 folders, 0.0 GB freed; git gc failed: exit 128' 'prune child: a failed git gc is named in the result and does not fail the prune'
+Assert-Equal (Read-PruneStamp $S 'ssh1').Result '0 folders, 0.0 GB freed; git gc failed: exit 128' 'prune child: a failed git gc is named in the result and does not fail the prune'
 $S.PruneWorker = New-WorkerStub 'exit 3'
 [void](@(& { Invoke-AutoPruneChild $S } 6>&1))
-$st = Read-PruneStamp $S.Dir 'ssh1'
+$st = Read-PruneStamp $S 'ssh1'
 Assert-True (-not $st.Ok -and $st.Result -match '^failed \(exit 3\); see prune-ssh1\.out\.log$') 'prune child: a worker that fails is the stamp''s result (Ok false)'
 # the cap: a worker that runs on is ended with its whole tree and the result says so
 $S.PruneCapSeconds = 3
 $S.PruneWorker = @{ Exe = "$env:SystemRoot\System32\PING.EXE"; Args = '-n 120 -l 41 127.0.0.1' }
 $swc = [Diagnostics.Stopwatch]::StartNew()
 [void](@(& { Invoke-AutoPruneChild $S } 6>&1))
-$st = Read-PruneStamp $S.Dir 'ssh1'
+$st = Read-PruneStamp $S 'ssh1'
 $left = @(Get-CimInstance Win32_Process -Filter "Name = 'PING.EXE'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '-l 41 127\.0\.0\.1' })
 Assert-True (-not $st.Ok -and $st.Result -eq 'ended after the 3 s cap' -and $swc.Elapsed.TotalSeconds -lt 60 -and $left.Count -eq 0) 'prune child: a worker past the cap is ended with its tree (no process of it is left) and the stamp says "ended after the 3 s cap"'
 # another prune of the machine runs: nothing to do, no stamp change
-$before = Read-PruneStamp $S.Dir 'ssh1'
+$before = Read-PruneStamp $S 'ssh1'
 $lk = Enter-PruneLock $S.Dir 'ssh1'
 $o = @(& { Invoke-AutoPruneChild $S } 6>&1)
 $lk.Dispose()
-$after = Read-PruneStamp $S.Dir 'ssh1'
+$after = Read-PruneStamp $S 'ssh1'
 Assert-True (@($o | Where-Object { $_ -is [int] })[-1] -eq 0 -and $after.Last -eq $before.Last -and (@($o | ForEach-Object { "$_" }) -join "`n") -match 'another prune of it is running') 'prune child: the lock is held by a live owner: it does nothing, exits 0, the stamp is as it was'
 $SMany = New-PruneState
 $o = @(& { Invoke-AutoPruneChild $SMany } 6>&1)
 Assert-True (@($o | Where-Object { $_ -is [int] })[-1] -eq 1 -and (@($o | ForEach-Object { "$_" }) -join "`n") -match '-Auto prunes exactly one worker') 'prune child: more than one worker (no -Machine) is a refusal, exit 1'
+
+# ---- Q7e: the stamp is per machine and clone (M2), the lock waits out a due-check (L1), a failed or skipped prune is tried again within the hour (L2), -Auto is the child's (L3), the log keeps its lines ----
+# M2: two projects (two clones) on one jobs folder: the one's prune says nothing of the other's folders
+$SA = New-PruneState; $SB = New-PruneState; $SB.Dir = $SA.Dir; $mA = $SA.Machines[0]
+Write-PruneStamp $SA 'ssh1' '3 folders, 1.0 GB freed' $true $now.AddMinutes(-1)
+$dA = Get-PruneDue $SA $mA $now; $dB = Get-PruneDue $SB $mA $now
+Assert-True (-not $dA.Due -and $dB.Due -and $dB.Why -match 'no earlier prune') 'prune stamp (M2): project A pruned a minute ago: A is not due, project B (another clone, same jobs folder and machine) was never pruned and IS due'
+Write-PruneStamp $SB 'ssh1' 'x' $true $now.AddHours(-25)
+Assert-True (-not (Get-PruneDue $SA $mA $now).Due -and (Get-PruneDue $SB $mA $now).Due -and @(Get-ChildItem $SA.Dir -Filter 'prune-ssh1-*.json').Count -eq 2) 'prune stamp (M2): B pruned 25 h ago is due by age while A (a minute ago) still is not: each clone has its own stamp file'
+Write-PruneStamp $SA 'ssh1' 'x' $true $now.AddMinutes(-30); Write-PruneStamp $SB 'ssh1' 'x' $true $now.AddMinutes(-2); Write-TestProbe $SA 'ssh1' 5
+Assert-True ((Get-PruneDue $SA $mA $now).Due -and (Get-PruneDue $SA $mA $now).Why -match '^disk:' -and -not (Get-PruneDue $SB $mA $now).Due) 'prune stamp (M2): the disk trigger reads the same per-clone stamp: A (30 min ago) is due by disk, B (2 min ago) is not'
+Assert-Match (Get-PruneStatusText $SB 'ssh1') '^\d{4}-\d\d-\d\d \d\d:\d\d \(x\)$' 'prune status (M2): the row shows this clone''s stamp'
+$SC = New-PruneState; $SC.Dir = $SA.Dir; $SC.Top = $SA.Top
+Assert-True ((Get-PruneStampPath $SC 'ssh1') -eq (Get-PruneStampPath $SA 'ssh1') -and (Get-PruneStampPath $SA 'ssh1') -ne (Get-PruneStampPath $SA 'ssh2')) 'prune stamp (M2): the same clone (the same top) gives the same file, another machine another file'
+# L1: a due-check that holds the lock file for an instant must not make the child give up as if a prune ran
+$ldir = New-TestRoot; $lpath = Get-PrunePath $ldir 'ssh1' 'lock'
+$held = New-Object Threading.ManualResetEventSlim $false
+$ps = [powershell]::Create().AddScript({ param($p, $ev) $f = New-Object IO.FileStream $p, 'OpenOrCreate', 'ReadWrite', 'None'; $ev.Set(); [Threading.Thread]::Sleep(400); $f.Dispose() }).AddArgument($lpath).AddArgument($held)
+$h = $ps.BeginInvoke(); [void]$held.Wait(20000)
+$got = Enter-PruneLock $ldir 'ssh1' 10000
+[void]$ps.EndInvoke($h); $ps.Dispose()
+Assert-True ($null -ne $got) 'prune lock (L1): a due-check that holds the lock file for an instant (Test-PruneRunning) is waited out: the lock is taken'
+if ($got) { $got.Dispose() }
+$own = Enter-PruneLock $ldir 'ssh1'; $sw = [Diagnostics.Stopwatch]::StartNew(); $none = Enter-PruneLock $ldir 'ssh1' 300
+Assert-True ($null -eq $none -and $sw.ElapsedMilliseconds -ge 250) 'prune lock (L1): a live owner is still "another prune runs": nothing after the wait'
+$own.Dispose()
+# L2: a failed or skipped prune keeps the old Last and sets Tried: tried again after an hour (disk: 10 minutes), not after a day
+$SL = New-PruneState; $mL2 = $SL.Machines[0]
+Write-PruneStamp $SL 'ssh1' '1 folders, 1.0 GB freed' $true $now.AddHours(-30)
+Write-PruneStamp $SL 'ssh1' 'failed (exit 3)' $false $now.AddMinutes(-5)
+$stL = Read-PruneStamp $SL 'ssh1'
+Assert-True ([Math]::Abs(($stL.Last - $now.AddHours(-30)).TotalSeconds) -lt 1 -and [Math]::Abs(($stL.Tried - $now.AddMinutes(-5)).TotalSeconds) -lt 1 -and -not $stL.Ok -and -not (Get-PruneDue $SL $mL2 $now).Due) 'prune stamp (L2): a failed prune keeps the old Last (30 h ago) and sets Tried (5 min ago): not due again for an hour'
+Write-PruneStamp $SL 'ssh1' 'skipped: machine not available' $true $now.AddMinutes(-61) $false
+$dL = Get-PruneDue $SL $mL2 $now; $stL = Read-PruneStamp $SL 'ssh1'
+Assert-True ($dL.Due -and $dL.Why -match 'last prune 30 h ago' -and $stL.Ok -and $stL.Tried -and [Math]::Abs(($stL.Last - $now.AddHours(-30)).TotalSeconds) -lt 1) 'prune stamp (L2): a skipped prune (Ok, not counted) is the same: Last stays, Tried is set, and an hour later it is due by age again'
+Write-PruneStamp $SL 'ssh1' 'failed (exit 3)' $false $now.AddMinutes(-5); Write-TestProbe $SL 'ssh1' 5
+Assert-True (-not (Get-PruneDue $SL $mL2 $now).Due) 'prune stamp (L2): a failed try 5 min ago is not repeated by the disk trigger either (10-minute floor on Tried)'
+Write-PruneStamp $SL 'ssh1' 'failed (exit 3)' $false $now.AddMinutes(-11)
+Assert-True ((Get-PruneDue $SL $mL2 $now).Due -and (Get-PruneDue $SL $mL2 $now).Why -match '^disk:') 'prune stamp (L2): a failed try 11 min ago and a low disk: due by disk'
+$SN = New-PruneState; Write-PruneStamp $SN 'ssh1' 'failed (exit 3)' $false $now.AddMinutes(-5)
+$dN = Get-PruneDue $SN $SN.Machines[0] $now; $stN = Read-PruneStamp $SN 'ssh1'
+Write-PruneStamp $SN 'ssh1' 'failed (exit 3)' $false $now.AddMinutes(-61)
+Assert-True (-not $dN.Due -and $null -eq $stN.Last -and $stN.Tried -and (Get-PruneDue $SN $SN.Machines[0] $now).Due -and (Get-PruneStatusText $SN 'ssh1') -match '^tried .* \(failed \(exit 3\)\); last done: never$') 'prune stamp (L2): a first prune that failed has a Tried and no Last: not due for an hour, then due; the status row says "tried ...; last done: never"'
+$SK = New-PruneState; $SK.Machines = @($SK.Machines[0])
+Write-PruneStamp $SK 'ssh1' '2 folders, 0.5 GB freed' $true $now.AddHours(-30)
+$SK.PruneWorker = New-WorkerStub '[IO.File]::WriteAllText($env:MQ_PRUNE_SUMMARY, ''{"skipped":"machine not available (maintenance)"}''); exit 0'
+[void](@(& { Invoke-AutoPruneChild $SK } 6>&1))
+$stK = Read-PruneStamp $SK 'ssh1'
+Assert-True ($stK.Ok -and $stK.Result -eq 'skipped: machine not available (maintenance)' -and $stK.Tried -and [Math]::Abs(($stK.Last - $now.AddHours(-30)).TotalSeconds) -lt 1 -and -not (Get-PruneDue $SK $SK.Machines[0] $now).Due) 'prune child (L2): a skipped prune (the machine was not available) is no prune done: Last stays 30 h ago, Tried is now, not due again for an hour'
+$SK.PruneWorker = New-WorkerStub 'exit 3'
+[void](@(& { Invoke-AutoPruneChild $SK } 6>&1)); $stK = Read-PruneStamp $SK 'ssh1'
+Assert-True (-not $stK.Ok -and $stK.Tried -and [Math]::Abs(($stK.Last - $now.AddHours(-30)).TotalSeconds) -lt 1) 'prune child (L2): a failed worker keeps Last as well'
+$SK.PruneWorker = New-WorkerStub '[IO.File]::WriteAllText($env:MQ_PRUNE_SUMMARY, ''{"folders":1,"freedMb":1024,"refs":0,"bases":0,"gc":"ok"}''); exit 0'
+[void](@(& { Invoke-AutoPruneChild $SK } 6>&1)); $stK = Read-PruneStamp $SK 'ssh1'
+Assert-True ($stK.Ok -and -not $stK.Tried -and ([DateTime]::UtcNow - $stK.Last).TotalMinutes -lt 2) 'prune child (L2): a prune that ran to its end sets Last = now and clears Tried'
+# L3: -Auto is the child's: refused by hand (it would delete without -Apply), refused without -Prune
+$env3 = @{ MQ_MACHINES = $mhome; MQ_PROJECT_CONFIG = $proj; MQ_JOBS_DIR = (Join-Path $jobs 'state-l3'); MQ_REMOTE_RUN = ''; MQ_PRUNE_CHILD = '' }
+$r1 = Invoke-Main @('-Prune', '-Auto', '-Machine', 'builder') $env3
+$r2 = Invoke-Main @('-Prune', '-Apply', '-Auto', '-Machine', 'builder') $env3
+$env3c = @{} + $env3; $env3c.MQ_PRUNE_CHILD = '1'
+$r3 = Invoke-Main @('-Auto', '--', 'make') $env3c
+$r4 = Invoke-Main @('-Prune', '-Apply', '-Auto', '-Machine', 'nosuch') $env3c
+Assert-True ($r1.Code -eq 2 -and $r1.Text -match 'refused' -and $r2.Code -eq 2 -and $r3.Code -eq 2 -and $r4.Code -eq 1 -and $r4.Text -match "no machine 'nosuch'") 'prune -Auto (L3): without -Apply, without MQ_PRUNE_CHILD=1 or without -Prune it is refused (exit 2, nothing deleted); with all three it goes on (here to the unknown machine)'
+$SE = New-PruneState; $SE.Attempted['ssh1'] = $true; $script:envSeen = $null
+$SE.PruneStart = { param($line) $script:envSeen = $env:MQ_PRUNE_CHILD; 1 }
+[void](@(& { Invoke-AutoPruneAfterJob $SE } 6>&1))
+Assert-True ($script:envSeen -eq '1' -and -not $env:MQ_PRUNE_CHILD) 'prune -Auto (L3): the trigger sets MQ_PRUNE_CHILD=1 for the child it starts and puts the environment back'
+# the log: two children that end together keep both lines; the cut to 200 lines happens only past 400
+$logDir = New-TestRoot
+$fnText = (@('Add-PruneLogLine', 'Test-FileContention', 'Format-MqOneLine', 'Write-AtomicText') | ForEach-Object { "function $_ { $((Get-Command $_).ScriptBlock.ToString()) }" }) -join "`n"
+$spawn = { param($tag) [powershell]::Create().AddScript("param(`$d, `$t)`n$fnText`nfor (`$i = 0; `$i -lt 120; `$i++) { Add-PruneLogLine `$d ('m' + `$t + ' line ' + `$i) }").AddArgument($logDir).AddArgument($tag) }
+$w1 = & $spawn 'a'; $w2 = & $spawn 'b'
+$i1 = $w1.BeginInvoke(); $i2 = $w2.BeginInvoke(); [void]$w1.EndInvoke($i1); [void]$w2.EndInvoke($i2); $w1.Dispose(); $w2.Dispose()
+$logLines = @([IO.File]::ReadAllLines((Join-Path $logDir 'prune.log')))
+Assert-True ($logLines.Count -eq 240 -and @($logLines | Where-Object { $_ -match ' ma line ' }).Count -eq 120 -and @($logLines | Where-Object { $_ -match ' mb line ' }).Count -eq 120) "prune.log (nice): two writers that append together lose no line ($($logLines.Count) of 240)"
+$logDir2 = New-TestRoot
+for ($i = 0; $i -lt 450; $i++) { Add-PruneLogLine $logDir2 "n line $i" }
+$logLines2 = @([IO.File]::ReadAllLines((Join-Path $logDir2 'prune.log')))
+Assert-True ($logLines2.Count -ge 200 -and $logLines2.Count -le 400 -and $logLines2[-1] -match ' n line 449$' -and $logLines2[0] -notmatch ' n line 0$') "prune.log (nice): cut to the newest 200 only past 400 lines (450 written, $($logLines2.Count) kept, the newest last)"
 
 # the switches
 $a = ConvertFrom-JobArgs @('-Prune', '-Apply', '-Auto', '-Machine', 'mac')

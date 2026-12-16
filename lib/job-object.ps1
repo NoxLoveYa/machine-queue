@@ -177,6 +177,7 @@ public static class MqJobHold {
     // Starts a process that outlives this one: CREATE_NO_WINDOW (no window at all), in no job of ours, its own process group, this process's environment. Its stdin is NUL and its stdout and
     // stderr APPEND to the file $logPath; those two handles are the only ones it inherits (a caller that reads this process's output to its end must not wait for the child: it holds
     // none of this process's pipes). Returns the pid; throws a Win32Exception when the process cannot be created.
+    public static bool BreakawayRefused = false;      // the last StartDetached had to start without CREATE_BREAKAWAY_FROM_JOB
     public static int StartDetached(string cmdLine, string cwd, string logPath) {
         STARTUPINFOEX si = new STARTUPINFOEX(); si.Info.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
         PROCESS_INFORMATION pi;
@@ -198,9 +199,17 @@ public static class MqJobHold {
             Marshal.WriteIntPtr(handles, 0, nul); Marshal.WriteIntPtr(handles, IntPtr.Size, log);
             if (!UpdateProcThreadAttribute(list, 0, (IntPtr)0x20002, handles, (IntPtr)(IntPtr.Size * 2), IntPtr.Zero, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             si.AttributeList = list;
-            // EXTENDED_STARTUPINFO_PRESENT 0x80000 | CREATE_UNICODE_ENVIRONMENT 0x400 | CREATE_NEW_PROCESS_GROUP 0x200 | CREATE_NO_WINDOW 0x08000000
-            if (!CreateProcessW(null, new System.Text.StringBuilder(cmdLine), IntPtr.Zero, IntPtr.Zero, true, 0x08080600u, IntPtr.Zero, string.IsNullOrEmpty(cwd) ? null : cwd, ref si, out pi))
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            // EXTENDED_STARTUPINFO_PRESENT 0x80000 | CREATE_UNICODE_ENVIRONMENT 0x400 | CREATE_NEW_PROCESS_GROUP 0x200 | CREATE_NO_WINDOW 0x08000000, and CREATE_BREAKAWAY_FROM_JOB 0x01000000:
+            // without it the child belongs to the job of its starter (a harness's, a kill-on-close one) and dies with it. A job that does not allow breakaway refuses it with error 5 (access
+            // denied): the start is tried again without it (the child then lives as long as that job) and BreakawayRefused says so, for the caller's warning.
+            string cd = string.IsNullOrEmpty(cwd) ? null : cwd;
+            BreakawayRefused = false;
+            bool made = CreateProcessW(null, new System.Text.StringBuilder(cmdLine), IntPtr.Zero, IntPtr.Zero, true, 0x09080600u, IntPtr.Zero, cd, ref si, out pi);
+            if (!made && Marshal.GetLastWin32Error() == 5) {
+                made = CreateProcessW(null, new System.Text.StringBuilder(cmdLine), IntPtr.Zero, IntPtr.Zero, true, 0x08080600u, IntPtr.Zero, cd, ref si, out pi);
+                if (made) BreakawayRefused = true;
+            }
+            if (!made) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         } finally {
             if (listed) DeleteProcThreadAttributeList(list);
             if (list != IntPtr.Zero) Marshal.FreeHGlobal(list);
@@ -281,5 +290,12 @@ function Stop-JobHoldProcesses([Diagnostics.Process]$p = $null) {
 function Start-DetachedHidden([string]$exe, [string]$argLine, [string]$cwd, [string]$log) {
     if (-not (Initialize-JobHold)) { throw 'no native process start here (the job object type is not available)' }
     $name = if ($exe.StartsWith('"')) { $exe } else { '"' + $exe + '"' }
-    [int][MqJobHold]::StartDetached("$name $argLine", $cwd, $log)
+    $procId = [int][MqJobHold]::StartDetached("$name $argLine", $cwd, $log)
+    # (said once per process: the starter's job forbids breakaway, so the child ends when that job closes, e.g. with the harness's command)
+    if ([MqJobHold]::BreakawayRefused -and -not $script:DetachedBreakawayWarned) {
+        $script:DetachedBreakawayWarned = $true
+        Write-Host 'job: warning: the job object this process runs in does not allow a child to break away: the detached child (the automatic prune) ends if that job closes before it does'
+    }
+    $procId
 }
+$script:DetachedBreakawayWarned = $false
