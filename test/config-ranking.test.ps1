@@ -233,7 +233,7 @@ foreach ($v in '-6', '1e300') {
     $rk = Import-Ranking $rf; $m = [pscustomobject]@{ Name = 'w1'; Transport = 'ssh'; Os = 'windows'; MemGb = 16; Threads = 8 }
     $cap = Get-MachineCapacity $null $m $rk; $need = Get-JobNeed 'big' $m $rk $cap
     $w = @(Get-RankingWarnings $rk @($m))
-    Assert-True ($cap.KeepFreeGb -eq 6 -and $need.MemGb -eq 10 -and $need.Whole) "Free.KeepFreeGb.windows = $v : the default keep (6) applies: a 20 GB need on 16 GB is clamped to 10 and whole (keep $($cap.KeepFreeGb), need $($need.MemGb))"
+    Assert-True ($cap.KeepFreeGb -eq 6 -and $need.MemGb -eq 9 -and $need.Whole) "Free.KeepFreeGb.windows = $v : the default keep (6) applies: a 20 GB need on 16 GB is cut to the room (16 - 6 - 1 OS margin = 9) and whole (keep $($cap.KeepFreeGb), need $($need.MemGb))"
     Assert-True ((Count-Match $w 'KeepFreeGb') -eq 1 -and (Count-Match $w 'Free\.KeepFreeGb\.windows = .* is below 0, or over 1e6: the default \(6\) applies') -eq 1) "Free.KeepFreeGb.windows = $v : one warning that names it"
 }
 # 7: a MinFreeGb over 1e9 (ranking or machine) was read as 20 without a word: it warns
@@ -296,7 +296,7 @@ foreach ($c in $capCases) {
     $rk = Get-PruneRanking $c.R; $mem = $c.M.MemGb; $p = New-CapProbe $mem
     $cap = Get-MachineCapacity $p $c.M $rk; $ref = Get-MemoryRefusal 'x' $c.M $rk $cap
     $need = Get-JobNeed 'x' $c.M $rk $cap
-    Assert-Equal $ref "not enough memory: $mem GB with $($c.Keep) GB kept free leaves $($c.Left) GB, class x needs $($c.Need) GB" "Q10c $($c.L): the machine cannot take the class, the reason names its memory, its reserve and the need"
+    Assert-Equal $ref "not enough memory: $mem GB with $($c.Keep) GB kept free leaves $($c.Left) GB, class x needs $($c.Need) GB (Jobs.Default.MemGb; set Classes.x.$($c.M.Name).MemGb to run it there)" "Q10c $($c.L): the machine cannot take the class, the reason names its memory, its reserve, the need and where the need comes from"
     Assert-True ($cap.KeepFreeGb -eq $c.Keep) "Q10c $($c.L): the reserve is read as $($c.Keep) (it is $($cap.KeepFreeGb))"
     $rkC = @{} + $rk; $rkC.Classes = @{ x = @{ "$($c.M.Name)" = @{ Run = 1 } } }
     $x = Expand-RankingForMachines $rkC @($c.M)
@@ -306,20 +306,19 @@ foreach ($c in $capCases) {
     Assert-Equal (Count-Match $w "^machine $($c.M.Name):") 1 "Q10c $($c.L): one warning for the machine"
     Assert-True ((Count-Match $w $c.Warn) -eq 1) "Q10c $($c.L): the warning says what happens ($($w -join ' | '))"
     Assert-Equal (Count-Match $w 'the default applies') 0 "Q10c $($c.L): never 'the default applies' where the reserve still leaves too little"
-    # the machines file's own check reads the same condition (when the file gives a reserve; the memory comes from the file)
+    # the machines file's own check no longer judges the reserve (it does not know the project's ranking: Q11c, `mq machine list` / `probe` print the note with it)
     if ($null -ne $c.M.PSObject.Properties['KeepFreeGb']) {
         $raw = @{ Transport = 'ssh'; Alias = $c.M.Name; Os = $c.M.Os; Root = $(if ($c.M.Os -eq 'macos') { '~/mq' } else { 'C:\mq' }); MemGb = $mem; KeepFreeGb = $c.M.KeepFreeGb }
-        $tw = @((Test-MachineConfig $c.M.Name $raw).Warnings)
-        Assert-True ((Count-Match $tw '^a reserve of .* GB leaves .* GB of its .* GB, under 6 GB: no default-size job') -eq 1 -and (Count-Match $tw 'the default applies') -eq 0) "Q10c $($c.L): Test-MachineConfig says the same ($($tw -join ' | '))"
+        Assert-Equal @((Test-MachineConfig $c.M.Name $raw).Warnings).Count 0 "Q11c $($c.L): Test-MachineConfig says nothing about the reserve"
     }
 }
 # H: the machine's 10 on 12 GB leaves 2, under 6: the ranking's own reserve for Windows (4) applies, which is enough: no refusal, the plain warning
 $rkH = Get-PruneRanking '@{ Free = @{ KeepFreeGb = @{ windows = 4; macos = 2 } } }'; $mH = New-CapMachine 'h' 'windows' 12 10; $capH = Get-MachineCapacity (New-CapProbe 12) $mH $rkH
-Assert-True ($capH.KeepFreeGb -eq 4 -and (Get-MemoryRefusal 'x' $mH $rkH $capH) -eq '' -and (Count-Match @(Get-RankingWarnings $rkH @($mH)) 'machine h: KeepFreeGb 10 leaves under 6 GB of its 12 GB: the default applies$') -eq 1) 'Q10c H: a machine KeepFreeGb of 10 on 12 GB falls back to the ranking''s Free.KeepFreeGb.windows (4), not a literal 6; a default-size job fits'
+Assert-True ($capH.KeepFreeGb -eq 4 -and (Get-MemoryRefusal 'x' $mH $rkH $capH) -eq '' -and (Count-Match @(Get-RankingWarnings $rkH @($mH)) 'machine h: KeepFreeGb 10 leaves under 6 GB of its 12 GB: the default applies \(reads 4 GB\)$') -eq 1) 'Q10c H: a machine KeepFreeGb of 10 on 12 GB falls back to the ranking''s Free.KeepFreeGb.windows (4), not a literal 6; a default-size job fits'
 # the substitute reserve is used only when it leaves enough: 16 GB with Jobs.Default.MemGb 16 and KeepFreeGb 8 keeps 8 (6 would leave 10, under 16) and is warned and refused; a 16 GB Mac with KeepFreeGb 20 reads 2
 $rk16 = Get-PruneRanking '@{ Jobs = @{ Default = @{ MemGb = 16 } } }'; $m16 = New-CapMachine 'm16' 'windows' 16 8; $cap16 = Get-MachineCapacity (New-CapProbe 16) $m16 $rk16
 $mMac = New-CapMachine 'mac1' 'macos' 16 20; $capMac = Get-MachineCapacity (New-CapProbe 16) $mMac $rk0
-Assert-True ($cap16.KeepFreeGb -eq 8 -and (Get-MemoryRefusal 'x' $m16 $rk16 $cap16) -match 'class x needs 16 GB$' -and (Count-Match @(Get-RankingWarnings $rk16 @($m16)) '^machine m16: a reserve of 8 GB leaves 8 GB of its 16 GB, under 16 GB') -eq 1 -and $capMac.KeepFreeGb -eq 2 -and (Get-MemoryRefusal 'x' $mMac $rk0 $capMac) -eq '') 'Q10c a substitute reserve that still leaves too little is not used: the machine keeps its own and is reported; one that leaves enough is used'
+Assert-True ($cap16.KeepFreeGb -eq 8 -and (Get-MemoryRefusal 'x' $m16 $rk16 $cap16) -match 'class x needs 16 GB \(Jobs\.Default\.MemGb; set Classes\.x\.m16\.MemGb to run it there\)$' -and (Count-Match @(Get-RankingWarnings $rk16 @($m16)) '^machine m16: a reserve of 8 GB leaves 8 GB of its 16 GB, under 16 GB') -eq 1 -and $capMac.KeepFreeGb -eq 2 -and (Get-MemoryRefusal 'x' $mMac $rk0 $capMac) -eq '') 'Q10c a substitute reserve that still leaves too little is not used: the machine keeps its own and is reported; one that leaves enough is used'
 # a reserve that leaves enough, and one of 6 or less, stay as written; an unknown memory is never refused
 foreach ($t in @(@('32 GB, reserve 26', (New-CapMachine 'i' 'windows' 32 26), 26), @('32 GB, reserve 2', (New-CapMachine 'i' 'windows' 32 2), 2), @('8 GB, reserve 3 (leaves 5: under 6, stays)', (New-CapMachine 'i' 'windows' 8 3), 3))) {
     $capI = Get-MachineCapacity (New-CapProbe $t[1].MemGb) $t[1] $rk0
@@ -339,5 +338,46 @@ $roomK = Get-MachineRoom $pK @() $mK $rkK      # (7 GB free less the reserve 6: 
 Assert-True ((Get-DefaultJobGb $rkK) -eq 6 -and (Get-JobNeed 'zz' $mK $rkK $capK).MemGb -eq 6 -and -not (Test-JobFits (Get-JobNeed 'zz' $mK $rkK $capK) $roomK).Fits -and (Get-JobNeed 'n1' $mK $rkK $capK).MemGb -eq 6 -and (Get-JobNeed 'n2' $mK $rkK $capK).MemGb -eq 6 -and (Get-JobNeed 'n3' $mK $rkK $capK).MemGb -eq 6) 'Q10c L1: Jobs.Default.MemGb -5, Needs.MemGb -1 / 0 / 1e7 and a class entry MemGb -2 read as the default 6: a 1 GB room does not fit'
 $wK = @(Get-RankingWarnings $rkK @($mK))
 Assert-True ((Count-Match $wK "ranking: Jobs\.Default\.MemGb = '-5' is 0 or less, or over 1e6: the default \(6\) applies") -eq 1 -and (Count-Match $wK "ranking: Needs\.n1\.MemGb = '-1' is 0 or less") -eq 1 -and (Count-Match $wK "ranking: Needs\.n2\.MemGb = '0' is 0 or less") -eq 1 -and (Count-Match $wK "ranking: Needs\.n3\.MemGb = '10000000' is 0 or less, or over 1e6") -eq 1 -and (Count-Match $wK "ranking: Classes\.n1\.k\.MemGb = '-2' is 0 or less") -eq 1) 'Q10c L1: each is named, once'
+
+# ---- Q11c: the room of an empty machine leaves the OS margin (Free.OsUseGb, default 1); a need at or above it is Whole and fits the empty machine with no free-memory floor ----
+# the matrix of the round-11 audit (I5, reduced): a class the machine does not refuse fits the machine once it is empty, on an idle machine whose OS uses 1 GB (probe free = memory - 1)
+$q11Classes = 'Needs = @{ small = @{ MemGb = 2; Threads = 1 }; big = @{ MemGb = 12; Threads = 1 }; xnomem = @{ Exclusive = $true }; xmem = @{ Exclusive = $true; MemGb = 4 }; gate12 = @{ Exclusive = $true; MemGb = 12 } }'
+$q11Ranks = [ordered]@{ default = "@{ $q11Classes }"; jobs3 = "@{ Jobs = @{ Default = @{ MemGb = 3 } }; $q11Classes }"; jobs16 = "@{ Jobs = @{ Default = @{ MemGb = 16 } }; $q11Classes }"; free = "@{ Free = @{ KeepFreeGb = @{ macos = 8; windows = 10 } }; $q11Classes }" }
+$q11N = 0; $q11Bad = New-Object Collections.ArrayList
+foreach ($q11Rn in $q11Ranks.Keys) {
+    $q11Rk0 = Get-PruneRanking $q11Ranks[$q11Rn]
+    foreach ($q11Os in 'windows', 'macos') { foreach ($q11Mem in 4, 8, 10, 16, 32) { foreach ($q11Keep in @($null, 0, 2, 6, 8, 31)) {
+        $q11M = New-CapMachine 'm' $q11Os $q11Mem $q11Keep
+        $q11Rk = Expand-RankingForMachines (@{} + $q11Rk0) @($q11M)
+        $q11Idle = [pscustomobject]@{ Ok = $true; MemFreeGb = ($q11Mem - 1); MemTotalGb = $q11Mem; Cpus = 8; CpuPct = 1; Runners = 0; ProbeStart = [DateTime]::UtcNow.Ticks }
+        $q11Cap = Get-MachineCapacity $q11Idle $q11M $q11Rk; $q11Room = Get-MachineRoom $q11Idle @() $q11M $q11Rk
+        foreach ($q11Cl in 'other', 'small', 'big', 'xnomem', 'xmem', 'gate12') {
+            if (Get-MemoryRefusal $q11Cl $q11M $q11Rk $q11Cap) { continue }
+            $q11N++
+            $q11F = Test-JobFits (Get-JobNeed $q11Cl $q11M $q11Rk $q11Cap) $q11Room
+            if (-not $q11F.Fits) { [void]$q11Bad.Add("$q11Rn/$q11Os/mem $q11Mem/keep $q11Keep/class ${q11Cl}: $($q11F.Why)") }
+        }
+    } } }
+}
+Assert-True ($q11N -gt 500 -and $q11Bad.Count -eq 0) "Q11c I5: every class a machine does not refuse fits it once it is empty and idle ($q11N cases, $($q11Bad.Count) stalls: $(@($q11Bad | Select-Object -First 4) -join ' | '))"
+$rkOs = Get-PruneRanking '@{ Needs = @{ n24 = @{ MemGb = 24 }; n23 = @{ MemGb = 23.9 } } }'
+$mOs = New-CapMachine 'os1' 'windows' 32; $capOs = Get-MachineCapacity (New-CapProbe 32) $mOs $rkOs
+Assert-True ((Get-OsUseGb $rkOs) -eq 1 -and $rkOs.Free.OsUseGb -eq 1 -and (Get-EmptyRoomGb $capOs $rkOs) -eq 25 -and (Get-JobNeed 'n24' $mOs $rkOs $capOs).MemGb -eq 24 -and -not (Get-JobNeed 'n24' $mOs $rkOs $capOs).Whole) 'Q11c: Free.OsUseGb defaults to 1: a 32 GB Windows machine keeping 6 free has room 25, a need of 24 is not Whole'
+$rkOs2 = Get-PruneRanking '@{ Free = @{ OsUseGb = 2.5 }; Needs = @{ n24 = @{ MemGb = 24 } } }'
+$nOs2 = Get-JobNeed 'n24' $mOs $rkOs2 $capOs
+Assert-True ((Get-EmptyRoomGb $capOs $rkOs2) -eq 23.5 -and $nOs2.Whole -and $nOs2.MemGb -eq 23.5 -and (Get-JobNeed 'n24' $mOs (Get-PruneRanking '@{ Free = @{ OsUseGb = 2.5 }; Needs = @{ n24 = @{ MemGb = 23.5 } } }') $capOs).Whole) 'Q11c: Free.OsUseGb 2.5 gives room 23.5: a need of 24 is cut to it, one AT the room is Whole as well'
+foreach ($v in '0', '-1', '2000', "'x'") {
+    $rkB = Get-PruneRanking "@{ Free = @{ OsUseGb = $v } }"
+    $wB = @(Get-RankingWarnings $rkB @())
+    Assert-True ((Get-OsUseGb $rkB) -eq 1 -and ((Count-Match $wB 'Free\.OsUseGb') -eq 1)) "Q11c: Free.OsUseGb = $v reads as 1 with one warning ($($wB -join ' | '))"
+}
+Assert-True ((Count-Match @(Get-RankingWarnings (Get-PruneRanking '@{ Free = @{ OsUseGb = 1000 } }') @()) 'OsUseGb') -eq 0 -and (Get-OsUseGb (Get-PruneRanking '@{ Free = @{ OsUseGb = 1000 } }')) -eq 1000) 'Q11c: Free.OsUseGb 1000 is the upper bound: read as it is, no warning'
+Assert-True ((Count-Match @(Get-RankingWarnings (Get-PruneRanking '@{ }') @()) 'OsUseGb|Free\.OsUseGb') -eq 0 -and (Get-OsUseGb @{}) -eq 1) 'Q11c: no Free.OsUseGb says nothing and reads as 1 (a hand-made ranking too)'
+# The table need still refuses only past memory less reserve: 2 GB on an 8 GB Windows (left 2, room 1) is capable and Whole; 2.1 is refused, with the key it comes from
+$rkT = Get-PruneRanking '@{ Needs = @{ y2 = @{ MemGb = 2 }; y21 = @{ MemGb = 2.1 } } }'; $m8 = New-CapMachine 'e8' 'windows' 8; $cap8 = Get-MachineCapacity (New-CapProbe 8) $m8 $rkT
+Assert-True ((Get-MemoryRefusal 'y2' $m8 $rkT $cap8) -eq '' -and (Get-JobNeed 'y2' $m8 $rkT $cap8).Whole -and (Get-MemoryRefusal 'y21' $m8 $rkT $cap8) -eq 'not enough memory: 8 GB with 6 GB kept free leaves 2 GB, class y21 needs 2.1 GB (Needs.y21.MemGb; set Classes.y21.e8.MemGb to run it there)') 'Q11c: a table need up to memory less reserve is capable (Whole above the room); past it the machine is refused, naming the Needs key'
+# a learned need never refuses: only the class's table need decides
+$cap8L = Get-MachineCapacity (New-CapProbe 8) $m8 $rkT
+Assert-True ((Get-MemoryRefusal 'y2' $m8 $rkT $cap8L) -eq '' -and (Get-JobNeed 'y2' $m8 $rkT $cap8L @{ From = 'history'; Match = 'exact'; Runs = 5; OkRuns = 5; MemGb = 40.0; Cores = 1 }).Whole) 'Q11c: a learned 40 GB need on an 8 GB machine is Whole, and the machine is not refused for it'
 
 Complete-Tests

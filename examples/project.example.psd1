@@ -29,6 +29,7 @@
     # The controller as a machine: its class entries are Fallback or Split. Its Wrapper and Node are set in the user's config.psd1.
     Dispatcher = @{ Name = 'desktop'; Penalty = 60; SplitWaitMinutes = 60; Required = $false }
 
-    # Keys every machine file gets when it does not set them (never Transport, Alias, Os, Root or the state keys).
-    MachineDefaults = @{ KeepFreeGb = 4 }
+    # Keys every machine file gets when it does not set them (never Transport, Alias, Os, Root or the state keys), e.g. MachineDefaults = @{ MaxJobs = 2 }.
+    # No KeepFreeGb here: the reserve is read per OS (Free.KeepFreeGb of the ranking: macOS 2 GB, Windows 6 GB); a default of 4 GB would leave an 8 GB worker too little.
+    MachineDefaults = @{}
 }
