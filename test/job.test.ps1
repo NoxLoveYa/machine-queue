@@ -2444,6 +2444,81 @@ CheckTry 'duty (F3): the admission reads the back-off of another project''s hold
     $room = @{ Jobs = 0 }; Set-RoomExclusiveDutyFromFile $room $d 'builder' @((& $tkCarry 't1' 0 'wt'), (& $tkAt 't2' 10 'wt2' 'test')) $rkB ([long]($T0 + 1000 * $S10))
     $none = @{ Jobs = 0 }; Set-RoomExclusiveDutyFromFile $none $d 'builder' @(& $tkAt 't2' 10 'wt2' 'test') $rkB ([long]($T0 + 1000 * $S10))
     $room.MachineBackoff.Until -eq ($T0 + 2706 * $S10) -and -not $none.ContainsKey('MachineBackoff') }
+# N1-N4 (Q6e): the carried hold across rankings (HoldOrder), a carried hold nobody steps, a whole-machine need beside an orphan, a clock that keeps stepping back.
+# A copy of a ranking that shares no table with it; the second worker `builder2`; one state of a machine (free or not, with some leases and orphans: the probe's runners without a lease).
+$rkCopy = { param($r) $x = @{} + $r; $x.Needs = @{} + $r.Needs; $x.Classes = @{} + $r.Classes; $x }
+$b2M = & $dyn 'builder2' 32 16 6 4 8
+$rkA = & $rkCopy $ranking
+$rkA.Classes['timing'] = @{ builder = @{ Run = 900; Sync = 3 }; builder2 = @{ Run = 1000; Sync = 3 }; desktop = @{ Run = 600; Sync = 0; Fallback = $true } }
+$rkA.Classes['stress'] = @{ builder = @{ Run = 300; Sync = 3 }; builder2 = @{ Run = 300; Sync = 3 }; desktop = @{ Run = 300; Sync = 0; Fallback = $true } }
+$rkNoT = & $rkCopy $rkA; [void]$rkNoT.Needs.Remove('timing'); [void]$rkNoT.Classes.Remove('timing')
+$rkCheap2 = & $rkCopy $rkA; $rkCheap2.Classes['timing'] = @{ builder = @{ Run = 900; Sync = 3 }; builder2 = @{ Run = 500; Sync = 3 } }
+$stN = { param($rk, $m, [bool]$free, [int]$nl, [int]$norph = 0)
+    $ls = @(); for ($i = 1; $i -le $nl; $i++) { $ls += & $ll 4 8 $old200 "r$($m.Name)$i" }
+    $room = Get-MachineRoom (& $lp @{ CpuPct = 20; Runners = ($nl + $norph); ProbeStart = ($T0 - 5 * $S10) }) $ls $m $rk
+    [pscustomobject]@{ Name = $m.Name; Free = $free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $true; Worktrees = @(); Machine = $m; Room = $room; Leases = @($ls) } }
+# a ticket made by the process that queued it: $order = its HoldOrder (none: no carried hold)
+$tkN = { param($id, [double]$sec, $cl, $pinned = @(), $excl = @(), $order = $null)
+    $t = [pscustomobject]@{ Id = $id; Time = [long]($T0 + $sec * $S10); Worktree = "wt$id"; Class = $cl; Group = ''; Exclude = @($excl); Only = ''; Pinned = @($pinned) }
+    if ($order) { $t | Add-Member -NotePropertyName Exclusive -NotePropertyValue $true; $t | Add-Member -NotePropertyName FirstChoice -NotePropertyValue "$($order[0])"; $t | Add-Member -NotePropertyName HoldOrder -NotePropertyValue @($order) }
+    $t }
+# one round: who holds what, and what the stress ticket S got
+$lookN = { param($rk, $states, $tks) $a = Get-Assignments $tks @($states) $rk $null (& $nowAt 0)
+    [pscustomobject]@{ A = $a; Holds = ((@($a.Hold.Keys | Sort-Object) | ForEach-Object { "$_=$($a.Hold[$_].Id)" }) -join ','); S = "$($a.Assign['S'])"; WhyS = "$($a.Why['S']['builder'])$($a.Why['S']['builder2'])" } }
+CheckTry 'N2 (F3a): the carried hold goes to the first machine of the ticket''s HoldOrder that is free for it, in every reader''s ranking: builder has a busy flag, so a ranking with the class and one without both hold builder2 and place no stress job there (the one without held nothing)' {
+    $res = foreach ($rk in $rkA, $rkNoT) { & $lookN $rk @((& $stN $rk $bldM $false 0), (& $stN $rk $b2M $true 1)) @((& $tkN 'T' -1000 'timing' @() @() @('builder', 'builder2')), (& $tkN 'S' -5 'stress' @('builder2'))) }
+    $res[0].Holds -eq 'builder2=T' -and $res[1].Holds -eq 'builder2=T' -and $res[0].S -eq '' -and $res[1].S -eq '' -and $res[1].WhyS -eq 'held for timing' }
+CheckTry 'N2 (F3b): the class was dropped from builder (Exclude): every reader holds builder2' {
+    $res = foreach ($rk in $rkA, $rkNoT) { & $lookN $rk @((& $stN $rk $bldM $true 1), (& $stN $rk $b2M $true 1)) @((& $tkN 'T' -1000 'timing' @() @('builder') @('builder', 'builder2')), (& $tkN 'S' -5 'stress' @('builder2'))) }
+    $res[0].Holds -eq 'builder2=T' -and $res[1].Holds -eq 'builder2=T' -and $res[0].S -eq '' -and $res[1].S -eq '' }
+CheckTry 'N2 (F3c): another project''s ranking that makes builder2 cheaper holds the machine the ticket was queued for (builder), not its own first choice: both hold builder and place no stress job there' {
+    $res = foreach ($rk in $rkA, $rkCheap2) { & $lookN $rk @((& $stN $rk $bldM $true 1), (& $stN $rk $b2M $true 1)) @((& $tkN 'T' -1000 'timing' @() @() @('builder', 'builder2')), (& $tkN 'S' -5 'stress' @('builder'))) }
+    $res[0].Holds -eq 'builder=T' -and $res[1].Holds -eq 'builder=T' -and $res[0].S -eq '' -and $res[1].S -eq '' }
+CheckTry 'N2: a ticket of the previous version (FirstChoice only) is a one-entry HoldOrder, one with neither is as before; the order is the ranking''s Run + Sync within the pins, no Fallback or Split entry; New-Ticket writes HoldOrder for an exclusive class only' {
+    $oneOld = [pscustomobject]@{ Id = 'T'; Time = [long]($T0 - 1000 * $S10); Worktree = 'wt'; Class = 'timing'; Group = ''; Exclude = @(); Only = ''; Pinned = @(); Exclusive = $true; FirstChoice = 'builder' }
+    $none = & $tkN 'N' -1000 'timing'
+    $stBusy = @((& $stN $rkNoT $bldM $false 0), (& $stN $rkNoT $b2M $true 0))
+    $d = & $dutyDir
+    $new = New-Ticket $d @{ Worktree = 'w1'; Class = 'timing'; Command = @('x'); Exclusive = $true; FirstChoice = 'builder'; HoldOrder = @('builder', 'builder2') }
+    $plain = New-Ticket $d @{ Worktree = 'w2'; Class = 'test'; Command = @('x'); HoldOrder = @('builder') }
+    $read = @(Get-Tickets $d | Where-Object { $_.Id -eq $new.Id })[0]
+    (@(Get-TicketHoldOrder $oneOld) -join ',') -eq 'builder' -and $null -eq (Get-FirstChoice $oneOld $stBusy $rkNoT) -and @(Get-TicketHoldOrder $none).Count -eq 0 -and $null -eq (Get-FirstChoice $none $stBusy $rkNoT) -and
+        (@(Get-ClassHoldOrder 'timing' $rkA) -join ',') -eq 'builder,builder2' -and (@(Get-ClassHoldOrder 'timing' $rkCheap2) -join ',') -eq 'builder2,builder' -and (@(Get-ClassHoldOrder 'timing' $rkA @('builder2')) -join ',') -eq 'builder2' -and @(Get-ClassHoldOrder 'nothing' $rkA).Count -eq 0 -and
+        (Get-ClassFirstChoice 'timing' $rkCheap2) -eq 'builder2' -and (@($read.HoldOrder) -join ',') -eq 'builder,builder2' -and (@(Get-TicketHoldOrder $read) -join ',') -eq 'builder,builder2' -and -not $plain.PSObject.Properties['HoldOrder'] }
+CheckTry 'N2: Test-TicketLeansOn counts a carried ticket on the machine it holds in a reader whose ranking has no such class (its estimate counted none of them), and not on another; a ticket that carries nothing is still not counted there' {
+    $st = @((& $stN $rkNoT $bldM $false 0), (& $stN $rkNoT $b2M $true 1))
+    $c = & $tkN 'T' -1000 'timing' @() @() @('builder', 'builder2'); $p = & $tkN 'P' -1000 'timing'
+    (Test-TicketLeansOn $c 'builder2' $st $rkNoT 'builder2') -and (Test-TicketLeansOn $c 'builder2' $st $rkNoT) -and -not (Test-TicketLeansOn $c 'builder' $st $rkNoT 'builder2') -and -not (Test-TicketLeansOn $p 'builder2' $st $rkNoT 'builder2') -and -not (Test-TicketLeansOn $p 'builder2' $st $rkNoT) }
+CheckTry 'N1: a carried ticket older than the reader''s max wait plus hold time holds nothing (its process is gone or stuck, nobody gives it up): no hold, no first choice, no pair for the duty cycle; a younger one holds' {
+    $st = @((& $stN $rkNoT $bldM $true 1), (& $stN $rkNoT $b2M $true 1))
+    $young = & $tkN 'T' -1000 'timing' @() @() @('builder'); $old = & $tkN 'T' -22000 'timing' @() @() @('builder')
+    $y = & $lookN $rkNoT $st @($young, (& $tkN 'S' -5 'stress' @('builder'))); $o = & $lookN $rkNoT $st @($old, (& $tkN 'S' -5 'stress' @('builder')))
+    $rkShort = & $rkCopy $rkNoT; $rkShort.Jobs = @{} + $rkNoT.Jobs; $rkShort.Jobs.MaxWaitSeconds = 600
+    $sy = & $lookN $rkShort $st @((& $tkN 'T' -1000 'timing' @() @() @('builder')), (& $tkN 'S' -5 'stress' @('builder')))
+    $y.Holds -eq 'builder=T' -and $o.Holds -eq '' -and $o.S -eq 'builder' -and $null -eq (Get-FirstChoice $old $st $rkNoT) -and @(Get-TicketCarriedOrder $old $rkNoT).Count -eq 0 -and @(Get-TicketCarriedOrder $young $rkNoT).Count -eq 1 -and $sy.Holds -eq '' -and
+        (Get-MaxWaitSeconds @{ Ranking = $rkShort } 'timing') -eq 600 -and (Get-MaxWaitSeconds @{ Ranking = $rkNoT } 'timing') -eq 21600 }
+CheckTry 'N1: a process whose ranking has no such class steps the duty cycle for the machine a waiting carried ticket holds (the file gets the empty time; none without such a ticket), and the back-off it begins releases the hold' {
+    $dN = & $dutyDir; $dO = & $dutyDir
+    $tk = @((& $tkCarry 't1' 0 'wt'), (& $tkAt 't2' 10 'wt2' 'test'))
+    [void](& $lookB $dN 40 300 $tk $rkB); [void](& $lookB $dO 40 300 @(& $tkAt 't2' 10 'wt2' 'test') $rkB)
+    foreach ($s in 360, 420, 480, 540, 600, 660, 720, 780, 840) { [void](& $lookB $dN 40 $s $tk $rkB) }
+    $early = & $lookB $dN 40 905 $tk $rkB -ps 890
+    $late = & $lookB $dN 40 906 $tk $rkB -ps 902
+    (Read-ExclusiveDuty $dN).Empty.ContainsKey('builder') -and -not (Test-Path (Join-Path $dO 'exclusive-duty.json')) -and $early.Hold -and -not $early.T2 -and (Read-ExclusiveDuty $dN).Backoff.ContainsKey('builder') -and -not $late.Hold -and $late.T2 }
+CheckTry 'N3: a need for the whole machine (no exclusive class) beside a run no lease explains keeps no hold, the other jobs fit around the orphan and its wait is unbounded, so a Split entry opens; with a job of ours there (no orphan) it holds as before' {
+    $rkW = & $rkCopy $ranking; $rkW.Needs['big'] = @{ MemGb = 40 }; $rkW.Classes['big'] = @{ builder = @{ Run = 300; Sync = 3 }; desktop = @{ Run = 100; Sync = 0; Split = $true } }
+    $nBig = Get-JobNeed 'big' $bldM $rkW
+    $tk = @((& $tkN 'W' -1000 'big'), (& $tkN 'S' -5 'stress' @('builder')))
+    $stO = & $stN $rkW $bldM $true 0 1; $stJ = & $stN $rkW $bldM $true 1 0
+    $aO = Get-Assignments $tk @($stO) $rkW $null (& $nowAt 0); $aJ = Get-Assignments $tk @($stJ) $rkW $null (& $nowAt 0)
+    $aOD = Get-Assignments $tk @($stO, $deskSt) $rkW $null (& $nowAt 0)
+    $nBig.Whole -and -not $nBig.Exclusive -and $stO.Room.Orphans -eq 1 -and $aO.Hold.Count -eq 0 -and $aO.Assign['S'] -eq 'builder' -and [double]::IsInfinity((Get-MachineWaitSeconds $tk[0] $stO @() $rkW $null (& $nowAt 0))) -and
+        $aOD.Assign['W'] -eq 'desktop' -and $aJ.Hold.ContainsKey('builder') -and $aJ.Hold['builder'].Id -eq 'W' -and -not $aJ.Assign.ContainsKey('S') }
+CheckTry 'N4: a back-off cut to its length because the clock stepped back is not cut again within one length of the first cut (the clock that steps back again must not renew it); the cut is stamped (Clamped) in the file' {
+    $d = & $dutyDir; & $dutyToBackoff $d
+    [void](& $dutyLook $d 40 500); $r1 = (Read-ExclusiveDuty $d).Backoff['builder']
+    [void](& $dutyLook $d 40 300); $r2 = (Read-ExclusiveDuty $d).Backoff['builder']
+    $r1.Until -eq ($T0 + 2300 * $S10) -and $r1.Clamped -eq ($T0 + 500 * $S10) -and $r2.Until -eq ($T0 + 2300 * $S10) -and $r2.Clamped -eq ($T0 + 500 * $S10) }
 # L1 (Q5e): an exclusive job's own tail started a back-off: no ticket owns the machine while the job runs, so the old empty time (Since) survived a run under 2 minutes and the first probe after it read the job's own CPU
 CheckTry 'duty (L1): the admission of an exclusive job ends the machine''s empty time (the real Invoke-Admission); that of a plain job does not' {
     $dA = & $dutyDir; $dB = & $dutyDir
