@@ -102,6 +102,22 @@ Write-TestFile (Join-Path $onlyOff 'machines\mini.psd1') "@{ Alias = 'mini'; Os 
 Write-TestFile (Join-Path $onlyOff 'machines\broken.psd1') "@{ Alias = 'broken'; Os = 'beos'; Root = 'C:\mq' }"
 $r = Invoke-Main @('-Status') @{ MQ_MACHINES = $onlyOff; MQ_PROJECT_CONFIG = $proj; MQ_JOBS_DIR = (Join-Path $jobs 'state5'); MQ_REMOTE_RUN = '' }
 Assert-True ($r.Code -eq 0 -and $r.Text -match '(?m)^  mini\s+macos\s+ABSENT disabled: moved to another desk' -and $r.Text -match '(?m)^  broken\s+ABSENT invalid config: .*Os must be' -and $r.Text -match 'free, this controller is the slot' -and $r.Text -match 'dispatcher desktop, no wrapper') '-Status: a disabled machine is ABSENT with its reason, an invalid one with its errors (neither is probed), the dispatcher is free'
+# Q10e N1: an old exclusive ticket holds the builder; a live back-off of the machine (the duty file) releases the hold in -Status as it does in the round
+$stDuty = Join-Path $jobs 'state-duty'; Initialize-JobsDir $stDuty
+$tkOld = New-Ticket $stDuty @{ Worktree = 'wt'; Class = 'timing'; Command = @('x'); Exclusive = $true; FirstChoice = 'builder'; HoldOrder = @('builder') }
+$tkOld.Time = [long]([DateTime]::UtcNow.Ticks - 200 * [long]1e7); Save-Ticket $stDuty $tkOld
+# (a plain job of this process runs on the builder: the exclusive ticket cannot start, so it holds the machine)
+$leaseDuty = Open-Lease $stDuty 'builder' 2 ([ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = 'plain'; worktree = 'wt2'; class = 'test'; command = 'x'; since = (Get-Date).ToString('s'); slot = 0; memGb = 1.0; threads = 1; grant = 1; exclusive = $false; admitted = [DateTime]::UtcNow.Ticks; from = 'class'; runs = 0; checkout = '' })
+$probeReal = ${function:Get-JobProbe}
+function Get-JobProbe($S, $m) { [pscustomobject]@{ Ok = $true; Rustc = $S.ToolchainId; FreeGb = 100; MemFreeGb = 28; CpuPct = 0; Busy = 'none'; Ac = 'yes'; Runners = 0; Heavy = ''; Host = 'h' } }
+try {
+    $envD = @{ MQ_MACHINES = $mhome; MQ_PROJECT_CONFIG = $proj; MQ_JOBS_DIR = $stDuty; MQ_REMOTE_RUN = '' }
+    $rHeld = Invoke-Main @('-Status') $envD
+    Write-ExclusiveDuty $stDuty @{ Empty = @{}; Backoff = @{ builder = @{ Until = [long]([DateTime]::UtcNow.Ticks + 1000 * [long]1e7); Cpu = 80.0; Len = 1800.0; Orphan = $false; Clamped = [long]0 } }; Gen = @{} }
+    $rBack = Invoke-Main @('-Status') $envD
+} finally { Set-Item function:Get-JobProbe $probeReal; Close-Lease $leaseDuty }
+Assert-True ($rHeld.Code -eq 0 -and $rHeld.Text -match "(?m)^  builder\s.*held for $($tkOld.Id)") '-Status (Q10e N1): an old exclusive ticket shows "held for <id>" on the builder when the machine has no back-off'
+Assert-True ($rBack.Code -eq 0 -and $rBack.Text -match '(?m)^  builder\s' -and $rBack.Text -notmatch 'held for') '-Status (Q10e N1): a live back-off of the machine in the duty file releases the hold: no "held for"'
 $r = Invoke-Main @('-History') @{ MQ_JOURNAL_DIR = (Join-Path $jobs 'empty-journal') }
 Assert-True ($r.Code -eq 0 -and $r.Text -match 'no jobs recorded yet') '-History needs no worktree and no config: an empty journal says so'
 Assert-Equal (Get-Location).Path $cwd0 'the working folder is put back after a job command'

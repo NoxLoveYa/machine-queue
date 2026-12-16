@@ -428,6 +428,8 @@ function Show-JobStatus($S) {
     foreach ($w in @(Get-RankingWarnings $S.Ranking $S.Machines $probeByName)) { Write-JobLine "job: warning: $w" }      # (after the probes: a machine's KeepFreeGb is checked against the memory the probe found)
     $live = @($rows | Where-Object { -not $_.Absent })
     # which machine a waiting ticket holds (it fits nowhere and has waited HoldSeconds)
+    $nowT = $now.ToUniversalTime().Ticks
+    foreach ($r in $live) { Set-RoomExclusiveDutyFromFile $r.Room $S.Dir $r.M.Name $tickets $S.Ranking $nowT }      # (read only: a machine in a back-off is not held, as in the round)
     $stStates = @($live | ForEach-Object { [pscustomobject]@{ Name = $_.M.Name; Free = $_.F.Free; FreeSlots = [Math]::Max(0, [int]$_.Room.Cap - [int]$_.Room.Jobs); Reachable = $true; Worktrees = @(Get-SharedWorktrees $_.Held $_.M.Name $S.Ranking); Machine = $_.M; Room = $_.Room } })
     $holds = (Get-Assignments @($tickets | Where-Object { -not $_.Running }) $stStates $S.Ranking @($live | ForEach-Object { $_.M.Name }) $now).Hold
     $pc = Get-PruneConfig $S.Ranking
