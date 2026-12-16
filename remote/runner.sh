@@ -246,17 +246,17 @@ on_stop() {
   local code=3 why
   STOPPING=1
   # `stop` says `hand` when a person ran `mq remote -Stop`: exit 130, not infrastructure (the queue does not retry it); any other stop is exit 3,
-  # except after the run's own end: a `limit`/`hung` the watchdog wrote stays a failed job (124, never run again), and a command that ended on its own
-  # keeps its exit code (CMD_CODE, set after the wait) when the stop comes in the post-command phase (as Windows' KilledWhileRunning)
+  # except after the run's own end: a command that ended on its own keeps its exit code (CMD_CODE, set after the wait) when the stop comes in the post-command phase
+  # (as Windows' KilledWhileRunning), and otherwise a `limit`/`hung` the watchdog wrote stays a failed job (124, never run again)
   if [ "$(cat "$RUNDIR/stop" 2>/dev/null)" = hand ]; then log "stopped by hand"; infra "stopped by hand: -Stop"; code=130
+  elif [ -n "$CMD_CODE" ]; then
+    # the command ended on its own (CMD_CODE is set only when no file said otherwise at that moment): a `hung`/`limit` a heartbeat wrote after the wait ended nothing, as in the main flow.
+    # The main classification may have recorded `stopped by -Stop` already: the command passed on its own, no reason stays
+    log "stopped after the command ended (exit $CMD_CODE)"; code=$CMD_CODE; INFRA_TEXT=; rm -f "$RUNDIR/infra" 2>/dev/null
   elif [ -f "$RUNDIR/hung" ] || [ -f "$RUNDIR/limit" ]; then
     why="$(cat "$RUNDIR/hung" "$RUNDIR/limit" 2>/dev/null | head -1)"
     log "stopped: $why"; infra "$why"; code=124
-  else
-    if [ -n "$CMD_CODE" ]; then
-      # the main classification may have recorded `stopped by -Stop` already: the command passed on its own, no reason stays
-      log "stopped after the command ended (exit $CMD_CODE)"; code=$CMD_CODE; INFRA_TEXT=; rm -f "$RUNDIR/infra" 2>/dev/null
-    else log "stopped"; infra "stopped by -Stop"; fi
+  else log "stopped"; infra "stopped by -Stop"
   fi
   write_result "$code"
   # the command is ended and reaped first (its CPU is then in `times`), and only then the usage's final line is written: a stopped run reports what it used

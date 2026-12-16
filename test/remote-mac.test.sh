@@ -1547,6 +1547,18 @@ GCWN="$(sed -n 's/^GC|failed|ended after \([0-9]*\) s$/\1/p' "$GC/p7w.out")"
 check "prune gc bound (Q8t 1): the gc's bound is computed after the size walk (a walk of 6 s in a 25 s call: ended after [$GCWN] s, 9 at most; wall $GCW1 s, at most 25)" bash -c "[ -n '$GCWN' ] && [ '$GCWN' -le 9 ] && [ '$GCW1' -le 25 ] && grep -qx 'RC-OK pruned' '$GC/p7w.out' && ! pgrep -f 'sleep $HZG'"
 env MQ_CALL_SEC=5 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p8.out" 2>&1
 check "prune gc bound (Q7t N6): a 5 s caller leaves nothing for the gc: GC|skipped|no time left in this call (no hook process)" bash -c "grep -qx 'GC|skipped|no time left in this call' '$GC/p8.out' && ! pgrep -f 'sleep $HZG'"
+# Q9t 1: the bounds do not follow the wall clock ($SECONDS does in bash: the hook steps it by 30 s once, while the gc runs; the third case has no perl: the fallback). A 16 s caller leaves 16 - 10 - the shell's
+# seconds = 5 or 6 s: the gc ends after that, not at once (forward step) and not later (backward step): its wall time stays within 16 - 10 (+2 s of the start and the ends) and is not under N - 1.
+for st in -30 30 0; do
+  GCS0=$SECONDS
+  env TEST_SECONDS_STEP=$st TEST_NO_PERL=$([ "$st" = 0 ] && echo 1) MQ_CALL_SEC=16 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p7s.out" 2>&1
+  GCS1=$((SECONDS - GCS0))
+  GCSN="$(sed -n 's/^GC|failed|ended after \([0-9]*\) s$/\1/p' "$GC/p7s.out")"
+  check "prune gc bound (Q9t 1): a clock step of [$st] s: the gc ended after [$GCSN] s (4 to 6), the wall time $GCS1 s is within 8 and not under N-1, the hook's process is gone" bash -c "[ -n '$GCSN' ] && [ '$GCSN' -ge 4 ] && [ '$GCSN' -le 6 ] && [ '$GCS1' -le 8 ] && [ '$GCS1' -ge \$(( '$GCSN' - 1 )) ] && grep -qx 'RC-OK pruned' '$GC/p7s.out' && ! pgrep -f 'sleep $HZG'"
+done
+# Q9t 4: free space that cannot be read (the hook) is no licence to gc unchecked: GC|skipped|free space unreadable, the hook (a gc that never ends) did not run
+env TEST_GC_FREE_MB=none MQ_CALL_SEC=20 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p7n.out" 2>&1
+check "prune free space unreadable (Q9t 4): GC|skipped|free space unreadable, the gc did not run (no hook process), the prune ends RC-OK" bash -c "grep -qx 'GC|skipped|free space unreadable' '$GC/p7n.out' && grep -qx 'RC-OK pruned' '$GC/p7n.out' && ! pgrep -f 'sleep $HZG'"
 
 # Q8t 2: the lock files a killed gc left (gc.pid.lock, objects/info/commit-graph.lock, objects/info/commit-graphs/*.lock, objects/pack/multi-pack-index.lock) are swept when older than an hour, never a
 # younger one. The hook lets the gc go on (exit 0), so a stale gc.pid.lock would make it fail with 128 (git dies on a lock file that exists). The gc packs the blobs: the last case that needs them.
@@ -1798,6 +1810,16 @@ wait_for "$RDSK/log" 'command took' 400
 env ACTION=stop ROOT="$W/root" RUN_ID="$RSK" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RSK.out" 2>&1
 wait_for "$RDSK/exit" '^[0-9]+$' 300
 check "command ended then stop (Q4T L1): a stop that is not by hand after the command ended on its own with 0: exit 0 (no infra), not 3" bash -c "grep -qx 0 '$RDSK/exit' && [ ! -s '$RDSK/infra' ]"
+# 15h2 (Q9t 2). As 12f2: the command ends on its own with 0 while the first heartbeat round stalls in its tick (hook), and the round writes `limit` AFTER the exit (here by hand, while the runner is held after the
+# command); a stop that is not by hand then must not read that file as the run's own end: exit 0, no infra (on_stop checks the command's own code before `hung` / `limit`, as the main flow).
+RQL=20261216-090001-a9f1; RDQL="$W/root/run/$RQL"
+start_with "$RQL" ql1 "bash -c 'i=0; while [ ! -d \"\$1/ulock\" ] && [ \$i -lt 300 ]; do sleep 0.1; i=\$((i + 1)); done' x '$RDQL'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_POLL_LIMIT=300\nJOB_TEST_DELAY_IN_TICK_MS=3000\nJOB_TEST_DELAY_AFTER_RUN_MS=30000')"
+wait_for "$RDQL/log" 'command took' 600
+printf 'time limit 5 s' > "$RDQL/limit"
+check "limit after the exit (Q9t 2): the command ended with 0 on its own, a limit file came after, the runner is held (no exit file yet)" bash -c "grep -q 'exit 0' '$RDQL/log' && [ -f '$RDQL/limit' ] && [ ! -f '$RDQL/exit' ]"
+env ACTION=stop ROOT="$W/root" RUN_ID="$RQL" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RQL.out" 2>&1
+wait_for "$RDQL/exit" '^[0-9]+$' 300
+check "limit after the exit (Q9t 2): a stop that is not by hand: exit 0 and no infra, not 124 'time limit' (exit [$(cat "$RDQL/exit" 2>/dev/null)] infra [$(cat "$RDQL/infra" 2>/dev/null)])" bash -c "grep -qx 0 '$RDQL/exit' && [ ! -s '$RDQL/infra' ] && grep -q 'stopped after the command ended (exit 0)' '$RDQL/log'"
 
 # 15m (Q6T L1). A stop that is not by hand lands after the command ended on its own but before the classification (the file is written, no TERM yet): the classification records `stopped by -Stop`, then
 # on_stop restores the command's 0: the run ends exit 0 with no infra and a result whose reason is empty (not a retry, not a 124 by a poller bound).
@@ -1817,10 +1839,13 @@ wait_for "$RDSN/exit" '^[0-9]+$' 300
 check "hand stop after a natural exit (Q6T): exit 130 'stopped by hand', not the command's 0" bash -c "grep -qx 130 '$RDSN/exit' && grep -q 'stopped by hand' '$RDSN/infra'"
 
 # 15i (Q4T N1). time_left counts the caller's clock, which starts before the ssh handshake (up to 8 s): MQ_CALL_SEC less the shell's seconds less 10, at most its own bound, never below 0.
-eval "$(sed -n '/^time_left() {/,/^}/p' "$REMOTE_DIR/agent.sh")"
-check "time_left (Q4T N1): no caller timeout: the step's own bound" bash -c "$(declare -f time_left); unset MQ_CALL_SEC; [ \"\$(time_left 40)\" = 40 ]"
-check "time_left (Q4T N1): a 60 s caller at second 0 has 50 s left (10 s margin), a bound of 40 stays 40" bash -c "$(declare -f time_left); MQ_CALL_SEC=60; SECONDS=0; [ \"\$(time_left 100)\" = 50 ] && [ \"\$(time_left 40)\" = 40 ]"
-check "time_left (Q4T N1): at second 45 of a 60 s caller 5 s are left; at second 55 nothing (0, never negative)" bash -c "$(declare -f time_left); MQ_CALL_SEC=60; SECONDS=45; [ \"\$(time_left 40)\" = 5 ] && SECONDS=55 && [ \"\$(time_left 40)\" = 0 ]"
+eval "$(sed -n '/^mono_perl() {/p; /^elapsed() {/,/^}/p; /^time_left() {/,/^}/p' "$REMOTE_DIR/agent.sh")"
+# (MONO0 empty = no perl reading: `elapsed` is bash's $SECONDS, which these cases set)
+check "time_left (Q4T N1): no caller timeout: the step's own bound" bash -c "$(declare -f time_left elapsed mono_perl); MONO0=; unset MQ_CALL_SEC; [ \"\$(time_left 40)\" = 40 ]"
+check "time_left (Q4T N1): a 60 s caller at second 0 has 50 s left (10 s margin), a bound of 40 stays 40" bash -c "$(declare -f time_left elapsed mono_perl); MONO0=; MQ_CALL_SEC=60; SECONDS=0; [ \"\$(time_left 100)\" = 50 ] && [ \"\$(time_left 40)\" = 40 ]"
+check "time_left (Q4T N1): at second 45 of a 60 s caller 5 s are left; at second 55 nothing (0, never negative)" bash -c "$(declare -f time_left elapsed mono_perl); MONO0=; MQ_CALL_SEC=60; SECONDS=45; [ \"\$(time_left 40)\" = 5 ] && SECONDS=55 && [ \"\$(time_left 40)\" = 0 ]"
+# Q9t 1: with perl's reading (MONO0 = the monotonic second the agent started at) a step of $SECONDS changes nothing: a 60 s caller 3 s in has 47 s left whatever $SECONDS says
+check "elapsed (Q9t 1): with a perl reading the seconds come from it: a step of \$SECONDS 30 s each way does not move time_left" bash -c "$(declare -f time_left elapsed mono_perl); MONO0=\$(( \$(mono_perl) - 3 )); MQ_CALL_SEC=60; a=\$(time_left 100); SECONDS=\$((SECONDS - 30)); b=\$(time_left 100); SECONDS=\$((SECONDS + 60)); c=\$(time_left 100); [ \"\$a\" -ge 46 ] && [ \"\$a\" -le 47 ] && [ \"\$b\" -ge \$((a - 1)) ] && [ \"\$b\" -le \$((a + 1)) ] && [ \"\$c\" -ge \$((a - 1)) ] && [ \"\$c\" -le \$((a + 1)) ]"
 
 # 15d (N4, Q3T 2). The ref deletion of a `stop` has only the time its call has left before the CALLER gives up (MQ_CALL_SEC, SECONDS), not before its watchdog (20 s later): a hook that never ends
 # cost it 30 s on top of the 40 s wait. Here the caller's timeout is 15 s and the watchdog's 35 s: the batch is given what is left (15 - 10 = 5 s at most), is ended with the hook, and the call answers within 15 s.
