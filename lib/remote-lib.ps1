@@ -166,7 +166,8 @@ function Get-AgentScript($m, [string]$action, [System.Collections.IDictionary]$v
     # 1800 s) with it, and a healthy call of that code must not be stopped by a new session.
     if ($m.Os -eq 'windows' -and $action -in 'prepare', 'probe') {
         $v['BootShort'] = Get-BootB64 $false
-        $v['BootLong'] = (Get-BootB64 $true), (Get-BootB64 $false $script:BootReadMs $true) -join '|'
+        # (the plain bootstraps of before the gzip one, short and long, are judged by the long limit too, for the same reason: a session on the older code still makes them)
+        $v['BootLong'] = (Get-BootB64 $true), (Get-BootB64 $true $script:BootReadMs $false $true), (Get-BootB64 $false $script:BootReadMs $false $true), (Get-BootB64 $false $script:BootReadMs $true) -join '|'
         $v['StaleShortSec'] = $script:StaleShortSec; $v['StaleLongSec'] = $script:StaleLongSec
         # test hooks: bootstraps of the test's own (a production call never matches them), so that a test never stops another session's call
         $tb = Get-TestHook 'BOOT_B64'; if ($tb) { $v['BootShort'] = $tb; $v['BootLong'] = '' }
@@ -281,16 +282,48 @@ $script:StaleLongSec = 2400      # a leftover of a long call (prune: 1800 s + ma
 # The Windows bootstrap: reads the real script from stdin (no length limit: cmd.exe stops at 8191 characters; no quoting). The text is a
 # constant per kind (the cleanup recognises a leftover by it); `long` only differs by a trailing comment. Legacy = the unbounded read of
 # before 2026-12-13: old leftovers carry it, and sessions that still run the old code make more.
-function Get-BootText([bool]$long = $false, [int]$readMs = $script:BootReadMs, [bool]$legacy = $false) {
+function Get-BootText([bool]$long = $false, [int]$readMs = $script:BootReadMs, [bool]$legacy = $false, [bool]$plain = $false) {
     if ($legacy) { return '$ProgressPreference=''SilentlyContinue'';$ErrorActionPreference=''Stop'';Invoke-Expression ([Console]::In.ReadToEnd())' }
     # The script ends with a NUL byte (Invoke-RemoteText): the read stops there and does not wait for the end of stdin, which a stalled sshd
     # session has been seen not to deliver (2026-12-13: a call 33 s in the read although the client had written everything and closed).
-    '$ProgressPreference=''SilentlyContinue'';$ErrorActionPreference=''Stop'';$rcS=[Console]::OpenStandardInput();$rcM=New-Object IO.MemoryStream;$rcB=New-Object byte[] 65536;$rcT=[Diagnostics.Stopwatch]::StartNew();' +
+    $head = '$ProgressPreference=''SilentlyContinue'';$ErrorActionPreference=''Stop'';$rcS=[Console]::OpenStandardInput();$rcM=New-Object IO.MemoryStream;$rcB=New-Object byte[] 65536;$rcT=[Diagnostics.Stopwatch]::StartNew();' +
     "while(`$true){`$rcR=`$rcS.ReadAsync(`$rcB,0,65536);`$rcW=$readMs-[int]`$rcT.ElapsedMilliseconds;if(`$rcW -lt 1 -or -not `$rcR.Wait(`$rcW)){[Console]::Error.WriteLine('rc: no script on stdin within $($readMs / 1000) s');[Environment]::Exit(255)};`$rcN=`$rcR.Result;if(`$rcN -lt 1){break};`$rcM.Write(`$rcB,0,`$rcN);if(`$rcB[`$rcN-1] -eq 0){break}};" +
-    '$rcA=$rcM.ToArray();$rcL=$rcA.Length;if($rcL -gt 0 -and $rcA[$rcL-1] -eq 0){$rcL--};' +
-    'Invoke-Expression ([Text.Encoding]::UTF8.GetString($rcA,0,$rcL))' + $(if ($long) { ';#long' } else { '' })
+    '$rcA=$rcM.ToArray();$rcL=$rcA.Length;if($rcL -gt 0 -and $rcA[$rcL-1] -eq 0){$rcL--};'
+    $tail = $(if ($long) { ';#long' } else { '' })
+    # plain = the bootstrap of before 2026-12-17: the script itself on stdin (~70 KB a call, which a laptop's sshd stalled on). Kept for the leftover list only (Get-AgentScript).
+    if ($plain) { return $head + 'Invoke-Expression ([Text.Encoding]::UTF8.GetString($rcA,0,$rcL))' + $tail }
+    # The script travels as base64 of its gzip (ConvertTo-CallBytes): about a quarter of the bytes.
+    $head + '$rcZ=New-Object IO.Compression.GZipStream((New-Object IO.MemoryStream(,[Convert]::FromBase64String([Text.Encoding]::ASCII.GetString($rcA,0,$rcL)))),[IO.Compression.CompressionMode]::Decompress);$rcO=New-Object IO.MemoryStream;$rcZ.CopyTo($rcO);' +
+    'Invoke-Expression ([Text.Encoding]::UTF8.GetString($rcO.ToArray()))' + $tail
 }
-function Get-BootB64([bool]$long = $false, [int]$readMs = $script:BootReadMs, [bool]$legacy = $false) { [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-BootText $long $readMs $legacy))) }
+function Get-BootB64([bool]$long = $false, [int]$readMs = $script:BootReadMs, [bool]$legacy = $false, [bool]$plain = $false) { [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-BootText $long $readMs $legacy $plain))) }
+# The text of a PowerShell script without its comments (the parser's own Comment tokens: a `#` inside a string or here-string stays). Every line break stays, so the line numbers of an
+# error on the worker are the file's. A text that does not parse comes back as it was.
+function Remove-ScriptComments([string]$text) {
+    $tok = $null; $err = $null
+    [void][Management.Automation.Language.Parser]::ParseInput($text, [ref]$tok, [ref]$err)
+    if ($err.Count) { return $text }
+    $sb = New-Object Text.StringBuilder $text
+    foreach ($c in @($tok | Where-Object { $_.Kind -eq 'Comment' } | Sort-Object { $_.Extent.StartOffset } -Descending)) {
+        $e = $c.Extent; $t = $e.Text
+        # a block comment keeps its line breaks; a line comment has none
+        [void]$sb.Remove($e.StartOffset, $e.EndOffset - $e.StartOffset).Insert($e.StartOffset, ([string]::new([char]10, ([regex]::Matches($t, "`n")).Count)))
+    }
+    $sb.ToString()
+}
+# What goes on a call's stdin. Windows: base64 of the gzip of the UTF-8 script (comments removed: they are about half of the agent's text and a third of what is sent), then the NUL end mark (the bootstrap's
+# read stops there). Other systems: the script's UTF-8 bytes.
+function ConvertTo-CallBytes($m, [string]$text) {
+    $utf8 = New-Object Text.UTF8Encoding $false
+    if ($m.Os -eq 'windows') { $text = Remove-ScriptComments $text }
+    $raw = $utf8.GetBytes($text)
+    if ($m.Os -ne 'windows') { return , $raw }
+    $ms = New-Object IO.MemoryStream
+    $gz = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionLevel]::Optimal)
+    try { $gz.Write($raw, 0, $raw.Length) } finally { $gz.Dispose() }
+    $b = [Text.Encoding]::ASCII.GetBytes([Convert]::ToBase64String($ms.ToArray())) + [byte]0
+    , $b
+}
 # The macOS call's command line: `mq-call` (the script's first argument, which nothing reads) makes it recognisable by its command line alone, before its script arrived
 $script:MacCallCommand = 'bash -s mq-call'
 function Get-RemoteCommand($m, [bool]$long = $false) {
@@ -354,8 +387,7 @@ function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60) {
     $psi.StandardOutputEncoding = $utf8; $psi.StandardErrorEncoding = $utf8
     $p = New-Object Diagnostics.Process; $p.StartInfo = $psi
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $bytes = $utf8.GetBytes($text)
-    if ($m.Os -eq 'windows') { $bytes += [byte]0 }     # the bootstrap's end mark (see Get-BootText)
+    $bytes = ConvertTo-CallBytes $m $text
     try { [void]$p.Start() } catch { return [pscustomobject]@{ Code = 255; Out = ''; Err = $_.Exception.Message; Secs = 0; Bytes = $bytes.Length } }
     $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
     # The write of the script is inside the timeout too: a child that never reads its stdin (a stalled ssh, a full pipe) would block a synchronous write for ever. The write is

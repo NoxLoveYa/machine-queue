@@ -79,6 +79,8 @@ function Get-RunnerState([string]$text, [string]$rd) {
     $i = Get-PidInfo $text
     if (-not $i.Id -or -not (Get-Process -Id $i.Id -ErrorAction SilentlyContinue)) { return 'gone' }
     if ($i.Start -le 0) { return 'gone' }
+    # test hook: from the N-th reading on (while the pid lives) the process list cannot be read
+    if ($TestStateUnknownFrom) { $script:StateReads++; if ($script:StateReads -ge [int]$TestStateUnknownFrom) { return 'unknown' } }
     $now = Get-StartTicks $i.Id
     if ($now -lt 0) { return 'unknown' }
     if ($now -eq 0 -or -not (Test-SameStart $now $i.Start)) { return 'gone' }
@@ -89,26 +91,35 @@ function Get-RunnerState([string]$text, [string]$rd) {
 }
 # A run file the runner reads or writes too (`polled`, `stop`): its reader may hold it for an instant and the share mode refuses this writer, so the write is tried again for up to 2 s.
 # A run file a reader must never see empty (`stop`): -Atomic writes a per-process temp and renames it over the file (the retry covers the rename too).
-function Write-RunFile([string]$path, [string]$text, [switch]$Atomic) {
+# -NoReplace (with -Atomic): a file that stands stays (a plain `stop` never replaces a `hand` one; the move throws when the target exists, and that is the answer).
+function Write-RunFile([string]$path, [string]$text, [switch]$Atomic, [switch]$NoReplace) {
     for ($i = 0; ; $i++) {
         try {
-            if ($Atomic) { $tmp = "$path.$PID.tmp"; [IO.File]::WriteAllText($tmp, $text); Move-Item -Force -LiteralPath $tmp -Destination $path } else { [IO.File]::WriteAllText($path, $text) }
+            if ($Atomic) {
+                $tmp = "$path.$PID.tmp"; [IO.File]::WriteAllText($tmp, $text)
+                if ($NoReplace) {
+                    try { [IO.File]::Move($tmp, $path) } catch [IO.IOException] { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } else { throw } }
+                } else { Move-Item -Force -LiteralPath $tmp -Destination $path }
+            } else { [IO.File]::WriteAllText($path, $text) }
             return
         } catch [IO.IOException] { if ($i -ge 20) { throw }; Start-Sleep -Milliseconds 100 }
     }
 }
 # One line appended to a run's `log`, which the runner and an agent `poll` hold open too: a failed append loses the line, never the call (a bare Add-Content throws "being used by another process").
 function Add-RunLog([string]$path, [string]$line) {
-    try { $f = New-Object IO.FileStream($path, 'Append', 'Write', 'ReadWrite'); try { $b = (New-Object Text.UTF8Encoding $false).GetBytes("$line`n"); $f.Write($b, 0, $b.Length) } finally { $f.Dispose() } } catch { }
+    # AppendData only: the OS puts every write at the end of the file whatever another writer (the runner's own log stream) has written meanwhile
+    try { $f = New-Object IO.FileStream($path, 'Append', [Security.AccessControl.FileSystemRights]::AppendData, 'ReadWrite', 4096, 'None'); try { $b = (New-Object Text.UTF8Encoding $false).GetBytes("$line`n"); $f.Write($b, 0, $b.Length) } finally { $f.Dispose() } } catch { }
 }
 # `exit` appears whole (rename) and only once; `infra` (why the infrastructure, not the command, ended the run) comes first. Two closers of one dead run may meet here: each renames
-# its own temp, and the one that fails after the other's `exit` stands returns quietly.
+# its own temp WITHOUT replacing (Move-Item -Force silently replaced a standing `exit`, 0 became 3), and the one that fails after the other's `exit` stands returns quietly.
 function Write-Exit([string]$rd, [int]$code, [string]$infra) {
     if (Test-Path "$rd\exit") { return }
     $tmp = "$rd\exit.$PID.tmp"
     try {
         if ($infra) { Write-RunFile "$rd\infra" $infra }
-        [IO.File]::WriteAllText($tmp, "$code"); Move-Item -Force -LiteralPath $tmp -Destination "$rd\exit"
+        [IO.File]::WriteAllText($tmp, "$code")
+        if ($TestExitFirst) { [IO.File]::WriteAllText("$rd\exit", "$TestExitFirst") }      # test hook: another closer's `exit` appears between the check above and the rename
+        [IO.File]::Move($tmp, "$rd\exit")
     } catch {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         if (Test-Path "$rd\exit") { return }
@@ -543,7 +554,7 @@ switch ($Action) {
             $w = Wait-RunnerPid 40
             if (-not $w) {
                 # `stop` first: a runner that starts after this (the task is only late) sees it before it does any work and ends; then the task goes
-                try { Write-RunFile "$rd\stop" 'stop' -Atomic } catch { }
+                try { Write-RunFile "$rd\stop" 'stop' -Atomic -NoReplace } catch { }
                 try { Stop-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue } catch { }
                 try { Unregister-ScheduledTask -TaskName $tn -Confirm:$false } catch { }
                 Out-Line 'RC-FAIL the runner did not start in the logged-on session within 40 s (is the user logged on?)'; exit 3
@@ -610,7 +621,8 @@ switch ($Action) {
         # `Why` = hand: a person ran `mq remote -Stop`. The run then ends with exit 130, not 3: a stop by hand is not infrastructure, the queue does
         # not retry it. The follower's own limit stop and every internal stop send no Why and stay exit 3.
         $hand = ("$Why" -eq 'hand')
-        Write-RunFile "$rd\stop" $(if ($hand) { 'hand' } else { 'stop' }) -Atomic      # whole at once: a runner reading in between must not see `stop` empty (a hand stop read as a plain one)
+        # whole at once: a runner reading in between must not see `stop` empty (a hand stop read as a plain one). A plain stop never replaces a standing one (a `hand` stays `hand`).
+        if ($hand) { Write-RunFile "$rd\stop" 'hand' -Atomic } else { Write-RunFile "$rd\stop" 'stop' -Atomic -NoReplace }
         $st = Get-RunnerState $pt $rd
         if ($st -eq 'unknown') {
             # The pid lives and the process list does not tell whose it is: it may be the runner. Close nothing, kill nothing, free no lock.
@@ -622,7 +634,20 @@ switch ($Action) {
             $waitMs = Get-RefMs 12000      # (12 s, or what the caller's timeout leaves)
             for ($i = 0; $i * 500 -lt $waitMs -and -not (Test-Path "$rd\exit"); $i++) { Start-Sleep -Milliseconds 500 }
             if (-not (Test-Path "$rd\exit")) {
-                if ((Get-RunnerState $pt $rd) -eq 'live') { Stop-Process -Id $rid -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }   # its job objects close with it and take the command's tree, or the sync's git calls, down
+                # ONE more reading, and only a proof lets the run be closed: `unknown` (the process list did not answer under load) may be a runner that lives, and closing then frees its locks
+                # for the next run while it still writes into the same folder. `gone` = it ended meanwhile: closed below as a dead runner's run.
+                $st2 = Get-RunnerState $pt $rd
+                if ($st2 -eq 'unknown') {
+                    Out-Line "RC-FAIL cannot read the start time of pid $rid (CIM) after the wait: -Stop proves nothing; the run is left alone, 'stop' is written"; exit 3
+                }
+                if ($st2 -eq 'live') {
+                    Stop-Process -Id $rid -Force -ErrorAction SilentlyContinue      # its job objects close with it and take the command's tree, or the sync's git calls, down
+                    # the pid must be gone (or another process's) before anything is freed: a runner that survived the kill still owns its locks
+                    $gone = $false
+                    for ($i = 0; $i -lt 20; $i++) { if ((Get-RunnerState $pt $rd) -eq 'gone') { $gone = $true; break }; Start-Sleep -Milliseconds 250 }
+                    if (-not $gone) { Out-Line "RC-FAIL the runner (pid $rid) is still there after the kill: the run is left alone, 'stop' is written"; exit 3 }
+                    Start-Sleep -Seconds 1      # its job objects close with it
+                }
                 Remove-RunLocks $rd $pt
                 Add-RunLog "$rd\log" 'remote: the runner did not answer -Stop; ended by pid'
                 Close-Run $rd 'stopped by hand: -Stop (the runner was ended by pid)' 'stopped by -Stop (the runner was ended by pid)'

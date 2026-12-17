@@ -283,7 +283,27 @@ $frozen = @{
     Read3  = 'JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwBpAGwAZQBuAHQAbAB5AEMAbwBuAHQAaQBuAHUAZQAnADsAJABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJAByAGMAUwA9AFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABJAG4AcAB1AHQAKAApADsAJAByAGMATQA9AE4AZQB3AC0ATwBiAGoAZQBjAHQAIABJAE8ALgBNAGUAbQBvAHIAeQBTAHQAcgBlAGEAbQA7ACQAcgBjAEIAPQBOAGUAdwAtAE8AYgBqAGUAYwB0ACAAYgB5AHQAZQBbAF0AIAA2ADUANQAzADYAOwAkAHIAYwBUAD0AWwBEAGkAYQBnAG4AbwBzAHQAaQBjAHMALgBTAHQAbwBwAHcAYQB0AGMAaABdADoAOgBTAHQAYQByAHQATgBlAHcAKAApADsAdwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAkAHIAYwBSAD0AJAByAGMAUwAuAFIAZQBhAGQAQQBzAHkAbgBjACgAJAByAGMAQgAsADAALAA2ADUANQAzADYAKQA7ACQAcgBjAFcAPQAzADAAMAAwAC0AWwBpAG4AdABdACQAcgBjAFQALgBFAGwAYQBwAHMAZQBkAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzADsAaQBmACgAJAByAGMAVwAgAC0AbAB0ACAAMQAgAC0AbwByACAALQBuAG8AdAAgACQAcgBjAFIALgBXAGEAaQB0ACgAJAByAGMAVwApACkAewBbAEMAbwBuAHMAbwBsAGUAXQA6ADoARQByAHIAbwByAC4AVwByAGkAdABlAEwAaQBuAGUAKAAnAHIAYwA6ACAAbgBvACAAcwBjAHIAaQBwAHQAIABvAG4AIABzAHQAZABpAG4AIAB3AGkAdABoAGkAbgAgADMAIABzACcAKQA7AFsARQBuAHYAaQByAG8AbgBtAGUAbgB0AF0AOgA6AEUAeABpAHQAKAAyADUANQApAH0AOwAkAHIAYwBOAD0AJAByAGMAUgAuAFIAZQBzAHUAbAB0ADsAaQBmACgAJAByAGMATgAgAC0AbAB0ACAAMQApAHsAYgByAGUAYQBrAH0AOwAkAHIAYwBNAC4AVwByAGkAdABlACgAJAByAGMAQgAsADAALAAkAHIAYwBOACkAOwBpAGYAKAAkAHIAYwBCAFsAJAByAGMATgAtADEAXQAgAC0AZQBxACAAMAApAHsAYgByAGUAYQBrAH0AfQA7ACQAcgBjAEEAPQAkAHIAYwBNAC4AVABvAEEAcgByAGEAeQAoACkAOwAkAHIAYwBMAD0AJAByAGMAQQAuAEwAZQBuAGcAdABoADsAaQBmACgAJAByAGMATAAgAC0AZwB0ACAAMAAgAC0AYQBuAGQAIAAkAHIAYwBBAFsAJAByAGMATAAtADEAXQAgAC0AZQBxACAAMAApAHsAJAByAGMATAAtAC0AfQA7AEkAbgB2AG8AawBlAC0ARQB4AHAAcgBlAHMAcwBpAG8AbgAgACgAWwBUAGUAeAB0AC4ARQBuAGMAbwBkAGkAbgBnAF0AOgA6AFUAVABGADgALgBHAGUAdABTAHQAcgBpAG4AZwAoACQAcgBjAEEALAAwACwAJAByAGMATAApACkA'
 }
 Check 'bootstrap: the base64 of the short, the long, the legacy and the 3 s bootstrap are the extraction base''s, byte for byte (frozen)' (
-    (Get-BootB64 $false) -ceq $frozen.Short -and (Get-BootB64 $true) -ceq $frozen.Long -and (Get-BootB64 $false 30000 $true) -ceq $frozen.Legacy -and (Get-BootB64 $false 3000) -ceq $frozen.Read3)
+    (Get-BootB64 $false 30000 $false $true) -ceq $frozen.Short -and (Get-BootB64 $true 30000 $false $true) -ceq $frozen.Long -and (Get-BootB64 $false 30000 $true) -ceq $frozen.Legacy -and (Get-BootB64 $false 3000 $false $true) -ceq $frozen.Read3)
+# Q13t: the script travels as base64 of its gzip (a Windows poll shipped ~70 KB, which a laptop's sshd stalled on); the bootstrap of that is a new text, the frozen ones above are its legacy list
+Check 'bootstrap (Q13t): the gzip bootstrap is a text of its own (not the frozen one), decompresses and has the same bounded read and end mark' (
+    $boot -match 'GZipStream' -and $boot -match 'Decompress' -and (Get-BootB64 $false) -cne $frozen.Short -and (Get-BootB64 $true) -cne $frozen.Long -and $boot -match '=30000-' -and $boot -match 'Exit\(255\)' -and $boot -match '-eq 0\)\{break\}')
+$gzPoll = Get-AgentScript $a 'poll' ([ordered]@{ RunId = '20261215-130040-ff01'; Offset = '0' })
+$gzText = (Get-WatchdogText $a 80) + $gzPoll
+$gzWire = ConvertTo-CallBytes $a $gzText
+$gzPlain = (New-Object Text.UTF8Encoding $false).GetByteCount($gzText) + 1
+$gzBack = $null
+if ($gzWire[$gzWire.Length - 1] -eq 0) {
+    $ms = New-Object IO.MemoryStream (, [Convert]::FromBase64String([Text.Encoding]::ASCII.GetString($gzWire, 0, $gzWire.Length - 1)))
+    $z = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionMode]::Decompress); $o = New-Object IO.MemoryStream; $z.CopyTo($o); $gzBack = [Text.Encoding]::UTF8.GetString($o.ToArray())
+}
+$gzStripped = Remove-ScriptComments $gzText
+$gzTok = $null; $gzErr = $null; [void][Management.Automation.Language.Parser]::ParseInput($gzBack, [ref]$gzTok, [ref]$gzErr)
+Check "call bytes (Q13t): a Windows poll's stdin is base64 of the gzip, one NUL at the end and none inside, and decompresses to the script without its comments ($gzPlain bytes before, $($gzWire.Length) after)" ($gzBack -ceq $gzStripped -and @($gzWire | Where-Object { $_ -eq 0 }).Count -eq 1 -and $gzWire.Length -lt $gzPlain / 3)
+Check 'call bytes (Q13t): the stripped script parses, has no comment left, keeps every line break (error line numbers stay the file''s) and its strings keep a `#`' (
+    $gzErr.Count -eq 0 -and @($gzTok | Where-Object { $_.Kind -eq 'Comment' }).Count -eq 0 -and ($gzBack.Split("`n").Count -eq $gzText.Split("`n").Count) -and
+    (Remove-ScriptComments "`$a = 'x # not a comment' # a comment`n<# block`nspans #>`n`$b = @'`n# in a here-string`n'@`n") -ceq "`$a = 'x # not a comment' `n`n`n`$b = @'`n# in a here-string`n'@`n")
+$gzMac = ConvertTo-CallBytes $b "echo hi`n"
+Check 'call bytes (Q13t): a macOS call is the script''s UTF-8 bytes, nothing added' ([Text.Encoding]::UTF8.GetString($gzMac) -ceq "echo hi`n")
 Check 'bootstrap: the text names no prefix and no project (it is the same for every project, so a leftover is found by it)' ($boot -notmatch 'mq|MQ_')
 Check 'ssh call: a call with a timeout over 480 s uses the long bootstrap' ((Get-CallArgs $a $true).Args -ne (Get-CallArgs $a).Args -and (Get-CallArgs $a $true).Args -like '*-EncodedCommand*')
 foreach ($os in $a, $b) {
@@ -294,7 +314,8 @@ foreach ($os in $a, $b) {
 }
 $pre = Get-AgentScript $a 'prepare' ([ordered]@{ Interactive = 0 })
 $legacyB = [regex]::Escape((Get-BootB64 $false 30000 $true)); $curB = [regex]::Escape((Get-BootB64 $false)); $longB = [regex]::Escape((Get-BootB64 $true))
-Check 'agent prepare (Windows): BootShort is the current bootstrap; the long one and the unbounded one of before (healthy calls of old code last long) are judged by the long limit; poll carries none' ($pre -match "(?m)^\`$BootShort = '$curB'\r?$" -and $pre -match "(?m)^\`$BootLong = '$longB\|$legacyB'\r?$" -and $pre -match 'StaleShortSec = 600' -and $pre -match 'StaleLongSec = 2400' -and (Get-AgentScript $a 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })) -notmatch '\$BootShort = ')
+$plainShortB = [regex]::Escape((Get-BootB64 $false 30000 $false $true)); $plainLongB = [regex]::Escape((Get-BootB64 $true 30000 $false $true))
+Check 'agent prepare (Windows): BootShort is the current bootstrap; the long one, the plain (no gzip) ones and the unbounded one of before (healthy calls of old code last long) are judged by the long limit; poll carries none' ($pre -match "(?m)^\`$BootShort = '$curB'\r?$" -and $pre -match "(?m)^\`$BootLong = '$longB\|$plainLongB\|$plainShortB\|$legacyB'\r?$" -and $pre -match 'StaleShortSec = 600' -and $pre -match 'StaleLongSec = 2400' -and (Get-AgentScript $a 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })) -notmatch '\$BootShort = ')
 $preMac = Get-AgentScript $b 'prepare' ([ordered]@{})
 Check 'agent prepare (macOS): the command to recognise (bash -s mq-call) and the long limit; poll carries none' ($preMac -match "(?m)^BOOT_CMD='bash -s mq-call'$" -and $preMac -match '(?m)^STALE_LONG_SEC=2400$' -and (Get-AgentScript $b 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })) -notmatch 'BOOT_CMD=')
 $threw = ''; try { [void](Invoke-RemoteText $a "Write-Output 'a$([char]0)b'" 5) } catch { $threw = "$_" }
@@ -464,5 +485,70 @@ Check 'plan (Windows): prepare, push forms, Win32_Process.Create, slots, leftove
 Check 'plan (macOS): scp push, nohup caffeinate, LF job file, the command' ($pmac -match 'bld-b:mq/repo\.git' -and $pmac -match 'nohup caffeinate -i' -and $pmac -match "JOB_CMD=\('cargo' 'xwin' 'check'\)" -and $pmac -match '~/mq/wt/wt1')
 $pper = (Format-Plan $a 'wt1' ('a' * 40) '20261214-120000-ab12' @('x') '' '' '' 'per-run') -join "`n"
 Check 'plan: the push goes to the run''s own ref, the commit is in the job file, and a per-run checkout shows its folder <key>@<n>' ($pwin -match 'refs/heads/wip-run/r1' -and $pper -match 'refs/heads/wip-run/20261214-120000-ab12' -and $pper -match '"commit":\s+"a{40}"' -and $pper -match '"checkout":\s+"per-run"' -and $pper -match [regex]::Escape('C:\mq\wt\wt1@<n>') -and $pwin -notmatch '@<n>')
+
+# ---- the shared run files (Q13t): the agent's and the runner's own functions, cut out of the scripts and run on a scratch folder ----
+function Get-FunctionText([string]$file, [string[]]$names) {
+    $ast = [Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$null)
+    (($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $names -contains $n.Name }, $true) | ForEach-Object { $_.Extent.Text }) -join "`n")
+}
+$agentPs = Join-Path $repo 'remote\agent.ps1'; $runnerFile = Join-Path $repo 'remote\runner.ps1'
+function New-ScratchRun { $d = Join-Path $work ('q13t-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)); New-Item -ItemType Directory $d | Out-Null; $d }
+function Read-Plain([string]$p) { try { [IO.File]::ReadAllText($p) } catch { '<none>' } }
+# 2. two append-mode streams on one log (the runner's writer and a warning of its watchdog, the agent's Add-RunLog) write at the end each time: no line is written over another
+$d2 = New-ScratchRun
+$r2 = & {
+    $RunDir = $d2; $dir = $d2; $ErrorActionPreference = 'Continue'
+    . ([scriptblock]::Create((Get-FunctionText $runnerFile 'New-LogWriter', 'Write-Warn')))
+    . ([scriptblock]::Create((Get-FunctionText $agentPs 'Add-RunLog')))
+    $w = New-LogWriter; $w.Write("out-1`n"); Write-Warn 'watchdog failed'; $w.Write("out-2`n"); Add-RunLog "$d2\log" 'agent line'; $w.Write("out-3`n"); $w.Dispose()
+    Read-Plain "$d2\log"
+}
+Check "log writers (Q13t 2): a warning and an agent line between the runner's own writes land at the end: no output is overwritten ($(($r2 -replace "`n", '|')))" ($r2 -ceq "out-1`nremote: WARNING: watchdog failed`nout-2`nagent line`nout-3`n")
+# 3. the first `exit` stays: the runner's own (a closer wrote first), the agent's closers (another closer's appears between the check and the rename)
+$d3 = New-ScratchRun
+$r3 = & {
+    $RunDir = $d3; $ErrorActionPreference = 'Continue'
+    . ([scriptblock]::Create((Get-FunctionText $runnerFile 'Write-ExitFile', 'Clear-RunLog', 'New-LogWriter')))
+    [IO.File]::WriteAllText("$d3\exit", '0'); Write-ExitFile 3
+    $kept = Read-Plain "$d3\exit"; Remove-Item "$d3\exit"
+    Write-ExitFile 7
+    @{ Kept = $kept; Fresh = (Read-Plain "$d3\exit"); Tmp = (Test-Path "$d3\exit.tmp") }
+}
+Check "runner exit (Q13t 3): an `exit` a closer wrote first stays ($($r3.Kept)), and without one the runner's code is written ($($r3.Fresh)) with no temp left" ($r3.Kept -eq '0' -and $r3.Fresh -eq '7' -and -not $r3.Tmp)
+$d3b = New-ScratchRun
+$r3b = & {
+    $TestExitFirst = '0'
+    . ([scriptblock]::Create((Get-FunctionText $agentPs 'Write-RunFile', 'Write-Exit')))
+    Write-Exit $d3b 3 'a closer'
+    @{ Exit = (Read-Plain "$d3b\exit"); Left = @(Get-ChildItem $d3b -Filter 'exit.*.tmp').Count }
+}
+Check "agent exit (Q13t 3): a second closer whose rename finds another's `exit` leaves it (exit $($r3b.Exit), not 3) and no temp" ($r3b.Exit -eq '0' -and $r3b.Left -eq 0)
+# 4. a plain `stop` never replaces a `hand` one; a hand stop replaces a plain one
+$d4 = New-ScratchRun
+$r4 = & {
+    . ([scriptblock]::Create((Get-FunctionText $agentPs 'Write-RunFile')))
+    [IO.File]::WriteAllText("$d4\stop", 'hand'); Write-RunFile "$d4\stop" 'stop' -Atomic -NoReplace; $a = Read-Plain "$d4\stop"
+    Remove-Item "$d4\stop"; Write-RunFile "$d4\stop" 'stop' -Atomic -NoReplace; $b = Read-Plain "$d4\stop"
+    Write-RunFile "$d4\stop" 'hand' -Atomic; $c = Read-Plain "$d4\stop"
+    @{ A = $a; B = $b; C = $c; Tmp = @(Get-ChildItem $d4 -Filter 'stop.*.tmp').Count }
+}
+Check "stop file (Q13t 4): a plain stop over a hand one leaves hand ($($r4.A)), over nothing writes stop ($($r4.B)), a hand stop replaces a stop ($($r4.C)), no temp left" ($r4.A -eq 'hand' -and $r4.B -eq 'stop' -and $r4.C -eq 'hand' -and $r4.Tmp -eq 0)
+# 5. under `Continue` a rename that fails (a temp a scanner holds open, no delete share) must not end the function silently: the exit file is written, and no error leaks into the runner's output
+$d5 = New-ScratchRun
+$held = New-Object IO.FileStream("$d5\exit.tmp", 'Create', 'ReadWrite', 'ReadWrite')
+[IO.File]::WriteAllText("$d5\result", 'old')
+$held2 = New-Object IO.FileStream("$d5\result", 'Open', 'Read', 'ReadWrite')      # a reader without the delete share (a scanner): the rename over `result` is refused
+$r5 = $null; $e5 = @()
+try {
+    $e5 = @(& {
+        $RunDir = $d5; $ErrorActionPreference = 'Continue'
+        . ([scriptblock]::Create((Get-FunctionText $runnerFile 'Write-ExitFile', 'Clear-RunLog', 'New-LogWriter', 'Write-Result')))
+        Write-ExitFile 3
+        $script:r5 = Read-Plain "$d5\exit"
+        $script:infraText = 'why'
+        Write-Result 5
+    } 2>&1 | Where-Object { $_ -is [Management.Automation.ErrorRecord] })
+} finally { $held.Dispose(); $held2.Dispose() }
+Check "runner files (Q13t 5): an exit.tmp that cannot be renamed still ends in an `exit` (3, got '$r5'); a result rename that is refused leaks no error record ($($e5.Count)) and leaves the old result ($(Read-Plain "$d5\result"))" ($r5 -eq '3' -and $e5.Count -eq 0 -and (Read-Plain "$d5\result") -eq 'old')
 
 Complete-Tests

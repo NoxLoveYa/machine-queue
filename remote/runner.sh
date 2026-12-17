@@ -83,6 +83,21 @@ put_file() {
   printf %s "$2" > "$1" 2>/dev/null
 }
 state() { testfull && return 1; printf %s "$1" > "$RUNDIR/state" 2>/dev/null; }
+# The run's own `exit`, as put_file writes it, but the FIRST `exit` stays: a closer that found this runner dead (the agent's -Stop, prepare) may have written one, and a rename that replaced it
+# would change a code a poller may have relayed already. The temp is linked in (ln fails when `exit` stands). $1 = the code.
+put_exit() {
+  local t="$RUNDIR/exit.run.tmp" pass
+  for pass in 1 2; do
+    [ -f "$RUNDIR/exit" ] && return 0
+    if ! testfull; then
+      if printf %s "$1" > "$t" 2>/dev/null; then ln "$t" "$RUNDIR/exit" 2>/dev/null || [ -f "$RUNDIR/exit" ] || mv -f "$t" "$RUNDIR/exit" 2>/dev/null; rm -f "$t"; fi
+      [ -f "$RUNDIR/exit" ] && return 0
+      printf %s "$1" > "$RUNDIR/exit" 2>/dev/null && return 0
+    fi
+    [ "$pass" = 1 ] && free_room
+  done
+  [ -f "$RUNDIR/exit" ]
+}
 # What the run ends with, as soon as it is classified and before the work that comes after the command (cleanup, refs): `result` = `<code>\n<infra>`, whole through a rename. When the runner
 # cannot write its own `exit` (killed, or ended by the agent's -Stop) the agent's and the watcher's closers use it instead of a fixed 3 (docs/transport/runner.md). Never fails the run.
 write_result() {
@@ -239,7 +254,7 @@ finish() {
   remove_run_refs
   for d in "${HELD[@]}"; do [ "$(cat "$d/pid" 2>/dev/null)" = "$ME" ] && rm -rf "$d"; done
   state done
-  put_file "$RUNDIR/exit" "$code"
+  put_exit "$code"
   exit "$code"
 }
 on_stop() {
@@ -465,7 +480,9 @@ sample_ps() { [ -n "$JOB_TEST_SAMPLE_PS_FAIL" ] && return 1; lps -axo pid=,ppid=
     if [ ! -f "$RUNDIR/exit" ]; then
       printf %s "$why" > "$RUNDIR/infra" 2>/dev/null
       printf %s done > "$RUNDIR/state" 2>/dev/null
-      printf %s "$ec" > "$RUNDIR/exit.dead" 2>/dev/null && mv -f "$RUNDIR/exit.dead" "$RUNDIR/exit" 2>/dev/null || printf %s "$ec" > "$RUNDIR/exit" 2>/dev/null
+      # (linked in, not renamed over: a closer of the agent may write its `exit` between the test above and here, and the first one stays)
+      if printf %s "$ec" > "$RUNDIR/exit.dead" 2>/dev/null; then ln "$RUNDIR/exit.dead" "$RUNDIR/exit" 2>/dev/null || [ -f "$RUNDIR/exit" ] || mv -f "$RUNDIR/exit.dead" "$RUNDIR/exit" 2>/dev/null; rm -f "$RUNDIR/exit.dead"; fi
+      [ -f "$RUNDIR/exit" ] || printf %s "$ec" > "$RUNDIR/exit" 2>/dev/null
     fi
   fi ) </dev/null >/dev/null 2>&1 &
 

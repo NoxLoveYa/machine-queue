@@ -1990,6 +1990,46 @@ env ACTION=stop ROOT="$W/root" RUN_ID="$RLZ" bash "$REMOTE_DIR/agent.sh" > "$W/s
 wait_for "$RDLZ/exit" '^[0-9]+$' 300
 check "runner (Q5T L1): a stop while the runner is held after the command: on_stop writes result 7 and exit 7" bash -c "grep -qx 7 '$RDLZ/exit' && [ \"\$(sed -n 1p '$RDLZ/result')\" = 7 ]"
 
+# 15l (Q13t 1). A stop whose second reading of the runner's state is `unknown` (ps did not answer under load): the runner may live, so nothing is closed, killed or freed. The runner ignores TERM; the
+# agent waits (cut to 5 s by a 15 s caller), reads again (TEST_STATE_UNKNOWN_FROM=2: the second reading and every later one cannot read the start) and answers RC-FAIL.
+RUK=20261217-090001-f201; RDUK="$W/root/run/$RUK"
+mkrun "$RUK" "x" 10
+bash -c 'trap "" TERM INT HUP; while :; do sleep 1; done' "$RDUK/bin/runner.sh" & UKP=$!; track "$UKP"
+printf '%s %s' "$UKP" "$(pstart_of "$UKP")" > "$RDUK/pid"
+mkdir -p "$W/root/lock/q13t-uk"; printf '%s %s' "$UKP" "$(pstart_of "$UKP")" > "$W/root/lock/q13t-uk/pid"; printf '%s\n' "$W/root/lock/q13t-uk" > "$RDUK/held"
+{ dog 35 15; cat "$REMOTE_DIR/agent.sh"; } | env TEST_STATE_UNKNOWN_FROM=2 ACTION=stop ROOT="$W/root" RUN_ID="$RUK" bash -s > "$W/stop-$RUK.out" 2>&1; UKC=$?
+check "stop, state unknown after the wait (Q13t 1): RC-FAIL and exit 3, no exit file, the lock stands, the runner (pid $UKP) lives, nothing says it was killed (answer: $(head -c 200 "$W/stop-$RUK.out"))" bash -c "[ $UKC -eq 3 ] && grep -q '^RC-FAIL ' '$W/stop-$RUK.out' && ! grep -q RC-STOPPED '$W/stop-$RUK.out' && [ ! -e '$RDUK/exit' ] && [ -d '$W/root/lock/q13t-uk' ] && kill -0 $UKP 2>/dev/null && ! grep -q 'killed by pid' '$RDUK/log'"
+# the same run stopped again with a readable ps is killed and closed as before
+{ dog 35 15; cat "$REMOTE_DIR/agent.sh"; } | env ACTION=stop ROOT="$W/root" RUN_ID="$RUK" bash -s > "$W/stop2-$RUK.out" 2>&1
+check "stop, state unknown after the wait (Q13t 1): a second stop that can read ps kills the runner, frees the lock and closes the run (exit 3)" bash -c "grep -q '^RC-STOPPED' '$W/stop2-$RUK.out' && ! kill -0 $UKP 2>/dev/null && [ ! -e '$W/root/lock/q13t-uk' ] && grep -qx 3 '$RDUK/exit'"
+# Q13t 4: a plain stop never replaces a stop file that says hand (the run ends 130); concurrent stops leave no temp
+RUH=20261217-090002-f202; mkrun "$RUH" "$DEADPID 123" 10 ""; printf hand > "$W/root/run/$RUH/stop"
+env ACTION=stop ROOT="$W/root" RUN_ID="$RUH" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RUH.out" 2>&1
+check "stop file (Q13t 4): a plain stop of a run whose stop file says hand leaves hand and the run ends 130, stopped by hand" bash -c "[ \"\$(cat '$W/root/run/$RUH/stop')\" = hand ] && grep -qx 130 '$W/root/run/$RUH/exit' && grep -q 'stopped by hand' '$W/root/run/$RUH/infra' && ! ls '$W/root/run/$RUH' | grep -q 'stop\..*tmp'"
+RUI=20261217-090003-f203; mkrun "$RUI" "$DEADPID 123" 10 ""
+WP=
+for k in 1 2 3 4; do
+  WA=; [ $((k % 2)) -eq 1 ] && WA=WHY=hand
+  env ACTION=stop ROOT="$W/root" RUN_ID="$RUI" $WA bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RUI-$k.out" 2>&1 & track "$!"; WP="$WP $!"
+done; wait $WP
+check "stop file (Q13t 4): four concurrent stops (two by hand) leave a whole stop file and no temp (stop: $(cat "$W/root/run/$RUI/stop"))" bash -c "grep -Eqx 'stop|hand' '$W/root/run/$RUI/stop' && ! ls '$W/root/run/$RUI' | grep -q 'stop\..*tmp' && [ -s '$W/root/run/$RUI/exit' ]"
+# Q13t 3: the first `exit` stays: a closer whose link meets another closer's exit (the hook writes it between the check and the link) leaves it, and no temp is left
+RUE=20261217-090004-f204; mkrun "$RUE" "$DEADPID 123" 10 ""
+env ACTION=stop TEST_EXIT_FIRST=0 ROOT="$W/root" RUN_ID="$RUE" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$RUE.out" 2>&1
+check "exit file (Q13t 3): a closer that meets another closer's exit 0 leaves it (exit $(cat "$W/root/run/$RUE/exit" 2>/dev/null), not 3) and no temp is left" bash -c "grep -qx 0 '$W/root/run/$RUE/exit' && ! ls '$W/root/run/$RUE' | grep -q 'exit\..*tmp'"
+# the runner's own exit (put_exit, cut out of runner.sh): a standing exit stays, without one the code is written, no temp is left, and a full disk (testfull) still ends in an exit
+PE="$ROOT_TMP/q13t-putexit"; mkdir -p "$PE"
+PE_OUT="$(RUNDIR="$PE" bash -c "
+testfull() { [ -f \"\$RUNDIR/testfull\" ]; }
+free_room() { : > \"\$RUNDIR/log\" 2>/dev/null; rm -f \"\$RUNDIR/testfull\"; }
+eval \"\$(sed -n '/^put_exit() {/,/^}/p' '$REMOTE_DIR/runner.sh')\"
+printf 0 > \"\$RUNDIR/exit\"; put_exit 3; a=\$(cat \"\$RUNDIR/exit\"); rm \"\$RUNDIR/exit\"
+put_exit 7; b=\$(cat \"\$RUNDIR/exit\"); rm \"\$RUNDIR/exit\"
+touch \"\$RUNDIR/testfull\"; put_exit 9; c=\$(cat \"\$RUNDIR/exit\")
+echo \"\$a \$b \$c \$(ls \"\$RUNDIR\" | grep -c tmp)\"
+" 2>&1)"
+check "runner exit (Q13t 3): put_exit keeps a standing exit (0), writes its own code without one (7), still writes it on a full disk (9), leaves no temp ($PE_OUT)" [ "$PE_OUT" = "0 7 9 0" ]
+
 # ---- the end: nothing this test started outlives it ----
 # every tracked process is ended (TERM, a bounded wait, KILL), then: no tracked pid lives, no process of this test's own process group is left (its descendants and orphans: a `sleep 300`
 # of a stub runner is one), and no process names this test's own folder or markers.

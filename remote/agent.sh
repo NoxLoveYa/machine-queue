@@ -81,6 +81,7 @@ runner_state() {
   [ "$1" != "$p" ] || return 1
   now="$(pstart "$p")"
   [ -n "$TEST_CIM_UNREADABLE" ] && now=      # test hook: the process list cannot be read
+  if [ -n "$TEST_STATE_UNKNOWN_FROM" ]; then STATE_READS=$((STATE_READS + 1)); [ "$STATE_READS" -ge "$TEST_STATE_UNKNOWN_FROM" ] && now=; fi      # test hook: from the N-th reading on (the pid lives) ps does not answer
   [ -n "$now" ] || return 2
   [ "$now" = "$rec" ] || return 1
   ps -o command= -p "$p" 2>/dev/null | grep -qF -- "$2"
@@ -139,9 +140,15 @@ kill_tree() {
 }
 # `exit` appears whole (rename) and only once; `infra` (why the infrastructure, not the command, ended the run) comes first.
 write_exit() {
+  local t="$RD/exit.$$.tmp"
   [ -f "$RD/exit" ] && return 0
   [ -n "$1" ] && printf %s "$1" > "$RD/infra"
-  echo "${2:-3}" > "$RD/exit.tmp" && mv "$RD/exit.tmp" "$RD/exit"
+  # a temp of its own, linked in (ln fails when `exit` stands: the first closer's code stays; a plain mv would replace it), the temp removed either way
+  echo "${2:-3}" > "$t" || return 1
+  [ -n "$TEST_EXIT_FIRST" ] && echo "$TEST_EXIT_FIRST" > "$RD/exit"      # test hook: another closer's `exit` appears between the check above and the link
+  ln "$t" "$RD/exit" 2>/dev/null || [ -f "$RD/exit" ] || mv "$t" "$RD/exit"      # (no hard links on this file system: the rename, as before)
+  rm -f "$t"
+  [ -f "$RD/exit" ]
 }
 # Closes the run $RD whose runner cannot write its own `exit` (killed by pid, gone, found dead by prepare). One order, the runner's own (and the watcher's in runner.sh): a stop
 # by hand (the `stop` file says `hand`) is 130; else the result the runner already classified (`result` = `<code>\n<infra>`; a file that does not parse is ignored); else a
@@ -513,8 +520,11 @@ stop)
   # first, whatever the runner turns out to be: a live runner reads it, and nothing below can undo it. WHY=hand: a person ran `mq remote -Stop`; the
   # run then ends with exit 130, not 3 (not infrastructure: the queue does not retry it). The follower's own limit stop and every internal stop send no WHY.
   HAND=; [ "${WHY:-}" = hand ] && HAND=1
-  # written whole (temp, then rename): a runner reading in between must not see `stop` empty (a hand stop read as a plain one)
-  if [ -n "$HAND" ]; then printf hand > "$RD/stop.tmp" && mv -f "$RD/stop.tmp" "$RD/stop"; else printf stop > "$RD/stop.tmp" && mv -f "$RD/stop.tmp" "$RD/stop"; fi
+  # written whole (a temp of this call's own, then a rename): a runner reading in between must not see `stop` empty (a hand stop read as a plain one), and two stops never move each other's
+  # temp. A plain stop never replaces a standing one (ln fails when `stop` exists: a `hand` stays `hand`); a hand stop replaces.
+  stmp="$RD/stop.$$.tmp"
+  if [ -n "$HAND" ]; then printf hand > "$stmp" && mv -f "$stmp" "$RD/stop"
+  else printf stop > "$stmp" && { ln "$stmp" "$RD/stop" 2>/dev/null || [ -f "$RD/stop" ] || mv -f "$stmp" "$RD/stop"; }; rm -f "$stmp"; fi
   runner_state "$pt" "$RD"; rs=$?
   if [ "$rs" -eq 2 ]; then
     # the runner may live and ps cannot prove it: close nothing, kill nothing, take no lock away
@@ -529,10 +539,19 @@ stop)
     wend=$(( $(elapsed) + $(time_left 40) ))      # (40 s, or what the caller's timeout leaves; time that passed, not a count of sleeps)
     while [ "$(elapsed)" -lt "$wend" ] && [ ! -f "$RD/exit" ]; do sleep 0.5; done
     if [ ! -f "$RD/exit" ]; then
-      if is_runner "$pt" "$RD"; then
+      # ONE more reading, and only a proof lets the run be closed: 2 (ps did not answer under load) may be a runner that lives, and closing then frees its locks for the next run while it
+      # still writes into the same folder. 1 = it ended meanwhile: closed below as a dead runner's run.
+      runner_state "$pt" "$RD"; rs2=$?
+      if [ "$rs2" -eq 2 ]; then
+        echo "RC-FAIL cannot read the start time of pid $p (ps) after the wait: -Stop proves nothing; the run is left alone, \`stop\` is written"; exit 3
+      fi
+      if [ "$rs2" -eq 0 ]; then
         cf="$(small "$RD/child")"; c="${cf%% *}"; cs=; [ "$cf" != "$c" ] && cs="${cf#* }"      # `child` is `<pid> <start>`
         [ -n "$c" ] && kill_tree "$c" "$cs" hard
         kill -KILL "$p" 2>/dev/null
+        # the pid must be gone (or another process's) before anything is freed: a runner that survived the kill still owns its locks
+        gone=; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do runner_state "$pt" "$RD"; [ $? -eq 1 ] && { gone=1; break; }; sleep 0.25; done
+        if [ -z "$gone" ]; then echo "RC-FAIL the runner (pid $p) is still there after the kill: the run is left alone, \`stop\` is written"; exit 3; fi
         sleep 1
       fi
       kill_sync_of "$RD"

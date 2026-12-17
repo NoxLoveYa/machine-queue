@@ -290,7 +290,7 @@ try {
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
         $sp = [Diagnostics.Process]::Start($psi); [void]$started.Add($sp); $sp
     }
-    function Stop-Stub($sp) { & taskkill.exe /F /T /PID $sp.Id *> $null; [void]$sp.WaitForExit(5000) }      # the stub and its ping child, by pid
+    function Stop-Stub($sp) { & { $ErrorActionPreference = 'Continue'; & taskkill.exe /F /T /PID $sp.Id *> $null }; [void]$sp.WaitForExit(5000) }      # the stub and its ping child, by pid (a taskkill that finds nothing to end must not throw under Stop)
     function Get-HeavyProbe($machine, $vars = @{}) { Read-ProbeOutput (Invoke-Agent $machine 'probe' $vars 90).Out }
     $stubServe = Start-Stub '-process x --serve'
     $heavyServe = (Get-HeavyProbe $mh).heavy
@@ -504,7 +504,7 @@ try {
     $lateOut = $lateP.StandardOutput.ReadToEndAsync(); $lateErr = $lateP.StandardError.ReadToEndAsync()
     try {
         [void]$lateP.WaitForExit(8000)      # (the process stays: it is waiting for the script)
-        $lateBytes = (New-Object Text.UTF8Encoding $false).GetBytes($lateText) + [byte]0
+        $lateBytes = ConvertTo-CallBytes $m $lateText
         $lateP.StandardInput.BaseStream.Write($lateBytes, 0, $lateBytes.Length); $lateP.StandardInput.Close()
         if (-not $lateP.WaitForExit(60000)) { try { $lateP.Kill() } catch { } }
     } finally { if (-not $lateP.HasExited) { try { $lateP.Kill() } catch { } } }
@@ -1039,6 +1039,7 @@ Write-Output ("CODE=$($r.Code) OUT=$($r.Out.Trim()) ERR=$($r.Err.Trim())")
         if ($NoRead) { return [pscustomobject]@{ P = $p; Out = $null; Err = $null } }
         [pscustomobject]@{ P = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
     }
+    function Send-Boot($b, [string]$text) { $bytes = ConvertTo-CallBytes $m $text; $b.P.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length); $b.P.StandardInput.Close() }     # the script as a call sends it (gzip, base64, end mark), then the end of stdin
     # a) the client died while it wrote (stdin never closes): the bootstrap gives up after its read limit (3 s here) and exits 255; the old one waits for ever
     $new = Start-Boot (Get-BootB64 $false 3000)
     $old = Start-Boot (Get-BootB64 $false 3000 $true)
@@ -1048,7 +1049,7 @@ Write-Output ("CODE=$($r.Code) OUT=$($r.Out.Trim()) ERR=$($r.Err.Trim())")
     $old.P.Kill()
     # a2) the whole script arrived with its end mark but the end of stdin never does (seen on a Windows worker): the call runs at once
     $mark = Start-Boot (Get-BootB64 $false)
-    $mb = (New-Object Text.UTF8Encoding $false).GetBytes('Write-Output marked-ok') + [byte]0
+    $mb = ConvertTo-CallBytes $m 'Write-Output marked-ok'
     $mark.P.StandardInput.BaseStream.Write($mb, 0, $mb.Length); $mark.P.StandardInput.Flush()
     Check 'end mark: a script that ends with a NUL byte runs without the end of stdin, and exits' ($mark.P.WaitForExit(60000) -and $mark.P.ExitCode -eq 0 -and $mark.Out.Result -match 'marked-ok')
     # b) the client died while the agent script blocks on a child (a watchdog of 4 s is sent in front): the call and its child go, exit 124; a
@@ -1061,7 +1062,7 @@ Write-Output "kid=$($kid.Id) detached=$($r.ProcessId)"; [Console]::Out.Flush()
 $kid.WaitForExit()
 '@.Replace('@@MK@@', "$mk")
     $wd = Start-Boot (Get-BootB64 $false)
-    $wd.P.StandardInput.Write((Get-WatchdogText $m 4) + $blocker); $wd.P.StandardInput.Close()
+    Send-Boot $wd ((Get-WatchdogText $m 4) + $blocker)
     $ended = $wd.P.WaitForExit(90000)
     $kidId = 0; $detId = 0
     if ($wd.Out.Result -match 'kid=(\d+) detached=(\d+)') { $kidId = [int]$Matches[1]; $detId = [int]$Matches[2] }
@@ -1073,18 +1074,18 @@ $kid.WaitForExit()
     $env:MQ_TEST_DOG_CIM_HANG = '300'
     try { $hang = Start-Boot (Get-BootB64 $false) } finally { Remove-Item Env:MQ_TEST_DOG_CIM_HANG -ErrorAction SilentlyContinue }
     $hsw = [Diagnostics.Stopwatch]::StartNew()
-    $hang.P.StandardInput.Write((Get-WatchdogText $m 3) + 'Start-Sleep -Seconds 600'); $hang.P.StandardInput.Close()
+    Send-Boot $hang ((Get-WatchdogText $m 3) + 'Start-Sleep -Seconds 600')
     $hended = $hang.P.WaitForExit(90000)
     Check "watchdog: a hanging CIM call does not hold the exit back (exit 124 after $([int]$hsw.Elapsed.TotalSeconds) s: the limit and at most 25 s)" ($hended -and $hang.P.ExitCode -eq 124 -and $hsw.Elapsed.TotalSeconds -lt 45)
     # b3) the exit does not wait for a writer either: the script fills stderr (1 MB into a pipe nobody reads) and blocks in the write
     $full = Start-Boot (Get-BootB64 $false) -NoRead
     $fsw = [Diagnostics.Stopwatch]::StartNew()
-    $full.P.StandardInput.Write((Get-WatchdogText $m 3) + '[Console]::Error.Write(''x'' * 1048576); Start-Sleep -Seconds 600'); $full.P.StandardInput.Close()
+    Send-Boot $full ((Get-WatchdogText $m 3) + '[Console]::Error.Write(''x'' * 1048576); Start-Sleep -Seconds 600')
     $fended = $full.P.WaitForExit(90000)
     Check "watchdog: a call blocked writing to a full stderr pipe is ended (exit 124 after $([int]$fsw.Elapsed.TotalSeconds) s)" ($fended -and $full.P.ExitCode -eq 124 -and $fsw.Elapsed.TotalSeconds -lt 45)
     # c) a call that ends on its own is not held back by its watchdog (the second runspace must not keep the process alive)
     $quick = Start-Boot (Get-BootB64 $false)
-    $quick.P.StandardInput.Write((Get-WatchdogText $m 600) + 'Write-Output quick'); $quick.P.StandardInput.Close()
+    Send-Boot $quick ((Get-WatchdogText $m 600) + 'Write-Output quick')
     Check 'a call that finishes: ends at once (the watchdog of 600 s does not hold it), exit 0, its answer' ($quick.P.WaitForExit(60000) -and $quick.P.ExitCode -eq 0 -and $quick.Out.Result -match 'quick')
     # d) prepare and probe stop our own old leftovers and nothing else. A bootstrap of the test's own (a hook) stands for ours, so that no other
     #    session's live call on this machine can match; a leftover is a process with exactly that command line, in the real shape of a call:
@@ -1095,7 +1096,7 @@ $kid.WaitForExit()
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
         $p = New-Object Diagnostics.Process; $p.StartInfo = $psi; [void]$p.Start(); [void]$started.Add($p)
         [void]$p.StandardOutput.ReadToEndAsync(); [void]$p.StandardError.ReadToEndAsync()
-        $bytes = (New-Object Text.UTF8Encoding $false).GetBytes($script) + [byte]0
+        $bytes = ConvertTo-CallBytes $m $script
         $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length); $p.StandardInput.Flush()
         $p
     }
@@ -2097,6 +2098,24 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     Check 'hand stop after the result (Q7t N4): the run ends' (Wait-Until { Test-Path "$hrRd\exit" } 60)
     Check "hand stop after the result (Q7t N4): exit 130 'stopped by hand', result rewritten, the runner was not ended by pid (exit $(Read-File "$hrRd\exit"), result: $((Read-File "$hrRd\result") -replace '\s+', ' '), infra: $(Read-File "$hrRd\infra"))" ((Read-File "$hrRd\exit") -eq '130' -and (Read-File "$hrRd\result") -match '^130(\r?\n|$)' -and (Read-File "$hrRd\infra") -match 'stopped by hand' -and (Read-File "$hrRd\log") -notmatch 'did not answer -Stop')
 
+    # 10j. (Q13t 1) a stop whose second reading of the runner's state is `unknown` (the process list did not answer under load): the runner may live, so nothing is closed, killed or freed. The runner is busy
+    # after its result (held 40 s), the agent waits its 12 s, reads again (the hook: the second reading and every later one is unknown) and answers RC-FAIL: no `exit`, the locks stand, the runner lives.
+    $watch = New-RunDirWatcher
+    $poller = Start-Remote @('-IdleLimit', '0', '-NoProgress', '0', '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo @{ MQ_REMOTE_TEST_HOLD_AFTER_RESULT_MS = 40000 }
+    Check 'stop, state unknown after the wait (Q13t 1): the run starts' (Wait-Until { & $watch } 60)
+    $ukRd = (& $watch).FullName; $ukId = Split-Path $ukRd -Leaf
+    try { $poller.P.Kill() } catch { }
+    Check 'stop, state unknown after the wait (Q13t 1): the runner wrote result 0 and no exit yet' (Wait-Until { (Read-File "$ukRd\result") -match '^0(\r?\n|$)' -and -not (Test-Path "$ukRd\exit") } 60)
+    $ukPid = [int]((Read-File "$ukRd\pid") -split '\s+')[0]
+    $ukHeldAll = @(); try { $ukHeldAll = [IO.File]::ReadAllLines("$ukRd\held") } catch { }
+    $ukHeld = @($ukHeldAll | Where-Object { $_ })
+    $ukOut = Invoke-Agent $m 'stop' @{ RunId = $ukId; TestStateUnknownFrom = 2 } 60
+    $ukLocksLeft = @($ukHeld | Where-Object { Test-Path $_ })
+    Check "stop, state unknown after the wait (Q13t 1): RC-FAIL and exit 3, no exit file, none of the $($ukHeld.Count) locks the run holds was freed ($($ukLocksLeft.Count) left), the runner (pid $ukPid) still lives, the run's refs stand (answer: $($ukOut.Out.Trim()))" ($ukOut.Code -eq 3 -and $ukOut.Out -match '(?m)^RC-FAIL ' -and $ukOut.Out -notmatch 'RC-STOPPED' -and -not (Test-Path "$ukRd\exit") -and $ukHeld.Count -gt 0 -and $ukLocksLeft.Count -eq $ukHeld.Count -and (Get-Process -Id $ukPid -ErrorAction SilentlyContinue) -and (Read-File "$ukRd\log") -notmatch 'did not answer -Stop')
+    # the same run, stopped again with a readable process list, is ended and closed as before
+    $ukOut2 = Invoke-Agent $m 'stop' @{ RunId = $ukId } 60
+    Check "stop, state unknown after the wait (Q13t 1): a second stop that can read the state ends the runner by pid and closes the run (exit $(Read-File "$ukRd\exit"))" ($ukOut2.Out -match 'RC-STOPPED' -and (Wait-Until { Test-Path "$ukRd\exit" } 30) -and -not (Get-Process -Id $ukPid -ErrorAction SilentlyContinue))
+
     # the closers of a run whose runner is gone (`gone`, `prepare`), in the runner's order: hand 130, else result, else limit/hung 124, else 3; a torn result is ignored
     $dr = @{}
     $drIds = [ordered]@{ rl = '20261215-130040-ff01'; rh = '20261215-130041-ff02'; rn = '20261215-130042-ff03'; rt = '20261215-130043-ff04'; pr = '20261215-130044-ff05'; ph = '20261215-130045-ff06' }
@@ -2114,6 +2133,14 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     Check 'closer (Q5T L1): a torn result is ignored: the standing limit decides (124 with its text)' ((Read-File "$($dr.rt)\exit") -eq '124' -and (Read-File "$($dr.rt)\infra") -eq 'time limit 4 s')
     [void](Invoke-Agent $mz 'prepare' ([ordered]@{ Interactive = 0 }) 120)
     Check 'closer (Q5T L1): prepare closes a dead run by its result (7, its reason) and one with only a hung file by 124' ((Read-File "$($dr.pr)\exit") -eq '7' -and (Read-File "$($dr.pr)\infra") -eq 'it said so' -and (Read-File "$($dr.ph)\exit") -eq '124' -and (Read-File "$($dr.ph)\infra") -eq 'no output for 9 s')
+
+    # Q13t 3/4 through the agent: a plain stop over a `stop` that says hand leaves hand (the run ends 130, not 3); a closer whose `exit` was beaten by another's (hook) leaves the first code
+    $ch = New-DeadRun $zr '20261217-090001-ee01'; [IO.File]::WriteAllText("$ch\stop", 'hand')
+    [void](Invoke-Agent $mz 'stop' @{ RunId = '20261217-090001-ee01' } 60)
+    Check "stop file (Q13t 4): a plain stop of a run whose stop file says hand leaves hand and the run ends 130, stopped by hand (stop: $(Read-File "$ch\stop"), exit $(Read-File "$ch\exit"))" ((Read-File "$ch\stop") -eq 'hand' -and (Read-File "$ch\exit") -eq '130' -and (Read-File "$ch\infra") -match 'stopped by hand')
+    $cf = New-DeadRun $zr '20261217-090002-ee02'
+    [void](Invoke-Agent $mz 'stop' @{ RunId = '20261217-090002-ee02'; TestExitFirst = '0' } 60)
+    Check "exit file (Q13t 3): a closer whose rename meets another closer's exit 0 leaves it (exit $(Read-File "$cf\exit"), not 3) and no temp" ((Read-File "$cf\exit") -eq '0' -and @(Get-ChildItem $cf -Filter 'exit.*.tmp').Count -eq 0)
 
     # 12. a lock folder with no pid file dated in the future (the clock stepped back) is old: the grace of 10 s does not grow with the step, prune takes it over and deletes the stale folder
     New-Item -ItemType Directory -Force "$zr\wt\lg-stale", "$zr\lock\lg-stale" | Out-Null
