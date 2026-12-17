@@ -146,6 +146,7 @@ function New-S([hashtable]$over = @{}) {
     foreach ($k in $over.Keys) { $s[$k] = $over[$k] }
     $s
 }
+function Get-Bad([string]$d) { $l = New-Object 'Collections.Generic.List[IO.FileInfo]'; foreach ($f in @(Get-ChildItem -LiteralPath $d -Filter 'needs.json.bad*' -ErrorAction SilentlyContinue)) { $l.Add($f) }; $l.Sort({ param($a, $b) [string]::CompareOrdinal($a.Name, $b.Name) }); @($l) }      # (the stores the writer moved aside: needs.json.bad-<time>)
 function Get-Store([string]$d) { $p = Join-Path $d 'needs.json'; if (Test-Path -LiteralPath $p) { [IO.File]::ReadAllText($p) | ConvertFrom-Json } else { $null } }
 
 # append
@@ -248,21 +249,21 @@ $script:NeedWarned = $false
 $w1 = Read-NeedStore $d7 3>&1
 Assert-True ($null -eq (@($w1) | Where-Object { $_ -isnot [Management.Automation.WarningRecord] })) 'corrupt: the read answers nothing (the class table applies)'
 Assert-True ((@($w1) | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 1) 'corrupt: one warning'
-Assert-True ((Test-Path $p7) -and -not (Test-Path "$p7.bad")) 'corrupt: a read never renames the file'
+Assert-True ((Test-Path $p7) -and (Get-Bad $d7).Count -eq 0) 'corrupt: a read never renames the file'
 [IO.File]::WriteAllText($p7, '{ broken again')
 $w2 = Read-NeedStore $d7 3>&1
 Assert-True ((@($w2) | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count -eq 0) 'corrupt: a second one in the same process warns no more'
 Assert-True (Add-NeedSample $d7 (New-S)) 'corrupt: the next write goes through'
-Assert-True ((Test-Path "$p7.bad") -and [IO.File]::ReadAllText("$p7.bad") -ceq '{ broken again') 'corrupt: ... the file it found is kept as needs.json.bad'
+Assert-True ((Get-Bad $d7).Count -eq 1 -and (Get-Bad $d7)[0].Name -cmatch '^needs\.json\.bad-\d{8}-\d{6}$' -and [IO.File]::ReadAllText((Get-Bad $d7)[0].FullName) -ceq '{ broken again') 'corrupt: ... the file it found is kept as needs.json.bad-<time>'
 Assert-Equal (Get-Store $d7).schema 'job-needs/1' 'corrupt: ... and the store starts afresh with a good file'
 Assert-True ($null -eq (Read-NeedStore (New-TestRoot))) 'a folder with no store reads as none'
 # a store with entries that are no list, and a JSON value that is no object, are not stores either
 foreach ($junk in '{"schema":"job-needs/1","entries":{"a":1}}', '{"schema":"job-needs/1"}', '[1,2]', 'null', '') {
     $dj = New-TestRoot; [IO.File]::WriteAllText((Join-Path $dj 'needs.json'), $junk)
-    Assert-True ((Add-NeedSample $dj (New-S)) -and (Test-Path (Join-Path $dj 'needs.json.bad')) -and (Get-Store $dj).schema -eq 'job-needs/1') "corrupt: '$junk' is kept as .bad and the store starts afresh"
+    Assert-True ((Add-NeedSample $dj (New-S)) -and (Get-Bad $dj).Count -eq 1 -and (Get-Store $dj).schema -eq 'job-needs/1') "corrupt: '$junk' is kept as .bad and the store starts afresh"
 }
 $dj = New-TestRoot; [IO.File]::WriteAllText((Join-Path $dj 'needs.json'), '{"schema":"job-needs/1","entries":[]}')
-Assert-True ((Add-NeedSample $dj (New-S)) -and -not (Test-Path (Join-Path $dj 'needs.json.bad'))) 'store: an empty list of entries is a good store'
+Assert-True ((Add-NeedSample $dj (New-S)) -and (Get-Bad $dj).Count -eq 0) 'store: an empty list of entries is a good store'
 
 # M1: a schema of another version is read-only: never renamed, never written
 $d7b = New-TestRoot
@@ -349,7 +350,7 @@ Assert-True (Add-NeedSample $dP (New-S @{ Now = $t0 })) 'poisoned: a write succe
 $pe = @((Get-Store $dP).entries)
 Assert-Equal @(@($pe | Where-Object { $_.kind -eq 'exact' -and $_.key -eq 'cargo test -p core --lib' }).samples | ForEach-Object { $_.peakMemMb }) @(400, 800) 'poisoned: the bad samples of the entry it touched are dropped, the good one and the new one stay'
 Assert-Equal @(@($pe | Where-Object { $_.key -eq 'cargo build' }).samples | ForEach-Object { "$($_.peakMemMb)" }) @('abc', '700') 'poisoned: an entry it did not touch is left exactly as it was (readers skip the bad sample)'
-Assert-True (-not (Test-Path (Join-Path $dP 'needs.json.bad'))) 'poisoned: no .bad is made'
+Assert-True ((Get-Bad $dP).Count -eq 0) 'poisoned: no .bad is made'
 $dP2 = New-TestRoot
 Write-Fixture $dP2 @((New-FixEntry '' @((New-FixSample $t0)) 0), (New-FixEntry 'k' @((New-FixSample $t0)) 0 'weird'), $null, 5, (New-FixEntry 'ok key' @((New-FixSample $t0)) 'later')) $t0
 Assert-True (Add-NeedSample $dP2 (New-S @{ Now = ($t0 + 1000) })) 'poisoned: entries with no key, another kind, no object or a `used` that is no number do not stop a write'
@@ -372,9 +373,9 @@ Assert-Equal @(@((Get-Store $dS2).entries | Where-Object kind -eq 'exact')[0].sa
 # stale temp files of dead writers are removed (under the lock); a live lock holder's file is not ours to touch (the lock excludes it)
 $dT = New-TestRoot
 [IO.File]::WriteAllText((Join-Path $dT 'needs.json.4242.tmp'), 'half a write')
-[IO.File]::WriteAllText((Join-Path $dT 'needs.json.bad'), 'keep me')
+[IO.File]::WriteAllText((Join-Path $dT 'needs.json.bad-20260101-000000'), 'keep me')
 [void](Add-NeedSample $dT (New-S))
-Assert-True (-not (Test-Path (Join-Path $dT 'needs.json.4242.tmp')) -and (Test-Path (Join-Path $dT 'needs.json.bad'))) 'tmp: a stale needs.json.<pid>.tmp is deleted by the next write, the .bad stays'
+Assert-True (-not (Test-Path (Join-Path $dT 'needs.json.4242.tmp')) -and (Test-Path (Join-Path $dT 'needs.json.bad-20260101-000000'))) 'tmp: a stale needs.json.<pid>.tmp is deleted by the next write, the .bad stays'
 
 # without the fast serializer (pwsh 7, or no System.Web.Extensions) the store is the same
 $dF = New-TestRoot
@@ -483,7 +484,7 @@ Assert-True ($outA -match 'stored=True' -and $outB -match 'stored=True') "writer
 Assert-True ((($outA + $outB) -split 'waited=True').Count -eq 2) 'writers: exactly one of them had to wait for the lock (it was contended)'
 $stC = Get-Store $dC
 Assert-Equal @($stC.entries | ForEach-Object { $_.key } | Sort-Object) @('family a', 'family b', 'job a', 'job b') 'writers: the store holds both samples'
-Assert-True (-not (Test-Path (Join-Path $dC 'needs.json.bad')) -and @(Get-ChildItem $dC -Filter 'needs.json.*.tmp').Count -eq 0) 'writers: no .bad, no temp file left'
+Assert-True ((Get-Bad $dC).Count -eq 0 -and @(Get-ChildItem $dC -Filter 'needs.json.*.tmp').Count -eq 0) 'writers: no .bad, no temp file left'
 
 # Fresh processes, as the ends of jobs are: each one loads the library, then writes once. A writer waits for the `go` file (no sleeps to guess a start), so they all
 # start together; a reader process spins on the store. Child processes run Windows PowerShell 5.1 (the fast writer).
@@ -545,7 +546,7 @@ Assert-True $allReady 'fresh writers: all 8 processes were ready before they wer
 Assert-True (@($outs | Where-Object { $_ -match '^stored=True writer=fast ' }).Count -eq 8) "fresh writers: all 8 stored their sample with the fast writer ($(($outs | ForEach-Object { $_ -replace '\s+', ' ' }) -join ' | '))"
 $keysN = @((Get-Store $dN).entries | ForEach-Object { $_.key })
 Assert-True (@(1..8 | Where-Object { $keysN -contains "fresh $_" -and $keysN -contains "fresh family $_" }).Count -eq 8) 'fresh writers: the store holds the exact and the family entry of each of the 8'
-Assert-True ((Get-Item (Join-Path $dN 'needs.json')).Length -le 262144 -and -not (Test-Path (Join-Path $dN 'needs.json.bad')) -and @(Get-ChildItem $dN -Filter 'needs.json.*.tmp').Count -eq 0) 'fresh writers: the store is within its size limit, no .bad, no temp file left'
+Assert-True ((Get-Item (Join-Path $dN 'needs.json')).Length -le 262144 -and (Get-Bad $dN).Count -eq 0 -and @(Get-ChildItem $dN -Filter 'needs.json.*.tmp').Count -eq 0) 'fresh writers: the store is within its size limit, no .bad, no temp file left'
 
 # one fresh process writing alone to a store at its limit with no sweep due: the cost of a job's end (the figures go to docs/needs.md, "Limits")
 $freshMs = @()
@@ -1150,12 +1151,12 @@ foreach ($case in @(@('entry-case', '"class":"c","Class":"C",'), @('sample-case'
     $script:NeedStoreCache = @{}; $script:NeedWarned = $false
     $rm2 = @(Read-NeedStore $dm 3>&1)
     $e2 = Get-NeedEstimate ($rm2 | Where-Object { $_ -isnot [Management.Automation.WarningRecord] } | Select-Object -First 1) 'builder' @{ Exact = 'good'; Family = '' } $null ($t0 + 120000)
-    Assert-True (-not (Test-Path (Join-Path $dm 'needs.json.bad')) -and $e2.Runs -eq 2 -and $after -cnotmatch '"Class"|"T":|"":') "parse ($($case[0])): after a write the reader returns the store again, no .bad, the foreign key is not written back, the good entry has 2 runs"
+    Assert-True ((Get-Bad $dm).Count -eq 0 -and $e2.Runs -eq 2 -and $after -cnotmatch '"Class"|"T":|"":') "parse ($($case[0])): after a write the reader returns the store again, no .bad, the foreign key is not written back, the good entry has 2 runs"
 }
 # the other way round: a file the reader refuses (not a store) is moved by the writer, as the warning says
 $dm3 = New-TestRoot; [IO.File]::WriteAllText((Join-Path $dm3 'needs.json'), '{"schema":"job-needs/1","entries":{"a":1}}')
 [void](Add-Clk $dm3 'good' $t0 2500)
-Assert-True ((Test-Path (Join-Path $dm3 'needs.json.bad')) -and $null -ne (Read-NeedStore $dm3)) 'parse: a file that is not a store is moved to .bad by the next write and the reader then returns the new store'
+Assert-True ((Get-Bad $dm3).Count -eq 1 -and $null -ne (Read-NeedStore $dm3)) 'parse: a file that is not a store is moved to .bad by the next write and the reader then returns the new store'
 
 # M4: an entry over 16 KB is trimmed, never deleted whole; the window is capped where the size rule supports it
 Assert-Equal $script:NeedWindowMax $script:NeedKeyCaps.Window 'size: the store caps an entry at the same Window as NeedKey.Window (100)'
@@ -1187,11 +1188,22 @@ Assert-True (@($huge | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-W
 
 # L5: a move to needs.json.bad that fails is said, not silent
 $dL5 = New-TestRoot; [IO.File]::WriteAllText((Join-Path $dL5 'needs.json'), '{ not json')
-$holdBad = New-Object IO.FileStream (Join-Path $dL5 'needs.json.bad'), 'OpenOrCreate', 'ReadWrite', 'None'
+$script:holdBad = $null      # (the name of the target is a time: the hook, which is told it, holds the file there)
+$script:NeedHook = { param($name, $arg) if ($name -eq 'bad') { $script:holdBad = New-Object IO.FileStream $arg, 'OpenOrCreate', 'ReadWrite', 'None' } }
 $script:NeedWarned = $false
-try { $outL5 = @(Add-NeedSample $dL5 (New-S) 3>&1) } finally { $holdBad.Dispose() }
-Assert-True (@($outL5 | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $outL5).Count -eq 1 -and "$(Get-Warnings $outL5)" -match 'cannot be moved to needs\.json\.bad' -and [IO.File]::ReadAllText((Join-Path $dL5 'needs.json')) -ceq '{ not json') 'bad (L5): a move to needs.json.bad that fails drops the sample with a warning that names it, and the file stays as it was'
-Assert-True ((Add-NeedSample $dL5 (New-S)) -and (Test-Path (Join-Path $dL5 'needs.json.bad'))) 'bad (L5): ... and the next write, with the .bad free, moves it and stores'
+try { $outL5 = @(Add-NeedSample $dL5 (New-S) 3>&1) } finally { $script:NeedHook = $null; $script:holdBad.Dispose() }
+Assert-True (@($outL5 | Where-Object { $_ -is [bool] })[0] -eq $false -and (Get-Warnings $outL5).Count -eq 1 -and "$(Get-Warnings $outL5)" -match 'cannot be moved to needs\.json\.bad' -and [IO.File]::ReadAllText((Join-Path $dL5 'needs.json')) -ceq '{ not json') 'bad (L5): a move to needs.json.bad-<time> that fails drops the sample with a warning that names it, and the file stays as it was'
+Assert-True ((Add-NeedSample $dL5 (New-S)) -and (Get-Bad $dL5).Count -eq 2 -and (Get-Store $dL5).schema -eq 'job-needs/1') 'bad (L5): ... and the next write, with a free name, moves it and stores'
+
+# a second store that is no store never replaces the first .bad, and only the newest 3 are kept
+$dB = New-TestRoot
+foreach ($i in 1..5) {
+    [IO.File]::WriteAllText((Join-Path $dB 'needs.json'), "garbage $i"); $script:NeedWarned = $false
+    Assert-True (Add-NeedSample $dB (New-S)) "bad: the store that is no store (no. $i) is moved aside and the sample stored"
+}
+$badB = @(Get-Bad $dB)
+Assert-True ($badB.Count -eq 3 -and @($badB | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join ',' -ceq 'garbage 3,garbage 4,garbage 5') ('bad: five unreadable stores in a row leave the newest three (3, 4, 5) as needs.json.bad-<time>, none replaced by a later one (found: ' + (($badB | ForEach-Object { "$($_.Name)=$([IO.File]::ReadAllText($_.FullName))" }) -join '; ') + ')')
+Assert-True ((Get-Store $dB).schema -eq 'job-needs/1' -and @(Get-ChildItem $dB -Filter '*.tmp').Count -eq 0) 'bad: ... and the store is good'
 
 # ---- round 6 (Q6c) ----
 $min6 = 60000L
@@ -1204,7 +1216,7 @@ foreach ($case in @(@('usedN = long.MaxValue', [long]::MaxValue, $true), @('used
     Write-Store5 $d6m (@((New-HotEntry5 'hot' 10 10), $pin)) 11
     $outM1 = @(1..3 | ForEach-Object { $script:NeedStoreCache = @{}; $script:NeedWarned = $false; Add-Clk $d6m 'hot' ($t0 - 5 * $day + $_ * 1000) (5000 + $_) 3>&1 })
     $hotM1 = Get-Samples5 $d6m 'hot'; $cs = @(Get-Counters6 $d6m)
-    Assert-True ((@($outM1 | Where-Object { $_ -is [bool] -and $_ }).Count -eq 3) -and (Get-Warnings $outM1).Count -eq 0 -and -not (Test-Path (Join-Path $d6m 'needs.json.bad')) -and @(5001, 5002, 5003 | Where-Object { @($hotM1 | ForEach-Object { $_.peakMemMb }) -contains $_ }).Count -eq 3) "counter M1 ($($case[0])): three writes all store, no warning, no .bad, the new samples are kept"
+    Assert-True ((@($outM1 | Where-Object { $_ -is [bool] -and $_ }).Count -eq 3) -and (Get-Warnings $outM1).Count -eq 0 -and (Get-Bad $d6m).Count -eq 0 -and @(5001, 5002, 5003 | Where-Object { @($hotM1 | ForEach-Object { $_.peakMemMb }) -contains $_ }).Count -eq 3) "counter M1 ($($case[0])): three writes all store, no warning, no .bad, the new samples are kept"
     Assert-True ($cs.Count -gt 0 -and @($cs | Where-Object { [double]$_ -ge 9e15 }).Count -eq 0) "counter M1 ($($case[0])): every counter of the store (seq, usedN, n) is below 9e15 after the writes"
     $e6 = Get-NeedEstimate (Read-NeedStore $d6m) 'builder' @{ Exact = 'hot'; Family = '' } (Get-LearnConfig @{ Jobs = @{ Learn = @{ Window = 3 } } }) ($t0 + $hr)
     Assert-True ($e6.Runs -eq 3 -and $e6.PeakMb -eq 5003) "counter M1 ($($case[0])): a reader with Window 3 gets the three newest writes by n (5003 MB), though their clock is 5 days behind (it read by the clock and got 1010)"

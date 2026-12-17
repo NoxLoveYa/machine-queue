@@ -148,7 +148,7 @@ New-Item "$rL6\g6" -ItemType File | Out-Null
 $c6 = & $finish $a6
 $w6 = @([regex]::Matches(($a6.Out.Result + "`n" + $a6.Err.Result), 'could not be read')).Count
 $ns6 = Read-NeedStore "$rL6\state"
-Check "learned 6: one warning ($w6), the file kept as needs.json.bad, the job ends with exit 0, and the next sample started a new store" ($c6 -eq 0 -and $w6 -eq 1 -and (Test-Path "$rL6\state\needs.json.bad") -and $ns6 -and @($ns6.entries).Count -ge 1)
+Check "learned 6: one warning ($w6), the file kept as needs.json.bad-<time>, the job ends with exit 0, and the next sample started a new store" ($c6 -eq 0 -and $w6 -eq 1 -and @(Get-ChildItem "$rL6\state" -Filter 'needs.json.bad-*').Count -eq 1 -and $ns6 -and @($ns6.entries).Count -ge 1)
 
 # 7. the exclusive gate waits for an empty machine, whatever the store holds
 $rL7 = & $newLearn 'l7'

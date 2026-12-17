@@ -31,6 +31,9 @@ refuses it and prints `run: mq machine import <file>`.
 
 Exit codes: 0 done, 1 bad use or a refusal, 3 a machine added but not ready, 124 a drain that did not end in time.
 
+A project config that cannot be read (for example `Prefix = 'BAD'`) does not lock the machines out: `list`, `probe`, `disable`, `enable` and `remove` use the defaults and warn once
+(`probe --json` puts that warning, and the one for a ranking that is not read, in every machine's `warnings`). `add` and `import` still need a readable config.
+
 ### The three-line rewrite
 
 `disable` and `enable` replace the value of `Enabled`, `DisabledUntil` and `DisabledReason` at the top level of the file's table, where

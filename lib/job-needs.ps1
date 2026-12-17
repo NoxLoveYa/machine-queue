@@ -17,7 +17,8 @@ $script:NeedEntryBytes = 16384; $script:NeedEntryBase = 170; $script:NeedSampleB
 $script:NeedSampleNumbers = 't', 'sec', 'peakMemMb', 'avgCores', 'peakCores', 'cpuSec'
 $script:NeedOutcomes = 'ok', 'failed', 'limit'      # the outcomes a stored sample can have (what readers count); another text is no sample
 $script:NeedCounterMax = 9e15                       # a counter or time of a stored sample at or above this is renumbered / rebuilt on read (past 2^53 a double cannot count; ConvertTo-NeedCounter refuses it)
-$script:NeedHook = $null          # test seam: a scriptblock called as ($name, $arg) at 'read', 'lock-wait', 'locked' and 'replace' (before each try to put the new file in place)
+$script:NeedHook = $null          # test seam: a scriptblock called as ($name, $arg) at 'read', 'lock-wait', 'locked', 'bad' (before a store that is no store is moved to its .bad-<time> name) and 'replace' (before each try to put the new file in place)
+$script:NeedBadKeep = 3           # the files needs.json.bad-<time> a store keeps (the newest)
 $script:NeedFastJson = $null      # $null = not tried yet, $true = System.Web.Extensions' serializer is used, $false = ConvertFrom-Json / ConvertTo-Json (also a test switch)
 $script:NeedJs = $null
 $script:NeedWarm = $false         # Initialize-NeedWriter has run in this process
@@ -25,6 +26,27 @@ $script:NeedLastWriter = ''       # which writer made the text of the last write
 
 function Get-NeedLeaf([string]$p) { (("$p" -replace '\\', '/').TrimEnd('/')) -replace '^.*/', '' }
 function Invoke-NeedHook([string]$name, $arg = $null) { if ($script:NeedHook) { & $script:NeedHook $name $arg } }
+# Where a store that is no store goes: needs.json.bad-<UTC yyyyMMdd-HHmmss> (-2, -3 ... when one of that second is there), so a second one never replaces the first (it may be hand-edited work).
+function Get-NeedBadPath([string]$Path) {
+    $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture)
+    $base = "$([IO.Path]::GetFileName($Path)).bad-$stamp"
+    # one second can see several: the name goes after every one of that second that is there, also when the first was already pruned (the name sorts by time, the prune drops the lowest)
+    $top = 0
+    foreach ($f in [IO.Directory]::GetFiles([IO.Path]::GetDirectoryName($Path), "$base*")) {
+        $rest = [IO.Path]::GetFileName($f).Substring($base.Length)
+        if ($rest -eq '') { $top = [Math]::Max($top, 1) } elseif ($rest -match '^-(\d+)$') { $top = [Math]::Max($top, [int]$Matches[1]) }
+    }
+    if ($top -gt 0) { "$Path.bad-$stamp-$($top + 1)" } else { "$Path.bad-$stamp" }
+}
+# Deletes all but the newest $script:NeedBadKeep of the .bad-<time> files of the store at $Path (the name sorts by time). Best effort, under the lock.
+function Remove-OldNeedBad([string]$Path) {
+    try {
+        $files = New-Object 'Collections.Generic.List[string]'
+        $files.AddRange([string[]][IO.Directory]::GetFiles([IO.Path]::GetDirectoryName($Path), "$([IO.Path]::GetFileName($Path)).bad-*"))
+        $files.Sort([StringComparer]::Ordinal)
+        for ($i = 0; $i -lt $files.Count - $script:NeedBadKeep; $i++) { try { [IO.File]::Delete($files[$i]) } catch { } }
+    } catch { }
+}
 
 # ---- the key ----
 # One word of the command in key form: `\` is `/`, no leading `./`, a path inside the worktree is relative to it, and the worktree's own name in an ABSOLUTE path is
@@ -238,7 +260,7 @@ function Read-NeedFile([string]$path) {
 }
 
 # The store as read from disk: @{ schema; entries = [...] } (objects of ConvertFrom-Json), or $null when there is none or it cannot be used (busy right now, not JSON,
-# a schema this code does not know). Reading never changes a file, whatever it finds, and never takes the lock: a file that is not a store is moved to needs.json.bad
+# a schema this code does not know). Reading never changes a file, whatever it finds, and never takes the lock: a file that is not a store is moved to needs.json.bad-<time>
 # only by the next write, which holds the lock (Add-NeedSample). One warning per process. Cached by the file's write time and size, so a poll costs a stat. A file that
 # is busy or missing while a writer renames the new one in (a store this process read before) answers with the last store it read, never $null; a store it never read
 # is $null then (the class table applies this time).
@@ -259,7 +281,7 @@ function Read-NeedStore([string]$Dir) {
     if ($st.State -ne 'ok') {
         $store = $null
         if ($st.State -eq 'other') { Write-NeedWarning "$path has $($st.Reason), which this version does not read; it is left as it is, the class table applies" }
-        else { Write-NeedWarning "$path could not be read ($($st.Reason)); the class table applies, and the next write moves it to needs.json.bad" }
+        else { Write-NeedWarning "$path could not be read ($($st.Reason)); the class table applies, and the next write moves it to needs.json.bad-<time>" }
     }
     $script:NeedStoreCache[$path] = @{ Stamp = $stamp; Store = $store }
     $store
@@ -476,7 +498,7 @@ function Initialize-NeedWriter($sample) {
 # It stores only a usable sample: a measured peak, 2 s or more, and an outcome that counts: `ok` always, `failed` and `limit` only when the peak is above every one
 # the entry holds (a test that fails in 6 s must not drag down the figures of the 2-minute run), `infra` and `stopped` never. It never throws: no lock in 2 s, a
 # store that cannot be written cost this sample and nothing else. A file that exists but cannot be read (busy) or is of a schema this code does not know is never
-# written: the sample is dropped. Only a file that is not a store at all (not JSON) is moved to needs.json.bad, and the store starts afresh.
+# written: the sample is dropped. Only a file that is not a store at all (not JSON) is moved to needs.json.bad-<time> (the newest 3 are kept), and the store starts afresh.
 # The cost: one read and one write of a file of at most MaxBytes (256 KB), the entries of this sample touched. No entry and no sample is deleted for its age or its date: the write counter
 # (`seq`, incremented under the lock for every stored sample; the sample's `n`; the entry's `usedN`) decides what the window and the cut keep, so a clock that is wrong either way cannot push
 # real samples out or pin entries.
@@ -531,9 +553,11 @@ function Add-NeedSamples([string]$Dir, [hashtable[]]$Samples) {
                 if ($st.State -eq 'other') { Write-NeedWarning "$path has $($st.Reason), which this version does not read; it is left as it is"; return 0 }
                 if ($st.State -eq 'bad') {
                     # not a store at all, and we hold the lock, so nobody replaces it meanwhile: keep it as .bad and start afresh
-                    try { Move-Item -LiteralPath $path -Destination "$path.bad" -Force -ErrorAction Stop }
-                    catch { Write-NeedWarning "$path could not be read ($($st.Reason)) and cannot be moved to needs.json.bad ($($_.Exception.Message)): the sample is dropped, learning stops until it can"; return 0 }
-                    Write-NeedWarning "$path could not be read ($($st.Reason)); moved to needs.json.bad, the class table applies"
+                    $badPath = Get-NeedBadPath $path
+                    try { Invoke-NeedHook 'bad' $badPath; Move-Item -LiteralPath $path -Destination $badPath -ErrorAction Stop }
+                    catch { Write-NeedWarning "$path could not be read ($($st.Reason)) and cannot be moved to needs.json.bad-<time> ($($_.Exception.Message)): the sample is dropped, learning stops until it can"; return 0 }
+                    Remove-OldNeedBad $path
+                    Write-NeedWarning "$path could not be read ($($st.Reason)); moved to $([IO.Path]::GetFileName($badPath)), the class table applies"
                 } else {
                     $model = ConvertTo-NeedEntries $doc      # (a `swept` / `sweptAt` of a store an older version wrote is not read: the next write leaves it out)
                 }

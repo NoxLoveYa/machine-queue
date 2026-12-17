@@ -27,18 +27,35 @@ function Get-OsKeepFreeDefault([string]$Os) { if ($Os -eq 'macos') { 2.0 } else 
 # otherwise the reserve stays as written and the machine is reported. One of 6 or less stays as written.
 # Short: what is left after the reserve actually used is under $JobGb, so no default-size job ever fits.
 # $AskedName: where $Asked is written (KeepFreeGb of the machine's file, Free.KeepFreeGb.<os>, Free.MinFreeMemGb), for the note.
-function Resolve-MachineKeepFree($Mem, [double]$Asked, [double]$Fallback, [double]$JobGb, [string]$AskedName = 'KeepFreeGb') {
+function Resolve-MachineKeepFree($Mem, [double]$Asked, [double]$Fallback, [double]$JobGb, [string]$AskedName = 'KeepFreeGb', [string]$FallbackName = 'the default') {
     $under = $null -ne $Mem -and $Asked -gt 6 -and $Fallback -lt $Asked -and ([double]$Mem - $Asked) -lt $JobGb - 1e-9 -and ([double]$Mem - $Fallback) -ge $JobGb - 1e-9
     $used = if ($under) { $Fallback } else { $Asked }
     $short = $null -ne $Mem -and ([double]$Mem - $used) -lt $JobGb - 1e-9
-    @{ Mem = $Mem; Asked = $Asked; AskedName = $AskedName; Used = $used; Under = [bool]$under; Short = [bool]$short; JobGb = $JobGb }
+    @{ Mem = $Mem; Asked = $Asked; AskedName = $AskedName; FallbackName = $FallbackName; Used = $used; Under = [bool]$under; Short = [bool]$short; JobGb = $JobGb }
 }
 # The warning for a machine whose reserve ($r: Resolve-MachineKeepFree's) is replaced or leaves under a default-size job, '' when it says nothing.
+# $r.FallbackName: what the replacement is ('the default' = the OS default, else the ranking's Free.KeepFreeGb.<os>).
 function Get-MemoryReserveNote($r) {
     if (-not $r.Under -and -not $r.Short) { return '' }
     $mem = Format-MemGb $r.Mem; $job = Format-MemGb $r.JobGb; $left = Format-MemGb ([Math]::Max(0.0, [double]$r.Mem - [double]$r.Used))
-    if ($r.Under) { $an = if (Get-Field $r 'AskedName') { Get-Field $r 'AskedName' } else { 'KeepFreeGb' }; return "$an $(Format-MemGb $r.Asked) leaves under $job GB of its $mem GB: the default applies (reads $(Format-MemGb $r.Used) GB)" }
+    if ($r.Under) {
+        $an = if (Get-Field $r 'AskedName') { Get-Field $r 'AskedName' } else { 'KeepFreeGb' }
+        $fn = if (Get-Field $r 'FallbackName') { Get-Field $r 'FallbackName' } else { 'the default' }
+        return "$an $(Format-MemGb $r.Asked) leaves under $job GB of its $mem GB: $fn applies (reads $(Format-MemGb $r.Used) GB)"
+    }
     "a reserve of $(Format-MemGb $r.Used) GB leaves $left GB of its $mem GB, under $job GB: no default-size job ($job GB) fits there, a job of that size is refused at once (lower the reserve or Jobs.Default.MemGb)"
+}
+# What `mq machine list` / `probe` and Get-RankingWarnings say of a machine's memory ($mem: its GB, $null = unknown; $m: the machine; $Ranking): the reserve note (Get-MemoryReserveNote)
+# and, when its memory less the reserve less Free.OsUseGb is nothing, the line that every job then takes the whole machine (every need is cut to 0 and is Whole, one job at a time). A list, empty when it says nothing.
+function Get-MachineMemoryNotes($mem, $m, $Ranking) {
+    $kf = Get-MachineKeepFree $mem $m $Ranking
+    $notes = @()
+    $note = Get-MemoryReserveNote $kf
+    if ($note) { $notes += $note }
+    if ($null -ne $mem -and ([double]$mem - [double]$kf.Used) -gt 0 -and (Get-EmptyRoomGb @{ MemGb = $mem; KeepFreeGb = [double]$kf.Used } $Ranking) -le 0) {
+        $notes += "its $(Format-MemGb $mem) GB less the reserve ($(Format-MemGb $kf.Used) GB) and Free.OsUseGb ($(Format-MemGb (Get-OsUseGb $Ranking)) GB) leave no room: every job takes the whole machine"
+    }
+    $notes
 }
 
 # ---- validation ----
@@ -422,10 +439,18 @@ function Get-MachineClassWarnings([object[]]$Machines, [string[]]$KnownClasses) 
 
 # Everything a command needs of the configuration, in the order the keys depend on each other: the user's config.psd1, then the project
 # config, then the machines (which take the dispatcher's name and the project's MachineDefaults). Writes the snapshot, best effort.
-function Get-MqSetup([string]$Dir = '.', [datetime]$Now = (Get-Date), [string]$MachinesPath = '', [switch]$NoSnapshot) {
+# A project config that cannot be read throws, except with -ProjectDefaults: the defaults apply, one warning says why (it is also the first of the machines' warnings, and ProjectError of the result).
+function Get-MqSetup([string]$Dir = '.', [datetime]$Now = (Get-Date), [string]$MachinesPath = '', [switch]$NoSnapshot, [switch]$ProjectDefaults) {
     $mp = if ($MachinesPath) { $MachinesPath } else { Get-MachinesPath }
     $user = Get-UserConfig $mp
-    $project = Get-ProjectConfig -Dir $Dir -User $user.Values
+    $projectError = ''
+    try { $project = Get-ProjectConfig -Dir $Dir -User $user.Values }
+    catch {
+        if (-not $ProjectDefaults) { throw }
+        $projectError = "$(Format-MqOneLine $_.Exception.Message): the project config is not read, the defaults apply"
+        $project = Get-ProjectConfig -Dir $Dir -User $user.Values -NoFile
+        $project.Warnings = @($projectError) + @($project.Warnings)
+    }
     $known = @(Get-RankingClassNames $project)
     $machines = Get-MachinesConfig -Path $mp -Now $Now -DispatcherName $project.Dispatcher.Name -Defaults $project.MachineDefaults -KnownClasses $known
     $machines.Warnings = @($project.Warnings) + @($machines.Warnings)
@@ -436,7 +461,7 @@ function Get-MqSetup([string]$Dir = '.', [datetime]$Now = (Get-Date), [string]$M
             [void](Write-MachinesSnapshot (Get-JobsDir) $snap $Now)
         } catch { $machines.Warnings += "snapshot not written: $($_.Exception.Message)" }
     }
-    @{ Project = $project; Machines = $machines }
+    @{ Project = $project; Machines = $machines; ProjectError = $projectError }
 }
 
 # ---- a machine a command is pinned to (mq job -Machine x, mq remote -Machine x) ----

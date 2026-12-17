@@ -251,6 +251,39 @@ $env:MQ_PROJECT_CONFIG = $projBad
 $lb = (Invoke-MM 'list').Text; $pb = (Invoke-MM 'probe', 'tiny', '--config-only').Text
 $env:MQ_PROJECT_CONFIG = (Join-Path $proj 'p.psd1')
 Assert-True (([regex]::Matches($lb, 'ranking not read \(.*not found.*\): the memory notes are skipped')).Count -eq 1 -and $lb -notmatch 'a reserve of' -and ([regex]::Matches($pb, 'warning: ranking not read \(')).Count -eq 1) 'Q12c list and probe: a ranking that cannot be read adds one warning saying the memory notes are skipped'
+# Q13c: `probe --json` carries the warning that is not a machine's own (the ranking that is not read), in every machine's warnings; the array shape stays
+$env:MQ_PROJECT_CONFIG = $projBad
+$pbj = @(((Invoke-MM 'probe', '--config-only', '--json').Text | ConvertFrom-Json) | ForEach-Object { $_ })      # (Windows PowerShell 5.1 gives the array as one object: piped, it is its machines)
+$env:MQ_PROJECT_CONFIG = (Join-Path $proj 'p.psd1')
+Assert-True ($pbj.Count -ge 2 -and @($pbj | Where-Object { @($_.warnings | Where-Object { $_ -match 'ranking not read \(.*not found' }).Count -eq 1 }).Count -eq $pbj.Count) 'Q13c probe --json: the "ranking not read" warning is in every machine''s warnings, once'
+# Q13c: every job takes the whole machine (memory less the reserve less Free.OsUseGb is nothing): `list` and `probe` say it, as `mq job -Status` does
+$rkOs = Join-Path $proj 'ranking-osuse.psd1'; Write-TestFile $rkOs '@{ Free = @{ OsUseGb = 100 } }'
+$projOs = Join-Path $proj 'p-osuse.psd1'; Write-TestFile $projOs "@{ Name = 'app'; Dispatcher = @{ Name = 'desk' }; Ranking = '$($rkOs.Replace("'", "''"))' }"
+$env:MQ_PROJECT_CONFIG = $projOs
+$lo = (Invoke-MM 'list').Text; $po = (Invoke-MM 'probe', 'tiny', '--config-only').Text; $poj = ((Invoke-MM 'probe', 'tiny', '--config-only', '--json').Text | ConvertFrom-Json)
+$env:MQ_PROJECT_CONFIG = (Join-Path $proj 'p.psd1')
+Assert-True ($lo -match 'tiny: its 8 GB less the reserve \(4 GB\) and Free\.OsUseGb \(100 GB\) leave no room: every job takes the whole machine' -and $po -match 'warning: its 8 GB less the reserve \(4 GB\) and Free\.OsUseGb \(100 GB\) leave no room' -and @(@($poj)[0].warnings) -match 'leave no room') 'Q13c list and probe (text and --json): a machine with no room left after the reserve and Free.OsUseGb says every job takes the whole machine'
+# Q13c: the memory notes of the agent's own answer say it too (a machine whose file has no MemGb)
+$script:MachineAgentHook = { param($name) @{ Code = 0; Out = "host=h-$name`nmem_total_gb=8.0`nrunners=0`n"; Err = ''; GitCode = 0; GitOut = 'git version 2' } }
+$env:MQ_PROJECT_CONFIG = $projOs
+$pn = (Invoke-MM 'probe', 'nomem').Text
+$env:MQ_PROJECT_CONFIG = (Join-Path $proj 'p.psd1')
+Assert-True ($pn -match 'warning: its 8 GB less the reserve \(6 GB\) and Free\.OsUseGb \(100 GB\) leave no room') 'Q13c probe: the agent''s mem_total_gb gives the same no-room note for a machine whose file has no MemGb'
+# Q13c: a project config that cannot be read must not lock the machines out: list, probe, disable, enable and remove use the defaults and warn once
+$projInv = Join-Path $proj 'p-invalid.psd1'; Write-TestFile $projInv "@{ Name = 'app'; Prefix = 'BAD' }"
+$env:MQ_PROJECT_CONFIG = $projInv
+$tmpFile = Join-Path $mroot 'machines\tmpm.psd1'; Write-TestFile $tmpFile "@{ Transport = 'ssh'; Alias = 'tmpm'; Os = 'windows'; Root = 'C:\mq' }"
+$rInv = [ordered]@{
+    list = (Invoke-MM 'list'); probe = (Invoke-MM 'probe', 'tmpm', '--config-only'); probeJson = (Invoke-MM 'probe', 'tmpm', '--config-only', '--json')
+    disable = (Invoke-MM 'disable', 'tmpm', '--reason', 'broken project', '--now'); enable = (Invoke-MM 'enable', 'tmpm'); remove = (Invoke-MM 'remove', 'tmpm', '--now')
+}
+$env:MQ_PROJECT_CONFIG = (Join-Path $proj 'p.psd1')
+foreach ($k in $rInv.Keys) {
+    $t = $rInv[$k].Text
+    Assert-True ($rInv[$k].Code -eq 0 -and ([regex]::Matches($t, 'the project config is not read, the defaults apply')).Count -eq 1 -and $t -match 'project config p-invalid\.psd1: ') "Q13c mq machine ${k}: an invalid project config (Prefix = 'BAD') exits 0 and warns once that the defaults apply"
+}
+Assert-True (-not (Test-Path -LiteralPath $tmpFile)) 'Q13c remove: the machine file is moved away although the project config is invalid'
+Assert-True (@(@(@(($rInv.probeJson.Text | ConvertFrom-Json) | ForEach-Object { $_ })[0].warnings) -match 'the project config is not read').Count -eq 1) 'Q13c probe --json: the project config warning is in the machine''s warnings'
 Remove-Item -LiteralPath $tinyFile, $bigFile, $noMemFile -Force
 $script:MachineAgentHook = $null
 

@@ -1024,7 +1024,7 @@ CheckTry 'M1 old group by age: a gate (t=0, turn 1) and a test (t=100, turn 0) b
     $a1.Hold['builder'].Id -eq 'g' -and -not $a1.Assign.ContainsKey('x') -and $a1.Why['x']['builder'] -eq 'held for gate'
 }
 # re-audit M2: a hold only when the ticket would fit with none of our leases there
-CheckTry 'M2 hold vs foreign use: a builder with a run no lease explains (an orphan: the LLM server), 10 GB free: a test ticket (6 GB, aged 300 s) fits nowhere, even with none of our jobs (room 4 < 6; a need over it is whole only with no orphan, Q12c): no hold, and a portable ticket (t=290) is admitted' {
+CheckTry 'M2 hold vs foreign use: a builder with a run no lease explains (an orphan: a long-running server), 10 GB free: a test ticket (6 GB, aged 300 s) fits nowhere, even with none of our jobs (room 4 < 6; a need over it is whole only with no orphan, Q12c): no hold, and a portable ticket (t=290) is admitted' {
     $stLlm = & $stateOf $bldM (& $probeAt 10 0 1)
     $e1 = Get-Assignments @((& $tkTurn 'g' 0 'G' 'test' 0), (& $tkTurn 'p' 290 'P' 'portable' 0)) @($stLlm, $deskSt) $ranking $null (& $nowAt 300) $longDur
     $e1.Hold.Count -eq 0 -and $e1.Assign['p'] -eq 'builder' -and $stLlm.Room.EmptyMemGb -eq 4 -and $stLlm.Room.EmptyThreads -eq 16
