@@ -290,7 +290,7 @@ try {
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
         $sp = [Diagnostics.Process]::Start($psi); [void]$started.Add($sp); $sp
     }
-    function Stop-Stub($sp) { & taskkill.exe /F /T /PID $sp.Id *> $null; [void]$sp.WaitForExit(5000) }      # the stub and its ping child, by pid
+    function Stop-Stub($sp) { & { $ErrorActionPreference = 'Continue'; & taskkill.exe /F /T /PID $sp.Id *> $null }; [void]$sp.WaitForExit(5000) }      # the stub and its ping child, by pid (a taskkill that finds nothing to end must not throw under Stop)
     function Get-HeavyProbe($machine, $vars = @{}) { Read-ProbeOutput (Invoke-Agent $machine 'probe' $vars 90).Out }
     $stubServe = Start-Stub '-process x --serve'
     $heavyServe = (Get-HeavyProbe $mh).heavy
