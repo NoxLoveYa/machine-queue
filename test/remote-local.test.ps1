@@ -2144,6 +2144,55 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     Check "start (Q14t 1): a bad hash is refused ($($rnBad.Out.Trim())), a hash the worker has no copy of is RC-NEED-RUNNER with exit 0 ($($rnNeed.Out.Trim())), a text that is not the hash's is refused ($($rnWrong.Out.Trim())); none left a run folder or a cached text" (
         $rnBad.Code -eq 3 -and $rnBad.Out -match 'RC-FAIL bad runner hash' -and $rnNeed.Code -eq 0 -and $rnNeed.Out -match '(?m)^RC-NEED-RUNNER\s*$' -and $rnWrong.Code -eq 3 -and $rnWrong.Out -match 'does not match its hash' -and
         -not (Test-Path $rnRd) -and -not (Test-Path "$root\bin\runner-$('0' * 64).ps1") -and -not (Test-Path "$root\bin\runner-$('1' * 64).ps1"))
+    # The runner's cache on the worker (Q15t 1, 3, 4). A fake runner (a script that ends at once) with its own text and hash, so nothing real is started; each start's run folder goes when its fake ends.
+    function New-FakeRunner([string]$tag) {
+        $b = [Text.Encoding]::UTF8.GetBytes("param([string]`$RunDir)`n# fake runner $tag`nexit 0`n"); $h = [Security.Cryptography.SHA256]::Create()
+        @{ B64 = [Convert]::ToBase64String($b); Sha = ([BitConverter]::ToString($h.ComputeHash($b)) -replace '-', '').ToLowerInvariant() }
+    }
+    function Get-FileSha([string]$p) { $h = [Security.Cryptography.SHA256]::Create(); ([BitConverter]::ToString($h.ComputeHash([IO.File]::ReadAllBytes($p))) -replace '-', '').ToLowerInvariant() }
+    function Start-Fake($fk, [string]$id, [bool]$withText, [hashtable]$extra = @{}) {
+        $v = [ordered]@{ RunId = $id; JobB64 = $rnJob; Interactive = 0; RunnerSha = $fk.Sha }
+        if ($withText) { $v.RunnerB64 = $fk.B64 }
+        foreach ($k in $extra.Keys) { $v[$k] = $extra[$k] }
+        $o = Invoke-Agent $m 'start' $v 60
+        if ($o.Out -match 'RC-STARTED (\d+)') { $sp = [int]$Matches[1]; [void](Wait-Until { -not (Alive $sp) } 30); Remove-Item -LiteralPath "$root\run\$id" -Recurse -Force -ErrorAction SilentlyContinue }
+        $o
+    }
+    $fk1 = New-FakeRunner 'repair'; $fk1File = "$root\bin\runner-$($fk1.Sha).ps1"
+    $fs1 = Start-Fake $fk1 '20261215-130070-ff30' $true
+    $fkOk1 = (Test-Path $fk1File) -and (Get-FileSha $fk1File) -ceq $fk1.Sha
+    [IO.File]::WriteAllText($fk1File, 'torn')
+    $fs2 = Start-Fake $fk1 '20261215-130071-ff31' $false
+    $fs3 = Start-Fake $fk1 '20261215-130072-ff32' $true
+    $fkOk3 = (Get-FileSha $fk1File) -ceq $fk1.Sha
+    $fs4 = Start-Fake $fk1 '20261215-130073-ff33' $false
+    Check "cache (Q15t 1): a cached text that does not hash to its name is not used (hash only: RC-NEED-RUNNER), the start with the text replaces it, and the next start sends the hash only and is started ($($fs2.Out.Trim()) / $($fs3.Out.Trim()) / $($fs4.Out.Trim()))" (
+        $fkOk1 -and $fs1.Out -match 'RC-STARTED' -and $fs2.Out -match '(?m)^RC-NEED-RUNNER\s*$' -and $fs3.Out -match 'RC-STARTED' -and $fkOk3 -and $fs4.Out -match 'RC-STARTED')
+    # a hit marks the text as in use (Q15t 4): a file a day old is touched by a start with the hash only
+    (Get-Item $fk1File).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-1)
+    $fs5 = Start-Fake $fk1 '20261215-130074-ff34' $false
+    $fk1Age = ([DateTime]::UtcNow - (Get-Item $fk1File).LastWriteTimeUtc).TotalMinutes
+    Check "cache (Q15t 4): a start that finds the text cached sets its write time to now (age $([int]$fk1Age) min, was 1 day)" ($fs5.Out -match 'RC-STARTED' -and $fk1Age -lt 60)
+    # temp files (Q15t 3): one older than 1 h goes when a text is cached, a younger one stays; a write that fails after the temp was made leaves none and does not stop the start
+    $tmpOld = "$root\bin\runner-$('a' * 64).ps1.111.tmp"; $tmpNew = "$root\bin\runner-$('b' * 64).ps1.222.tmp"
+    [IO.File]::WriteAllText($tmpOld, 'x'); [IO.File]::WriteAllText($tmpNew, 'x'); (Get-Item $tmpOld).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-2)
+    $fk2 = New-FakeRunner 'prune'; $fk3 = New-FakeRunner 'writefail'
+    $fs6 = Start-Fake $fk2 '20261215-130075-ff35' $true
+    $pruneOk = -not (Test-Path $tmpOld) -and (Test-Path $tmpNew)
+    Remove-Item -LiteralPath $tmpNew -Force -ErrorAction SilentlyContinue
+    $fs7 = Start-Fake $fk3 '20261215-130076-ff36' $true @{ TestCacheWriteFail = 1 }
+    Check "cache (Q15t 3): the prune removes a runner temp over 1 h old and keeps a younger one ($pruneOk); a failed cache write leaves no temp and no cache file, and the start goes on ($($fs7.Out.Trim()))" (
+        $fs6.Out -match 'RC-STARTED' -and $pruneOk -and $fs7.Out -match 'RC-STARTED' -and @(Get-ChildItem "$root\bin" -Filter 'runner-*.tmp' -ErrorAction SilentlyContinue).Count -eq 0 -and -not (Test-Path "$root\bin\runner-$($fk3.Sha).ps1"))
+    foreach ($fk in $fk1, $fk2) { Remove-Item -LiteralPath "$root\bin\runner-$($fk.Sha).ps1" -Force -ErrorAction SilentlyContinue }
+
+    # -Stop (Q15t 5): the runner (a fake that lives about 6 s) writes `exit` after the wait ended and before the second reading (the hook writes it there): its code stands and nothing says it died without one
+    $f5Id = '20261215-130077-ff37'; $f5Rd = "$root\run\$f5Id"
+    New-Item -ItemType Directory -Force $f5Rd | Out-Null
+    $f5Pid = Start-CimProcess "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$fdScript`" -RunDir `"$f5Rd`""
+    [IO.File]::WriteAllText("$f5Rd\pid", "$f5Pid $(Get-StartTicks $f5Pid)")
+    $f5Out = Invoke-Agent $m 'stop' @{ RunId = $f5Id; TestExitBeforeRecheck = '0' } 60
+    Check "stop (Q15t 5): an exit written between the wait and the second reading stays (exit $(Read-File "$f5Rd\exit")), the answer is a plain RC-STOPPED, and the log does not say the runner died without one (answer: $($f5Out.Out.Trim()); log: $((Read-File "$f5Rd\log") -replace '\s+', ' '))" (
+        $f5Out.Out -match "RC-STOPPED $f5Pid\s*$" -and (Read-File "$f5Rd\exit") -eq '0' -and (Read-File "$f5Rd\log") -notmatch 'found no live runner|ended by pid' -and -not (Alive $f5Pid))
     $dr = @{}
     $drIds = [ordered]@{ rl = '20261215-130040-ff01'; rh = '20261215-130041-ff02'; rn = '20261215-130042-ff03'; rt = '20261215-130043-ff04'; pr = '20261215-130044-ff05'; ph = '20261215-130045-ff06' }
     foreach ($n in $drIds.Keys) { $dr[$n] = New-DeadRun $zr $drIds[$n] }

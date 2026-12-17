@@ -596,6 +596,21 @@ $r6 = & {
     @{ Thrown = $thrown; InPlace = $inPlace; After = (Read-Plain "$d6\exit"); Tmp = [IO.File]::Exists("$d6\exit.tmp") }
 }
 Check "runner exit (Q14t 6): the in-place write does not overwrite a standing `exit` (refused: $($r6.Thrown), still '$($r6.InPlace)'), an `exit` that appears after the check stays ('$($r6.After)'), and no exit.tmp is left ($($r6.Tmp))" ($r6.Thrown -and $r6.InPlace -eq '0' -and $r6.After -eq '0' -and -not $r6.Tmp)
+# 6b. (Q15t 2) the in-place write fails after CreateNew made the file (the write is replaced by a throw: a stub for a full disk): the empty `exit` this call made goes, so the later fallback can write the code
+$d6b = New-ScratchRun
+$r6b = & {
+    $RunDir = $d6b; $ErrorActionPreference = 'Continue'
+    $failText = (Get-FunctionText $runnerFile 'Write-ExitInPlace') -replace '\$fs\.Write\(\$b, 0, \$b\.Length\)', "throw 'simulated write failure'"
+    $stubbed = $failText -match 'simulated write failure'
+    . ([scriptblock]::Create($failText))
+    $thrown = $false; try { Write-ExitInPlace "$d6b\exit" '3' } catch { $thrown = $true }
+    $gone = -not (Test-Path -LiteralPath "$d6b\exit")
+    # a standing `exit` is not this call's: CreateNew refuses, the stub is never reached, the file stays
+    [IO.File]::WriteAllText("$d6b\exit", '0')
+    $thrown2 = $false; try { Write-ExitInPlace "$d6b\exit" '3' } catch { $thrown2 = $true }
+    @{ Stubbed = $stubbed; Thrown = $thrown; Gone = $gone; Thrown2 = $thrown2; Kept = (Read-Plain "$d6b\exit") }
+}
+Check "runner exit (Q15t 2): an in-place write that fails leaves no empty `exit` (thrown: $($r6b.Thrown), file gone: $($r6b.Gone)); a standing `exit` is refused and kept ('$($r6b.Kept)')" ($r6b.Stubbed -and $r6b.Thrown -and $r6b.Gone -and $r6b.Thrown2 -and $r6b.Kept -eq '0')
 # 7. (Q14t 3) the proof after a kill: the process list and the start time only (no CIM call), bounded by the caller's budget
 $d7 = New-Object Diagnostics.ProcessStartInfo 'cmd.exe', '/c exit 0'; $d7.UseShellExecute = $false; $d7.CreateNoWindow = $true
 $p7 = [Diagnostics.Process]::Start($d7); $dead7 = "$($p7.Id) $($p7.StartTime.ToFileTimeUtc())"; $p7.WaitForExit(); $p7.Dispose()

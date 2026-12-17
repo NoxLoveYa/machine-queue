@@ -507,18 +507,31 @@ switch ($Action) {
                 if ((Get-Sha256Hex $runnerBytes) -cne "$RunnerSha") { Out-Line 'RC-FAIL the runner text does not match its hash'; exit 3 }
                 $cacheFile = "$Root\bin\runner-$RunnerSha.ps1"
                 try {
-                    if (-not (Test-Path -LiteralPath $cacheFile)) {
+                    # a file that stands but does not hash to its name (torn, tampered) is replaced: left, it would cost every start a second call
+                    $cacheGood = $false
+                    if (Test-Path -LiteralPath $cacheFile) {
+                        try { $cacheGood = (Get-Sha256Hex ([IO.File]::ReadAllBytes($cacheFile))) -ceq "$RunnerSha" } catch { }
+                        if ($cacheGood) { try { [IO.File]::SetLastWriteTimeUtc($cacheFile, [DateTime]::UtcNow) } catch { } }      # in use: the prune below leaves it
+                        else { Remove-Item -LiteralPath $cacheFile -Force -ErrorAction SilentlyContinue }
+                    }
+                    if (-not $cacheGood) {
                         New-Item -ItemType Directory -Force "$Root\bin" | Out-Null
-                        $cacheTmp = "$cacheFile.$PID.tmp"; [IO.File]::WriteAllBytes($cacheTmp, $runnerBytes)
-                        try { [IO.File]::Move($cacheTmp, $cacheFile) } catch { Remove-Item -LiteralPath $cacheTmp -Force -ErrorAction SilentlyContinue }      # another start was first: the same bytes
-                        # older texts (a runner of an earlier version) go after 2 days
+                        $cacheTmp = "$cacheFile.$PID.tmp"
+                        try {
+                            [IO.File]::WriteAllBytes($cacheTmp, $runnerBytes)
+                            if ($TestCacheWriteFail) { throw 'test hook: the write failed after the temp file was made' }
+                            try { [IO.File]::Move($cacheTmp, $cacheFile) } catch { }      # another start was first: the same bytes
+                        } finally { Remove-Item -LiteralPath $cacheTmp -Force -ErrorAction SilentlyContinue }      # a temp that stands (the write failed, the rename did not happen) goes
+                        # older texts (a runner of an earlier version) go after 2 days, a temp of a write that never ended after 1 hour
                         foreach ($old in @(Get-ChildItem -LiteralPath "$Root\bin" -Filter 'runner-*.ps1' -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -ne $cacheFile -and $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-2) })) { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue }
+                        foreach ($old in @(Get-ChildItem -LiteralPath "$Root\bin" -Filter 'runner-*.tmp' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddHours(-1) })) { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue }
                     }
                 } catch { }      # a cache that cannot be written costs the next start one more call, nothing else
             }
         } elseif ($RunnerSha) {
             try { $runnerBytes = [IO.File]::ReadAllBytes("$Root\bin\runner-$RunnerSha.ps1") } catch { }
             if (-not $runnerBytes -or (Get-Sha256Hex $runnerBytes) -cne "$RunnerSha") { Out-Line 'RC-NEED-RUNNER'; exit 0 }
+            try { [IO.File]::SetLastWriteTimeUtc("$Root\bin\runner-$RunnerSha.ps1", [DateTime]::UtcNow) } catch { }      # a hit marks the text as in use: the prune (2 days) leaves it
         } else { Out-Line 'RC-FAIL no runner text'; exit 3 }
         New-Item -ItemType Directory -Force $rd | Out-Null
         # A claim an earlier start left and died after (killed, the machine went down before its job file was whole): no job file, no pid, no exit, its owner gone, and the claim older than 30 s
@@ -677,6 +690,7 @@ switch ($Action) {
             $waitMs = Get-RefMs 12000      # (12 s, or what the caller's timeout leaves)
             for ($i = 0; $i * 500 -lt $waitMs -and -not (Test-Path "$rd\exit"); $i++) { Start-Sleep -Milliseconds 500 }
             if (-not (Test-Path "$rd\exit")) {
+                if ($TestExitBeforeRecheck) { [IO.File]::WriteAllText("$rd\exit", "$TestExitBeforeRecheck") }      # test hook: the runner writes `exit` after the wait ended, before the second reading
                 # ONE more reading, and only a proof lets the run be closed: `unknown` (the process list did not answer under load) may be a runner that lives, and closing then frees its locks
                 # for the next run while it still writes into the same folder. `gone` = it ended meanwhile: closed below as a dead runner's run.
                 $st2 = Get-RunnerState $pt $rd
@@ -699,6 +713,8 @@ switch ($Action) {
                 if ($killed) {
                     Add-RunLog "$rd\log" 'remote: the runner did not answer -Stop; ended by pid'
                     Close-Run $rd 'stopped by hand: -Stop (the runner was ended by pid)' 'stopped by -Stop (the runner was ended by pid)'
+                } elseif (Test-Path "$rd\exit") {
+                    # the runner ended on its own and wrote its `exit` between the wait and the reading: its code stands, nothing is closed and nothing says it died without one
                 } else {
                     # it died on its own during the wait: nothing was killed, and the log must not say so
                     Add-RunLog "$rd\log" 'remote: -Stop found no live runner for this run (it died); nothing was killed'
