@@ -67,5 +67,5 @@ The older `peak` file stays for older controllers.
 - **Journal:** `attempts[].peakCores`, `avgCores`, `cpuSec`, only when above 0 ([journal.md](../journal.md)).
 - **Probe:** one `run=<run id> mem_mb=… mem_max60_mb=… peak_mb=… cores30=… run_sec=…` line per live run that has a usage file; Windows adds `commit_free_gb`, `commit_limit_gb` and `commit_growable` (1 system-managed or growable page file, 0 fixed, empty unknown)
   (`FreeVirtualMemory`: the commit limit minus the commit charge, page file included, in GB), macOS `mem_pressure` (`kern.memorystatus_vm_pressure_level`: 1 normal, 2 warn, 4 critical).
-  The queue's probe cache keeps them as `Runs` (`[{ Id, MemMb, MemMax60Mb, PeakMb, Cores30, RunSec }]`), `CommitFreeGb` and `MemPressure`.
+  The queue's probe cache keeps them as `Runs` (`[{ Id, MemMb, MemMax60Mb, PeakMb, Cores30, RunSec }]`), `CommitFreeGb`, `CommitLimitGb`, `CommitGrowable` and `MemPressure`.
 - **Not measured, by design:** a run on the controller itself (`lib/hidden-run.js` holds no Job Object and the controller runs one job).

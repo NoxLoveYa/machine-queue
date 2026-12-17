@@ -439,7 +439,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 # (a backstop: a job file that cannot be made is a refusal with a result file, never an exception that leaves none)
                 try { $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $name; Ref = $ref; Commit = $commit; Subs = $subMap; Checkout = (& $checkoutOf $m); Command = $Command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone; Interactive = ($Interactive -and $m.Os -eq 'windows'); PollLimit = [Math]::Max(300, $Lost + 120); Env = $EnvPairs; Threads = $Threads; Limit = $Limit; IdleSeconds = $IdleLimit; IdleCpu = $IdleCpu }) } catch { Fail $_.Exception.Message 1 }
                 $b64 = { param($t) [Convert]::ToBase64String($utf8.GetBytes($t)) }
-                # A Windows worker keeps the runner text by its hash (Root\bin\runner-<sha>.ps1): the first call carries only the hash, the size of a poll, and the runner (comments out, gzip: the call is 43.2 KB) goes
+                # A Windows worker keeps the runner text by its hash (Root\bin\runner-<sha>.ps1): the first call carries only the hash, the size of a poll, and the runner (comments out, gzip: the call is 43.5 KB) goes
                 # only when the worker answers RC-NEED-RUNNER. macOS: the runner travels in every start, as base64 of its bytes.
                 $rn = Get-RunnerPayload $m
                 $startVars = [ordered]@{ RunId = $runId; JobB64 = (& $b64 $job); Interactive = $(if ($Interactive -and $m.Os -eq 'windows') { 1 } else { 0 }) }
