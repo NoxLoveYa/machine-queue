@@ -89,6 +89,17 @@ function Get-RunnerState([string]$text, [string]$rd) {
     if (-not $c) { return 'gone' }
     if ("$($c.CommandLine)".IndexOf($rd, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'live' } else { 'gone' }
 }
+# After a kill: the pid is over when no process holds it, or the one that does started at another time (a stranger's). The process list and the start time only: no CIM call (it can
+# stall 20 s). A start that cannot be read is not a proof.
+function Test-RunnerGone([string]$text) {
+    $i = Get-PidInfo $text
+    if (-not $i.Id) { return $true }
+    $p = Get-Process -Id $i.Id -ErrorAction SilentlyContinue
+    if (-not $p) { return $true }
+    if ($i.Start -le 0) { return $true }
+    try { if ($p.HasExited) { return $true } } catch { }
+    try { return -not (Test-SameStart ([long]$p.StartTime.ToFileTimeUtc()) $i.Start) } catch { return $false }
+}
 # A run file the runner reads or writes too (`polled`, `stop`): its reader may hold it for an instant and the share mode refuses this writer, so the write is tried again for up to 2 s.
 # A run file a reader must never see empty (`stop`): -Atomic writes a per-process temp and renames it over the file (the retry covers the rename too).
 # -NoReplace (with -Atomic): a file that stands stays (a plain `stop` never replaces a `hand` one; the move throws when the target exists, and that is the answer).
@@ -479,6 +490,36 @@ switch ($Action) {
             if (-not (Test-JobIsOurs)) { Out-Line 'RC-FAIL run id taken by another job'; exit 3 }
             $w = Wait-RunnerPid 5; if ($w) { Out-Line "RC-STARTED $w"; exit 0 }
         }
+        # The runner's text. $RunnerB64 = its bytes in base64, or base64 of their gzip (the controller sends a Windows runner so: comments out, gzip), told by the gzip magic.
+        # $RunnerSha (the SHA-256 of the text, hex) = the worker keeps it under Root\bin\runner-<sha>.ps1 (written whole by a rename; nothing runs from it: every run has a copy of its own):
+        # with it and no $RunnerB64 the cached text is used, and when it is not there (or does not hash to its name) the answer is RC-NEED-RUNNER and nothing was started
+        # (the controller asks again with the text). With both, the text must hash to $RunnerSha and goes into the cache. Before the run folder is made: a start that needs the text leaves nothing behind.
+        $runnerBytes = $null
+        function Get-Sha256Hex([byte[]]$b) { $h = [Security.Cryptography.SHA256]::Create(); try { ([BitConverter]::ToString($h.ComputeHash($b)) -replace '-', '').ToLowerInvariant() } finally { $h.Dispose() } }
+        if ($RunnerSha -and "$RunnerSha" -cnotmatch '^[0-9a-f]{64}$') { Out-Line 'RC-FAIL bad runner hash'; exit 3 }
+        if ($RunnerB64) {
+            $runnerBytes = [Convert]::FromBase64String($RunnerB64)
+            if ($runnerBytes.Length -gt 2 -and $runnerBytes[0] -eq 0x1f -and $runnerBytes[1] -eq 0x8b) {
+                $gz = New-Object IO.Compression.GZipStream((New-Object IO.MemoryStream(, $runnerBytes)), [IO.Compression.CompressionMode]::Decompress)
+                $gzOut = New-Object IO.MemoryStream; $gz.CopyTo($gzOut); $runnerBytes = $gzOut.ToArray()
+            }
+            if ($RunnerSha) {
+                if ((Get-Sha256Hex $runnerBytes) -cne "$RunnerSha") { Out-Line 'RC-FAIL the runner text does not match its hash'; exit 3 }
+                $cacheFile = "$Root\bin\runner-$RunnerSha.ps1"
+                try {
+                    if (-not (Test-Path -LiteralPath $cacheFile)) {
+                        New-Item -ItemType Directory -Force "$Root\bin" | Out-Null
+                        $cacheTmp = "$cacheFile.$PID.tmp"; [IO.File]::WriteAllBytes($cacheTmp, $runnerBytes)
+                        try { [IO.File]::Move($cacheTmp, $cacheFile) } catch { Remove-Item -LiteralPath $cacheTmp -Force -ErrorAction SilentlyContinue }      # another start was first: the same bytes
+                        # older texts (a runner of an earlier version) go after 2 days
+                        foreach ($old in @(Get-ChildItem -LiteralPath "$Root\bin" -Filter 'runner-*.ps1' -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -ne $cacheFile -and $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-2) })) { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue }
+                    }
+                } catch { }      # a cache that cannot be written costs the next start one more call, nothing else
+            }
+        } elseif ($RunnerSha) {
+            try { $runnerBytes = [IO.File]::ReadAllBytes("$Root\bin\runner-$RunnerSha.ps1") } catch { }
+            if (-not $runnerBytes -or (Get-Sha256Hex $runnerBytes) -cne "$RunnerSha") { Out-Line 'RC-NEED-RUNNER'; exit 0 }
+        } else { Out-Line 'RC-FAIL no runner text'; exit 3 }
         New-Item -ItemType Directory -Force $rd | Out-Null
         # A claim an earlier start left and died after (killed, the machine went down before its job file was whole): no job file, no pid, no exit, its owner gone, and the claim older than 30 s
         # (a live start writes the job within a moment of its claim). The owner is the claiming call: the claim file holds its `<pid> <start>`; a claim whose owner still lives (a start slowed
@@ -519,7 +560,7 @@ switch ($Action) {
         # (a write that fails here, the disk filled after the claim: the claim goes too, so a repeated start may try again, and what is empty goes with it)
         try {
             New-Item -ItemType Directory -Force "$rd\bin" | Out-Null
-            [IO.File]::WriteAllBytes($rp, [Convert]::FromBase64String($RunnerB64))
+            [IO.File]::WriteAllBytes($rp, $runnerBytes)
             # the job file appears whole (a temp file, then a rename): a start killed in the middle of the write leaves no torn `job.json` that the retried start would compare with and the runner read
             [IO.File]::WriteAllBytes("$rd\job.json.tmp", [Convert]::FromBase64String($JobB64))
             if ($TestDieBeforeJobRename) { [Diagnostics.Process]::GetCurrentProcess().Kill() }      # test hook: this start is killed before the rename
@@ -569,6 +610,7 @@ switch ($Action) {
         }
     }
     'poll' {
+        if ($TestCallHoldMs) { Start-Sleep -Milliseconds ([int]$TestCallHoldMs) }      # test hook: the answer comes this long after the call began (a fault test finds the call in this time)
         $rd = "$Root\run\$RunId"
         if (-not (Test-Path $rd)) { Out-Line 'RC|missing||0|0||'; exit 0 }
         # Somebody still follows this run: the runner stops a run nobody has polled for 5 minutes.
@@ -628,6 +670,7 @@ switch ($Action) {
             # The pid lives and the process list does not tell whose it is: it may be the runner. Close nothing, kill nothing, free no lock.
             Out-Line "RC-FAIL cannot read the start time of pid $rid (CIM): -Stop proves nothing; the run is left alone, 'stop' is written"; exit 3
         }
+        $notLive = ''
         if ($st -eq 'live') {
             # A live runner (same pid and start, its command line names this run): its watchdog ends the command's Job Object
             # within 2 s and the runner writes `exit` 3 itself. Only when it does not answer is it ended by pid.
@@ -640,20 +683,31 @@ switch ($Action) {
                 if ($st2 -eq 'unknown') {
                     Out-Line "RC-FAIL cannot read the start time of pid $rid (CIM) after the wait: -Stop proves nothing; the run is left alone, 'stop' is written"; exit 3
                 }
+                $killed = $false
                 if ($st2 -eq 'live') {
                     Stop-Process -Id $rid -Force -ErrorAction SilentlyContinue      # its job objects close with it and take the command's tree, or the sync's git calls, down
-                    # the pid must be gone (or another process's) before anything is freed: a runner that survived the kill still owns its locks
-                    $gone = $false
-                    for ($i = 0; $i -lt 20; $i++) { if ((Get-RunnerState $pt $rd) -eq 'gone') { $gone = $true; break }; Start-Sleep -Milliseconds 250 }
+                    $killed = $true
+                    # the pid must be gone (or another process's) before anything is freed: a runner that survived the kill still owns its locks. The proof is the process list and the
+                    # start time only (a CIM call can stall 20 s), and it is bounded by what the caller's timeout leaves (5 s at most)
+                    $proofMs = Get-RefMs 5000; $proofClock = [Diagnostics.Stopwatch]::StartNew()
+                    $gone = Test-RunnerGone $pt
+                    while (-not $gone -and $proofClock.ElapsedMilliseconds -lt $proofMs) { Start-Sleep -Milliseconds 100; $gone = Test-RunnerGone $pt }
                     if (-not $gone) { Out-Line "RC-FAIL the runner (pid $rid) is still there after the kill: the run is left alone, 'stop' is written"; exit 3 }
                     Start-Sleep -Seconds 1      # its job objects close with it
                 }
                 Remove-RunLocks $rd $pt
-                Add-RunLog "$rd\log" 'remote: the runner did not answer -Stop; ended by pid'
-                Close-Run $rd 'stopped by hand: -Stop (the runner was ended by pid)' 'stopped by -Stop (the runner was ended by pid)'
+                if ($killed) {
+                    Add-RunLog "$rd\log" 'remote: the runner did not answer -Stop; ended by pid'
+                    Close-Run $rd 'stopped by hand: -Stop (the runner was ended by pid)' 'stopped by -Stop (the runner was ended by pid)'
+                } else {
+                    # it died on its own during the wait: nothing was killed, and the log must not say so
+                    Add-RunLog "$rd\log" 'remote: -Stop found no live runner for this run (it died); nothing was killed'
+                    Close-Run $rd 'stopped by hand: -Stop (the runner is gone)' 'the runner is gone (died without writing an exit)'
+                    $notLive = ' not a live runner'
+                }
                 Remove-RunRefsOf $RunId      # after the exit: a hook that never ends (up to 50 s) holds up nothing the run's end waits for
             }
-            Out-Line "RC-STOPPED $rid"
+            Out-Line "RC-STOPPED $rid$notLive"
         } else {
             # No such runner any more (it died, or its pid now belongs to a stranger): kill nothing, close the run as infrastructure.
             Remove-RunLocks $rd $pt

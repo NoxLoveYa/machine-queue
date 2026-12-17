@@ -439,13 +439,22 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 # (a backstop: a job file that cannot be made is a refusal with a result file, never an exception that leaves none)
                 try { $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $name; Ref = $ref; Commit = $commit; Subs = $subMap; Checkout = (& $checkoutOf $m); Command = $Command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone; Interactive = ($Interactive -and $m.Os -eq 'windows'); PollLimit = [Math]::Max(300, $Lost + 120); Env = $EnvPairs; Threads = $Threads; Limit = $Limit; IdleSeconds = $IdleLimit; IdleCpu = $IdleCpu }) } catch { Fail $_.Exception.Message 1 }
                 $b64 = { param($t) [Convert]::ToBase64String($utf8.GetBytes($t)) }
-                $startVars = [ordered]@{ RunId = $runId; JobB64 = (& $b64 $job); RunnerB64 = (& $b64 (Get-RunnerText $m)); Interactive = $(if ($Interactive -and $m.Os -eq 'windows') { 1 } else { 0 }) }
+                # A Windows worker keeps the runner text by its hash (Root\bin\runner-<sha>.ps1): the first call carries only the hash, the size of a poll, and the runner (comments out, gzip: ~23 KB) goes
+                # only when the worker answers RC-NEED-RUNNER. macOS: the runner travels in every start, as base64 of its bytes.
+                $rn = Get-RunnerPayload $m
+                $startVars = [ordered]@{ RunId = $runId; JobB64 = (& $b64 $job); Interactive = $(if ($Interactive -and $m.Os -eq 'windows') { 1 } else { 0 }) }
+                if ($rn.Sha) { $startVars['RunnerSha'] = $rn.Sha } else { $startVars['RunnerB64'] = $rn.B64 }
                 # the lease comes before the start: from the moment the runner may be there, the room counts the run (a machine that does not take the job gives it back below)
                 Open-RunLease $m $runId $jClass $Command $name
                 if ($env:MQ_TEST_THROW_AFTER_LEASE) { throw 'test hook: MQ_TEST_THROW_AFTER_LEASE' }      # test hook (test/remote-local.test.ps1): a throw, as a Ctrl+C is, reaches the finally block below
                 # the biggest call (the job and the runner travel in it): SSH stalls on it now and then, so it is asked up to three times (the agent answers a run it started already)
                 for ($try = 1; $try -le 3; $try++) {
                     $r = Invoke-Agent $m 'start' $startVars 90
+                    if ($r.Code -eq 0 -and $r.Out -match '(?m)^RC-NEED-RUNNER\s*$' -and $rn.Sha) {
+                        # nothing was started: the worker has no copy of this runner text yet (the first run of this version, or the copy was removed): the same call again, with the text
+                        $startVars['RunnerB64'] = $rn.B64
+                        $r = Invoke-Agent $m 'start' $startVars 90
+                    }
                     if ($r.Code -ne 255) { break }
                     Write-Host "remote: $($m.Name): start did not get through after $($r.Secs) s ($($r.Err.Trim())); again in 3 s ($try of 3)"
                     Start-Sleep -Seconds 3
