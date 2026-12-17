@@ -621,7 +621,7 @@ desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- thre
 == mini-mem-tight/build ==
 capable: builder,mini,desktop
 assign: builder
-placement: {"kind":"fastest","machine":"builder","preferred":"mini","reason":"fastest free (mini full: 2.5 GB free, needs 3)","skipped":[{"machine":"mini","why":"full: 2.5 GB free, needs 3"}],"need":{"memGb":4,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
+placement: {"kind":"fastest","machine":"builder","preferred":"mini","reason":"fastest free (mini full: 2.5 GB free, needs 3 (19.5 GB in use, over Free.OsIdleGb.macos 8))","skipped":[{"machine":"mini","why":"full: 2.5 GB free, needs 3 (19.5 GB in use, over Free.OsIdleGb.macos 8)"}],"need":{"memGb":4,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
 attempt: limit=2400 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env: 
 == mini-mem-tight/desktop-only ==
@@ -687,7 +687,7 @@ threads: CARGO_BUILD_JOBS=32 RUST_TEST_THREADS=16 env:
 == mini-mem-tight/unix-only ==
 capable: mini
 assign: none (waits)
-why: mini=full: 2.5 GB free, needs 6
+why: mini=full: 2.5 GB free, needs 6 (19.5 GB in use, over Free.OsIdleGb.macos 8)
 == mini-mem-tight/window ==
 capable: builder,desktop
 assign: builder
@@ -725,11 +725,11 @@ threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env:
 == builder-mem-tight/prepared ==
 capable: builder
 assign: none (waits)
-why: builder=full: 4 GB free, needs 6
+why: builder=full: 4 GB free, needs 6 (22 GB in use, over Free.OsIdleGb.windows 6)
 == builder-mem-tight/release ==
 capable: builder,desktop
 assign: none (waits)
-why: builder=full: 4 GB free, needs 6; desktop=slot taken
+why: builder=full: 4 GB free, needs 6 (22 GB in use, over Free.OsIdleGb.windows 6); desktop=slot taken
 == builder-mem-tight/script-test ==
 capable: builder,desktop
 assign: builder
@@ -751,7 +751,7 @@ threads: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16 env:
 == builder-mem-tight/test ==
 capable: builder,desktop
 assign: none (waits)
-why: builder=full: 4 GB free, needs 6; desktop=slot taken
+why: builder=full: 4 GB free, needs 6 (22 GB in use, over Free.OsIdleGb.windows 6); desktop=slot taken
 == builder-mem-tight/timing ==
 capable: builder,desktop
 assign: builder
@@ -777,7 +777,7 @@ desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- thre
 == builder-foreign-load/build ==
 capable: builder,mini,desktop
 assign: mini
-placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"full: 2 GB free, needs 4"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
+placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"full: 2 GB free, needs 4 (24 GB in use, over Free.OsIdleGb.windows 6)"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":18,"threads":11,"jobs":0,"cap":3,"memFreeGb":20}}
 attempt: limit=2400 lost=0 interactive=False fallback=False
 threads: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6 env: 
 == builder-foreign-load/desktop-only ==
@@ -801,11 +801,11 @@ threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env:
 == builder-foreign-load/prepared ==
 capable: builder
 assign: none (waits)
-why: builder=full: 2 GB free, needs 6
+why: builder=full: 2 GB free, needs 6 (24 GB in use, over Free.OsIdleGb.windows 6)
 == builder-foreign-load/release ==
 capable: builder,desktop
 assign: none (waits)
-why: builder=full: 2 GB free, needs 6; desktop=slot taken
+why: builder=full: 2 GB free, needs 6 (24 GB in use, over Free.OsIdleGb.windows 6); desktop=slot taken
 == builder-foreign-load/script-test ==
 capable: builder,desktop
 assign: builder
@@ -821,11 +821,11 @@ threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env:
 == builder-foreign-load/stress ==
 capable: builder,desktop
 assign: none (waits)
-why: builder=full: 2 GB free, needs 4; desktop=slot taken
+why: builder=full: 2 GB free, needs 4 (24 GB in use, over Free.OsIdleGb.windows 6); desktop=slot taken
 == builder-foreign-load/test ==
 capable: builder,desktop
 assign: none (waits)
-why: builder=full: 2 GB free, needs 6; desktop=slot taken
+why: builder=full: 2 GB free, needs 6 (24 GB in use, over Free.OsIdleGb.windows 6); desktop=slot taken
 == builder-foreign-load/timing ==
 capable: builder,desktop
 assign: builder
@@ -1669,12 +1669,12 @@ threads: CARGO_BUILD_JOBS=3 RUST_TEST_THREADS=3 env:
 capable: builder
 holds: builder held for older-gate (gate)
 assign: none (waits)
-why: builder=full: 2 GB free, needs 6
+why: builder=held for gate
 == hold-never-fits/release ==
 capable: builder,desktop
 holds: builder held for older-gate (gate)
 assign: none (waits)
-why: builder=full: 2 GB free, needs 6; desktop=slot taken
+why: builder=held for gate; desktop=builder wait ~21 min <= 60
 == hold-never-fits/script-test ==
 capable: builder,desktop
 holds: builder held for older-gate (gate)
@@ -1696,7 +1696,7 @@ why: builder=held for gate; desktop=slot taken
 capable: builder,desktop
 holds: builder held for older-gate (gate)
 assign: none (waits)
-why: builder=full: 2 GB free, needs 6; desktop=slot taken
+why: builder=held for gate; desktop=builder wait ~22 min <= 60
 == hold-never-fits/timing ==
 capable: builder,desktop
 holds: builder held for older-gate (gate)

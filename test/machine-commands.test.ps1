@@ -269,6 +269,15 @@ $env:MQ_PROJECT_CONFIG = $projOs
 $pn = (Invoke-MM 'probe', 'nomem').Text
 $env:MQ_PROJECT_CONFIG = (Join-Path $proj 'p.psd1')
 Assert-True ($pn -match 'warning: its 8 GB less the reserve \(6 GB\) and Free\.OsUseGb \(100 GB\) leave no room') 'Q13c probe: the agent''s mem_total_gb gives the same no-room note for a machine whose file has no MemGb'
+# Q14c M1: `probe` shows what the OS uses of the memory against Free.OsIdleGb.<os> for a machine none of our runs are on; over it, a warning (also in --json); with runs there, nothing (their memory is in the figure)
+foreach ($q14 in @(@('use 5 GB, idle OS 6', 16, 11, 0, '  memory: use 5 GB, idle OS 6 \(Free\.OsIdleGb\.windows\)\r?$'), @('use 12 GB: over', 16, 4, 0, '  warning: use 12 GB, idle OS 6 \(Free\.OsIdleGb\.windows\) OVER'), @('a run there', 16, 4, 1, $null))) {
+    $script:MachineAgentHook = { param($name) @{ Code = 0; Out = "host=h-$name`nmem_total_gb=$($q14[1])`nmem_free_gb=$($q14[2])`nrunners=$($q14[3])`n"; Err = ''; GitCode = 0; GitOut = 'git version 2' } }.GetNewClosure()
+    $q14t = (Invoke-MM 'probe', 'nomem').Text; $q14j = ((Invoke-MM 'probe', 'nomem', '--json').Text | ConvertFrom-Json)
+    $q14over = @(@($q14j)[0].warnings | Where-Object { $_ -match 'OVER' }).Count
+    Assert-True ($(if ($q14[4]) { $q14t -match "(?m)$($q14[4])" } else { $q14t -notmatch 'idle OS' }) -and $q14over -eq $(if ($q14[2] -eq 4 -and $q14[3] -eq 0) { 1 } else { 0 })) "Q14c probe ($($q14[0])): the OS's use against Free.OsIdleGb.windows (text '$($q14t -replace '\s+', ' ')', over in --json: $q14over)"
+}
+# (the agent of the tests below: no run there, so a disable --now drains at once)
+$script:MachineAgentHook = { param($name) @{ Code = 0; Out = "host=h-$name`nmem_total_gb=8.0`nrunners=0`n"; Err = ''; GitCode = 0; GitOut = 'git version 2' } }
 # Q13c: a project config that cannot be read must not lock the machines out: list, probe, disable, enable and remove use the defaults and warn once
 $projInv = Join-Path $proj 'p-invalid.psd1'; Write-TestFile $projInv "@{ Name = 'app'; Prefix = 'BAD' }"
 $env:MQ_PROJECT_CONFIG = $projInv

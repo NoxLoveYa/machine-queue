@@ -714,7 +714,10 @@ Check 'dyn fit: a need above the capacity (40 GB on 32) is cut to the room of an
 Check 'dyn fit: the desktop (no resource model) is full only by its cap; the new texts pass Get-ShortWhy whole' ((Test-JobFits (Get-JobNeed 'test' $deskM $ranking) $rd).Why -eq 'full: 1 of 1 jobs' -and (Get-ShortWhy 'full: 4 threads free, needs 8') -eq 'full: 4 threads free, needs 8' -and (Get-ShortWhy 'held for gate') -eq 'held for gate' -and (Get-ShortWhy 'waits for the machine to empty') -eq 'waits for the machine to empty')
 
 # 3. placement through Get-Assignments
-$miniFull = & $stateOf $miniM (& $probeAt 4) @(& $leaseOf 0.5 1 ($T0 - $S10)); $bldEmpty = & $stateOf $bldM (& $probeAt 28)
+# (the lease's run line is in the probe: what it uses is known, so the rest of the used memory is a load that is not ours; with no line it could be the lease's own, Q14c L1)
+$miniProbeFull = & $probeAt 4 0 1; $miniProbeFull | Add-Member -NotePropertyName Runs -NotePropertyValue @([pscustomobject]@{ Id = 'rmini'; MemMb = 0; PeakMb = 0; Cores30 = 1; RunSec = 10 })
+$miniLease = & $leaseOf 0.5 1 ($T0 - $S10); $miniLease | Add-Member -NotePropertyName run -NotePropertyValue 'rmini'
+$miniFull = & $stateOf $miniM $miniProbeFull @($miniLease); $bldEmpty = & $stateOf $bldM (& $probeAt 28)
 $resFull = Get-Assignments @((& $tkAt 'a1' 0 'A' 'build')) @($miniFull, $bldEmpty, $deskSt) $ranking $null (& $nowAt 1)
 $rsn = Get-PlacementReason 'build' 'builder' @($miniFull, $bldEmpty, $deskSt) $resFull.Why['a1'] $ranking '' @() @{} (Get-JobNeed 'build' $bldM $ranking) $bldEmpty.Room
 Check 'dyn placement: a mini with a job of ours and no room (1.5 GB free of the 4 the probe shows, needs 3: a load that is not ours holds the rest, so it is full, not whole: Q13e) sends build to the builder, and the reason says why' ($resFull.Assign['a1'] -eq 'builder' -and $rsn.reason -eq 'fastest free (mini full: 1.5 GB free, needs 3)' -and $rsn.skipped[0].machine -eq 'mini' -and $rsn.skipped[0].why -eq 'full: 1.5 GB free, needs 3' -and $rsn.need.memGb -eq 4 -and $rsn.need.threads -eq 8 -and $rsn.room.cap -eq 4)
@@ -1349,11 +1352,11 @@ CheckTry 'round 2 numbers: a ranking number written as text (or no finite number
 }
 CheckTry 'K1: ranking knobs written as text (NoProgress, Lost, the dispatcher''s Penalty and SplitWaitMinutes, the old DesktopPenalty and DesktopWaitMinutes, the flags Interactive, Split, Fallback and Needs.Exclusive) give ONE warning each and the default; none throws' {
     $rk = @{} + $ranking; $rk.Classes = @{} + $ranking.Classes; $rk.Needs = @{} + $ranking.Needs
-    $rk.Classes['gate'] = @{ builder = @{ Run = 900; Lost = '10m'; NoProgress = '15m'; Interactive = 'false'; Split = 'no'; Fallback = 'false' } }; $rk.Needs['gate'] = @{ Exclusive = 'no'; MemGb = 12 }; $rk.Needs['timing'] = @{ Exclusive = 'false' }
+    $rk.Classes['gate'] = @{ builder = @{ Run = 1200; Lost = '5m'; NoProgress = '20m'; Interactive = 'false'; Split = 'no'; Fallback = 'false' } }; $rk.Needs['gate'] = @{ Exclusive = 'no'; MemGb = 12 }; $rk.Needs['timing'] = @{ Exclusive = 'false' }
     $rk.Dispatcher = @{ Name = 'desktop'; Penalty = '1h'; SplitWaitMinutes = '1h' }
     $w = @(Get-RankingNumberWarnings $rk)
     $one = { param($pat) @($w | Where-Object { $_ -match $pat }).Count -eq 1 }
-    $named = (& $one 'Classes.gate.builder.Lost = ''10m'' is not a number') -and (& $one 'Classes.gate.builder.NoProgress = ''15m'' is not a number') -and (& $one 'Classes.gate.builder.Interactive = ''false'' is not \$true or \$false') -and (& $one 'Classes.gate.builder.Split = ''no''') -and (& $one 'Classes.gate.builder.Fallback = ''false''') -and
+    $named = (& $one 'Classes.gate.builder.Lost = ''5m'' is not a number') -and (& $one 'Classes.gate.builder.NoProgress = ''20m'' is not a number') -and (& $one 'Classes.gate.builder.Interactive = ''false'' is not \$true or \$false') -and (& $one 'Classes.gate.builder.Split = ''no''') -and (& $one 'Classes.gate.builder.Fallback = ''false''') -and
         (& $one 'Needs.gate.Exclusive = ''no''') -and (& $one 'Dispatcher.Penalty = ''1h'' is not a number: the default \(60\)') -and (& $one 'Dispatcher.SplitWaitMinutes = ''1h'' is not a number')
     New-Item -ItemType Directory -Force $td | Out-Null; $rf = Join-Path $td 'k1-ranking.psd1'; [IO.File]::WriteAllText($rf, "@{ DesktopPenalty = '1h'; DesktopWaitMinutes = 'x' }")
     $legacy = @(Get-RankingWarnings (Import-Ranking $rf) @() | Where-Object { $_ -match 'DesktopPenalty|DesktopWaitMinutes|Dispatcher\.' })
@@ -2584,10 +2587,10 @@ CheckTry 'duty (F3): the admission reads the back-off of another project''s hold
 $rkCopy = { param($r) $x = @{} + $r; $x.Needs = @{} + $r.Needs; $x.Classes = @{} + $r.Classes; $x }
 $b2M = & $dyn 'builder2' 32 16 6 4 8
 $rkA = & $rkCopy $ranking
-$rkA.Classes['timing'] = @{ builder = @{ Run = 900; Sync = 3 }; builder2 = @{ Run = 1000; Sync = 3 }; desktop = @{ Run = 600; Sync = 0; Fallback = $true } }
+$rkA.Classes['timing'] = @{ builder = @{ Run = 1200; Sync = 3 }; builder2 = @{ Run = 1300; Sync = 3 }; desktop = @{ Run = 900; Sync = 0; Fallback = $true } }
 $rkA.Classes['stress'] = @{ builder = @{ Run = 300; Sync = 3 }; builder2 = @{ Run = 300; Sync = 3 }; desktop = @{ Run = 300; Sync = 0; Fallback = $true } }
 $rkNoT = & $rkCopy $rkA; [void]$rkNoT.Needs.Remove('timing'); [void]$rkNoT.Classes.Remove('timing')
-$rkCheap2 = & $rkCopy $rkA; $rkCheap2.Classes['timing'] = @{ builder = @{ Run = 900; Sync = 3 }; builder2 = @{ Run = 500; Sync = 3 } }
+$rkCheap2 = & $rkCopy $rkA; $rkCheap2.Classes['timing'] = @{ builder = @{ Run = 1200; Sync = 3 }; builder2 = @{ Run = 700; Sync = 3 } }
 $stN = { param($rk, $m, [bool]$free, [int]$nl, [int]$norph = 0)
     $ls = @(); for ($i = 1; $i -le $nl; $i++) { $ls += & $ll 4 8 $old200 "r$($m.Name)$i" }
     $room = Get-MachineRoom (& $lp @{ CpuPct = 20; Runners = ($nl + $norph); ProbeStart = ($T0 - 5 * $S10) }) $ls $m $rk

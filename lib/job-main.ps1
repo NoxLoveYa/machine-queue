@@ -444,6 +444,8 @@ function Show-JobStatus($S) {
         $res = ''
         if ($null -ne $room.MemGb) { $res += "  mem $(Format-Gb ([Math]::Max(0.0, [double]$room.MemGb))) GB room" }
         if ($null -ne $room.Threads) { $res += "  threads $([Math]::Max(0, [int]$room.Threads))/$($room.ThreadLimit)" }
+        # a machine none of our jobs run on: what its probe shows the OS using, against Free.OsIdleGb (over it, a need that no longer fits waits as full)
+        if ($f.Free -and [int]$room.Jobs -eq 0 -and $room.Capacity) { $iu = Format-IdleUse (Get-IdleUse $m $S.Ranking $room.Capacity.MemGb $room.MemFreeGb); if ($iu) { $res += "  [$iu]" } }
         if ($holds.ContainsKey($m.Name)) { $res += "  held for $($holds[$m.Name].Id)" }
         if ($m.State -eq 'maintenance') { $res += "  [maintenance: $($m.Why)]" }
         Write-JobLine ("  {0,-8} {1,-7} jobs {2}/{3}{4}  {5}" -f $m.Name, $m.Os, $room.Jobs, $room.Cap, $res, $line)

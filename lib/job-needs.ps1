@@ -38,12 +38,16 @@ function Get-NeedBadPath([string]$Path) {
     }
     if ($top -gt 0) { "$Path.bad-$stamp-$($top + 1)" } else { "$Path.bad-$stamp" }
 }
-# Deletes all but the newest $script:NeedBadKeep of the .bad-<time> files of the store at $Path (the name sorts by time). Best effort, under the lock.
+# Deletes all but the newest $script:NeedBadKeep of the .bad-<time> files of the store at $Path: by the stamp, then by the number after it (the file with none is the first of its second, so -2 follows it
+# and -10 follows -9; a name that is not of this form sorts before every stamp). Best effort, under the lock.
 function Remove-OldNeedBad([string]$Path) {
     try {
-        $files = New-Object 'Collections.Generic.List[string]'
-        $files.AddRange([string[]][IO.Directory]::GetFiles([IO.Path]::GetDirectoryName($Path), "$([IO.Path]::GetFileName($Path)).bad-*"))
-        $files.Sort([StringComparer]::Ordinal)
+        $files = [string[]][IO.Directory]::GetFiles([IO.Path]::GetDirectoryName($Path), "$([IO.Path]::GetFileName($Path)).bad-*")
+        $keys = [string[]]@(foreach ($f in $files) {
+            $leaf = [IO.Path]::GetFileName($f)
+            if ($leaf -match '\.bad-(\d{8}-\d{6})(?:-(\d{1,9}))?$') { "$($Matches[1])|$(([long]$(if ($Matches[2]) { $Matches[2] } else { '1' })).ToString('D9'))" } else { "|$leaf" }
+        })
+        [Array]::Sort($keys, $files, [StringComparer]::Ordinal)
         for ($i = 0; $i -lt $files.Count - $script:NeedBadKeep; $i++) { try { [IO.File]::Delete($files[$i]) } catch { } }
     } catch { }
 }
