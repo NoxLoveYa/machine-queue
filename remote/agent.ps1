@@ -849,9 +849,9 @@ switch ($Action) {
         $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 20 -ErrorAction SilentlyContinue
         Out-Line ("mem_total_gb=" + $(if ($cs) { ([double]$cs.TotalPhysicalMemory / 1GB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { '' }))
         Out-Line ("cpus=" + [Environment]::ProcessorCount)
-        # The commit limit (`TotalVirtualMemory`, KB) and whether it can grow: a system-managed page file grows on demand, so a shortfall of free commit is not for good. `commit_growable=1` when the
+        # The commit limit (`TotalVirtualMemorySize`, KB) and whether it can grow: a system-managed page file grows on demand, so a shortfall of free commit is not for good. `commit_growable=1` when the
         # OS manages the page file (`AutomaticManagedPagefile`, or a page file setting with a maximum of 0) or a setting's maximum is above what is allocated now; `0` for a fixed one; empty when it cannot be read.
-        Out-Line ("commit_limit_gb=" + $(if ($os) { ([double]$os.TotalVirtualMemory / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { '' }))
+        Out-Line ("commit_limit_gb=" + $(if ($os) { ([double]$os.TotalVirtualMemorySize / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { '' }))
         $cgrow = ''
         try {
             if ($cs -and $null -ne $cs.AutomaticManagedPagefile) {
