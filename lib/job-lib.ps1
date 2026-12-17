@@ -318,11 +318,7 @@ function Get-RankingWarnings($Ranking, [object[]]$Machines, $Probes = $null) {  
         if (Test-NoResourceModel $mm) { continue }
         $pr = if ($Probes -is [hashtable]) { $Probes["$($mm.Name)"] } else { $null }
         $memG = Get-MachineMemGb $pr $mm
-        $kf = Get-MachineKeepFree $memG $mm $Ranking
-        $note = Get-MemoryReserveNote $kf
-        if ($note) { $w += "machine $($mm.Name): $note" }
-        # memory less the reserve less Free.OsUseGb is nothing: every need is cut to 0 and is Whole, so every job takes the whole machine (one at a time)
-        if ($null -ne $memG -and ([double]$memG - [double]$kf.Used) -gt 0 -and (Get-EmptyRoomGb @{ MemGb = $memG; KeepFreeGb = [double]$kf.Used } $Ranking) -le 0) { $w += "machine $($mm.Name): its $(Format-MemGb $memG) GB less the reserve ($(Format-MemGb $kf.Used) GB) and Free.OsUseGb ($(Format-MemGb (Get-OsUseGb $Ranking)) GB) leave no room: every job takes the whole machine" }
+        foreach ($note in @(Get-MachineMemoryNotes $memG $mm $Ranking)) { $w += "machine $($mm.Name): $note" }      # (the reserve note, and no room left: lib/machines.ps1)
     }
     # a machine's Classes list names a class the ranking lacks (a typo takes the machine out of every class)
     if ($Ranking.Classes -is [hashtable] -and $Ranking.Classes.Count) { $w += @(Get-MachineClassWarnings $Machines @($Ranking.Classes.Keys | ForEach-Object { "$_" })) }
@@ -919,8 +915,10 @@ function Get-MachineKeepFree($mem, $m, $Ranking) {
     }
     # the ranking's reserve for the OS stands in for a machine's own that leaves too little, unless it is too big for the machine as well (or it is the reserve being replaced): then the OS default
     $jobGb = Get-DefaultJobGb $Ranking
-    $fallback = if ($fromFile -and $null -ne $osKeep -and ($osKeep -le 6 -or $null -eq $mem -or ([double]$mem - $osKeep) -ge $jobGb - 1e-9)) { $osKeep } else { Get-OsKeepFreeDefault $os }
-    Resolve-MachineKeepFree $mem ([double]$keep) ([double]$fallback) $jobGb $askedName
+    $fromRanking = $fromFile -and $null -ne $osKeep -and ($osKeep -le 6 -or $null -eq $mem -or ([double]$mem - $osKeep) -ge $jobGb - 1e-9)
+    $fallback = if ($fromRanking) { $osKeep } else { Get-OsKeepFreeDefault $os }
+    $fallbackName = if ($fromRanking -and [Math]::Abs($osKeep - (Get-OsKeepFreeDefault $os)) -gt 1e-9) { "Free.KeepFreeGb.$os" } else { 'the default' }      # (the ranking's own figure; the same figure as the OS default is just "the default")
+    Resolve-MachineKeepFree $mem ([double]$keep) ([double]$fallback) $jobGb $askedName $fallbackName
 }
 # The threads of a need: $threads (an absolute count, at most the machine's CPUs) when given, else max(1, floor($share x the machine's CPUs)).
 function Get-ThreadShare([double]$share, $cap, $threads = $null) {

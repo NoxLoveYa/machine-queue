@@ -22,7 +22,7 @@ two rules that keep private values out of the history: the author address and th
 | `node --test` | the node tests, the leak check included (Node 22) |
 | `powershell -NoProfile -File test\run.ps1` | every `test\*.test.ps1`, each in its own process; `-Name config,machines` picks suites |
 | `bash test/run.sh` | the macOS worker's scripts (`remote/*.sh`); on another system it prints `SKIP` and exits 0 |
-| `mq job -SelfTest` | the queue against fake machines ([docs/scheduler.md](docs/scheduler.md#the-self-test-and-fake-machines)) |
+| `mq job -SelfTest -Local` | the queue against fake machines ([docs/scheduler.md](docs/scheduler.md#the-self-test-and-fake-machines)); a controller refuses `-SelfTest` without `-Local`; `-Name learned` runs one section |
 
 **The parity corpus** (`test/parity.test.ps1`, Windows PowerShell 5.1; PowerShell 7 skips it) records what the queue decides for an invented project (`test/fixtures/parity/`: workers `builder` and
 `mini`, the dispatcher `desktop`): the class and the command per machine for every command, every class in 34 scenes of probes, leases and tickets, the files the queue writes, the transport's dry

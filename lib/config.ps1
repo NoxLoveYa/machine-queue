@@ -271,10 +271,10 @@ function Get-CargoToolchainDefault([string]$Top) {
 # No config file is not an error (Source = ''): the defaults apply. A file that is unreadable or has a key of the wrong type throws.
 # Ranking, Limits and Hooks are paths, absolute or relative to the folder of the config file; they come back absolute ('' when unset).
 # $User is the Values table of Get-UserConfig: its Dispatcher.Wrapper and .Node override the project's.
-function Get-ProjectConfig([string]$Path = '', [string]$Dir = '.', [hashtable]$User = @{}) {
+function Get-ProjectConfig([string]$Path = '', [string]$Dir = '.', [hashtable]$User = @{}, [switch]$NoFile) {
     $top = Get-ProjectTop $Dir
     $warn = New-Object System.Collections.Generic.List[string]
-    if (-not $Path) { $Path = Get-ProjectConfigPath $Dir }
+    if (-not $Path -and -not $NoFile) { $Path = Get-ProjectConfigPath $Dir }      # ($NoFile: no config file is looked for, the defaults: what `mq machine` falls back on when the file cannot be read)
     $raw = @{}
     $cfgDir = $top
     if ($Path) {

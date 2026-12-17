@@ -108,7 +108,7 @@ clock times (epoch ms) kept for people and for readers; **the store decides noth
   writer is used on Windows PowerShell 5.1 only (`PSEdition` Desktop); `$script:NeedLastWriter` says which one made the last text (`fast` or `fallback`), and the tests assert
   `fast` there. No lock in time: the sample is dropped, never a failed job. Nothing in it throws. **A store that exists but cannot be read (held open, no access)
   is never written**: the sample is dropped and the file stays as it is. Only a file that is not a store at all (not JSON, no `schema`, `entries` not a list) is moved to
-  `needs.json.bad` (an older `.bad` is replaced), by the holder of the lock, and the store starts afresh; when the move itself fails (the `.bad` is held open, no access) the sample is
+  `needs.json.bad-<yyyyMMdd-HHmmss>` (UTC; no earlier one is replaced, the newest 3 are kept), by the holder of the lock, and the store starts afresh; when the move itself fails (the target is held open, no access) the sample is
   dropped with a warning that names the error, and the next write tries again. **The writer and the reader parse the file the same way** (on Windows PowerShell 5.1 the
   `System.Web.Extensions` serializer, elsewhere `ConvertFrom-Json`), so a file one accepts the other accepts: a key that differs only in case (`"class"` and `"Class"`) is read, and the
   write keeps only the known keys of every entry and sample it rebuilds.

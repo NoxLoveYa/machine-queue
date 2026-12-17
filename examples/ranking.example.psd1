@@ -53,7 +53,7 @@
         'build'       = @{ MemGb = 4; Share = 0.5 }
         'test'        = @{ MemGb = 6; Share = 0.5 }
         'portable'    = @{ MemGb = 2; Share = 0.25 }
-        'script-test' = @{ MemGb = 1.5; Share = 0.07 }
+        'script-test' = @{ MemGb = 1; Share = 0.1 }
         'prepared'    = @{ MemGb = 4; Share = 0.5 }
         'gate'        = @{ Exclusive = $true }
         'timing'      = @{ Exclusive = $true }
@@ -75,18 +75,18 @@
     #   Fallback = the dispatcher takes the class only while the other machines are unreachable (never because they are busy), for classes that must stay on the workers.
     # An entry without either (the last class below) is the dispatcher's own class: it runs nowhere else.
     Classes = @{
-        'build'       = @{ mini = @{ Run = 10; Sync = 3; Cold = 240; MemGb = 3 }; builder = @{ Run = 16; Sync = 3; Cold = 280 }; desktop = @{ Run = 12; Sync = 0; Split = $true } }
-        'test'        = @{ builder = @{ Run = 100; Sync = 3; Cold = 360 }; desktop = @{ Run = 100; Sync = 0; Split = $true } }
+        'build'       = @{ mini = @{ Run = 30; Sync = 2; Cold = 180; MemGb = 2 }; builder = @{ Run = 45; Sync = 2; Cold = 240 }; desktop = @{ Run = 40; Sync = 0; Split = $true } }
+        'test'        = @{ builder = @{ Run = 120; Sync = 2; Cold = 300 }; desktop = @{ Run = 120; Sync = 0; Split = $true } }
         # the DefaultClass: a command no rule classifies, light (6 GB, 2 threads) wherever it runs
-        'other'       = @{ 'os:windows' = @{ Run = 60; Sync = 3; Cold = 120 }; desktop = @{ Run = 60; Sync = 0; Split = $true } }
-        'portable'    = @{ mini = @{ Run = 5; Sync = 3; Cold = 120 }; builder = @{ Run = 15; Sync = 3; Cold = 280 }; desktop = @{ Run = 10; Sync = 0; Split = $true } }
+        'other'       = @{ 'os:windows' = @{ Run = 30; Sync = 2; Cold = 60 }; desktop = @{ Run = 30; Sync = 0; Split = $true } }
+        'portable'    = @{ mini = @{ Run = 20; Sync = 2; Cold = 90 }; builder = @{ Run = 40; Sync = 2; Cold = 150 }; desktop = @{ Run = 30; Sync = 0; Split = $true } }
         # every Windows worker takes it, with no edit here: an os: entry only; it builds nothing, so each run gets a folder of its own (Checkout)
-        'script-test' = @{ 'os:windows' = @{ Run = 200; Sync = 3; Cold = 120; Checkout = 'per-run' }; desktop = @{ Run = 200; Sync = 0; Split = $true } }
-        'gate'        = @{ builder = @{ Run = 900; Sync = 3; Cold = 1200; NoProgress = 900; Interactive = $true; Lost = 600 }; desktop = @{ Run = 900; Sync = 0; Split = $true } }
+        'script-test' = @{ 'os:windows' = @{ Run = 60; Sync = 2; Cold = 30; Checkout = 'per-run' }; desktop = @{ Run = 60; Sync = 0; Split = $true } }
+        'gate'        = @{ builder = @{ Run = 600; Sync = 2; Cold = 900; NoProgress = 600; Interactive = $true; Lost = 300 }; desktop = @{ Run = 600; Sync = 0; Split = $true } }
         # alone on a machine, never split to the dispatcher: a Fallback entry
-        'timing'      = @{ builder = @{ Run = 900; Sync = 3; Cold = 1200; NoProgress = 900; Interactive = $true; Lost = 600 }; desktop = @{ Run = 600; Sync = 0; Fallback = $true } }
+        'timing'      = @{ builder = @{ Run = 600; Sync = 2; Cold = 900; NoProgress = 600; Interactive = $true; Lost = 300 }; desktop = @{ Run = 450; Sync = 0; Fallback = $true } }
         # a class that needs a prepared machine names it and gets no os: entry, so a new worker never takes it
-        'prepared'    = @{ builder = @{ Run = 60; Sync = 3; Cold = 360; Env = @{ APP_DATA = '{root}\data' } } }
-        'desktop-only' = @{ desktop = @{ Run = 60; Sync = 0 } }
+        'prepared'    = @{ builder = @{ Run = 90; Sync = 2; Cold = 240; Env = @{ APP_DATA = '{root}\data' } } }
+        'desktop-only' = @{ desktop = @{ Run = 45; Sync = 0 } }
     }
 }

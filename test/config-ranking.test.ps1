@@ -314,7 +314,12 @@ foreach ($c in $capCases) {
 }
 # H: the machine's 10 on 12 GB leaves 2, under 6: the ranking's own reserve for Windows (4) applies, which is enough: no refusal, the plain warning
 $rkH = Get-PruneRanking '@{ Free = @{ KeepFreeGb = @{ windows = 4; macos = 2 } } }'; $mH = New-CapMachine 'h' 'windows' 12 10; $capH = Get-MachineCapacity (New-CapProbe 12) $mH $rkH
-Assert-True ($capH.KeepFreeGb -eq 4 -and (Get-MemoryRefusal 'x' $mH $rkH $capH) -eq '' -and (Count-Match @(Get-RankingWarnings $rkH @($mH)) 'machine h: KeepFreeGb 10 leaves under 6 GB of its 12 GB: the default applies \(reads 4 GB\)$') -eq 1) 'Q10c H: a machine KeepFreeGb of 10 on 12 GB falls back to the ranking''s Free.KeepFreeGb.windows (4), not a literal 6; a default-size job fits'
+Assert-True ($capH.KeepFreeGb -eq 4 -and (Get-MemoryRefusal 'x' $mH $rkH $capH) -eq '' -and (Count-Match @(Get-RankingWarnings $rkH @($mH)) 'machine h: KeepFreeGb 10 leaves under 6 GB of its 12 GB: Free\.KeepFreeGb\.windows applies \(reads 4 GB\)$') -eq 1) 'Q10c H: a machine KeepFreeGb of 10 on 12 GB falls back to the ranking''s Free.KeepFreeGb.windows (4), not a literal 6; a default-size job fits'
+# Q13c: the note names what replaces the reserve: the ranking's Free.KeepFreeGb.<os> when that is the fallback, "the default" (the OS default) when it is not
+$mD = New-CapMachine 'd' 'windows' 16 10; $rkD2 = Get-PruneRanking '@{ Jobs = @{ Default = @{ MemGb = 8 } }; Free = @{ KeepFreeGb = @{ windows = 7 } } }'
+$kfD = Get-MachineKeepFree 16 $mD $rkD2; $rkD3 = Get-PruneRanking '@{ Jobs = @{ Default = @{ MemGb = 8 } } }'; $kfD3 = Get-MachineKeepFree 16 $mD $rkD3
+Assert-True ($kfD.Used -eq 7 -and (Get-MemoryReserveNote $kfD) -ceq 'KeepFreeGb 10 leaves under 8 GB of its 16 GB: Free.KeepFreeGb.windows applies (reads 7 GB)') 'Q13c: a file reserve replaced by the ranking''s Free.KeepFreeGb.windows says so, with the figure'
+Assert-True ($kfD3.Used -eq 6 -and (Get-MemoryReserveNote $kfD3) -ceq 'KeepFreeGb 10 leaves under 8 GB of its 16 GB: the default applies (reads 6 GB)') 'Q13c: with no ranking reserve for the OS the note still says the default applies'
 # the substitute reserve is used only when it leaves enough: 16 GB with Jobs.Default.MemGb 16 and KeepFreeGb 8 keeps 8 (6 would leave 10, under 16) and is warned and refused; a 16 GB Mac with KeepFreeGb 20 reads 2
 $rk16 = Get-PruneRanking '@{ Jobs = @{ Default = @{ MemGb = 16 } } }'; $m16 = New-CapMachine 'm16' 'windows' 16 8; $cap16 = Get-MachineCapacity (New-CapProbe 16) $m16 $rk16
 $mMac = New-CapMachine 'mac1' 'macos' 16 20; $capMac = Get-MachineCapacity (New-CapProbe 16) $mMac $rk0
