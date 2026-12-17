@@ -51,13 +51,13 @@ which the default execution policy of Windows PowerShell 5.1 blocks). The `mq ma
 same by hand. `mq machine probe` checks each worker and prints the fix for any failed check ([docs/setup.md](docs/setup.md#check-a-worker)).
 
 With no worker the jobs run on the controller, under the dispatcher's rules
-([docs/scheduler.md](docs/scheduler.md#fallback-and-split-the-dispatcher-policy)).
+([docs/scheduler/placement.md](docs/scheduler/placement.md#fallback-and-split-the-dispatcher-policy)).
 
 ## Commands and exit codes
 
 | Command | Does |
 |---|---|
-| `mq job [switches] -- <command>` | run a command on a free machine of the queue; `-Plan`, `-Status`, `-Prune`, `-History`, `-SelfTest` ([docs/scheduler.md](docs/scheduler.md#the-cli-mq-job)) |
+| `mq job [switches] -- <command>` | run a command on a free machine of the queue; `-Plan`, `-Status`, `-Prune`, `-History`, `-SelfTest` ([docs/scheduler/cli.md](docs/scheduler/cli.md#the-cli-mq-job)) |
 | `mq remote [switches] -- <command>` | run or follow one command on one named machine; `-Probe`, `-Attach`, `-Stop`, `-DryRun` ([docs/transport/mq-remote.md](docs/transport/mq-remote.md#mq-remote)) |
 | `mq machine list\|probe` and `add\|remove\|disable\|enable\|import` | the workers ([docs/machines.md](docs/machines.md)) |
 

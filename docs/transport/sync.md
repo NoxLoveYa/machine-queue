@@ -53,7 +53,7 @@ a lost or wrong one only makes a transfer larger, the `HEAD` check stays the gua
 
 `checkout` = `shared` (the default): the folder is `wt/<worktree key>`, the worktree's one build folder (its build output is kept between runs); a run takes `lock/<worktree key>` first, so
 the runs of one worktree on one machine run one after the other (waiting longer than 10 minutes ends the run as infrastructure). `checkout` = `per-run` (the class entry's `Checkout`,
-`mq remote -Checkout per-run`; [scheduler.md](../scheduler.md#checkout)): the run takes a slot, then the lowest `n` whose lock `lock/<worktree key>@<n>` is free, and runs in
+`mq remote -Checkout per-run`; [scheduler.md](../scheduler/cli.md#checkout)): the run takes a slot, then the lowest `n` whose lock `lock/<worktree key>@<n>` is free, and runs in
 `wt/<worktree key>@<n>` (its own `.git`, its own owner marker `name=<folder name>`); two runs of one worktree run side by side. A run that ends frees its lock, so `n` is reused and the number of
 folders is the most runs that ever ran together; a lock whose owner is gone (a killed runner) is taken over like any other lock. The folders are pruned like the shared ones (the lock of
 `<worktree key>@<n>` is the folder's; a controller lease of the worktree covers its folders).

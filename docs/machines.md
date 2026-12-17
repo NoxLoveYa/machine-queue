@@ -59,7 +59,7 @@ three lines stay in the file until `enable` or the next `disable`.
 - **`--now`.** The command writes a marker (`<jobs dir>/stopnow/<machine>.json`: the reason and the time), then stops every live run there
   with `mq remote -Stop <run> -Machine <m> -Internal` (the run ids come from the leases, which the queue fills in when it starts an
   attempt, with or without the journal; the stops run at the same time, in the folder the job was started from, and all end within 3 minutes, counted on a stopwatch, not the wall clock; a stop still running then is ended with the processes it started). A direct run (`mq remote`, no queue)
-  holds a lease with its run id too ([Direct runs](scheduler.md#direct-runs-hold-a-lease)), so `--now` stops it as well; its poller ends with exit 3 (infrastructure). The queue, seeing the marker newer than the attempt's lease, gives the job
+  holds a lease with its run id too ([Direct runs](scheduler/placement.md#direct-runs-hold-a-lease)), so `--now` stops it as well; its poller ends with exit 3 (infrastructure). The queue, seeing the marker newer than the attempt's lease, gives the job
   back to placement as a new round: the attempt is `abandoned` with the reason `machine disabled: <reason>` and no exit code, the machine
   is not excluded and no retry is counted, so the dispatcher fallback may take the job. A job that finished on its own before the stop
   keeps its result. A stop that fails is printed; the disable stands.

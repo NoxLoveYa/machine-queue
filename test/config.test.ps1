@@ -283,7 +283,7 @@ Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'nightly-2026-04-04' 'cargo p
 # ---- the smallest useful ranking of docs/scheduler.md works as written ----
 . (Join-Path $repo 'lib\machines.ps1')
 . (Join-Path $repo 'lib\job-lib.ps1')
-$doc = [IO.File]::ReadAllText((Join-Path $repo 'docs\scheduler.md'))
+$doc = [IO.File]::ReadAllText((Join-Path $repo 'docs\scheduler\classes.md'))
 $block = [regex]::Match($doc, '(?s)### The smallest useful ranking.*?```powershell\r?\n(.*?)```')
 Assert-True $block.Success 'the smallest useful ranking: the block is found in docs/scheduler.md'
 $sr = New-TestRoot

@@ -1,6 +1,6 @@
 # Measured needs
 
-What the queue measures about each job, and the store it keeps it in. The store feeds the estimate of what a job reserves next ([scheduler.md](scheduler.md#learned-reservations): `Get-NeedEstimate`,
+What the queue measures about each job, and the store it keeps it in. The store feeds the estimate of what a job reserves next ([scheduler.md](scheduler/learned.md#learned-reservations): `Get-NeedEstimate`,
 `Get-TicketNeed`); with no samples, or `Jobs.Learn.Enabled = $false`, the class table decides as before. The code is `lib/job-needs.ps1` (the key, the store, the estimate) and `lib/presets/cargo.ps1`
 (`Get-CargoNeedKey`); what a runner measures is in [transport/limits-and-usage.md](transport/limits-and-usage.md#usage). Names here are invented.
 
