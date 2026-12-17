@@ -646,9 +646,9 @@ function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [date
     $t = $Ranking.Free
     # (MemTotalGb: the probe's memory figure, as the probe names it, so Get-JobBlockers can work out what an empty machine has room for without a probe of its own)
     $tot = ConvertTo-BoundedNumber (Get-MachineProp $probe 'MemTotalGb') 0 1e6
-    # (CommitFreeGb and Runners likewise: the commit a machine with none of our runs has is a limit Get-MemoryRefusal reads)
-    $cfg = Get-MachineProp $probe 'CommitFreeGb'; $rnn = Get-MachineProp $probe 'Runners'
-    $no = { param($why, $perm = $false) [pscustomobject]@{ Free = $false; Reason = $why; Permanent = [bool]$perm; MemTotalGb = $tot; CommitFreeGb = $cfg; Runners = $rnn } }
+    # (CommitLimitGb and CommitGrowable likewise: the commit limit of a fixed page file is what Get-MemoryRefusal reads)
+    $clg = Get-MachineProp $probe 'CommitLimitGb'; $cgr = Get-MachineProp $probe 'CommitGrowable'
+    $no = { param($why, $perm = $false) [pscustomobject]@{ Free = $false; Reason = $why; Permanent = [bool]$perm; MemTotalGb = $tot; CommitLimitGb = $clg; CommitGrowable = $cgr } }
     if (-not $probe -or -not $probe.Ok) { return (& $no "unreachable$(if ($probe -and $probe.Error) { ': ' + $probe.Error })") }
     $b = Get-BusyState $probe.Busy $now
     # a flag with no `until=` has no end: like a disable with no end it is permanent (the job that needs only this machine fails at once with the reason; a Fallback takes over)
@@ -667,7 +667,7 @@ function Get-MachineFree($probe, [string]$toolchain, [int]$held, $Ranking, [date
     # only a job that needs the whole machine waits for it (Test-JobFits).
     if ($probe.Ac -eq 'no') { return (& $no 'on battery') }
     # No CPU rule here: what the CPU does beyond our jobs is taken off the thread room (Get-MachineRoom, `foreign`), and a CPU full in two probes in a row admits no job (Test-RoomCpuFull).
-    [pscustomobject]@{ Free = $true; Reason = ''; Permanent = $false; MemTotalGb = $tot; CommitFreeGb = $cfg; Runners = $rnn }
+    [pscustomobject]@{ Free = $true; Reason = ''; Permanent = $false; MemTotalGb = $tot; CommitLimitGb = $clg; CommitGrowable = $cgr }
 }
 # The toolchain rule per ticket (docs/scheduler.md, "Toolchain per ticket"). A machine's state is shared by every ticket of a round, whichever dispatcher made it, so its Free carries no
 # toolchain check: the probe's toolchain id is on the state (`Rustc`) and a ticket carries its own dispatcher's (`Toolchain`: the controller's id, or the marker below when the project
@@ -886,11 +886,12 @@ function Get-MachineCapacity($probe, $m, $Ranking) {
     $cap.OsIdleSlackGb = Get-OsIdleSlackGb $osName $Ranking
     $cap.OsIdleGb = Get-OsIdleGb $osName $Ranking; $cap.OsIdleKey = "Free.OsIdleGb.$(if ($osName) { $osName } else { 'windows' })"
     if ($null -ne $mem) { $cap.EmptyRoomGb = Get-EmptyRoomGb $cap $Ranking }
-    # Windows: the commit a machine has for a job when none of our runs is there (the probe's commit free less the reserve): a limit of the machine (its page file) that no run of ours ends
-    # (Get-MemoryRefusal). $null = not known: no commit figure, none of the learning's probe terms, or runs are there (their commit is in the probe's figure).
+    # Windows: what a job can have of the commit when the page file is FIXED (the probe's `commit_growable` is 0): the commit limit less an idle OS's use (Free.OsIdleGb) less the reserve. A system-managed
+    # page file grows on demand, and the probe's free commit is a snapshot (foreign commit, an orphaned tree of ours), so it is never a reason to refuse (Get-MemoryRefusal); the waiting job
+    # sees the shortfall as `full: N GB of commit free`. $null = not known to be fixed: a growable one, an old probe without the field, no commit limit, or the learning's probe terms off.
     $cap.CommitHeadroomGb = $null
-    $cf = ConvertTo-BoundedNumber (Get-MachineProp $probe 'CommitFreeGb') 0 1e6; $rn = ConvertTo-BoundedNumber (Get-MachineProp $probe 'Runners') 0 1e5
-    if ($null -ne $cf -and $null -ne $rn -and $rn -eq 0 -and (Get-LearnConfig $Ranking).ProbeTerms) { $cap.CommitHeadroomGb = [double]($cf - $cap.KeepFreeGb) }
+    $cl = ConvertTo-BoundedNumber (Get-MachineProp $probe 'CommitLimitGb') 0 1e6; $cg = "$(Get-MachineProp $probe 'CommitGrowable')"
+    if ($null -ne $cl -and $cg -in '0', 'False' -and (Get-LearnConfig $Ranking).ProbeTerms) { $cap.CommitHeadroomGb = [double]($cl - $cap.OsIdleGb - $cap.KeepFreeGb); $cap.CommitLimitGb = $cl }
     $cap
 }
 # What an idle machine's probe shows of the OS's use (the memory less the probe's free memory) against Free.OsIdleGb.<os>: @{ UseGb; IdleGb; Key; Over }, $null when a figure is missing.
@@ -1064,11 +1065,12 @@ function Get-MemoryRefusal([string]$class, $m, $Ranking, $cap) {
     $mname = "$(Get-MachineProp $m 'Name')"
     $fix = if ($src.Key -like 'Classes.*') { "$($src.Key); lower it to run it there" } else { "$($src.Key); set Classes.$class.$mname.MemGb to run it there" }
     if ([double]$src.Gb -le $left + 1e-9) {
-        # Windows commit: with none of our runs there the machine's commit (its page file) is what it is, and no run of ours ends a shortfall of it: a need over it never fits (it is not Whole: Test-NeedTakesWholeMachine).
-        # A need that is Whole (at or above the empty room) or an Exclusive class keeps its trade-off: it starts on the empty machine with no memory floor.
+        # Windows commit with a FIXED page file: the commit limit less an idle OS's use and the reserve is what a job can ever have, and nothing that ends makes it more (it is not Whole: Test-NeedTakesWholeMachine).
+        # A growable (system-managed) page file or an old probe never refuses: the shortfall is a wait. A need that is Whole (at or above the empty room) or an Exclusive class keeps its trade-off:
+        # it starts on the empty machine with no memory floor.
         $ch = Get-Field $cap 'CommitHeadroomGb'; $entry = Get-NeedTableEntry $class $m $Ranking
         if ($null -ne $ch -and -not $entry.Whole -and [double]$src.Gb -lt (Get-EmptyRoomGb $cap $Ranking) - 1e-9 -and [double]$src.Gb -gt [double]$ch + 1e-9) {
-            return "commit headroom $(Format-MemGb ([Math]::Max(0.0, [double]$ch))) GB ($(Format-MemGb ([double]$ch + [double]$cap.KeepFreeGb)) GB of commit free less the $(Format-MemGb $cap.KeepFreeGb) GB kept free), class $class needs $(Format-MemGb $src.Gb) GB ($fix, or enlarge the page file)"
+            return "commit headroom $(Format-MemGb ([Math]::Max(0.0, [double]$ch))) GB (fixed page file: commit limit $(Format-MemGb ([double](Get-Field $cap 'CommitLimitGb'))) GB less an idle OS's $(Format-MemGb $cap.OsIdleGb) GB less the $(Format-MemGb $cap.KeepFreeGb) GB kept free), class $class needs $(Format-MemGb $src.Gb) GB ($fix, or enlarge the page file)"
         }
         return ''
     }
@@ -1315,7 +1317,7 @@ function Get-MemoryFullWhy($need, $room) {
     if ([bool](Get-Field $room 'CommitLimited')) { return "full: $free GB of commit free, needs $needTxt" }
     $why = "full: $free GB free, needs $needTxt"
     $cap = Get-Field $room 'Capacity'
-    if ([int](Get-Field $room 'Jobs') -eq 0 -and -not (Get-Field $room 'Heavy') -and $cap) {
+    if ([int](Get-Field $room 'Jobs') -eq 0 -and [int](Get-Field $room 'Orphans') -eq 0 -and -not (Get-Field $room 'Heavy') -and $cap) {
         $mem = ConvertTo-BoundedNumber (Get-Field $cap 'MemGb') 0 1e6; $mf = ConvertTo-BoundedNumber (Get-Field $room 'MemFreeGb') 0 1e6
         $idle = ConvertTo-BoundedNumber (Get-Field $cap 'OsIdleGb') 0 1e3; $key = "$(Get-Field $cap 'OsIdleKey')"
         if ($null -ne $mem -and $null -ne $mf -and $null -ne $idle -and $key -and ($mem - $mf) -gt $idle + 1e-9) { $why += " ($(Format-Gb ($mem - $mf)) GB in use, over $key $(Format-Gb $idle))" }

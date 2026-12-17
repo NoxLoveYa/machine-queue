@@ -849,6 +849,19 @@ switch ($Action) {
         $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 20 -ErrorAction SilentlyContinue
         Out-Line ("mem_total_gb=" + $(if ($cs) { ([double]$cs.TotalPhysicalMemory / 1GB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { '' }))
         Out-Line ("cpus=" + [Environment]::ProcessorCount)
+        # The commit limit (`TotalVirtualMemory`, KB) and whether it can grow: a system-managed page file grows on demand, so a shortfall of free commit is not for good. `commit_growable=1` when the
+        # OS manages the page file (`AutomaticManagedPagefile`, or a page file setting with a maximum of 0) or a setting's maximum is above what is allocated now; `0` for a fixed one; empty when it cannot be read.
+        Out-Line ("commit_limit_gb=" + $(if ($os) { ([double]$os.TotalVirtualMemory / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { '' }))
+        $cgrow = ''
+        try {
+            if ($cs -and $null -ne $cs.AutomaticManagedPagefile) {
+                $pfs = @(Get-CimInstance Win32_PageFileSetting -OperationTimeoutSec 20 -ErrorAction Stop)
+                $alloc = [double](@(Get-CimInstance Win32_PageFileUsage -OperationTimeoutSec 20 -ErrorAction Stop) | Measure-Object -Property AllocatedBaseSize -Sum).Sum
+                $max = [double]($pfs | Measure-Object -Property MaximumSize -Sum).Sum
+                $cgrow = if ([bool]$cs.AutomaticManagedPagefile -or @($pfs | Where-Object { [double]$_.MaximumSize -eq 0 }).Count -gt 0 -or $max -gt $alloc) { '1' } else { '0' }
+            }
+        } catch { $cgrow = '' }
+        Out-Line "commit_growable=$cgrow"
         # heavy: a long job the machine's config names (`Heavy.Match`: a regular expression on a process's command line, `Heavy.Ignore`: the processes
         # of it that are not a job, such as a query server) is a busy machine. `heavy=<$HeavyName, default yes>` (any non-empty value means heavy); empty
         # when none matches or the machine names none. A process list that cannot be read is "in doubt": heavy too (a probe that cannot see must not call

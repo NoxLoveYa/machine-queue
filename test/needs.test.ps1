@@ -1210,6 +1210,11 @@ foreach ($i in 1..11) { [IO.File]::WriteAllText((Join-Path $dB11 $(if ($i -eq 1)
 [IO.File]::WriteAllText((Join-Path $dB11 'needs.json.bad-20251231-235959'), 'older')
 Remove-OldNeedBad (Join-Path $dB11 'needs.json')
 Assert-True ((@(Get-Bad $dB11) | ForEach-Object { [IO.File]::ReadAllText($_.FullName) } | Sort-Object { [int]($_ -replace '^n', '') }) -join ',' -ceq 'n9,n10,n11') ('bad (N1): of eleven in one second the newest three by number (9, 10, 11) stay (found: ' + ((Get-Bad $dB11 | ForEach-Object { $_.Name }) -join ', ') + ')')
+# Q15c: a name that is not of the form (no stamp) is the oldest, not the newest: it goes first, the three stamped ones stay
+$dBs = New-TestRoot
+foreach ($n in 'needs.json.bad-20260101-000000', 'needs.json.bad-20260102-000000', 'needs.json.bad-20260103-000000', 'needs.json.bad-stray') { [IO.File]::WriteAllText((Join-Path $dBs $n), $n) }
+Remove-OldNeedBad (Join-Path $dBs 'needs.json')
+Assert-True ((@(Get-Bad $dBs) | ForEach-Object { $_.Name } | Sort-Object) -join ',' -ceq 'needs.json.bad-20260101-000000,needs.json.bad-20260102-000000,needs.json.bad-20260103-000000') ('bad (Q15c): a stray needs.json.bad-<name> with no stamp is deleted first, the three stamped ones stay (found: ' + ((Get-Bad $dBs | ForEach-Object { $_.Name }) -join ', ') + ')')
 
 # ---- round 6 (Q6c) ----
 $min6 = 60000L

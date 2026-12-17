@@ -1302,6 +1302,7 @@ Start-Sleep -Seconds 600
     $pkv = Read-ProbeOutput $pr.Out; $pruns = @(Read-ProbeRuns $pr.Out)
     Check "probe: a run= line for the live run with its memory (got $(@($pruns | ForEach-Object { "$($_.Id) $($_.MemMb) MB" }) -join '; '))" ($pruns.Count -eq 1 -and $pruns[0].Id -eq $urun -and $pruns[0].MemMb -ge 150 -and $pruns[0].PeakMb -ge 200 -and $pruns[0].RunSec -gt 0 -and $pkv.runners -eq '1')
     Check "probe: commit_free_gb is the commit headroom, a positive number (got '$($pkv.commit_free_gb)')" ([double]$pkv.commit_free_gb -gt 0)
+    Check "probe: commit_limit_gb is the commit limit, at least the free commit, and commit_growable is 1, 0 or empty (got '$($pkv.commit_limit_gb)', '$($pkv.commit_growable)')" ([double]$pkv.commit_limit_gb -ge [double]$pkv.commit_free_gb -and $pr.Out -match '(?m)^commit_growable=[01]?\r?$')
     Set-Content $go 'go'
     $r = Wait-Remote $ua 90
     $j = Get-Content $rf -Raw | ConvertFrom-Json
