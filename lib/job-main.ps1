@@ -136,7 +136,7 @@ function Invoke-RealProbe($S, $m) {
     if ($r.Code -ne 0) { return [pscustomobject]@{ Ok = $false; Error = "exit $($r.Code) $($r.Err.Trim())" } }
     $kv = Read-ProbeOutput $r.Out
     [pscustomobject]@{ Ok = $true; Rustc = $kv.rustc; FreeGb = $kv.free_gb; MemFreeGb = $kv.mem_free_gb; CpuPct = $kv.cpu_pct; Busy = $kv.busy; Ac = $kv.ac; Runners = $kv.runners; Heavy = $kv.heavy; HeavyHeap = $kv.heavy_heap; HeavyCpu = $kv.heavy_cpu; Host = $kv.host; MemTotalGb = $kv.mem_total_gb; Cpus = $kv.cpus
-        CommitFreeGb = $kv.commit_free_gb; MemPressure = $kv.mem_pressure; Runs = @(Read-ProbeRuns $r.Out) }
+        CommitFreeGb = $kv.commit_free_gb; CommitLimitGb = $kv.commit_limit_gb; CommitGrowable = $kv.commit_growable; MemPressure = $kv.mem_pressure; Runs = @(Read-ProbeRuns $r.Out) }
 }
 function Get-JobProbe($S, $m) {
     switch ($m.Transport) {
@@ -445,7 +445,7 @@ function Show-JobStatus($S) {
         if ($null -ne $room.MemGb) { $res += "  mem $(Format-Gb ([Math]::Max(0.0, [double]$room.MemGb))) GB room" }
         if ($null -ne $room.Threads) { $res += "  threads $([Math]::Max(0, [int]$room.Threads))/$($room.ThreadLimit)" }
         # a machine none of our jobs run on: what its probe shows the OS using, against Free.OsIdleGb (over it, a need that no longer fits waits as full)
-        if ($f.Free -and [int]$room.Jobs -eq 0 -and $room.Capacity) { $iu = Format-IdleUse (Get-IdleUse $m $S.Ranking $room.Capacity.MemGb $room.MemFreeGb); if ($iu) { $res += "  [$iu]" } }
+        if ($f.Free -and [int]$room.Jobs -eq 0 -and [int]$room.Orphans -eq 0 -and $room.Capacity) { $iu = Format-IdleUse (Get-IdleUse $m $S.Ranking $room.Capacity.MemGb $room.MemFreeGb); if ($iu) { $res += "  [$iu]" } }
         if ($holds.ContainsKey($m.Name)) { $res += "  held for $($holds[$m.Name].Id)" }
         if ($m.State -eq 'maintenance') { $res += "  [maintenance: $($m.Why)]" }
         Write-JobLine ("  {0,-8} {1,-7} jobs {2}/{3}{4}  {5}" -f $m.Name, $m.Os, $room.Jobs, $room.Cap, $res, $line)

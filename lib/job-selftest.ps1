@@ -21,7 +21,7 @@ function Get-FakeProbe([string]$fake, $m) {
     if ($p -and "$($p.ProbeStartTicks)" -match '^\d{1,18}$') { $ps = [long]"$($p.ProbeStartTicks)" }
     # CommitFreeGb, MemPressure and Runs (the live runs' use: Id, MemMb, PeakMb, Cores30, RunSec) are the fields the learning briefs read: scripted by the file
     [pscustomobject]@{ Ok = $true; Rustc = "$($p.Rustc)"; FreeGb = "$($p.FreeGb)"; MemFreeGb = "$($p.MemFreeGb)"; CpuPct = "$($p.CpuPct)"; Busy = $busy; Ac = "$($p.Ac)"; Runners = "$($p.Runners)"; Heavy = "$($p.Heavy)"; HeavyHeap = "$($p.HeavyHeap)"; HeavyCpu = "$($p.HeavyCpu)"; Host = $m.Name
-        MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; PrevCpuPct = "$($p.PrevCpuPct)"; ProbeStart = $ps; CommitFreeGb = "$($p.CommitFreeGb)"; MemPressure = "$($p.MemPressure)"; Runs = @($p.Runs | Where-Object { $_ }) }
+        MemTotalGb = "$($p.MemTotalGb)"; Cpus = "$($p.Cpus)"; PrevCpuPct = "$($p.PrevCpuPct)"; ProbeStart = $ps; CommitFreeGb = "$($p.CommitFreeGb)"; CommitLimitGb = "$($p.CommitLimitGb)"; CommitGrowable = "$($p.CommitGrowable)"; MemPressure = "$($p.MemPressure)"; Runs = @($p.Runs | Where-Object { $_ }) }
 }
 function Write-FakeLog([string]$fake, [string]$line) {
     for ($i = 0; $i -lt 50; $i++) { try { [IO.File]::AppendAllText("$fake\runs.log", "$line`r`n"); return } catch { Start-Sleep -Milliseconds 20 } }
