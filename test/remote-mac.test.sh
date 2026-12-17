@@ -2042,6 +2042,16 @@ put_exit_new 7; c=\$?; d=\$(cat \"\$RUNDIR/exit\")
 echo \"\$a \$b \$c \$d\"
 " 2>&1)"
 check "runner exit (Q14t 6): the in-place write fails on a standing exit and leaves its 0, and writes 7 when there is none ($PN_OUT)" [ "$PN_OUT" = "1 0 0 7" ]
+# Q15t 2: a write that fails after the redirection created `exit` (printf is a function that fails: a stub for a full disk) leaves no empty `exit`; a standing one with a code stays
+PF="$ROOT_TMP/q15t-putfail"; mkdir -p "$PF"
+PF_OUT="$(RUNDIR="$PF" bash -c "
+eval \"\$(sed -n '/^put_exit_new() {/p' '$REMOTE_DIR/runner.sh')\"
+printf() { return 1; }
+put_exit_new 3; a=\$?; if [ -e \"\$RUNDIR/exit\" ]; then b=left; else b=gone; fi
+echo 0 > \"\$RUNDIR/exit\"; put_exit_new 4; c=\$?; d=\$(cat \"\$RUNDIR/exit\")
+echo \"\$a \$b \$c \$d\"
+" 2>&1)"
+check "runner exit (Q15t 2): a failed in-place write returns 1 and leaves no empty exit; a standing exit 0 stays ($PF_OUT)" [ "$PF_OUT" = "1 gone 1 0" ]
 
 # Q14t 2. A runner that dies on its own during the -Stop wait (it ignores TERM and ends by itself after 2 s; the agent waits 5 s, cut by a 15 s caller, and reads again): nothing was killed, so the
 # log says the runner was gone (not "killed by pid") and the answer says it was not a live runner; the run is closed as infrastructure (3).
@@ -2051,6 +2061,15 @@ bash -c 'trap "" TERM INT HUP; sleep 2' "$RDDY/bin/runner.sh" & DYP=$!; track "$
 printf '%s %s' "$DYP" "$(pstart_of "$DYP")" > "$RDDY/pid"
 { dog 35 15; cat "$REMOTE_DIR/agent.sh"; } | env ACTION=stop ROOT="$W/root" RUN_ID="$RDY" bash -s > "$W/stop-$RDY.out" 2>&1
 check "stop, the runner dies during the wait (Q14t 2): RC-STOPPED not a live runner, the log says it was gone and nothing was killed, the run is closed with exit 3 (answer: $(head -c 120 "$W/stop-$RDY.out"))" bash -c "grep -q '^RC-STOPPED $DYP not a live runner' '$W/stop-$RDY.out' && grep -q 'found no live runner' '$RDDY/log' && ! grep -q 'killed by pid' '$RDDY/log' && grep -qx 3 '$RDDY/exit'"
+
+# Q15t 5. The runner writes its `exit` after the wait ended and before the second reading (TEST_EXIT_BEFORE_RECHECK writes it there; the runner of the Q14t 2 test, dead by then): its code stands,
+# the answer is a plain RC-STOPPED, and the log does not say the runner died without an exit.
+RDZ=20261217-090011-f211; RDDZ="$W/root/run/$RDZ"
+mkrun "$RDZ" "x" 10
+bash -c 'trap "" TERM INT HUP; sleep 2' "$RDDZ/bin/runner.sh" & DZP=$!; track "$DZP"
+printf '%s %s' "$DZP" "$(pstart_of "$DZP")" > "$RDDZ/pid"
+{ dog 35 15; cat "$REMOTE_DIR/agent.sh"; } | env TEST_EXIT_BEFORE_RECHECK=0 ACTION=stop ROOT="$W/root" RUN_ID="$RDZ" bash -s > "$W/stop-$RDZ.out" 2>&1
+check "stop, an exit appears before the second reading (Q15t 5): a plain RC-STOPPED, its exit 0 stands, the log does not say the runner was gone (answer: $(head -c 120 "$W/stop-$RDZ.out"))" bash -c "grep -q '^RC-STOPPED $DZP\$' '$W/stop-$RDZ.out' && grep -qx 0 '$RDDZ/exit' && ! grep -q 'found no live runner' '$RDDZ/log' && ! grep -q 'killed by pid' '$RDDZ/log'"
 
 # ---- the end: nothing this test started outlives it ----
 # every tracked process is ended (TERM, a bounded wait, KILL), then: no tracked pid lives, no process of this test's own process group is left (its descendants and orphans: a `sleep 300`

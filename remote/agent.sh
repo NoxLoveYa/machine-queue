@@ -541,6 +541,7 @@ stop)
     if [ ! -f "$RD/exit" ]; then
       # ONE more reading, and only a proof lets the run be closed: 2 (ps did not answer under load) may be a runner that lives, and closing then frees its locks for the next run while it
       # still writes into the same folder. 1 = it ended meanwhile: closed below as a dead runner's run.
+      [ -n "$TEST_EXIT_BEFORE_RECHECK" ] && echo "$TEST_EXIT_BEFORE_RECHECK" > "$RD/exit"      # test hook: the runner writes `exit` after the wait ended, before the second reading
       runner_state "$pt" "$RD"; rs2=$?
       if [ "$rs2" -eq 2 ]; then
         echo "RC-FAIL cannot read the start time of pid $p (ps) after the wait: -Stop proves nothing; the run is left alone, \`stop\` is written"; exit 3
@@ -564,6 +565,8 @@ stop)
       if [ -n "$killed" ]; then
         echo 'remote: the runner did not answer -Stop; killed by pid' >> "$RD/log"
         close_run 'stopped by hand: -Stop (the runner was killed by pid)' 'stopped by -Stop (the runner was killed by pid)'
+      elif [ -f "$RD/exit" ]; then
+        :      # the runner ended on its own and wrote its `exit` between the wait and the reading: its code stands, nothing is closed and nothing says it died without one
       else
         echo 'remote: -Stop found no live runner for this run (it died); only its command, if it still lived, was ended' >> "$RD/log"
         close_run 'stopped by hand: -Stop (the runner is gone)' 'the runner is gone (died without writing an exit)'

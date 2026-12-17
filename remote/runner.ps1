@@ -90,7 +90,8 @@ function Set-Infra([string]$why) {
 # The in-place writes create the file new (CreateNew fails when `exit` stands: one that appeared since the check stays), and a temp whose rename failed is deleted.
 function Write-ExitInPlace([string]$exitPath, [string]$text) {
     $fs = [IO.File]::Open($exitPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-    try { $b = [Text.Encoding]::ASCII.GetBytes($text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
+    # CreateNew made the file: when the write fails, the empty file this call made goes (it would block the later fallbacks, and the poller would read no code)
+    try { try { $b = [Text.Encoding]::ASCII.GetBytes($text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() } } catch { Remove-Item -LiteralPath $exitPath -Force -ErrorAction SilentlyContinue; throw }
 }
 function Write-ExitFile([int]$c) {
     $exitPath = "$RunDir\exit"

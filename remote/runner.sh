@@ -86,7 +86,8 @@ state() { testfull && return 1; printf %s "$1" > "$RUNDIR/state" 2>/dev/null; }
 # The run's own `exit`, as put_file writes it, but the FIRST `exit` stays: a closer that found this runner dead (the agent's -Stop, prepare) may have written one, and a rename that replaced it
 # would change a code a poller may have relayed already. The temp is linked in (ln fails when `exit` stands). $1 = the code.
 # The in-place write: the file is created new (noclobber: it fails when `exit` stands, so an `exit` that appeared since the check stays).
-put_exit_new() { ( set -C; printf %s "$1" > "$RUNDIR/exit" ) 2>/dev/null; }
+# When the write fails after the file was created, the empty file goes (it would block the later fallbacks); an `exit` that stands with a code stays.
+put_exit_new() { ( set -C; printf %s "$1" > "$RUNDIR/exit" ) 2>/dev/null || { [ -s "$RUNDIR/exit" ] || rm -f "$RUNDIR/exit"; return 1; }; }
 put_exit() {
   local t="$RUNDIR/exit.run.tmp" pass
   for pass in 1 2; do
