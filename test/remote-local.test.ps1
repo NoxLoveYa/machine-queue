@@ -98,6 +98,12 @@ try {
     $run = Get-ChildItem "$root\run" -Directory | Sort-Object CreationTime | Select-Object -Last 1
     Check "a plain run: the command sees MQ_REMOTE_RUN = its own run id, the run folder's name $($run.Name) (the self test refuses to run elsewhere without -Local)" ($r.Out -match "(?m)^RRUN=$([regex]::Escape($run.Name))\s*$")
     Check 'a plain run: log, exit, heartbeat, state, pid files' ((@('log', 'exit', 'heartbeat', 'state', 'pid') | Where-Object { -not (Test-Path "$($run.FullName)\$_") }).Count -eq 0)
+    # Q14t 1: the first start of this runner text on this worker asked for it (RC-NEED-RUNNER) and the worker cached it under its hash; the run's own copy is the same bytes
+    $cacheSha = (Get-RunnerPayload (Resolve-Machine (Import-Machines $mhome) 'local')).Sha
+    $cacheFile = "$root\bin\runner-$cacheSha.ps1"
+    Check 'a plain run (Q14t 1): the worker keeps the runner text under bin\runner-<sha>.ps1, and the run''s own copy (bin\runner.ps1 in its folder) is the same bytes' (
+        (Test-Path $cacheFile) -and (Test-Path "$($run.FullName)\bin\runner.ps1") -and [IO.File]::ReadAllText($cacheFile) -ceq [IO.File]::ReadAllText("$($run.FullName)\bin\runner.ps1") -and
+        -not (Test-Path "$root\bin\runner.ps1") -and @(Get-ChildItem "$root\bin" -Filter 'runner-*.tmp' -ErrorAction SilentlyContinue).Count -eq 0)
     Check 'a plain run: exit file holds 7, state done' ((Get-Content "$($run.FullName)\exit").Trim() -eq '7' -and (Get-Content "$($run.FullName)\state").Trim() -eq 'done')
     Check 'a plain run: the sync commit was checked out (lib\remote-main.ps1 is there)' (Test-Path "$root\wt\$wtName\lib\remote-main.ps1")
     Check 'a plain run: no lock left behind' ((@(Get-ChildItem "$root\lock", "$root\slot" -ErrorAction SilentlyContinue)).Count -eq 0)
@@ -2116,7 +2122,28 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
     $ukOut2 = Invoke-Agent $m 'stop' @{ RunId = $ukId } 60
     Check "stop, state unknown after the wait (Q13t 1): a second stop that can read the state ends the runner by pid and closes the run (exit $(Read-File "$ukRd\exit"))" ($ukOut2.Out -match 'RC-STOPPED' -and (Wait-Until { Test-Path "$ukRd\exit" } 30) -and -not (Get-Process -Id $ukPid -ErrorAction SilentlyContinue))
 
-    # the closers of a run whose runner is gone (`gone`, `prepare`), in the runner's order: hand 130, else result, else limit/hung 124, else 3; a torn result is ignored
+    # A runner that dies on its own during the -Stop wait (Q14t 2): nothing was killed, so the log and the answer say the runner was gone, not that it was ended by pid.
+    # The fake runner (a script whose command line names the run folder) lives about 6 s: live at the first reading, gone at the second one, 12 s later.
+    $fdId = '20261215-130060-ff20'; $fdRd = "$root\run\$fdId"
+    New-Item -ItemType Directory -Force $fdRd | Out-Null
+    $fdScript = Join-Path $work 'fake-runner-dies.ps1'; Set-Content $fdScript 'param([string]$RunDir); Start-Sleep -Seconds 6'
+    $fdPid = Start-CimProcess "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$fdScript`" -RunDir `"$fdRd`""
+    [IO.File]::WriteAllText("$fdRd\pid", "$fdPid $(Get-StartTicks $fdPid)")
+    $fdOut = Invoke-Agent $m 'stop' @{ RunId = $fdId } 60
+    Check "stop, the runner dies during the wait (Q14t 2): RC-STOPPED, the log says it was gone and nothing was killed, not 'ended by pid'; the run is closed as infrastructure, exit 3 (answer: $($fdOut.Out.Trim()); log: $((Read-File "$fdRd\log") -replace '\s+', ' '); exit $(Read-File "$fdRd\exit"))" ($fdOut.Out -match "RC-STOPPED $fdPid not a live runner" -and (Read-File "$fdRd\log") -match 'found no live runner' -and (Read-File "$fdRd\log") -notmatch 'ended by pid' -and (Read-File "$fdRd\exit") -eq '3' -and -not (Alive $fdPid))
+
+    # `start` and the runner's text (Q14t 1): the hash alone starts nothing the worker has no copy of (RC-NEED-RUNNER, no run folder); a text that is not the hash's is refused; a bad hash is refused;
+    # the text (gzip) with its hash is cached under bin\runner-<sha>.ps1, and then the hash alone is enough
+    $rnId = '20261215-130061-ff21'; $rnRd = "$root\run\$rnId"
+    $rnp = Get-RunnerPayload $m
+    $rnJob = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{}'))
+    $rnBad = Invoke-Agent $m 'start' ([ordered]@{ RunId = $rnId; JobB64 = $rnJob; Interactive = 0; RunnerSha = 'xyz' }) 60
+    # (a hash of a text nobody sent: the real runner's own is cached by the first run of this suite, a start with it would start a runner)
+    $rnNeed = Invoke-Agent $m 'start' ([ordered]@{ RunId = $rnId; JobB64 = $rnJob; Interactive = 0; RunnerSha = ('1' * 64) }) 60
+    $rnWrong = Invoke-Agent $m 'start' ([ordered]@{ RunId = $rnId; JobB64 = $rnJob; Interactive = 0; RunnerSha = ('0' * 64); RunnerB64 = $rnp.B64 }) 60
+    Check "start (Q14t 1): a bad hash is refused ($($rnBad.Out.Trim())), a hash the worker has no copy of is RC-NEED-RUNNER with exit 0 ($($rnNeed.Out.Trim())), a text that is not the hash's is refused ($($rnWrong.Out.Trim())); none left a run folder or a cached text" (
+        $rnBad.Code -eq 3 -and $rnBad.Out -match 'RC-FAIL bad runner hash' -and $rnNeed.Code -eq 0 -and $rnNeed.Out -match '(?m)^RC-NEED-RUNNER\s*$' -and $rnWrong.Code -eq 3 -and $rnWrong.Out -match 'does not match its hash' -and
+        -not (Test-Path $rnRd) -and -not (Test-Path "$root\bin\runner-$('0' * 64).ps1") -and -not (Test-Path "$root\bin\runner-$('1' * 64).ps1"))
     $dr = @{}
     $drIds = [ordered]@{ rl = '20261215-130040-ff01'; rh = '20261215-130041-ff02'; rn = '20261215-130042-ff03'; rt = '20261215-130043-ff04'; pr = '20261215-130044-ff05'; ph = '20261215-130045-ff06' }
     foreach ($n in $drIds.Keys) { $dr[$n] = New-DeadRun $zr $drIds[$n] }

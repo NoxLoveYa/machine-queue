@@ -139,7 +139,7 @@ function New-Prelude([string]$os, [System.Collections.IDictionary]$vars) {
 # field of the job file). Never set outside the tests.
 $script:AgentHooks = [ordered]@{
     TestCimUnreadable = 'CIM_UNREADABLE'; TestPruneWaitFile = 'PRUNE_WAIT_FILE'; TestStaleShortSec = 'STALE_SHORT_SEC'; TestStaleLongSec = 'STALE_LONG_SEC'; TestBootCmd = 'BOOT_CMD'
-    TestHeavyUnreadable = 'HEAVY_UNREADABLE'; TestUsageHold = 'USAGE_HOLD'; TestDieBeforeJobRename = 'DIE_BEFORE_JOB_RENAME'
+    TestHeavyUnreadable = 'HEAVY_UNREADABLE'; TestUsageHold = 'USAGE_HOLD'; TestDieBeforeJobRename = 'DIE_BEFORE_JOB_RENAME'; TestCallHoldMs = 'CALL_HOLD_MS'
 }
 $script:RunnerHooks = [ordered]@{
     testDelayBeforeRunMs = 'DELAY_BEFORE_RUN_MS'; testDelayAfterStartMs = 'DELAY_AFTER_START_MS'; testStartUnreadable = 'START_UNREADABLE'
@@ -178,13 +178,27 @@ function Get-AgentScript($m, [string]$action, [System.Collections.IDictionary]$v
     if ($m.Os -eq 'macos' -and $action -in 'prepare', 'probe') { $v['BootCmd'] = $script:MacCallCommand; $v['StaleLongSec'] = $script:StaleLongSec }
     foreach ($k in $script:AgentHooks.Keys) { $h = Get-TestHook $script:AgentHooks[$k]; if ($h) { $v[$k] = $h } }
     $file = Join-Path $script:RemoteDir $(if ($m.Os -eq 'windows') { 'agent.ps1' } else { 'agent.sh' })
-    $text = (New-Prelude $m.Os $v) + [IO.File]::ReadAllText($file)
-    if ($m.Os -eq 'windows') { $text } else { $text.Replace("`r`n", "`n") + "`n# end`n" }
+    # Windows: the file without its comments (Get-ScriptFileText: stripped once per process); the prelude has none
+    if ($m.Os -eq 'windows') { return (New-Prelude $m.Os $v) + (Get-ScriptFileText $file) }
+    ((New-Prelude $m.Os $v) + [IO.File]::ReadAllText($file)).Replace("`r`n", "`n") + "`n# end`n"
 }
 function Get-RunnerText($m) {
     $file = Join-Path $script:RemoteDir $(if ($m.Os -eq 'windows') { 'runner.ps1' } else { 'runner.sh' })
     $t = [IO.File]::ReadAllText($file)
     if ($m.Os -eq 'windows') { $t } else { $t.Replace("`r`n", "`n") }
+}
+# The runner as `start` sends it. Windows: its text without comments (the same file the cache of the call text holds), as base64 of its gzip (86 KB to about 17 KB; every line break stays, so an error's line
+# number is the file's), and the SHA-256 (hex) of that text: the worker keeps the text under Root\bin\runner-<sha>.ps1, and a start that carries only the hash is a call the size of a poll
+# (docs/transport/calls.md). Other systems: Sha = '' and B64 = the file's base64, as before.
+function Get-RunnerPayload($m) {
+    $utf8 = New-Object Text.UTF8Encoding $false
+    if ($m.Os -ne 'windows') { return [pscustomobject]@{ Sha = ''; B64 = [Convert]::ToBase64String($utf8.GetBytes((Get-RunnerText $m))) } }
+    $bytes = $utf8.GetBytes((Get-ScriptFileText (Join-Path $script:RemoteDir 'runner.ps1')))
+    $h = [Security.Cryptography.SHA256]::Create(); try { $sha = ([BitConverter]::ToString($h.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant() } finally { $h.Dispose() }
+    $ms = New-Object IO.MemoryStream
+    $gz = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionLevel]::Optimal)
+    try { $gz.Write($bytes, 0, $bytes.Length) } finally { $gz.Dispose() }
+    [pscustomobject]@{ Sha = $sha; B64 = [Convert]::ToBase64String($ms.ToArray()) }
 }
 # The CARGO_BUILD_JOBS and RUST_TEST_THREADS of a run: the threads the queue granted the job ($grant, 0 = none: a direct run), at most the machine's own
 # CargoBuildJobs / TestThreads when set (a cap that keeps timing-sensitive tests from starting too many hosts at once). Strings, '' = leave the variable alone.
@@ -300,22 +314,45 @@ function Get-BootB64([bool]$long = $false, [int]$readMs = $script:BootReadMs, [b
 # The text of a PowerShell script without its comments (the parser's own Comment tokens: a `#` inside a string or here-string stays). Every line break stays, so the line numbers of an
 # error on the worker are the file's. A text that does not parse comes back as it was.
 function Remove-ScriptComments([string]$text) {
+    $script:StripParses++
     $tok = $null; $err = $null
     [void][Management.Automation.Language.Parser]::ParseInput($text, [ref]$tok, [ref]$err)
     if ($err.Count) { return $text }
     $sb = New-Object Text.StringBuilder $text
-    foreach ($c in @($tok | Where-Object { $_.Kind -eq 'Comment' } | Sort-Object { $_.Extent.StartOffset } -Descending)) {
-        $e = $c.Extent; $t = $e.Text
-        # a block comment keeps its line breaks; a line comment has none
-        [void]$sb.Remove($e.StartOffset, $e.EndOffset - $e.StartOffset).Insert($e.StartOffset, ([string]::new([char]10, ([regex]::Matches($t, "`n")).Count)))
+    # the tokens come in source order: the last comment first, so that an earlier offset stays valid
+    for ($i = $tok.Count - 1; $i -ge 0; $i--) {
+        if ($tok[$i].Kind -ne 'Comment') { continue }
+        $e = $tok[$i].Extent; $t = $e.Text
+        # a block comment keeps its line breaks, and with none it leaves one space (`a<#c#>b` is two words, not `ab`); a line comment has none
+        $nl = 0; foreach ($ch in $t.ToCharArray()) { if ($ch -eq [char]10) { $nl++ } }
+        $fill = if ($nl) { [string]::new([char]10, $nl) } elseif ($t.StartsWith('<#')) { ' ' } else { '' }
+        [void]$sb.Remove($e.StartOffset, $e.EndOffset - $e.StartOffset).Insert($e.StartOffset, $fill)
     }
     $sb.ToString()
 }
-# What goes on a call's stdin. Windows: base64 of the gzip of the UTF-8 script (comments removed: they are about half of the agent's text and a third of what is sent), then the NUL end mark (the bootstrap's
-# read stops there). Other systems: the script's UTF-8 bytes.
+$script:StripParses = 0     # how many scripts Remove-ScriptComments parsed in this process (the tests look at it: a file is stripped once)
+$script:StripCache = @{}
+# The text of one of our own script files for a Windows machine, comments removed, read and stripped once per process (the parse is 70 to 170 ms on a laptop, and every call sends it):
+# the cache key is the file's path, write time and length. Other systems get the file as it is.
+function Get-ScriptFileText([string]$file, [bool]$strip = $true, [System.Collections.IDictionary]$subst = @{}) {
+    $text = $null
+    # $subst = placeholders of the file (`@@SEC@@`: not PowerShell, the parser would refuse the file) and their values, put in before the strip, and part of the cache key
+    $fi = New-Object IO.FileInfo $file
+    $stamp = "$($fi.LastWriteTimeUtc.Ticks)|$($fi.Length)"
+    $key = "$file|$(($subst.Keys | ForEach-Object { "$_=$($subst[$_])" }) -join ',')"
+    $hit = $script:StripCache[$key]
+    if ($strip -and $hit -and $hit.Stamp -ceq $stamp) { return $hit.Text }
+    $text = [IO.File]::ReadAllText($file)
+    foreach ($k in $subst.Keys) { $text = $text.Replace("$k", "$($subst[$k])") }
+    if (-not $strip) { return $text }
+    $text = Remove-ScriptComments $text
+    $script:StripCache[$key] = @{ Stamp = $stamp; Text = $text }
+    $text
+}
+# What goes on a call's stdin. Windows: base64 of the gzip of the UTF-8 script (its comments are removed before: Get-AgentScript, Get-WatchdogText and Invoke-RemoteText do it; they are about half
+# of the agent's text and a third of what is sent), then the NUL end mark (the bootstrap's read stops there). Other systems: the script's UTF-8 bytes.
 function ConvertTo-CallBytes($m, [string]$text) {
     $utf8 = New-Object Text.UTF8Encoding $false
-    if ($m.Os -eq 'windows') { $text = Remove-ScriptComments $text }
     $raw = $utf8.GetBytes($text)
     if ($m.Os -ne 'windows') { return , $raw }
     $ms = New-Object IO.MemoryStream
@@ -347,14 +384,14 @@ function Get-CallArgs($m, [bool]$long = $false) {
 function Get-WatchdogText($m, [int]$sec) {
     $file = Join-Path $script:RemoteDir $(if ($m.Os -eq 'windows') { 'watchdog.ps1' } else { 'watchdog.sh' })
     # @@CALL@@ (watchdog.sh) = the caller's own timeout: the limit less the margin
-    [IO.File]::ReadAllText($file).Replace('@@SEC@@', "$sec").Replace('@@CALL@@', "$($sec - $script:WatchdogMarginSec)").Replace("`r`n", "`n")
+    (Get-ScriptFileText $file ($m.Os -eq 'windows') ([ordered]@{ '@@SEC@@' = "$sec"; '@@CALL@@' = "$($sec - $script:WatchdogMarginSec)" })).Replace("`r`n", "`n")
 }
 # One call to a machine: the agent script on stdin, the answer on stdout. Code 255 = SSH failed or timed out. Lines the agent starts with
 # `<prefix>-cleanup:` (the leftovers it stopped) are shown.
 function Invoke-Agent($m, [string]$action, [System.Collections.IDictionary]$vars = @{}, [int]$timeoutSec = 60) {
     # test hook (test/remote-local.test.ps1): MQ_TEST_NET_DOWN_ACTIONS = actions (`start`, or `start@<machine>`, comma apart) that answer 255 without reaching the worker, what a dead link does to one call
     if ($env:MQ_TEST_NET_DOWN_ACTIONS -and @($env:MQ_TEST_NET_DOWN_ACTIONS -split ',' | Where-Object { $_ -eq $action -or $_ -eq "$action@$($m.Name)" }).Count) { return [pscustomobject]@{ Code = 255; Out = ''; Err = 'test hook: the network is down for this action'; Secs = 0; Bytes = 0 } }
-    $r = Invoke-RemoteText $m (Get-AgentScript $m $action $vars) $timeoutSec
+    $r = Invoke-RemoteText $m (Get-AgentScript $m $action $vars) $timeoutSec $true
     foreach ($l in ($r.Out -split "`r?`n" | Where-Object { $_ -like "$(Get-RemotePrefix)-cleanup:*" })) { Write-Host "remote: $($m.Name): $l" }
     $r
 }
@@ -370,8 +407,10 @@ function Invoke-AgentRetry($m, [string]$action, [System.Collections.IDictionary]
 }
 # The same for any script text (ASCII; a prelude of variables in front, see New-Prelude): a project script that runs its own code on a machine uses it.
 # Secs = how long the call lasted (says whether the keep-alive, 12 s, or the timeout ended it).
-function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60) {
+function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60, [bool]$commentFree = $false) {
     $utf8 = New-Object Text.UTF8Encoding $false
+    # a Windows script of the caller's own goes without its comments; the agent's text comes so already (Get-AgentScript: the file is stripped once per process)
+    if ($m.Os -eq 'windows' -and -not $commentFree) { $text = Remove-ScriptComments $text }
     if ($text.Contains([string][char]0)) { throw 'Invoke-RemoteText: the script holds a NUL character (it is the end mark of the bootstrap: the call would end before the script does)' }
     if ($env:MQ_TEST_NET_DOWN_CALLS_FILE -and (Test-Path -LiteralPath $env:MQ_TEST_NET_DOWN_CALLS_FILE) -and ($mqDown = [int](Get-Content -LiteralPath $env:MQ_TEST_NET_DOWN_CALLS_FILE -Raw -ErrorAction SilentlyContinue)) -gt 0) { Set-Content -LiteralPath $env:MQ_TEST_NET_DOWN_CALLS_FILE -Value ($mqDown - 1) -ErrorAction SilentlyContinue; return [pscustomobject]@{ Code = 255; Out = ''; Err = 'test hook: the network is down'; Secs = 0; Bytes = 0 } }     # test hook (test/fault): the next N calls (N = the number in that file, counted down) fail as a dead link does
     $long = $timeoutSec -gt $script:LongCallSec

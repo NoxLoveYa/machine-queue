@@ -87,12 +87,17 @@ function Set-Infra([string]$why) {
 # (one digit: a poll reads it whole or not at all), and as the last resort after the log has been cleared. Never throws: a run must not end without one.
 # The first `exit` stays: a closer that found this runner dead (the agent's -Stop, prepare) may have written one, and a rename that replaced it would change the code a poller may
 # have relayed already ([IO.File]::Move throws when the target exists; Move-Item -Force replaced it silently, and under `Continue` a failed Move-Item never reached the catch).
+# The in-place writes create the file new (CreateNew fails when `exit` stands: one that appeared since the check stays), and a temp whose rename failed is deleted.
+function Write-ExitInPlace([string]$exitPath, [string]$text) {
+    $fs = [IO.File]::Open($exitPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try { $b = [Text.Encoding]::ASCII.GetBytes($text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
+}
 function Write-ExitFile([int]$c) {
     $exitPath = "$RunDir\exit"
     if (Test-Path -LiteralPath $exitPath) { return }
-    try { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); [IO.File]::Move("$RunDir\exit.tmp", $exitPath); return } catch { if (Test-Path -LiteralPath $exitPath) { return } }
-    try { [IO.File]::WriteAllText($exitPath, "$c"); return } catch { }
-    if (Clear-RunLog) { try { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); [IO.File]::Move("$RunDir\exit.tmp", $exitPath) } catch { try { [IO.File]::WriteAllText($exitPath, "$c") } catch { } } }
+    try { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); [IO.File]::Move("$RunDir\exit.tmp", $exitPath); return } catch { Remove-Item -LiteralPath "$RunDir\exit.tmp" -Force -ErrorAction SilentlyContinue; if (Test-Path -LiteralPath $exitPath) { return } }
+    try { Write-ExitInPlace $exitPath "$c"; return } catch { if (Test-Path -LiteralPath $exitPath) { return } }
+    if (Clear-RunLog) { try { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); [IO.File]::Move("$RunDir\exit.tmp", $exitPath) } catch { Remove-Item -LiteralPath "$RunDir\exit.tmp" -Force -ErrorAction SilentlyContinue; try { Write-ExitInPlace $exitPath "$c" } catch { } } }
 }
 # What the run ends with, as soon as it is classified and before the work that comes after the command (Stop-Leftovers, Remove-RunRefs: up to a minute): `result` = `<code>\n<infra>`,
 # whole through a rename. When the runner cannot write its own `exit` (the agent's -Stop ended it by pid, it was killed) the agent's closers use it instead of a fixed 3

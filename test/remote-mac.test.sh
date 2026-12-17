@@ -67,6 +67,10 @@ strays() {
 no_strays() { local i=0 out; while :; do out="$(strays)" && return 0; [ $i -ge 50 ] && { echo "$out" >&2; return 1; }; sleep 0.2; i=$((i + 1)); done; }
 PASS=0; FAIL=0
 check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL: $name"; fi; }
+# A hook that never ends writes its own pid (`echo $$ >> <file>; exec sleep 900`: the exec keeps the pid), and is found by that pid, never by its command line: a sleep of the same length that
+# another run's hook has (bash 3.2's RANDOM is the same in shells started together, so two runs drew the same length) is not ours. True when one of the pids in $1 lives.
+hook_left() { local p; for p in $(cat "$1" 2>/dev/null); do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
+export -f hook_left
 alive() { kill -0 "$1" 2>/dev/null; }
 dead() { ! kill -0 "$1" 2>/dev/null; }
 wait_gone() { local i=0; while kill -0 "$1" 2>/dev/null && [ $i -lt "${2:-250}" ]; do sleep 0.2; i=$((i + 1)); done; ! kill -0 "$1" 2>/dev/null; }
@@ -1347,11 +1351,11 @@ check "stale base lock (nice 1): a lock of the last minutes stays (a live git ma
 rm -f "$N/root/repo.git/refs/mq-base/$NK.lock"
 
 # MBF2 (nice 2): a `reference-transaction` hook that never ends for the base refs: the run's command still starts, the update is ended after 20 s together with the hook, the run ends with exit 0
-HSL=$((600 + RANDOM % 300))
+HSLF="$N/hook-sl.pids"; rm -f "$HSLF"
 cat > "$N/root/repo.git/hooks/reference-transaction" <<EOS
 #!/bin/bash
 [ "\$1" = prepared ] || exit 0
-if grep -q ' refs/mq-base/'; then exec sleep $HSL; fi
+if grep -q ' refs/mq-base/'; then echo \$\$ >> "$HSLF"; exec sleep 900; fi
 exit 0
 EOS
 chmod +x "$N/root/repo.git/hooks/reference-transaction"
@@ -1359,7 +1363,7 @@ rm -f "$N/ran-hook"
 N_WAIT=900 n_run 20261214-130008-aa000008 f8.txt shared "bash -c 'echo ran > $N/ran-hook'"
 rm -f "$N/root/repo.git/hooks/reference-transaction"
 check "bounded base refs (nice 2): the command ran and the run ends with exit 0 although updating the base refs hangs; the log says it was ended after 20 s" bash -c "grep -qx 0 '$N/root/run/20261214-130008-aa000008/exit' && [ -f '$N/ran-hook' ] && grep -q 'updating the base refs did not end in 20 s' '$N/root/run/20261214-130008-aa000008/log'"
-check "bounded base refs (nice 2): no hook process (sleep $HSL) is left" bash -c "! pgrep -f 'sleep $HSL'"
+check "bounded base refs (nice 2): the hook ran (its pid is on record) and no hook process is left" bash -c "[ -s '$HSLF' ] && ! hook_left '$HSLF'"
 rm -f "$N/root/repo.git/refs/mq-base/$NK.lock" "$N/root/wt/n/.git/refs/mq/base.lock"
 
 # Q3T 1: the runner deletes its refs in a `capped` git call (a hook that never ends); the call's `<pid> <start>` is in <run>/capped. A `-Stop` (TERM: on_stop) or a `kill -9` of the runner (the
@@ -1367,11 +1371,11 @@ rm -f "$N/root/repo.git/refs/mq-base/$NK.lock" "$N/root/wt/n/.git/refs/mq/base.l
 # makes after it is quick, and only the first call's hook is what could be left.
 # (`late`: the stop comes during the deletion in `finish`, after the command ended on its own with 0; Q4T L1)
 for QM in stop kill late; do
-  HQ=$((600 + RANDOM % 300)); case $QM in stop) QRUN=20261214-130009-aa000009 ;; kill) QRUN=20261214-130010-aa000010 ;; late) QRUN=20261214-130011-aa000011 ;; esac
+  HQF="$N/hook-q-$QM.pids"; rm -f "$HQF"; case $QM in stop) QRUN=20261214-130009-aa000009 ;; kill) QRUN=20261214-130010-aa000010 ;; late) QRUN=20261214-130011-aa000011 ;; esac
   cat > "$N/root/repo.git/hooks/reference-transaction" <<EOS
 #!/bin/bash
 [ "\$1" = prepared ] || exit 0
-if [ -f "$N/hook-on" ] && grep -q ' 0\{40\} refs/heads/wip-run/'; then exec sleep $HQ; fi
+if [ -f "$N/hook-on" ] && grep -q ' 0\{40\} refs/heads/wip-run/'; then echo \$\$ >> "$HQF"; exec sleep 900; fi
 exit 0
 EOS
   chmod +x "$N/root/repo.git/hooks/reference-transaction"
@@ -1385,15 +1389,15 @@ EOS
   wait_for "$QRD/capped" '^[0-9]+ [A-Z][a-z][a-z] ' 300
   track "$(cpid "$QRD/capped")"
   # (the hook must be hanging before it is taken away: `capped` is recorded when git starts, the hook runs a moment later)
-  i=0; while ! pgrep -f "sleep $HQ" >/dev/null && [ $i -lt 300 ]; do sleep 0.2; i=$((i + 1)); done
-  check "capped ended with its runner (Q3T 1, $QM): the hook of the refs deletion hangs while the run is stopped / killed" pgrep -f "sleep $HQ"
+  i=0; while ! hook_left "$HQF" && [ $i -lt 300 ]; do sleep 0.2; i=$((i + 1)); done
+  check "capped ended with its runner (Q3T 1, $QM): the hook of the refs deletion hangs while the run is stopped / killed" hook_left "$HQF"
   rm -f "$N/root/repo.git/hooks/reference-transaction"
   if [ $QM != kill ]; then env ACTION=stop ROOT="$N/root" RUN_ID="$QRUN" bash "$REMOTE_DIR/agent.sh" > "$N/stop-$QRUN.out" 2>&1
   else kill -KILL "$N_PID" 2>/dev/null; fi
   wait_for "$QRD/exit" '^[0-9]+$' 400
   # (a late stop, after the command `true` ended on its own with 0, keeps that 0 (Q4T L1); a stop before the command, or a killed runner, is 3)
   QWANT=3; [ $QM = late ] && QWANT=0
-  check "capped ended with its runner (Q3T 1, $QM): the run is closed (exit $QWANT), no capped record and no hook process (sleep $HQ) is left" bash -c "grep -qx $QWANT '$QRD/exit' && [ ! -e '$QRD/capped' ] && ! pgrep -f 'sleep $HQ'"
+  check "capped ended with its runner (Q3T 1, $QM): the run is closed (exit $QWANT), no capped record and no hook process is left" bash -c "grep -qx $QWANT '$QRD/exit' && [ ! -e '$QRD/capped' ] && ! hook_left '$HQF'"
   [ $QM = kill ] && check "capped ended with its runner (Q3T 1, kill -9): the watcher's log says it ended the runner's git call on the refs" grep -q 'its git call on the refs was ended' "$QRD/log"
   find "$N/root/repo.git" -name '*.lock' -delete 2>/dev/null
 done
@@ -1557,12 +1561,12 @@ check "prune low disk (Q7t S1): plenty free: gc runs again (GC|ok, the hook ran)
 
 # Q7t N6 (gc bound). A pre-auto-gc hook that never ends: the gc is ended after what the caller's timeout leaves (MQ_CALL_SEC 20: 20 - 10 - the shell's seconds), `GC|failed|ended after N s`, and the hook's
 # process is gone (the group is ended); with 5 s nothing is left: `GC|skipped|no time left in this call`.
-HZG=$((900 + RANDOM % 90))
-printf '#!/bin/sh\nexec sleep %s\n' "$HZG" > "$GCG/hooks/pre-auto-gc"
+HZG="$GC/hook-gc.pids"; rm -f "$HZG"
+printf '#!/bin/sh\necho $$ >> "%s"\nexec sleep 900\n' "$HZG" > "$GCG/hooks/pre-auto-gc"
 GCT0=$SECONDS
 env MQ_CALL_SEC=20 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p7.out" 2>&1
 GCT1=$((SECONDS - GCT0))
-check "prune gc bound (Q7t N6): a hook that never ends and a 20 s caller: GC|failed|ended after N s, the hook's process is gone, the prune ends RC-OK" bash -c "grep -qE '^GC\|failed\|ended after [0-9]+ s\$' '$GC/p7.out' && grep -qx 'RC-OK pruned' '$GC/p7.out' && ! pgrep -f 'sleep $HZG'"
+check "prune gc bound (Q7t N6): a hook that never ends and a 20 s caller: GC|failed|ended after N s, the hook's process is gone, the prune ends RC-OK" bash -c "grep -qE '^GC\|failed\|ended after [0-9]+ s\$' '$GC/p7.out' && grep -qx 'RC-OK pruned' '$GC/p7.out' && ! hook_left '$HZG'"
 # Q8t 1: the bound is wall time: the whole agent call ends within the caller's 20 s (it was a count of 0.1 s ticks: under `taskpolicy -b` 20 nominal seconds took 54)
 check "prune gc bound (Q8t 1): the agent's wall time ($GCT1 s) is at most the caller's MQ_CALL_SEC (20)" [ "$GCT1" -le 20 ]
 # ... and the size walk's time is not the gc's: the walk is delayed 6 s (hook) in a 25 s caller, so the gc gets 25 - 10 - the call's seconds - 6 = 9 at most (not 15)
@@ -1570,9 +1574,9 @@ GCW0=$SECONDS
 env TEST_GC_WALK_SLEEP=6 MQ_CALL_SEC=25 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p7w.out" 2>&1
 GCW1=$((SECONDS - GCW0))
 GCWN="$(sed -n 's/^GC|failed|ended after \([0-9]*\) s$/\1/p' "$GC/p7w.out")"
-check "prune gc bound (Q8t 1): the gc's bound is computed after the size walk (a walk of 6 s in a 25 s call: ended after [$GCWN] s, 9 at most; wall $GCW1 s, at most 25)" bash -c "[ -n '$GCWN' ] && [ '$GCWN' -le 9 ] && [ '$GCW1' -le 25 ] && grep -qx 'RC-OK pruned' '$GC/p7w.out' && ! pgrep -f 'sleep $HZG'"
+check "prune gc bound (Q8t 1): the gc's bound is computed after the size walk (a walk of 6 s in a 25 s call: ended after [$GCWN] s, 9 at most; wall $GCW1 s, at most 25)" bash -c "[ -n '$GCWN' ] && [ '$GCWN' -le 9 ] && [ '$GCW1' -le 25 ] && grep -qx 'RC-OK pruned' '$GC/p7w.out' && ! hook_left '$HZG'"
 env MQ_CALL_SEC=5 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p8.out" 2>&1
-check "prune gc bound (Q7t N6): a 5 s caller leaves nothing for the gc: GC|skipped|no time left in this call (no hook process)" bash -c "grep -qx 'GC|skipped|no time left in this call' '$GC/p8.out' && ! pgrep -f 'sleep $HZG'"
+check "prune gc bound (Q7t N6): a 5 s caller leaves nothing for the gc: GC|skipped|no time left in this call (no hook process)" bash -c "grep -qx 'GC|skipped|no time left in this call' '$GC/p8.out' && ! hook_left '$HZG'"
 # Q9t 1: the bounds do not follow the wall clock ($SECONDS does in bash: the hook steps it by 30 s once, while the gc runs; the third case has no perl: the fallback). A 16 s caller leaves 16 - 10 - the shell's
 # seconds = 5 or 6 s: the gc ends after that, not at once (forward step) and not later (backward step): its wall time stays within 16 - 10 (+2 s of the start and the ends) and is not under N - 1.
 for st in -30 30 0; do
@@ -1580,11 +1584,11 @@ for st in -30 30 0; do
   env TEST_SECONDS_STEP=$st TEST_NO_PERL=$([ "$st" = 0 ] && echo 1) MQ_CALL_SEC=16 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p7s.out" 2>&1
   GCS1=$((SECONDS - GCS0))
   GCSN="$(sed -n 's/^GC|failed|ended after \([0-9]*\) s$/\1/p' "$GC/p7s.out")"
-  check "prune gc bound (Q9t 1): a clock step of [$st] s: the gc ended after [$GCSN] s (4 to 6), the wall time $GCS1 s is within 8 and not under N-1, the hook's process is gone" bash -c "[ -n '$GCSN' ] && [ '$GCSN' -ge 4 ] && [ '$GCSN' -le 6 ] && [ '$GCS1' -le 8 ] && [ '$GCS1' -ge \$(( $GCSN - 1 )) ] && grep -qx 'RC-OK pruned' '$GC/p7s.out' && ! pgrep -f 'sleep $HZG'"
+  check "prune gc bound (Q9t 1): a clock step of [$st] s: the gc ended after [$GCSN] s (4 to 6), the wall time $GCS1 s is within 8 and not under N-1, the hook's process is gone" bash -c "[ -n '$GCSN' ] && [ '$GCSN' -ge 4 ] && [ '$GCSN' -le 6 ] && [ '$GCS1' -le 8 ] && [ '$GCS1' -ge \$(( $GCSN - 1 )) ] && grep -qx 'RC-OK pruned' '$GC/p7s.out' && ! hook_left '$HZG'"
 done
 # Q9t 4: free space that cannot be read (the hook) is no licence to gc unchecked: GC|skipped|free space unreadable, the hook (a gc that never ends) did not run
 env TEST_GC_FREE_MB=none MQ_CALL_SEC=20 ACTION=prune ROOT="$GC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY=1 bash "$REMOTE_DIR/agent.sh" > "$GC/p7n.out" 2>&1
-check "prune free space unreadable (Q9t 4): GC|skipped|free space unreadable, the gc did not run (no hook process), the prune ends RC-OK" bash -c "grep -qx 'GC|skipped|free space unreadable' '$GC/p7n.out' && grep -qx 'RC-OK pruned' '$GC/p7n.out' && ! pgrep -f 'sleep $HZG'"
+check "prune free space unreadable (Q9t 4): GC|skipped|free space unreadable, the gc did not run (no hook process), the prune ends RC-OK" bash -c "grep -qx 'GC|skipped|free space unreadable' '$GC/p7n.out' && grep -qx 'RC-OK pruned' '$GC/p7n.out' && ! hook_left '$HZG'"
 
 # Q8t 2: the lock files a killed gc left (gc.pid.lock, objects/info/commit-graph.lock, objects/info/commit-graphs/*.lock, objects/pack/multi-pack-index.lock) are swept when older than an hour, never a
 # younger one. The hook lets the gc go on (exit 0), so a stale gc.pid.lock would make it fail with 128 (git dies on a lock file that exists). The gc packs the blobs: the last case that needs them.
@@ -1666,14 +1670,13 @@ check "packed-refs.lock (Q7T 2): the runner deletes its own ref past a 2 h old l
 
 # 14d (3). A `reference-transaction` hook that never ends for the delete of a run ref: the agent's `stop` of a dead run and the `prepare` that closes an old dead run end within the bound
 # (30 s for the batch, 20 s for the first ref alone), the run's exit file is written, and no hook process is left. (Before, the call was ended by its watchdog before it closed the run.)
-HZ=$((700 + RANDOM % 200))
-HB="$ROOT_TMP/q7t-hook"; mkdir -p "$HB/s/run" "$HB/p/run"
+HB="$ROOT_TMP/q7t-hook"; mkdir -p "$HB/s/run" "$HB/p/run"; HZ="$HB/hook.pids"; rm -f "$HZ"
 for hr in s p; do
   git init -q --bare "$HB/$hr/repo.git"; mkdir -p "$HB/$hr/repo.git/hooks"
   cat > "$HB/$hr/repo.git/hooks/reference-transaction" <<EOS
 #!/bin/bash
 [ "\$1" = prepared ] || exit 0
-if grep -q ' 0\{40\} refs/heads/wip-run/'; then exec sleep $HZ; fi
+if grep -q ' 0\{40\} refs/heads/wip-run/'; then echo \$\$ >> "$HZ"; exec sleep 900; fi
 exit 0
 EOS
   chmod +x "$HB/$hr/repo.git/hooks/reference-transaction"
@@ -1690,7 +1693,7 @@ track "$!"
 wait_for "$HB/s.time" '^[0-9]+$' 500; wait_for "$HB/p.time" '^[0-9]+$' 500
 check "hung ref hook (Q7T 3): the stop of a dead run answers RC-STOPPED within the bound ($(cat "$HB/s.time" 2>/dev/null) s) and has written its exit (3)" bash -c "grep -q '^RC-STOPPED' '$HB/s.out' && grep -qx 3 '$HB/s/run/$HS/exit' && [ \"\$(cat '$HB/s.time')\" -lt 75 ]"
 check "hung ref hook (Q7T 3): the prepare closes the old dead run within the bound ($(cat "$HB/p.time" 2>/dev/null) s): exit 3, RC-OK" bash -c "grep -q '^RC-OK' '$HB/p.out' && grep -qx 3 '$HB/p/run/$HP/exit' && [ \"\$(cat '$HB/p.time')\" -lt 75 ]"
-check "hung ref hook (Q7T 3): no hook process (sleep $HZ) is left" bash -c "! pgrep -f 'sleep $HZ'"
+check "hung ref hook (Q7T 3): the hook ran and no hook process is left" bash -c "[ -s '$HZ' ] && ! hook_left '$HZ'"
 
 # 14e (6). A dead run's locks go only while they carry the runner's whole name, `<pid> <start>`: a lock a stranger took over with the same pid and another start is kept.
 KL=20261215-120005-ee06; DKL="$W/root/run/$KL"; mkdir -p "$DKL" "$W/root/lock/zk-a" "$W/root/lock/zk-b"
@@ -1724,13 +1727,13 @@ check "clock step back (Q7T 12): a pid-less lock folder dated 3 h ahead does not
 # 14h (11). The agent's `stop` waits for a runner that answers TERM for as long as the runner may need: its `finish` deletes the run's refs, and a hook that never ends costs it 20 s on top
 # of the rest. Here the run sits in `syncing` (the hook's sleep is its sync call) and the delete of its ref hangs: the stop must see the runner's own end (infra `stopped by -Stop`, no
 # "did not answer" line), not kill the runner by pid after 20 s.
-HZ2=$((900 + RANDOM % 90)); HB11="$ROOT_TMP/q7t-stopwait"; mkdir -p "$HB11/root/run"
+HB11="$ROOT_TMP/q7t-stopwait"; mkdir -p "$HB11/root/run"; HZ2="$HB11/hook.pids"; rm -f "$HZ2"
 git init -q --bare "$HB11/root/repo.git"; git -C "$W/src" push -q "$HB11/root/repo.git" HEAD:refs/heads/wip/t
 mkdir -p "$HB11/root/repo.git/hooks"
 cat > "$HB11/root/repo.git/hooks/reference-transaction" <<EOS
 #!/bin/bash
 [ "\$1" = prepared ] || exit 0
-if grep -q ' 0\{40\} refs/heads/wip-run/'; then exec sleep $HZ2; fi
+if grep -q ' 0\{40\} refs/heads/wip-run/'; then echo \$\$ >> "$HZ2"; exec sleep 900; fi
 exit 0
 EOS
 chmod +x "$HB11/root/repo.git/hooks/reference-transaction"
@@ -1743,18 +1746,19 @@ track "$(cpid "$RDS11/sync")" "$(cut -d' ' -f1 "$RDS11/pid")"
 env ACTION=stop ROOT="$HB11/root" RUN_ID="$RS11" bash "$REMOTE_DIR/agent.sh" > "$HB11/stop.out" 2>&1
 CUR_ROOT=
 check "stop wait (Q7T 11): a runner whose refs deletion hangs 20 s ends the run itself before the stop gives up (RC-STOPPED, infra 'stopped by -Stop', not killed by pid)" bash -c "grep -q '^RC-STOPPED' '$HB11/stop.out' && grep -qx 3 '$RDS11/exit' && [ \"\$(cat '$RDS11/infra')\" = 'stopped by -Stop' ] && ! grep -q 'did not answer -Stop' '$RDS11/log' && [ ! -e '$HB11/ran' ]"
-check "stop wait (Q7T 11): its ref was deleted or left to the prune, and no hook process (sleep $HZ2) is left" bash -c "! pgrep -f 'sleep $HZ2'"
+check "stop wait (Q7T 11): its ref was deleted or left to the prune, and no hook process is left" bash -c "! hook_left '$HZ2'"
 
 # ---- 15. Q2T: the round-2 audit of the transport and the runners ----
 # 15a (Low 1). A REAL git call hangs in the sync (a `reference-transaction` hook in the worktree that never ends) and the poller polls during the hang, then goes away: the heartbeat loop ends
 # the call for nobody polling, and the run says `no poller`. The main flow's own poll age had restarted at each poll that came during the hang, so the failed fetch read "runner error: git fetch failed".
-HZ3=$((900 + RANDOM % 90)); NP="$ROOT_TMP/q2t-np"; mkdir -p "$NP/root/run" "$NP/root/wt"
+NP="$ROOT_TMP/q2t-np"; mkdir -p "$NP/root/run" "$NP/root/wt"; HZ3="$NP/hook.pids"; rm -f "$HZ3"
 git init -q --bare "$NP/root/repo.git"; git -C "$W/src" push -q "$NP/root/repo.git" HEAD:refs/heads/wip/t
 git init -q "$NP/root/wt/np1"; git -C "$NP/root/wt/np1" remote add origin "$NP/root/repo.git"
 cat > "$NP/root/wt/np1/.git/hooks/reference-transaction" <<EOS
 #!/bin/bash
+echo \$\$ >> "$HZ3"
 touch "$NP/hook-ran"
-exec sleep $HZ3
+exec sleep 900
 EOS
 chmod +x "$NP/root/wt/np1/.git/hooks/reference-transaction"
 RNP=20261215-130000-f101; RDNP="$NP/root/run/$RNP"
@@ -1765,7 +1769,7 @@ i=0; while [ ! -f "$NP/hook-ran" ] && [ $i -lt 300 ]; do date +%s > "$RDNP/polle
 date +%s > "$RDNP/polled"; sleep 1.2; date +%s > "$RDNP/polled"; sleep 1.2; date +%s > "$RDNP/polled"
 wait_for "$RDNP/exit" '^[0-9]+$' 300
 check "sync, no poller, polls during the hang (Q2T 1): the fetch hung in git itself, and the run ends with exit 3 and the reason 'no poller', not 'runner error: git fetch failed'" bash -c "[ -f '$NP/hook-ran' ] && [ \"\$(cat '$RDNP/exit')\" = 3 ] && grep -q '^no poller' '$RDNP/infra' && ! grep -q 'runner error' '$RDNP/infra' '$RDNP/log' && [ ! -e '$NP/ran' ]"
-check "sync, no poller, polls during the hang (Q2T 1): no hook process (sleep $HZ3) is left" bash -c "! pgrep -f 'sleep $HZ3'"
+check "sync, no poller, polls during the hang (Q2T 1): the hook's process is gone" bash -c "[ -s '$HZ3' ] && ! hook_left '$HZ3'"
 
 # 15b (Low 2). One reading of the monotonic clock that fails (a `perl` that did not answer) is not the wall clock: the run is polled all the time and must not end for "no poller" (the wall
 # clock's seconds against the monotonic ones made the age huge). The hook fails the first reading after the command started.
@@ -1899,12 +1903,12 @@ check "elapsed (Q11t 7): \$SECONDS stepped back an hour before MONO0 is read doe
 
 # 15d (N4, Q3T 2). The ref deletion of a `stop` has only the time its call has left before the CALLER gives up (MQ_CALL_SEC, SECONDS), not before its watchdog (20 s later): a hook that never ends
 # cost it 30 s on top of the 40 s wait. Here the caller's timeout is 15 s and the watchdog's 35 s: the batch is given what is left (15 - 10 = 5 s at most), is ended with the hook, and the call answers within 15 s.
-HZ4=$((900 + RANDOM % 90)); NB="$ROOT_TMP/q2t-budget"; mkdir -p "$NB/root/run"
+NB="$ROOT_TMP/q2t-budget"; mkdir -p "$NB/root/run"; HZ4="$NB/hook.pids"; rm -f "$HZ4"
 git init -q --bare "$NB/root/repo.git"; mkdir -p "$NB/root/repo.git/hooks"
 cat > "$NB/root/repo.git/hooks/reference-transaction" <<EOS
 #!/bin/bash
 [ "\$1" = prepared ] || exit 0
-if grep -q ' 0\{40\} refs/heads/wip-run/'; then exec sleep $HZ4; fi
+if grep -q ' 0\{40\} refs/heads/wip-run/'; then echo \$\$ >> "$HZ4"; exec sleep 900; fi
 exit 0
 EOS
 chmod +x "$NB/root/repo.git/hooks/reference-transaction"
@@ -1914,7 +1918,7 @@ printf '%s Mon Jan  1 00:00:00 2001' "$DEADPID" > "$NB/root/run/$RNB/pid"; : > "
 NB0=$SECONDS
 { dog 35 15; cat "$REMOTE_DIR/agent.sh"; } | env ACTION=stop ROOT="$NB/root" RUN_ID="$RNB" bash -s > "$NB/stop.out" 2>&1
 NBT=$((SECONDS - NB0))
-check "stop budget (Q2T N4, Q3T 2): a stop whose caller waits 15 s (its watchdog 35 s) answers within the 15 s although the ref deletion hangs ($NBT s), the run is closed (exit 3), no hook process is left" bash -c "grep -q '^RC-STOPPED' '$NB/stop.out' && grep -qx 3 '$NB/root/run/$RNB/exit' && [ $NBT -le 15 ] && ! pgrep -f 'sleep $HZ4'"
+check "stop budget (Q2T N4, Q3T 2): a stop whose caller waits 15 s (its watchdog 35 s) answers within the 15 s although the ref deletion hangs ($NBT s), the run is closed (exit 3), no hook process is left" bash -c "grep -q '^RC-STOPPED' '$NB/stop.out' && grep -qx 3 '$NB/root/run/$RNB/exit' && [ $NBT -le 15 ] && ! hook_left '$HZ4'"
 
 # 15j (Q4T N2). The wait of a `stop` for a live runner's exit file (40 s) is bounded by what the call has left: a runner that ignores TERM, a caller that waits 15 s (watchdog 35 s): the wait is
 # cut to 5 s (15 - 10), the runner is killed by pid, the run closed (exit 3), and the call answers within the 15 s.
@@ -2022,13 +2026,31 @@ PE="$ROOT_TMP/q13t-putexit"; mkdir -p "$PE"
 PE_OUT="$(RUNDIR="$PE" bash -c "
 testfull() { [ -f \"\$RUNDIR/testfull\" ]; }
 free_room() { : > \"\$RUNDIR/log\" 2>/dev/null; rm -f \"\$RUNDIR/testfull\"; }
-eval \"\$(sed -n '/^put_exit() {/,/^}/p' '$REMOTE_DIR/runner.sh')\"
+eval \"\$(sed -n '/^put_exit_new() {/p;/^put_exit() {/,/^}/p' '$REMOTE_DIR/runner.sh')\"
 printf 0 > \"\$RUNDIR/exit\"; put_exit 3; a=\$(cat \"\$RUNDIR/exit\"); rm \"\$RUNDIR/exit\"
 put_exit 7; b=\$(cat \"\$RUNDIR/exit\"); rm \"\$RUNDIR/exit\"
 touch \"\$RUNDIR/testfull\"; put_exit 9; c=\$(cat \"\$RUNDIR/exit\")
 echo \"\$a \$b \$c \$(ls \"\$RUNDIR\" | grep -c tmp)\"
 " 2>&1)"
 check "runner exit (Q13t 3): put_exit keeps a standing exit (0), writes its own code without one (7), still writes it on a full disk (9), leaves no temp ($PE_OUT)" [ "$PE_OUT" = "0 7 9 0" ]
+# Q14t 6: the in-place write of the exit file (put_exit_new, cut out of runner.sh) never overwrites an `exit` that stands, and creates it when there is none
+PN="$ROOT_TMP/q14t-putnew"; mkdir -p "$PN"
+PN_OUT="$(RUNDIR="$PN" bash -c "
+eval \"\$(sed -n '/^put_exit_new() {/p' '$REMOTE_DIR/runner.sh')\"
+printf 0 > \"\$RUNDIR/exit\"; put_exit_new 3; a=\$?; b=\$(cat \"\$RUNDIR/exit\"); rm \"\$RUNDIR/exit\"
+put_exit_new 7; c=\$?; d=\$(cat \"\$RUNDIR/exit\")
+echo \"\$a \$b \$c \$d\"
+" 2>&1)"
+check "runner exit (Q14t 6): the in-place write fails on a standing exit and leaves its 0, and writes 7 when there is none ($PN_OUT)" [ "$PN_OUT" = "1 0 0 7" ]
+
+# Q14t 2. A runner that dies on its own during the -Stop wait (it ignores TERM and ends by itself after 2 s; the agent waits 5 s, cut by a 15 s caller, and reads again): nothing was killed, so the
+# log says the runner was gone (not "killed by pid") and the answer says it was not a live runner; the run is closed as infrastructure (3).
+RDY=20261217-090010-f210; RDDY="$W/root/run/$RDY"
+mkrun "$RDY" "x" 10
+bash -c 'trap "" TERM INT HUP; sleep 2' "$RDDY/bin/runner.sh" & DYP=$!; track "$DYP"
+printf '%s %s' "$DYP" "$(pstart_of "$DYP")" > "$RDDY/pid"
+{ dog 35 15; cat "$REMOTE_DIR/agent.sh"; } | env ACTION=stop ROOT="$W/root" RUN_ID="$RDY" bash -s > "$W/stop-$RDY.out" 2>&1
+check "stop, the runner dies during the wait (Q14t 2): RC-STOPPED not a live runner, the log says it was gone and nothing was killed, the run is closed with exit 3 (answer: $(head -c 120 "$W/stop-$RDY.out"))" bash -c "grep -q '^RC-STOPPED $DYP not a live runner' '$W/stop-$RDY.out' && grep -q 'found no live runner' '$RDDY/log' && ! grep -q 'killed by pid' '$RDDY/log' && grep -qx 3 '$RDDY/exit'"
 
 # ---- the end: nothing this test started outlives it ----
 # every tracked process is ended (TERM, a bounded wait, KILL), then: no tracked pid lives, no process of this test's own process group is left (its descendants and orphans: a `sleep 300`

@@ -50,6 +50,28 @@ function Get-CmdPid($w, [string]$name) { [int](Read-Small "$($w.Cmd)\started-$na
 function Get-Descendants([int]$id) { foreach ($c in Get-Children $id) { $c; Get-Descendants ([int]$c.ProcessId) } }
 # The agent calls of a process tree: the `powershell -EncodedCommand` children of the poller (what an ssh session is on a local worker)
 function Get-AgentCalls([int]$id) { @(Get-Descendants $id | Where-Object { $_.CommandLine -match '-EncodedCommand' }) }
+# The process that makes the agent calls of a tree (the poller): the parent of the first call found below $id, or 0. The walk of a tree costs one query per process, so it is made until the
+# poller is found and never again: Stop-AgentCallsOf asks for that one pid's children only.
+function Find-AgentCaller([int]$id) { $c = Get-AgentCalls $id | Select-Object -First 1; if ($c) { [int]$c.ParentProcessId } else { 0 } }
+# Ends the agent calls (`powershell -EncodedCommand`) that the poller $poller has in flight, at once, in one query for its own children (a poll call lasts MQ_REMOTE_TEST_CALL_HOLD_MS, 3 s:
+# found and ended inside that time whatever the number of processes on the machine). Returns how many were ended.
+function Stop-AgentCallsOf([int]$poller) {
+    $n = 0
+    foreach ($c in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$poller AND Name='powershell.exe'" -ErrorAction SilentlyContinue)) {
+        if ("$($c.CommandLine)" -match '-EncodedCommand') { try { Stop-Process -Id ([int]$c.ProcessId) -Force -ErrorAction Stop; $n++ } catch { } }
+    }
+    $n
+}
+# One step of the kill loop of F03 ($kc = @{ n; caller; miss }: the count of calls ended, the poller's pid, the steps in a row that found none): at most 3 calls are ended in all.
+function Step-AgentCallKill([hashtable]$kc, [int]$rootPid) {
+    if ($kc.n -ge 3) { return }
+    if (-not $kc.caller) { $kc.caller = Find-AgentCaller $rootPid; $kc.miss = 0 }
+    if (-not $kc.caller) { return }
+    $k = Stop-AgentCallsOf $kc.caller
+    $kc.n += $k
+    # the poller always has a call in flight (each lasts 3 s): none in 20 steps in a row means the parent found first was not the poller, and it is looked for again
+    if ($k) { $kc.miss = 0 } else { $kc.miss++; if ($kc.miss -ge 20) { $kc.caller = 0 } }
+}
 # The next $calls calls to the worker (from any process that has the hook variable) fail; 100000 = down until Clear-NetDown.
 function Set-NetDown([string]$file, [int]$calls) {
     Write-TestFile "$file.tmp" "$calls"
@@ -116,16 +138,15 @@ function Test-KilledAgentCalls {
     $w = New-RealWorld 'f03'
     $rf = "$($w.Root)\result.json"
     $before = @(Get-RunDirs $w.WRoot | ForEach-Object Name)
-    $pl = Start-Mq 'remote' (@('-Machine', 'builder', '-Poll', '1', '-Lost', '60', '-ResultFile', $rf, '--') + (Get-HoldCmd $w 'P' 20 4)) $w.Vars
+    # (the agent's poll answers 3 s after the call began, so a call is in flight when the test looks for one: see Stop-AgentCallsOf)
+    $holdVars = $w.Vars + @{ MQ_REMOTE_TEST_CALL_HOLD_MS = '3000' }
+    $pl = Start-Mq 'remote' (@('-Machine', 'builder', '-Poll', '1', '-Lost', '60', '-ResultFile', $rf, '--') + (Get-HoldCmd $w 'P' 20 4)) $holdVars
     $rd = Wait-RunRunning $w $before 'P'
     Check 'F03a' 'the run is running' ($null -ne $rd)
     if (-not $rd) { Stop-Tree $pl; Stop-WorkerRuns $w; return }
     $runner0 = Get-RunnerPid $rd.FullName
-    $kc = @{ n = 0 }     # (a counter the wait's script block can change: a plain variable would be a copy in its scope)
-    $ok = Wait-Until {
-        if ($kc.n -lt 3) { foreach ($c in Get-AgentCalls $pl.P.Id) { try { Stop-Process -Id ([int]$c.ProcessId) -Force -ErrorAction Stop; $kc.n++ } catch { } } }
-        $pl.P.HasExited
-    } 60
+    $kc = @{ n = 0; caller = 0; miss = 0 }     # (state the wait's script block can change: a plain variable would be a copy in its scope)
+    $ok = Wait-Until { Step-AgentCallKill $kc $pl.P.Id; $pl.P.HasExited } 60
     $killed = $kc.n
     $r = Wait-Proc $pl 90
     Check 'F03a' "agent calls were killed mid-poll ($killed) and the poller went on: the command's exit code 4 comes back (exit $($r.Code))" ($killed -ge 1 -and $r.Code -eq 4) (($r.Out -split "`n" | Select-Object -Last 4) -join ' / ')
@@ -134,12 +155,12 @@ function Test-KilledAgentCalls {
     # b. the same through the queue: a killed call of a running job is no failure, no second run, no lease left
     $w = New-RealWorld 'f03b' '30'
     $before = @(Get-RunDirs $w.WRoot | ForEach-Object Name)
-    $a = Start-FaultJob $w.Root 'A' (Get-HoldCmd $w 'A' 20 6) 'test' @() $w.Vars
+    $a = Start-FaultJob $w.Root 'A' (Get-HoldCmd $w 'A' 20 6) 'test' @() ($w.Vars + @{ MQ_REMOTE_TEST_CALL_HOLD_MS = '3000' })
     $rd = Wait-RunRunning $w $before 'A'
     Check 'F03b' 'the job runs' ($null -ne $rd)
     if (-not $rd) { Stop-Tree $a; Stop-WorkerRuns $w; return }
-    $kc = @{ n = 0 }
-    [void](Wait-Until { if ($kc.n -lt 3) { foreach ($c in Get-AgentCalls $a.P.Id) { try { Stop-Process -Id ([int]$c.ProcessId) -Force -ErrorAction Stop; $kc.n++ } catch { } } }; $a.P.HasExited } 60)
+    $kc = @{ n = 0; caller = 0; miss = 0 }
+    [void](Wait-Until { Step-AgentCallKill $kc $a.P.Id; $a.P.HasExited } 60)
     $killed = $kc.n
     $r = Wait-Proc $a 150
     Check 'F03b' "after $killed killed calls the job ends with the command's exit code 6 (exit $($r.Code))" ($killed -ge 1 -and $r.Code -eq 6) (($r.Out -split "`n" | Select-Object -Last 4) -join ' / ')

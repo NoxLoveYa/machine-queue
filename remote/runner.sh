@@ -85,6 +85,8 @@ put_file() {
 state() { testfull && return 1; printf %s "$1" > "$RUNDIR/state" 2>/dev/null; }
 # The run's own `exit`, as put_file writes it, but the FIRST `exit` stays: a closer that found this runner dead (the agent's -Stop, prepare) may have written one, and a rename that replaced it
 # would change a code a poller may have relayed already. The temp is linked in (ln fails when `exit` stands). $1 = the code.
+# The in-place write: the file is created new (noclobber: it fails when `exit` stands, so an `exit` that appeared since the check stays).
+put_exit_new() { ( set -C; printf %s "$1" > "$RUNDIR/exit" ) 2>/dev/null; }
 put_exit() {
   local t="$RUNDIR/exit.run.tmp" pass
   for pass in 1 2; do
@@ -92,7 +94,7 @@ put_exit() {
     if ! testfull; then
       if printf %s "$1" > "$t" 2>/dev/null; then ln "$t" "$RUNDIR/exit" 2>/dev/null || [ -f "$RUNDIR/exit" ] || mv -f "$t" "$RUNDIR/exit" 2>/dev/null; rm -f "$t"; fi
       [ -f "$RUNDIR/exit" ] && return 0
-      printf %s "$1" > "$RUNDIR/exit" 2>/dev/null && return 0
+      put_exit_new "$1" && return 0
     fi
     [ "$pass" = 1 ] && free_room
   done
@@ -482,7 +484,7 @@ sample_ps() { [ -n "$JOB_TEST_SAMPLE_PS_FAIL" ] && return 1; lps -axo pid=,ppid=
       printf %s done > "$RUNDIR/state" 2>/dev/null
       # (linked in, not renamed over: a closer of the agent may write its `exit` between the test above and here, and the first one stays)
       if printf %s "$ec" > "$RUNDIR/exit.dead" 2>/dev/null; then ln "$RUNDIR/exit.dead" "$RUNDIR/exit" 2>/dev/null || [ -f "$RUNDIR/exit" ] || mv -f "$RUNDIR/exit.dead" "$RUNDIR/exit" 2>/dev/null; rm -f "$RUNDIR/exit.dead"; fi
-      [ -f "$RUNDIR/exit" ] || printf %s "$ec" > "$RUNDIR/exit" 2>/dev/null
+      [ -f "$RUNDIR/exit" ] || put_exit_new "$ec"
     fi
   fi ) </dev/null >/dev/null 2>&1 &
 

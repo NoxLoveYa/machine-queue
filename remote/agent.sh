@@ -545,23 +545,33 @@ stop)
       if [ "$rs2" -eq 2 ]; then
         echo "RC-FAIL cannot read the start time of pid $p (ps) after the wait: -Stop proves nothing; the run is left alone, \`stop\` is written"; exit 3
       fi
+      killed=; notlive=
       if [ "$rs2" -eq 0 ]; then
         cf="$(small "$RD/child")"; c="${cf%% *}"; cs=; [ "$cf" != "$c" ] && cs="${cf#* }"      # `child` is `<pid> <start>`
         [ -n "$c" ] && kill_tree "$c" "$cs" hard
         kill -KILL "$p" 2>/dev/null
+        killed=1
         # the pid must be gone (or another process's) before anything is freed: a runner that survived the kill still owns its locks
         gone=; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do runner_state "$pt" "$RD"; [ $? -eq 1 ] && { gone=1; break; }; sleep 0.25; done
         if [ -z "$gone" ]; then echo "RC-FAIL the runner (pid $p) is still there after the kill: the run is left alone, \`stop\` is written"; exit 3; fi
         sleep 1
+      else
+        kill_child "$RD"      # it died on its own during the wait: its command, if it still lives, is ended (as for a runner that was gone at the first reading)
       fi
       kill_sync_of "$RD"
       kill_capped_of "$RD"
       remove_run_locks "$pt"
-      echo 'remote: the runner did not answer -Stop; killed by pid' >> "$RD/log"
-      close_run 'stopped by hand: -Stop (the runner was killed by pid)' 'stopped by -Stop (the runner was killed by pid)'
+      if [ -n "$killed" ]; then
+        echo 'remote: the runner did not answer -Stop; killed by pid' >> "$RD/log"
+        close_run 'stopped by hand: -Stop (the runner was killed by pid)' 'stopped by -Stop (the runner was killed by pid)'
+      else
+        echo 'remote: -Stop found no live runner for this run (it died); only its command, if it still lived, was ended' >> "$RD/log"
+        close_run 'stopped by hand: -Stop (the runner is gone)' 'the runner is gone (died without writing an exit)'
+        notlive=' not a live runner'
+      fi
       remove_run_refs_of "$RUN_ID"      # after the exit: a hook that never ends (up to 50 s) holds up nothing the run's end waits for
     fi
-    echo "RC-STOPPED $p"
+    echo "RC-STOPPED $p$notlive"
   else
     # No such runner any more (it died, or its pid now belongs to a stranger): the runner itself is not touched (it is not ours), but its command is, when it still lives
     # (kill_child: the same pid and start `child` names), and the run is closed as infrastructure.

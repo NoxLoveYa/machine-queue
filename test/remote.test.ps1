@@ -290,7 +290,7 @@ Check 'bootstrap (Q13t): the gzip bootstrap is a text of its own (not the frozen
 $gzPoll = Get-AgentScript $a 'poll' ([ordered]@{ RunId = '20261215-130040-ff01'; Offset = '0' })
 $gzText = (Get-WatchdogText $a 80) + $gzPoll
 $gzWire = ConvertTo-CallBytes $a $gzText
-$gzPlain = (New-Object Text.UTF8Encoding $false).GetByteCount($gzText) + 1
+$gzPlain = (New-Object Text.UTF8Encoding $false).GetByteCount([IO.File]::ReadAllText((Join-Path $repo 'remote\agent.ps1')) + [IO.File]::ReadAllText((Join-Path $repo 'remote\watchdog.ps1'))) + 1      # (what the file texts weigh with their comments; Get-AgentScript strips them)
 $gzBack = $null
 if ($gzWire[$gzWire.Length - 1] -eq 0) {
     $ms = New-Object IO.MemoryStream (, [Convert]::FromBase64String([Text.Encoding]::ASCII.GetString($gzWire, 0, $gzWire.Length - 1)))
@@ -304,6 +304,37 @@ Check 'call bytes (Q13t): the stripped script parses, has no comment left, keeps
     (Remove-ScriptComments "`$a = 'x # not a comment' # a comment`n<# block`nspans #>`n`$b = @'`n# in a here-string`n'@`n") -ceq "`$a = 'x # not a comment' `n`n`n`$b = @'`n# in a here-string`n'@`n")
 $gzMac = ConvertTo-CallBytes $b "echo hi`n"
 Check 'call bytes (Q13t): a macOS call is the script''s UTF-8 bytes, nothing added' ([Text.Encoding]::UTF8.GetString($gzMac) -ceq "echo hi`n")
+# Q14t 5: an inline block comment with no line break leaves one space (two tokens stay two: `'a'<#c#>'b'` must not become the one string `'a''b'`); a block comment with line breaks keeps them;
+# a line comment leaves nothing. (A `<#` inside a word, as in `a<#c#>b`, is no comment: the parser reads it as part of the word.)
+Check 'strip comments (Q14t 5): `Write-Output ''a''<#c#>''b''` keeps two strings (one space in its place), a block comment over two lines keeps its two line breaks, a line comment leaves nothing' (
+    (Remove-ScriptComments "Write-Output 'a'<#c#>'b'") -ceq "Write-Output 'a' 'b'" -and (Remove-ScriptComments "a <#`nc`n#> b") -ceq "a `n`n b" -and (Remove-ScriptComments "a # c`nb") -ceq "a `nb")
+# Q14t 4: a file's stripped text is made once per process (the parse is 70 to 170 ms on a laptop and every call sends it): the second call reads the cache, a changed file is parsed again
+$parsesBefore = $script:StripParses
+[void](Get-AgentScript $a 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })); [void](Get-AgentScript $a 'prepare' ([ordered]@{ Interactive = 0 })); [void](Get-WatchdogText $a 80); [void](Get-RunnerPayload $a)
+$parsesFirst = $script:StripParses - $parsesBefore
+[void](Get-AgentScript $a 'poll' ([ordered]@{ RunId = 'r2'; Offset = '5' })); [void](Get-AgentScript $a 'stop' ([ordered]@{ RunId = 'r2' })); [void](Get-WatchdogText $a 80); [void](Get-RunnerPayload $a); $parsesSecond = $script:StripParses - $parsesBefore - $parsesFirst
+$stripFile = Join-Path $work 'strip-cache.ps1'; [IO.File]::WriteAllText($stripFile, "Write-Output 1 # one`n")
+$sc1 = Get-ScriptFileText $stripFile; $sc2 = Get-ScriptFileText $stripFile; $parsesFile = $script:StripParses - $parsesBefore - $parsesFirst - $parsesSecond
+[IO.File]::WriteAllText($stripFile, "Write-Output 2 # two, and longer`n"); $sc3 = Get-ScriptFileText $stripFile
+Check "strip comments (Q14t 4): the agent, the watchdog and the runner are each parsed once ($parsesFirst parses for the first calls: at most 3, then $parsesSecond for the second ones: none), a file is read from the cache until it changes ($parsesFile parse for two reads, then the changed file is parsed again)" (
+    $parsesFirst -le 3 -and $parsesSecond -eq 0 -and $parsesFile -eq 1 -and $sc1 -ceq "Write-Output 1 `n" -and $sc2 -ceq $sc1 -and $sc3 -ceq "Write-Output 2 `n")
+# Q14t 1: every call of a Windows run is under 20 KB on the wire (a laptop's sshd stalls on stdin above that now and then): prepare, poll, and a start that carries the runner's hash. The start with the
+# runner text (the worker has none cached: RC-NEED-RUNNER) is a call of its own and the one big one; it is not bounded here, only that it is much smaller than the runner file.
+$wireJob = New-JobFile $a ([ordered]@{ RunId = '20261215-130040-ff01'; Worktree = 'wt1'; Ref = (Get-RunRef '20261215-130040-ff01'); Commit = ('a' * 40); Checkout = 'shared'; Command = @('cargo', 'test', '--workspace'); RepoId = ('b' * 40); OwnerPath = 'C:\work\project'; Clone = 'C:\work\project\.git' })
+$wireRn = Get-RunnerPayload $a
+$wireOf = { param($act, $vars) $t = (Get-WatchdogText $a 110) + (Get-AgentScript $a $act $vars); (ConvertTo-CallBytes $a $t).Length }
+$wirePrepare = & $wireOf 'prepare' ([ordered]@{ Interactive = 0 })
+$wirePoll = & $wireOf 'poll' ([ordered]@{ RunId = '20261215-130040-ff01'; Offset = '123456' })
+$wireStart = & $wireOf 'start' ([ordered]@{ RunId = '20261215-130040-ff01'; JobB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($wireJob)); Interactive = 0; RunnerSha = $wireRn.Sha })
+$wireStartFull = & $wireOf 'start' ([ordered]@{ RunId = '20261215-130040-ff01'; JobB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($wireJob)); Interactive = 0; RunnerSha = $wireRn.Sha; RunnerB64 = $wireRn.B64 })
+$wireRunnerPlain = (Get-RunnerText $a).Length
+Check "call bytes (Q14t 1): prepare ($wirePrepare), poll ($wirePoll) and start with the runner's hash ($wireStart) are each under 20000 bytes on the wire; start with the runner text is $wireStartFull (runner file $wireRunnerPlain bytes)" ($wirePrepare -lt 20000 -and $wirePoll -lt 20000 -and $wireStart -lt 20000 -and $wireStartFull -lt $wireRunnerPlain)
+$rnBack = $null
+try { $z = New-Object IO.Compression.GZipStream((New-Object IO.MemoryStream (, [Convert]::FromBase64String($wireRn.B64))), [IO.Compression.CompressionMode]::Decompress); $o = New-Object IO.MemoryStream; $z.CopyTo($o); $rnBack = $o.ToArray() } catch { }
+$rnSha = if ($rnBack) { $h = [Security.Cryptography.SHA256]::Create(); ([BitConverter]::ToString($h.ComputeHash($rnBack)) -replace '-', '').ToLowerInvariant() } else { '' }
+Check 'runner payload (Q14t 1): Windows = base64 of the gzip of the runner without its comments, and its SHA-256 (hex) is the hash of those bytes; it parses and has no comment left; macOS = the file''s base64, no hash' (
+    $rnBack -and $wireRn.Sha -cmatch '^[0-9a-f]{64}$' -and $rnSha -ceq $wireRn.Sha -and (Test-PsSyntax ([Text.Encoding]::UTF8.GetString($rnBack))) -and $rnBack.Length -lt (Get-RunnerText $a).Length / 1.3 -and
+    (Get-RunnerPayload $b).Sha -eq '' -and [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((Get-RunnerPayload $b).B64)) -ceq (Get-RunnerText $b))
 Check 'bootstrap: the text names no prefix and no project (it is the same for every project, so a leftover is found by it)' ($boot -notmatch 'mq|MQ_')
 Check 'ssh call: a call with a timeout over 480 s uses the long bootstrap' ((Get-CallArgs $a $true).Args -ne (Get-CallArgs $a).Args -and (Get-CallArgs $a $true).Args -like '*-EncodedCommand*')
 foreach ($os in $a, $b) {
@@ -508,7 +539,7 @@ Check "log writers (Q13t 2): a warning and an agent line between the runner's ow
 $d3 = New-ScratchRun
 $r3 = & {
     $RunDir = $d3; $ErrorActionPreference = 'Continue'
-    . ([scriptblock]::Create((Get-FunctionText $runnerFile 'Write-ExitFile', 'Clear-RunLog', 'New-LogWriter')))
+    . ([scriptblock]::Create((Get-FunctionText $runnerFile 'Write-ExitFile', 'Write-ExitInPlace', 'Clear-RunLog', 'New-LogWriter')))
     [IO.File]::WriteAllText("$d3\exit", '0'); Write-ExitFile 3
     $kept = Read-Plain "$d3\exit"; Remove-Item "$d3\exit"
     Write-ExitFile 7
@@ -542,7 +573,7 @@ $r5 = $null; $e5 = @()
 try {
     $e5 = @(& {
         $RunDir = $d5; $ErrorActionPreference = 'Continue'
-        . ([scriptblock]::Create((Get-FunctionText $runnerFile 'Write-ExitFile', 'Clear-RunLog', 'New-LogWriter', 'Write-Result')))
+        . ([scriptblock]::Create((Get-FunctionText $runnerFile 'Write-ExitFile', 'Write-ExitInPlace', 'Clear-RunLog', 'New-LogWriter', 'Write-Result')))
         Write-ExitFile 3
         $script:r5 = Read-Plain "$d5\exit"
         $script:infraText = 'why'
@@ -550,5 +581,32 @@ try {
     } 2>&1 | Where-Object { $_ -is [Management.Automation.ErrorRecord] })
 } finally { $held.Dispose(); $held2.Dispose() }
 Check "runner files (Q13t 5): an exit.tmp that cannot be renamed still ends in an `exit` (3, got '$r5'); a result rename that is refused leaks no error record ($($e5.Count)) and leaves the old result ($(Read-Plain "$d5\result"))" ($r5 -eq '3' -and $e5.Count -eq 0 -and (Read-Plain "$d5\result") -eq 'old')
+# 6. (Q14t 6) the in-place write of the exit file creates it new, so an `exit` that appeared since the check stays; and an exit.tmp whose rename failed because `exit` stands is deleted.
+# The first Test-Path (the check at the top of Write-ExitFile) is made to say "no exit" while one stands: the `exit` that appears just after the check.
+$d6 = New-ScratchRun
+$r6 = & {
+    $RunDir = $d6; $ErrorActionPreference = 'Continue'
+    . ([scriptblock]::Create((Get-FunctionText $runnerFile 'Write-ExitFile', 'Write-ExitInPlace', 'Clear-RunLog', 'New-LogWriter')))
+    [IO.File]::WriteAllText("$d6\exit", '0')
+    $thrown = $false; try { Write-ExitInPlace "$d6\exit" '3' } catch { $thrown = $true }
+    $inPlace = Read-Plain "$d6\exit"
+    $script:tpn = 0
+    function Test-Path { param([string]$LiteralPath, [string]$Path) $script:tpn++; if ($script:tpn -eq 1) { return $false }; Microsoft.PowerShell.Management\Test-Path @PSBoundParameters }
+    Write-ExitFile 3
+    @{ Thrown = $thrown; InPlace = $inPlace; After = (Read-Plain "$d6\exit"); Tmp = [IO.File]::Exists("$d6\exit.tmp") }
+}
+Check "runner exit (Q14t 6): the in-place write does not overwrite a standing `exit` (refused: $($r6.Thrown), still '$($r6.InPlace)'), an `exit` that appears after the check stays ('$($r6.After)'), and no exit.tmp is left ($($r6.Tmp))" ($r6.Thrown -and $r6.InPlace -eq '0' -and $r6.After -eq '0' -and -not $r6.Tmp)
+# 7. (Q14t 3) the proof after a kill: the process list and the start time only (no CIM call), bounded by the caller's budget
+$d7 = New-Object Diagnostics.ProcessStartInfo 'cmd.exe', '/c exit 0'; $d7.UseShellExecute = $false; $d7.CreateNoWindow = $true
+$p7 = [Diagnostics.Process]::Start($d7); $dead7 = "$($p7.Id) $($p7.StartTime.ToFileTimeUtc())"; $p7.WaitForExit(); $p7.Dispose()
+$live7 = "$PID $((Get-Process -Id $PID).StartTime.ToFileTimeUtc())"; $other7 = "$PID $((Get-Process -Id $PID).StartTime.ToFileTimeUtc() + 600000000)"
+$proofText = Get-FunctionText $agentPs 'Test-RunnerGone'
+$r7 = & {
+    . ([scriptblock]::Create((Get-FunctionText $agentPs 'Test-RunnerGone', 'Get-PidInfo', 'Test-SameStart')))
+    @{ Dead = (Test-RunnerGone $dead7); Live = (Test-RunnerGone $live7); Stranger = (Test-RunnerGone $other7); NoStart = (Test-RunnerGone "$PID"); NoPid = (Test-RunnerGone '') }
+}
+$agentText = [IO.File]::ReadAllText($agentPs)
+Check "stop proof (Q14t 3): a pid nobody holds is gone ($($r7.Dead)), a live one with its start is not ($($r7.Live)), one with another start is a stranger's, so gone ($($r7.Stranger)); no CIM call in the proof, and the wait is bounded by Get-RefMs 5000" (
+    $r7.Dead -eq $true -and $r7.Live -eq $false -and $r7.Stranger -eq $true -and $r7.NoStart -eq $true -and $r7.NoPid -eq $true -and $proofText -notmatch 'Cim' -and $agentText -match 'proofMs = Get-RefMs 5000' -and $agentText -notmatch 'for \(\$i = 0; \$i -lt 20; \$i\+\+\) \{ if \(\(Get-RunnerState')
 
 Complete-Tests
