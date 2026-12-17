@@ -65,12 +65,12 @@ args: -Class build
 exit: 0
 stdout:
   job: class build (given with -Class)
-  job: class build -> mini (slot 1), waited <n> s
-  job: finished on mini in <n> s, exit 0
-child env: CARGO_BUILD_JOBS=6 RUST_TEST_THREADS=6
+  job: class build -> builder (slot 1), waited <n> s
+  job: finished on builder in <n> s, exit 0
+child env: CARGO_BUILD_JOBS=16 RUST_TEST_THREADS=16
 runs.log:
-  build-mini-mem-tight|mini|start
-  build-mini-mem-tight|mini|exit 0
+  build-mini-mem-tight|builder|start
+  build-mini-mem-tight|builder|exit 0
 journal entry (volatile values replaced):
   schema: "job-journal/1"
   id: "<id>"
@@ -85,9 +85,9 @@ journal entry (volatile values replaced):
   owner: {"pid":"<pid>","pidStart":"<ms>"}
   state: "done"
   wait: null
-  placement: {"kind":"fastest","machine":"mini","preferred":"mini","reason":"fastest free","skipped":[{"machine":"builder","why":"slower"}],"need":{"memGb":3,"threads":6,"exclusive":false},"room":{"memGb":2.5,"threads":11,"jobs":0,"cap":3,"memFreeGb":4.5}}
+  placement: {"kind":"fastest","machine":"builder","preferred":"mini","reason":"fastest free (mini full: 2.5 GB free, needs 3)","skipped":[{"machine":"mini","why":"full: 2.5 GB free, needs 3"}],"need":{"memGb":4,"threads":16,"exclusive":false},"room":{"memGb":20,"threads":30,"jobs":0,"cap":4,"memFreeGb":26}}
   times: {"requested":"<ms>","started":"<ms>","ended":"<ms>"}
-  attempts: [{"n":1,"machine":"mini","started":"<ms>","ended":"<ms>","outcome":"ok","threads":6,"exit":0}]
+  attempts: [{"n":1,"machine":"builder","started":"<ms>","ended":"<ms>","outcome":"ok","threads":16,"exit":0}]
   exit: 0
   outcome: "ok"
   updated: "<ms>"

@@ -1071,7 +1071,8 @@ function Get-ClassRefusedMachines([string]$class, $Ranking, [object[]]$Machines,
         if (-not $table.ContainsKey($n) -or (Test-NoResourceModel $m)) { continue }
         $probe = Read-JsonFile (Join-Path $dir "probe-$n.json")
         # the cached probe's memory counts only within a day (the machine may have been changed since); older, only the machines file's MemGb
-        $memProbe = if ($probe -and "$($probe.Time)" -match '^[1-9]\d{0,17}$' -and (($nowT - [long]$probe.Time) / 1e7) -le 86400) { $probe } else { $null }
+        # (one dated in the future, past Get-ProbeClockSlackSeconds, is a clock that stepped: no age to trust)
+        $memProbe = if ($probe -and "$($probe.Time)" -match '^[1-9]\d{0,17}$' -and (($nowT - [long]$probe.Time) / 1e7) -le 86400 -and (($nowT - [long]$probe.Time) / 1e7) -ge -(Get-ProbeClockSlackSeconds)) { $probe } else { $null }
         if (Get-MemoryRefusal $class $m $Ranking (Get-MachineCapacity $memProbe $m $Ranking)) { $n; continue }
         if ($toolchain -and $probe -and $probe.Ok -and "$($probe.Time)" -match '^[1-9]\d{0,17}$' -and (($nowT - [long]$probe.Time) / 1e7) -le (Get-ProbeTrustSeconds)) {
             $id = Get-ProbeToolchainIdFor $probe $channel

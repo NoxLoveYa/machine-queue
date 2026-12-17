@@ -83,11 +83,11 @@ $script:SelfTestRanking = @'
     DefaultClass = 'test'
     Needs = @{ 'build' = @{ MemGb = 4; Share = 0.5 }; 'test' = @{ MemGb = 6; Share = 0.5 }; 'portable' = @{ MemGb = 2; Share = 0.25 }; 'gate' = @{ Exclusive = $true; MemGb = 8 } }
     Classes = @{
-        'build'        = @{ mini = @{ Run = 10; Sync = 3; Cold = 240 }; builder = @{ Run = 16; Sync = 3; Cold = 280 }; desktop = @{ Run = 12; Sync = 0; Split = $true } }
-        'test'         = @{ builder = @{ Run = 100; Sync = 3; Cold = 360 }; desktop = @{ Run = 100; Sync = 0; Split = $true } }
-        'gate'         = @{ builder = @{ Run = 900; Sync = 3; Cold = 1200 }; desktop = @{ Run = 900; Sync = 0; Split = $true } }
-        'window'       = @{ builder = @{ Run = 120; Sync = 3; Cold = 360 }; desktop = @{ Run = 120; Sync = 0; Fallback = $true } }
-        'portable'     = @{ mini = @{ Run = 5; Sync = 3; Cold = 120 }; builder = @{ Run = 15; Sync = 3; Cold = 280 }; desktop = @{ Run = 10; Sync = 0; Split = $true } }
+        'build'        = @{ mini = @{ Run = 12; Sync = 3; Cold = 200 }; builder = @{ Run = 20; Sync = 3; Cold = 300 }; desktop = @{ Run = 10; Sync = 0; Split = $true } }
+        'test'         = @{ builder = @{ Run = 60; Sync = 3; Cold = 400 }; desktop = @{ Run = 60; Sync = 0; Split = $true } }
+        'gate'         = @{ builder = @{ Run = 1200; Sync = 3; Cold = 1500 }; desktop = @{ Run = 1200; Sync = 0; Split = $true } }
+        'window'       = @{ builder = @{ Run = 180; Sync = 3; Cold = 400 }; desktop = @{ Run = 180; Sync = 0; Fallback = $true } }
+        'portable'     = @{ mini = @{ Run = 6; Sync = 3; Cold = 100 }; builder = @{ Run = 20; Sync = 3; Cold = 300 }; desktop = @{ Run = 12; Sync = 0; Split = $true } }
         'desktop-only' = @{ desktop = @{ Run = 60; Sync = 0 } }
     }
 }
