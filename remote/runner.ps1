@@ -43,7 +43,8 @@ $slotLimit = if ($job.slotLimit) { [int]$job.slotLimit } else { 600 }
 # runner for the same run folder (a retried `start` that was not caught by the agent's claim) finds it taken and goes away without touching anything.
 try { $runnerLock = New-Object IO.FileStream("$RunDir\runner.lock", 'OpenOrCreate', 'ReadWrite', 'None') } catch { exit 3 }
 
-function New-LogWriter { $w = New-Object IO.StreamWriter((New-Object IO.FileStream("$RunDir\log", 'Append', 'Write', 'ReadWrite')), (New-Object Text.UTF8Encoding $false)); $w.AutoFlush = $true; $w }
+# AppendData only (not 'Write'): the OS puts every write at the current end of the file, so a second writer of the log (Write-Warn, the agent's Add-RunLog) is never written over by this one (two plain append-mode streams each keep their own position)
+function New-LogWriter { $w = New-Object IO.StreamWriter((New-Object IO.FileStream("$RunDir\log", 'Append', [Security.AccessControl.FileSystemRights]::AppendData, 'ReadWrite', 4096, 'None')), (New-Object Text.UTF8Encoding $false)); $w.AutoFlush = $true; $w }
 $log = $null; try { $log = New-LogWriter } catch { }
 # The test hook `testDiskFull` (job file): every write of a run file and of the log fails with "not enough space on the disk" until the log has been cleared to make room.
 $script:testFull = [bool]$job.testDiskFull
@@ -84,17 +85,21 @@ function Set-Infra([string]$why) {
 }
 # The exit file comes last and appears whole (rename): the poller finishes when it sees it and the log is complete. With no room for the temp file it is written in place
 # (one digit: a poll reads it whole or not at all), and as the last resort after the log has been cleared. Never throws: a run must not end without one.
+# The first `exit` stays: a closer that found this runner dead (the agent's -Stop, prepare) may have written one, and a rename that replaced it would change the code a poller may
+# have relayed already ([IO.File]::Move throws when the target exists; Move-Item -Force replaced it silently, and under `Continue` a failed Move-Item never reached the catch).
 function Write-ExitFile([int]$c) {
-    try { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); Move-Item -Force "$RunDir\exit.tmp" "$RunDir\exit"; return } catch { }
-    try { [IO.File]::WriteAllText("$RunDir\exit", "$c"); return } catch { }
-    if (Clear-RunLog) { try { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); Move-Item -Force "$RunDir\exit.tmp" "$RunDir\exit" } catch { try { [IO.File]::WriteAllText("$RunDir\exit", "$c") } catch { } } }
+    $exitPath = "$RunDir\exit"
+    if (Test-Path -LiteralPath $exitPath) { return }
+    try { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); [IO.File]::Move("$RunDir\exit.tmp", $exitPath); return } catch { if (Test-Path -LiteralPath $exitPath) { return } }
+    try { [IO.File]::WriteAllText($exitPath, "$c"); return } catch { }
+    if (Clear-RunLog) { try { [IO.File]::WriteAllText("$RunDir\exit.tmp", "$c"); [IO.File]::Move("$RunDir\exit.tmp", $exitPath) } catch { try { [IO.File]::WriteAllText($exitPath, "$c") } catch { } } }
 }
 # What the run ends with, as soon as it is classified and before the work that comes after the command (Stop-Leftovers, Remove-RunRefs: up to a minute): `result` = `<code>\n<infra>`,
 # whole through a rename. When the runner cannot write its own `exit` (the agent's -Stop ended it by pid, it was killed) the agent's closers use it instead of a fixed 3
 # (docs/transport/runner.md). Never throws, never clears the log: it is not the exit file.
 $script:infraText = ''
 function Write-Result([int]$c) {
-    try { [IO.File]::WriteAllText("$RunDir\result.tmp", "$c`n$script:infraText"); Move-Item -Force "$RunDir\result.tmp" "$RunDir\result" } catch { }
+    try { [IO.File]::WriteAllText("$RunDir\result.tmp", "$c`n$script:infraText"); Move-Item -Force -ErrorAction Stop "$RunDir\result.tmp" "$RunDir\result" } catch { }
 }
 # state done, then the exit file: the exit file is written whatever the state write does (a write that fails after its retries must not leave a finished run with no exit)
 function Write-Done([int]$c) { try { Set-State 'done' } catch { Log "could not write the state: $($_.Exception.Message)" } finally { Write-ExitFile $c } }
@@ -549,7 +554,7 @@ $ps = [powershell]::Create(); $ps.Runspace = $rs
         $now - $pollTrack.At
     }
     function Write-Warn([string]$text) {
-        try { $f = New-Object IO.FileStream("$dir\log", 'Append', 'Write', 'ReadWrite'); try { $b = (New-Object Text.UTF8Encoding $false).GetBytes("remote: WARNING: $text`n"); $f.Write($b, 0, $b.Length) } finally { $f.Dispose() } } catch { }
+        try { $f = New-Object IO.FileStream("$dir\log", 'Append', [Security.AccessControl.FileSystemRights]::AppendData, 'ReadWrite', 4096, 'None'); try { $b = (New-Object Text.UTF8Encoding $false).GetBytes("remote: WARNING: $text`n"); $f.Write($b, 0, $b.Length) } finally { $f.Dispose() } } catch { }
     }
     while ($true) {
         $st = ''; try { $st = (Read-State "$dir\state").Trim() } catch { }
