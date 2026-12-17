@@ -53,7 +53,7 @@ Check 'free: free memory is no longer part of "free" (the room decides whether a
 Check 'free: a runner of ours or none, the CPU does not decide' ((Get-MachineFree (& $p @{ CpuPct = 40; Runners = 1 }) 'R' 0 $ranking $now).Free -and (Get-MachineFree (& $p @{ CpuPct = 40; Runners = 0 }) 'R' 0 $ranking $now).Free -and (Get-MachineFree (& $p @{ CpuPct = 95; Runners = 1 }) 'R' 0 $ranking $now).Free)
 Check 'free: a heavy run (the probe''s heavy field) no longer makes the machine not free: its memory and threads are reserved in the room instead' ((Get-MachineFree (& $p @{ Heavy = '1' }) 'R' 0 $ranking $now).Free)
 Check 'ranking: MinFreeMemGb 8 and the attempt limit 3 x median + 120 s' ($ranking.Free.MinFreeMemGb -eq 8 -and $ranking.Limit.Factor -eq 3 -and $ranking.Limit.PlusSeconds -eq 120)
-Check 'limit: max(3 x the class median + 120 s, 2 x the cold build there): build on the mini is max(150, 2 x 240) = 480' ((Get-AttemptLimit 'build' 'mini' $ranking) -eq 480 -and (Get-AttemptLimit 'build' 'nowhere' $ranking) -eq 0)
+Check 'limit: max(3 x the class median + 120 s, 2 x the cold build there): build on the mini is max(156, 2 x 200) = 400' ((Get-AttemptLimit 'build' 'mini' $ranking) -eq 400 -and (Get-AttemptLimit 'build' 'nowhere' $ranking) -eq 0)
 Check 'limit: every machine in a class table has a cold value, and the limit is never under 3 x median + 120 or 2 x cold' (@(foreach ($c in $ranking.Classes.Keys) { foreach ($mn in $ranking.Classes[$c].Keys) {
     $e = $ranking.Classes[$c][$mn]; $l = Get-AttemptLimit $c $mn $ranking
     if ($mn -ne 'desktop') { ($e.Cold -gt 0) -and $l -ge (3 * $e.Run + 120) -and $l -ge (2 * $e.Cold) } } }) -notcontains $false)
@@ -110,7 +110,7 @@ Check 'assign: two jobs of one worktree never share a machine in one round' ($a[
 Check 'retry: with only a Fallback machine left (the desktop) an abandoned builder attempt is tried on the builder again (6 times), then the job gives up with exit 3: the desktop never takes it' ((Get-RetryAfterAbandon 'ssh' $false 0 1 0) -eq 'same' -and (Get-RetryAfterAbandon 'ssh' $false 0 1 5) -eq 'same' -and (Get-RetryAfterAbandon 'ssh' $false 0 1 6) -eq 'giveup' -and (Get-RetryAfterAbandon 'fake' $false 0 1 0) -eq 'same')
 Check 'retry: another real machine left: the job moves; the dispatcher''s own attempt moves on; no machine left: the old rule (ssh twice)' ((Get-RetryAfterAbandon 'ssh' $false 1 1 0) -eq 'move' -and (Get-RetryAfterAbandon 'self' $false 0 0 0) -eq 'move' -and (Get-RetryAfterAbandon 'ssh' $true 0 0 0) -eq 'move' -and (Get-RetryAfterAbandon 'ssh' $false 0 0 0) -eq 'same' -and (Get-RetryAfterAbandon 'ssh' $false 0 0 2) -eq 'move')
 Check 'interactive: the gate, window and timing classes run in the logged-on session of the builder; test, portable and the desktop do not' ((Get-AttemptInteractive 'gate' 'builder' $ranking) -and (Get-AttemptInteractive 'window' 'builder' $ranking) -and (Get-AttemptInteractive 'timing' 'builder' $ranking) -and -not (Get-AttemptInteractive 'test' 'builder' $ranking) -and -not (Get-AttemptInteractive 'window' 'desktop' $ranking) -and -not (Get-AttemptInteractive 'portable' 'mini' $ranking) -and -not (Get-AttemptInteractive 'nowhere' 'builder' $ranking))
-Check 'lost: the gate waits 600 s through a stalled connection before it gives a run up, the window class 300 s, test the default' ((Get-AttemptLost 'gate' 'builder' $ranking) -eq 600 -and (Get-AttemptLost 'window' 'builder' $ranking) -eq 300 -and (Get-AttemptLost 'test' 'builder' $ranking) -eq 0)
+Check 'lost: the gate waits 300 s through a stalled connection before it gives a run up, the window class 200 s, test the default' ((Get-AttemptLost 'gate' 'builder' $ranking) -eq 300 -and (Get-AttemptLost 'window' 'builder' $ranking) -eq 200 -and (Get-AttemptLost 'test' 'builder' $ranking) -eq 0)
 Check 'retry: a dropped ssh attempt is tried again on the same machine only when no other can run the class, twice at most; never the desktop''s' ((Test-RetrySameMachine 'ssh' 0 0) -and (Test-RetrySameMachine 'ssh' 0 1) -and -not (Test-RetrySameMachine 'ssh' 0 2) -and -not (Test-RetrySameMachine 'ssh' 1 0) -and -not (Test-RetrySameMachine 'self' 0 0) -and -not (Test-RetrySameMachine 'fake' 0 0))
 Check 'capable: nothing left once every capable machine dropped' (@(Get-CapableMachines 'test' @('mini', 'builder', 'desktop') $ranking @('builder', 'desktop')).Count -eq 0)
 
@@ -717,7 +717,7 @@ Check 'dyn fit: the desktop (no resource model) is full only by its cap; the new
 $miniFull = & $stateOf $miniM (& $probeAt 4) @(& $leaseOf 0.5 1 ($T0 - $S10)); $bldEmpty = & $stateOf $bldM (& $probeAt 28)
 $resFull = Get-Assignments @((& $tkAt 'a1' 0 'A' 'build')) @($miniFull, $bldEmpty, $deskSt) $ranking $null (& $nowAt 1)
 $rsn = Get-PlacementReason 'build' 'builder' @($miniFull, $bldEmpty, $deskSt) $resFull.Why['a1'] $ranking '' @() @{} (Get-JobNeed 'build' $bldM $ranking) $bldEmpty.Room
-Check 'dyn placement: a mini with a job of ours and no room (2 GB free, needs 3: a whole-machine need since Q12c) sends build to the builder, and the reason says why' ($resFull.Assign['a1'] -eq 'builder' -and $rsn.reason -eq 'fastest free (mini waits for the machine to empty)' -and $rsn.skipped[0].machine -eq 'mini' -and $rsn.skipped[0].why -eq 'waits for the machine to empty' -and $rsn.need.memGb -eq 4 -and $rsn.need.threads -eq 8 -and $rsn.room.cap -eq 4)
+Check 'dyn placement: a mini with a job of ours and no room (1.5 GB free of the 4 the probe shows, needs 3: a load that is not ours holds the rest, so it is full, not whole: Q13e) sends build to the builder, and the reason says why' ($resFull.Assign['a1'] -eq 'builder' -and $rsn.reason -eq 'fastest free (mini full: 1.5 GB free, needs 3)' -and $rsn.skipped[0].machine -eq 'mini' -and $rsn.skipped[0].why -eq 'full: 1.5 GB free, needs 3' -and $rsn.need.memGb -eq 4 -and $rsn.need.threads -eq 8 -and $rsn.room.cap -eq 4)
 $bldFull = & $stateOf $bldM (& $probeAt 28) @(1..4 | ForEach-Object { & $leaseOf 1 1 ($T0 - $S10) })
 $resBld = Get-Assignments @((& $tkAt 'a1' 0 'A' 'test')) @($bldFull, $deskSt) $ranking $null (& $nowAt 1)
 Check 'dyn placement: a builder with 4 of 4 jobs never sends test to the desktop while it is reachable: the job waits, "full: 4 of 4 jobs"' (-not $resBld.Assign.ContainsKey('a1') -and $resBld.Why['a1']['builder'] -eq 'full: 4 of 4 jobs')
@@ -907,7 +907,7 @@ CheckTry 'split: the wait limit is the Dispatcher''s SplitWaitMinutes (60), MQ_S
 # ---- run statistics (the p90), short jobs before a held exclusive job, a heavy run on a machine ----
 # The machine mini, with a Heavy key: a long analysis there reserves 16 GB and 4 threads.
 $miniHv = $miniM | Select-Object *; $miniHv | Add-Member -NotePropertyName Heavy -NotePropertyValue @{ MemGb = 16; Threads = 4 } -Force
-CheckTry 'estimate: a gate at elapsed 29 min with a p90 of 25 min is NOT nearly done: past the p90 the class time limit (47 min) bounds it, 18 min left, not 60 s; before the p90 the p90 counts, not the median' {
+CheckTry 'estimate: a gate at elapsed 29 min with a p90 of 25 min is NOT nearly done: past the p90 the class time limit (62 min) bounds it, 33 min left, not 60 s; before the p90 the p90 counts, not the median' {
     $gl = & $leaseOf 12 16 ($T0 - 29 * 60 * $S10) $true 'gate'
     $st = & $stateOf $bldM (& $probeAt 28) @($gl)
     $d = @{ 'gate|builder' = @{ Median = 1200; P90 = 1500 } }
@@ -915,7 +915,7 @@ CheckTry 'estimate: a gate at elapsed 29 min with a p90 of 25 min is NOT nearly 
     $gl2 = & $leaseOf 12 16 ($T0 - 22 * 60 * $S10) $true 'gate'
     $before = Get-MachineWaitSeconds (& $tkAt 'a' 0 'A') (& $stateOf $bldM (& $probeAt 28) @($gl2)) @() $ranking $d (& $nowAt 0)
     $stt = Get-RunStats 'gate' 'builder' $ranking $d; $none = Get-RunStats 'gate' 'builder' $ranking @{}
-    [Math]::Abs($past - 1080) -lt 1 -and [Math]::Abs($before - 180) -lt 1 -and $stt.Median -eq 1200 -and $stt.P90 -eq 1500 -and $stt.Limit -eq 2820 -and $none.Median -eq 900 -and $none.P90 -eq 900 -and (Get-RemainingSeconds $stt 1740) -eq 1080 -and (Get-RemainingSeconds $stt 99999) -eq 60
+    [Math]::Abs($past - 1980) -lt 1 -and [Math]::Abs($before - 180) -lt 1 -and $stt.Median -eq 1200 -and $stt.P90 -eq 1500 -and $stt.Limit -eq 3720 -and $none.Median -eq 1200 -and $none.P90 -eq 1200 -and (Get-RemainingSeconds $stt 1740) -eq 1980 -and (Get-RemainingSeconds $stt 99999) -eq 60
 }
 CheckTry 'R3: a 30 s test goes before a gate that holds the builder (the builder has room, the gate waited 121 s); the jump is recorded against the gate, the gate keeps its hold' {
     $d = @{ 'test|builder' = 30 }
@@ -1024,8 +1024,8 @@ CheckTry 'M1 old group by age: a gate (t=0, turn 1) and a test (t=100, turn 0) b
     $a1.Hold['builder'].Id -eq 'g' -and -not $a1.Assign.ContainsKey('x') -and $a1.Why['x']['builder'] -eq 'held for gate'
 }
 # re-audit M2: a hold only when the ticket would fit with none of our leases there
-CheckTry 'M2 hold vs foreign use: a builder with a run no lease explains (an orphan: a long-running server), 10 GB free: a test ticket (6 GB, aged 300 s) fits nowhere, even with none of our jobs (room 4 < 6; a need over it is whole only with no orphan, Q12c): no hold, and a portable ticket (t=290) is admitted' {
-    $stLlm = & $stateOf $bldM (& $probeAt 10 0 1)
+CheckTry 'M2 hold vs foreign use: an empty builder, 10 GB free (a program mq did not start holds the rest): a test ticket (6 GB, aged 300 s) fits nowhere, even empty (room 4 < 6; a shortfall bigger than an idle OS''s is full, not whole, Q13e): no hold, and a portable ticket (t=290) is admitted' {
+    $stLlm = & $stateOf $bldM (& $probeAt 10)
     $e1 = Get-Assignments @((& $tkTurn 'g' 0 'G' 'test' 0), (& $tkTurn 'p' 290 'P' 'portable' 0)) @($stLlm, $deskSt) $ranking $null (& $nowAt 300) $longDur
     $e1.Hold.Count -eq 0 -and $e1.Assign['p'] -eq 'builder' -and $stLlm.Room.EmptyMemGb -eq 4 -and $stLlm.Room.EmptyThreads -eq 16
 }
@@ -1320,11 +1320,11 @@ $mBuilder = & $mach 'builder' 'windows'; $mMini = & $mach 'mini' 'macos'; $mCi =
 CheckTry 'os: a new Windows worker takes script-test through its os:windows entry with no ranking edit, mini does not; a copy per machine, the entry of the dispatcher stays its own' {
     $ex = Expand-RankingForMachines $pr @($mBuilder, $mMini, $mCi)
     $t = $ex.Classes['script-test']
-    $t.ContainsKey('builder') -and $t.ContainsKey('ci-box') -and -not $t.ContainsKey('mini') -and $t['ci-box'].Run -eq 200 -and $t['desktop'].Split -eq $true -and -not $t.ContainsKey('os:windows') -and $pr.Classes['script-test'].ContainsKey('os:windows')
+    $t.ContainsKey('builder') -and $t.ContainsKey('ci-box') -and -not $t.ContainsKey('mini') -and $t['ci-box'].Run -eq 300 -and $t['desktop'].Split -eq $true -and -not $t.ContainsKey('os:windows') -and $pr.Classes['script-test'].ContainsKey('os:windows')
 }
-CheckTry 'os: an entry named after a machine wins over its os: entry (build on mini: Run 10, not the os:macos 30); unix-only is mini''s by its os:macos entry alone; prepared (named entries only) is never taken by a new worker' {
+CheckTry 'os: an entry named after a machine wins over its os: entry (build on mini: Run 12, not the os:macos 30); unix-only is mini''s by its os:macos entry alone; prepared (named entries only) is never taken by a new worker' {
     $ex = Expand-RankingForMachines $pr @($mBuilder, $mMini, $mCi)
-    $ex.Classes['build']['mini'].Run -eq 10 -and $ex.Classes['unix-only']['mini'].Run -eq 20 -and -not $ex.Classes['unix-only'].ContainsKey('builder') -and -not $ex.Classes['prepared'].ContainsKey('ci-box') -and $ex.Classes['prepared'].ContainsKey('builder')
+    $ex.Classes['build']['mini'].Run -eq 12 -and $ex.Classes['unix-only']['mini'].Run -eq 30 -and -not $ex.Classes['unix-only'].ContainsKey('builder') -and -not $ex.Classes['prepared'].ContainsKey('ci-box') -and $ex.Classes['prepared'].ContainsKey('builder')
 }
 CheckTry 'os: a machine''s Classes list is an allow-list: a class that it does not name loses the machine, an empty list means every class; the dispatcher is not an os: machine' {
     $limited = & $mach 'ci-box' 'windows' @{ Classes = @('test') }

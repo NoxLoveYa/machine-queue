@@ -340,7 +340,7 @@ Assert-True ($rkJ2.Free.KeepFreeGb.windows -eq 6 -and $rkJ2.Free.KeepFreeGb.maco
 $rkK = Get-PruneRanking '@{ Jobs = @{ Default = @{ MemGb = -5 } }; Needs = @{ n1 = @{ MemGb = -1 }; n2 = @{ MemGb = 0 }; n3 = @{ MemGb = 1e7 } }; Classes = @{ n1 = @{ k = @{ Run = 1; MemGb = -2 } } } }'
 $mK = New-CapMachine 'k' 'windows' 32; $pK = New-CapProbe 32; $pK.MemFreeGb = 7; $capK = Get-MachineCapacity $pK $mK $rkK
 $roomK = Get-MachineRoom $pK @() $mK $rkK      # (7 GB free less the reserve 6: 1 GB of room)
-Assert-True ((Get-DefaultJobGb $rkK) -eq 6 -and (Get-JobNeed 'zz' $mK $rkK $capK).MemGb -eq 6 -and -not (Test-JobFits (Get-JobNeed 'zz' $mK $rkK $capK) @{ Jobs = 0; Cap = 2; MemGb = 1.0; Threads = 8 }).Fits -and (Test-JobFits (Get-JobNeed 'zz' $mK $rkK $capK) $roomK).Fits -and (Get-JobNeed 'n1' $mK $rkK $capK).MemGb -eq 6 -and (Get-JobNeed 'n2' $mK $rkK $capK).MemGb -eq 6 -and (Get-JobNeed 'n3' $mK $rkK $capK).MemGb -eq 6) 'Q10c L1: Jobs.Default.MemGb -5, Needs.MemGb -1 / 0 / 1e7 and a class entry MemGb -2 read as the default 6: a 1 GB room does not fit (Q12c: the idle machine with 1 GB of room waits for itself to be empty and fits)'
+Assert-True ((Get-DefaultJobGb $rkK) -eq 6 -and (Get-JobNeed 'zz' $mK $rkK $capK).MemGb -eq 6 -and -not (Test-JobFits (Get-JobNeed 'zz' $mK $rkK $capK) @{ Jobs = 0; Cap = 2; MemGb = 1.0; Threads = 8 }).Fits -and -not (Test-JobFits (Get-JobNeed 'zz' $mK $rkK $capK) $roomK).Fits -and (Get-JobNeed 'n1' $mK $rkK $capK).MemGb -eq 6 -and (Get-JobNeed 'n2' $mK $rkK $capK).MemGb -eq 6 -and (Get-JobNeed 'n3' $mK $rkK $capK).MemGb -eq 6) 'Q10c L1: Jobs.Default.MemGb -5, Needs.MemGb -1 / 0 / 1e7 and a class entry MemGb -2 read as the default 6: a 1 GB room does not fit (7 GB free of 32 is a load that is not ours: full, Q13e)'
 $wK = @(Get-RankingWarnings $rkK @($mK))
 Assert-True ((Count-Match $wK "ranking: Jobs\.Default\.MemGb = '-5' is 0 or less, or over 1e6: the default \(6\) applies") -eq 1 -and (Count-Match $wK "ranking: Needs\.n1\.MemGb = '-1' is 0 or less") -eq 1 -and (Count-Match $wK "ranking: Needs\.n2\.MemGb = '0' is 0 or less") -eq 1 -and (Count-Match $wK "ranking: Needs\.n3\.MemGb = '10000000' is 0 or less, or over 1e6") -eq 1 -and (Count-Match $wK "ranking: Classes\.n1\.k\.MemGb = '-2' is 0 or less") -eq 1) 'Q10c L1: each is named, once'
 
@@ -427,7 +427,10 @@ $q12R32 = Get-MachineRoom $q12Pr32 @($q12Lease) $q12M $q12Rk
 Assert-True ((Test-JobFits (Get-JobNeed 'lz' $q12M $q12Rk (Get-MachineCapacity $q12Pr32 $q12M $q12Rk)) $q12R32).Fits -and -not (Test-NeedTakesWholeMachine @{ MemGb = 2; Exclusive = $false; Whole = $false } $q12R32)) 'Q12c: a 2 GB need on a 32 GB machine with room is not whole: it fits beside a lease of ours'
 # ... but beside an orphan or a heavy run EmptyMemGb holds their memory by name: a need over it is "full" there, not whole
 $q12N6 = @{ MemGb = 6; Exclusive = $false; Whole = $false }
-Assert-True ((Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = 1.0 }) -and -not (Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = 1.0; Orphans = 1 }) -and -not (Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = 1.0; Heavy = $true }) -and -not (Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = 6.0 }) -and -not (Test-NeedTakesWholeMachine $q12N6 @{ MemGb = 1.0 })) 'Q12c: a need over EmptyMemGb is whole; not beside an orphan or a heavy run, not at or under EmptyMemGb, not in a room that has none'
+# (Q13e: by the probe only when the shortfall of EmptyMemGb against the empty room is an idle OS's: here at most 3 GB, Capacity.OsIdleSlackGb)
+$q13Cap = @{ EmptyRoomGb = 3.0; OsIdleSlackGb = 3.0 }
+Assert-True ((Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = 1.0; Capacity = $q13Cap }) -and -not (Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = 1.0; Orphans = 1; Capacity = $q13Cap }) -and -not (Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = 1.0; Heavy = $true; Capacity = $q13Cap }) -and -not (Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = 6.0; Capacity = $q13Cap }) -and -not (Test-NeedTakesWholeMachine $q12N6 @{ MemGb = 1.0; Capacity = $q13Cap })) 'Q12c: a need over EmptyMemGb is whole; not beside an orphan or a heavy run, not at or under EmptyMemGb, not in a room that has none'
+Assert-True ((Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = 0.0; Capacity = $q13Cap }) -and -not (Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = -0.5; Capacity = $q13Cap }) -and -not (Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = 1.0 }) -and -not (Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = 1.0; Capacity = @{ MemGb = 32 } }) -and -not (Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = 1.0; EmptyCommitGb = 1.0; Capacity = $q13Cap }) -and (Test-NeedTakesWholeMachine $q12N6 @{ EmptyMemGb = 1.0; EmptyCommitGb = 7.0; Capacity = $q13Cap })) 'Q13e: by the probe a need is whole only for an idle OS''s shortfall (3 GB of 3 yes, 3.5 no); with no Capacity, or a need over the commit room (a hard limit), it is not'
 # the ledger leaves the OS margin too: its empty value is Get-EmptyRoomGb, so a 0.5 GB job beside a running lease cut to that room finds none left (it was admitted into the margin)
 $q12MB = New-CapMachine 'bld' 'windows' 32; Add-Member -InputObject $q12MB -NotePropertyName MaxJobs -NotePropertyValue 4
 $q12RkB = Expand-RankingForMachines (Get-PruneRanking '@{ Needs = @{ s = @{ MemGb = 0.5; Threads = 1 } } }') @($q12MB)
@@ -455,5 +458,143 @@ Assert-True ((Count-Match $q12W4 'machine k4: Free\.KeepFreeGb\.windows 10 leave
 # 6: memory less reserve less Free.OsUseGb is nothing: every job takes the whole machine
 $q12W6 = @(Get-RankingWarnings (Get-PruneRanking '@{ Free = @{ OsUseGb = 3 } }') @(New-CapMachine 'o1' 'windows' 8; New-CapMachine 'o2' 'windows' 16))
 Assert-True ((Count-Match $q12W6 'machine o1: its 8 GB less the reserve \(6 GB\) and Free\.OsUseGb \(3 GB\) leave no room: every job takes the whole machine') -eq 1 -and (Count-Match $q12W6 'machine o2: .*no room') -eq 0 -and (Count-Match @(Get-RankingWarnings (Get-PruneRanking '@{ }') @(New-CapMachine 'o3' 'windows' 8)) 'no room') -eq 0) 'Q12c: a machine whose memory less reserve less Free.OsUseGb is 0 is named once; one with room, or the default OsUseGb on 8 GB, says nothing'
+
+# ---- Q13e (H1): memory used by a program mq did not start counts: a need is Whole by the probe only for what an idle OS uses (Free.OsIdleGb), a larger shortfall is "full" ----
+# (Q12c took any need above the empty machine's free memory for Whole, which starts on a machine with none of our jobs whatever is using its memory)
+$q13T0 = [long][DateTime]::UtcNow.Ticks
+$q13Mach = { param($name, $os, $mem, $thr, $max) $r = @{ Transport = 'ssh'; Alias = $name; Os = $os; Root = $(if ($os -eq 'macos') { '~/mq' } else { 'C:\mq' }); MaxJobs = $max; MemGb = $mem; Threads = $thr }; New-MachineObject $name $r (Test-MachineConfig $name $r) $false }
+$q13Probe = { param($total, $free, $commit = $null) $p = [pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; MemTotalGb = $total; MemFreeGb = $free; Cpus = 16; CpuPct = 2; PrevCpuPct = 2; Busy = 'none'; Ac = 'yes'; Runners = 0; ProbeStart = ($q13T0 - [long]10e7); Time = $q13T0 }; if ($null -ne $commit) { $p | Add-Member -NotePropertyName CommitFreeGb -NotePropertyValue $commit }; $p }
+$q13Bld = & $q13Mach 'builder' 'windows' 32 16 4
+$q13Mini = & $q13Mach 'mini' 'macos' 24 12 3
+$q13Rk = Import-Ranking ''
+$q13Rk.Needs = @{ s4 = @{ MemGb = 4; Threads = 2 }; s05 = @{ MemGb = 0.5; Threads = 1 }; c3 = @{ MemGb = 3; Threads = 2 }; p2 = @{ MemGb = 2; Threads = 2 } }
+$q13Rk.Classes = @{ s4 = @{ builder = @{ Run = 1 } }; s05 = @{ builder = @{ Run = 1 } }; c3 = @{ mini = @{ Run = 1 }; builder = @{ Run = 2 } }; p2 = @{ builder = @{ Run = 1 } } }
+$q13Ex = Expand-RankingForMachines $q13Rk @($q13Bld, $q13Mini)
+# F1: a 32 GB builder (reserve 6) with 6 GB free: 4 GB does not start
+$q13R1 = Get-MachineRoom (& $q13Probe 32 6) @() $q13Bld $q13Ex; $q13N1 = Get-JobNeed 's4' $q13Bld $q13Ex $q13R1.Capacity; $q13F1 = Test-JobFits $q13N1 $q13R1
+Assert-True (-not $q13F1.Fits -and $q13F1.Why -like 'full:*' -and -not (Test-NeedTakesWholeMachine $q13N1 $q13R1)) "Q13e F1: 4 GB on a 32 GB builder with 6 GB free (reserve 6) is full, not whole ('$($q13F1.Why)')"
+# F2: 3 GB free (under the reserve): neither a 0.5 nor a 4 GB job starts
+foreach ($q13Cl in 's05', 's4') {
+    $q13R2 = Get-MachineRoom (& $q13Probe 32 3) @() $q13Bld $q13Ex; $q13N2 = Get-JobNeed $q13Cl $q13Bld $q13Ex $q13R2.Capacity; $q13F2 = Test-JobFits $q13N2 $q13R2
+    Assert-True (-not $q13F2.Fits -and $q13F2.Why -like 'full:*') "Q13e F2: $q13Cl with 3 GB free (reserve 6) is full ('$($q13F2.Why)')"
+}
+# the same machine idle (the OS uses 4 GB): both start, and a need above what that leaves free (but under the room) still does, as a whole need
+$q13RI = Get-MachineRoom (& $q13Probe 32 28) @() $q13Bld $q13Ex
+Assert-True ((Test-JobFits (Get-JobNeed 's05' $q13Bld $q13Ex $q13RI.Capacity) $q13RI).Fits -and (Test-JobFits (Get-JobNeed 's4' $q13Bld $q13Ex $q13RI.Capacity) $q13RI).Fits) 'Q13e: the idle builder (28 GB free) takes both'
+$q13Rk24 = @{} + $q13Ex; $q13Rk24.Needs = @{ s24 = @{ MemGb = 24; Threads = 2 } }
+$q13N24 = Get-JobNeed 's24' $q13Bld $q13Rk24 $q13RI.Capacity
+Assert-True (-not $q13N24.Whole -and (Test-NeedTakesWholeMachine $q13N24 $q13RI) -and (Test-JobFits $q13N24 $q13RI).Fits) 'Q13e: 24 GB on the idle 32 GB builder (28 free, empty 22, room 25: an idle OS''s 3 GB short) is whole by the probe and starts on the empty machine'
+$q13RF = Get-MachineRoom (& $q13Probe 32 27.9) @() $q13Bld $q13Ex
+Assert-True (-not (Test-NeedTakesWholeMachine $q13N24 $q13RF) -and -not (Test-JobFits $q13N24 $q13RF).Fits) 'Q13e: 0.1 GB more used than an idle OS (27.9 free): the same 24 GB is full'
+# F3: placement: the loaded mini (4.5 GB free, needs 3, reserve 2) against the idle builder (26 free): the builder
+$q13St = { param($m, $p, $leases = @()) $room = Get-MachineRoom $p $leases $m $q13Ex; [pscustomobject]@{ Name = $m.Name; Free = $true; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $true; Worktrees = @(); Machine = $m; Room = $room; DispatcherHold = ''; Leases = @($leases); Jumps = $null } }
+$q13States = @((& $q13St $q13Mini (& $q13Probe 24 4.5)), (& $q13St $q13Bld (& $q13Probe 32 26)))
+$q13Tk = [pscustomobject]@{ Id = 't1'; Time = $q13T0; Worktree = 'w1'; Class = 'c3'; Group = ''; Only = ''; Pinned = @(); Exclude = @(); Running = $false; Turn = 0 }
+$q13A = Get-Assignments @($q13Tk) $q13States $q13Ex $null ([datetime]::new($q13T0, 'Utc'))
+Assert-True ($q13A.Assign['t1'] -eq 'builder') "Q13e F3: a 3 GB job goes to the idle builder, not the mini with 4.5 GB free (assigned to '$($q13A.Assign['t1'])')"
+# F4: an old 4 GB ticket does not hold a builder where a foreign load keeps it off (6 GB free, a 2 GB lease of ours there): a fitting 0.5 GB ticket starts
+$q13Ls = [pscustomobject]@{ class = 'p2'; memGb = 2; threads = 2; exclusive = $false; admitted = ($q13T0 - [long]600e7); worktree = 'wl' }
+$q13SB = & $q13St $q13Bld (& $q13Probe 32 6) @($q13Ls)
+$q13Old = [pscustomobject]@{ Id = 'old'; Time = ($q13T0 - [long]400e7); Worktree = 'wo'; Class = 's4'; Group = ''; Only = ''; Pinned = @(); Exclude = @(); Running = $false; Turn = 0 }
+$q13Young = [pscustomobject]@{ Id = 'young'; Time = ($q13T0 - [long]10e7); Worktree = 'wy'; Class = 's05'; Group = ''; Only = ''; Pinned = @(); Exclude = @(); Running = $false; Turn = 0 }
+$q13A4 = Get-Assignments @($q13Old, $q13Young) @($q13SB) $q13Ex $null ([datetime]::new($q13T0, 'Utc'))
+Assert-True ($q13A4.Hold.Count -eq 0) "Q13e F4: a 4 GB ticket that the foreign load keeps off the builder (6 GB free, a 2 GB lease of ours: empty room 2) takes no hold (holds: $(@($q13A4.Hold.Keys) -join ','))"
+# the same ticket with the memory free to hold it: it holds, as before
+$q13SB2 = & $q13St $q13Bld (& $q13Probe 32 9) @($q13Ls)
+$q13A4b = Get-Assignments @($q13Old, $q13Young) @($q13SB2) $q13Ex $null ([datetime]::new($q13T0, 'Utc'))
+Assert-True ($q13A4b.Hold.ContainsKey('builder') -and $q13A4b.Hold['builder'].Id -eq 'old') 'Q13e F4: with 9 GB free (3 GB of room now, 5 once our lease ends: the 4 GB ticket fits the empty builder) the old ticket still holds'
+# the audit's four configurations: a 6 GB test with the memory used by something else, on an idle-looking empty machine (no jobs, no orphan): full, never started
+foreach ($q13C in @(
+        @('16 GB Windows, 4 GB free', 'windows', 16, 4, $null, 2, 2),
+        @('16 GB Windows, 1 GB free, CPU 99/99', 'windows', 16, 1, $null, 99, 99),
+        @('32 GB Windows, CommitFreeGb 2, 20 free', 'windows', 32, 20, 2, 2, 2),
+        @('24 GB Mac, 3 GB free', 'macos', 24, 3, $null, 2, 2))) {
+    $q13M = & $q13Mach 'w' $q13C[1] $q13C[2] 8 4
+    $q13RkA = Expand-RankingForMachines (Get-PruneRanking "@{ Needs = @{ test = @{ MemGb = 6; Share = 0.5 } }; Classes = @{ test = @{ w = @{ Run = 60 } } } }") @($q13M)
+    $q13P = & $q13Probe $q13C[2] $q13C[3] $q13C[4]; $q13P.CpuPct = $q13C[5]; $q13P.PrevCpuPct = $q13C[6]
+    $q13Cp = Get-MachineCapacity $q13P $q13M $q13RkA; $q13NA = Get-JobNeed 'test' $q13M $q13RkA $q13Cp; $q13FA = Test-JobFits $q13NA (Get-MachineRoom $q13P @() $q13M $q13RkA)
+    Assert-True (-not $q13FA.Fits -and $q13FA.Why -like 'full*') "Q13e: $($q13C[0]), test 6 GB: not started ('$($q13FA.Why)')"
+}
+# the commit limit is never an idle OS's use: 6 GB, 20 free and 8 of commit free (reserve 6: 2 GB of commit room) is full though memory alone would hold it
+$q13M = & $q13Mach 'w' 'windows' 32 8 4
+$q13RkC = Expand-RankingForMachines (Get-PruneRanking "@{ Needs = @{ c6 = @{ MemGb = 6; Share = 0.5 } }; Classes = @{ c6 = @{ w = @{ Run = 60 } } } }") @($q13M)
+$q13PC = & $q13Probe 32 30 8; $q13RC = Get-MachineRoom $q13PC @() $q13M $q13RkC
+Assert-True (-not (Test-JobFits (Get-JobNeed 'c6' $q13M $q13RkC $q13RC.Capacity) $q13RC).Fits -and $q13RC.EmptyCommitGb -eq 2) 'Q13e: a commit room of 2 GB (CommitFreeGb 8, reserve 6) never turns a 6 GB need whole'
+# Free.OsIdleGb: the default per OS, a table that names one OS keeps the other, a bad value is the default with a warning
+$q13Rk0 = Get-PruneRanking '@{ }'
+Assert-True ((Get-OsIdleGb 'windows' $q13Rk0) -eq 4 -and (Get-OsIdleGb 'macos' $q13Rk0) -eq 8 -and (Get-OsIdleGb 'linux' $q13Rk0) -eq 4 -and (Get-OsIdleGb 'windows' @{}) -eq 4 -and $q13Rk0.Free.OsIdleGb.windows -eq 4) 'Q13e: Free.OsIdleGb defaults to windows 4, macos 8 (any other OS reads as windows; a hand-made ranking too)'
+$q13RkW = Get-PruneRanking '@{ Free = @{ OsIdleGb = @{ windows = 10 } } }'
+Assert-True ((Get-OsIdleGb 'windows' $q13RkW) -eq 10 -and (Get-OsIdleGb 'macos' $q13RkW) -eq 8 -and (Get-OsIdleSlackGb 'windows' $q13RkW) -eq 9 -and (Count-Match @(Get-RankingWarnings $q13RkW @()) 'OsIdleGb') -eq 0) 'Q13e: OsIdleGb = @{ windows = 10 } keeps the Mac''s 8, slack 9 (10 less OsUseGb 1), no warning'
+foreach ($q13V in '0', '-1', '2000', "'x'") {
+    $q13RkB = Get-PruneRanking "@{ Free = @{ OsIdleGb = @{ windows = $q13V; macos = 6 } } }"
+    $q13WB = @(Get-RankingWarnings $q13RkB @())
+    Assert-True ((Get-OsIdleGb 'windows' $q13RkB) -eq 4 -and (Get-OsIdleGb 'macos' $q13RkB) -eq 6 -and (Count-Match $q13WB 'Free\.OsIdleGb\.windows') -eq 1 -and (Count-Match $q13WB 'Free\.OsIdleGb\.macos') -eq 0) "Q13e: Free.OsIdleGb.windows = $q13V reads as 4 with one warning ($($q13WB -join ' | '))"
+}
+$q13RkN = Get-PruneRanking '@{ Free = @{ OsIdleGb = 5 } }'
+Assert-True ((Get-OsIdleGb 'windows' $q13RkN) -eq 4 -and (Count-Match @($q13RkN.ShapeProblems) 'Free\.OsIdleGb is not a table') -eq 1) 'Q13e: Free.OsIdleGb as a number is no table by OS: ignored with a warning'
+Assert-True ((Count-Match @(Get-RankingWarnings (Get-PruneRanking '@{ Free = @{ OsIdleGb = @{ windows = 6 } } }') @()) 'not a known key') -eq 0) 'Q13e: Free.OsIdleGb is a known key'
+# Free.OsIdleGb raised to what a heavy OS uses: the 6 GB test of the audit's first case (16 GB, 4 free) is then whole
+$q13M = & $q13Mach 'w' 'windows' 16 8 4
+$q13RkO = Expand-RankingForMachines (Get-PruneRanking "@{ Free = @{ OsIdleGb = @{ windows = 14 } }; Needs = @{ test = @{ MemGb = 6; Share = 0.5 } }; Classes = @{ test = @{ w = @{ Run = 60 } } } }") @($q13M)
+$q13PO = & $q13Probe 16 4; $q13RO = Get-MachineRoom $q13PO @() $q13M $q13RkO
+Assert-True ((Test-JobFits (Get-JobNeed 'test' $q13M $q13RkO $q13RO.Capacity) $q13RO).Fits) 'Q13e: with Free.OsIdleGb.windows 14 the machine with 4 GB free of 16 is an idle one: the 6 GB test starts on it'
+# I6 and the band at Free.OsUseGb 1, 4 and 8: an idle machine (the OS uses 4 GB on Windows, 8 on macOS) never stalls a class it does not refuse
+$q13N = 0; $q13Bad = New-Object Collections.ArrayList
+foreach ($q13Ou in 1, 4, 8) {
+    $q13Rk0 = Get-PruneRanking "@{ Free = @{ OsUseGb = $q13Ou }; $q11Classes }"
+    foreach ($q13Os in 'windows', 'macos') { foreach ($q13Mem in 4, 8, 16, 32) { foreach ($q13Keep in @($null, 0, 2, 6, 31)) {
+        $q13M = New-CapMachine 'm' $q13Os $q13Mem $q13Keep
+        $q13Rk = Expand-RankingForMachines (@{} + $q13Rk0) @($q13M)
+        $q13Pi = [pscustomobject]@{ Ok = $true; MemFreeGb = [Math]::Max(0.0, $q13Mem - $(if ($q13Os -eq 'windows') { 4 } else { 8 })); MemTotalGb = $q13Mem; Cpus = 8; CpuPct = 1; Runners = 0; ProbeStart = [DateTime]::UtcNow.Ticks }
+        $q13Cp = Get-MachineCapacity $q13Pi $q13M $q13Rk; $q13Ro = Get-MachineRoom $q13Pi @() $q13M $q13Rk
+        foreach ($q13Cl in 'other', 'small', 'big', 'xnomem', 'xmem', 'gate12') {
+            if (Get-MemoryRefusal $q13Cl $q13M $q13Rk $q13Cp) { continue }
+            $q13N++; $q13Fi = Test-JobFits (Get-JobNeed $q13Cl $q13M $q13Rk $q13Cp) $q13Ro
+            if (-not $q13Fi.Fits) { [void]$q13Bad.Add("OsUseGb $q13Ou/$q13Os/mem $q13Mem/keep $q13Keep/class ${q13Cl}: $($q13Fi.Why)") }
+        }
+    } } }
+}
+Assert-True ($q13N -gt 300 -and $q13Bad.Count -eq 0) "Q13e I6 at Free.OsUseGb 1, 4 and 8: $q13N cases, $($q13Bad.Count) stalls: $(@($q13Bad | Select-Object -First 4) -join ' | ')"
+$q13N = 0; $q13Bad = New-Object Collections.ArrayList
+foreach ($q13Ou in 0.5, 1, 2, 4, 6, 8) {
+    foreach ($q13Bn in @(
+            @('windows', 8, 4.5, 1.5, 0.5), @('macos', 4, 1.6, 1.5, 0.5), @('windows', 31.8, 27.8, 8, 21.9), @('macos', 24, 16, 16, $null))) {
+        $q13M = New-CapMachine 'bm' $q13Bn[0] $q13Bn[1]
+        $q13Rk = Expand-RankingForMachines (Get-PruneRanking "@{ Free = @{ OsUseGb = $q13Ou }; Needs = @{ u = @{ MemGb = $($q13Bn[3]); Threads = 1 } } }") @($q13M)
+        $q13Est = $(if ($null -ne $q13Bn[4]) { @{ From = 'history'; Match = 'exact'; Runs = 5; OkRuns = 5; MemGb = [double]$q13Bn[4]; Cores = 1 } } else { $null })
+        $q13Pb = [pscustomobject]@{ Ok = $true; MemFreeGb = $q13Bn[2]; MemTotalGb = $q13Bn[1]; Cpus = 8; CpuPct = 1; Runners = 0; ProbeStart = [DateTime]::UtcNow.Ticks }
+        $q13Cp = Get-MachineCapacity $q13Pb $q13M $q13Rk; if (Get-MemoryRefusal 'u' $q13M $q13Rk $q13Cp) { continue }
+        $q13N++; $q13Fi = Test-JobFits (Get-JobNeed 'u' $q13M $q13Rk $q13Cp $q13Est) (Get-MachineRoom $q13Pb @() $q13M $q13Rk)
+        if (-not $q13Fi.Fits) { [void]$q13Bad.Add("OsUseGb $q13Ou/$($q13Bn[0]) $($q13Bn[1]) GB, $($q13Bn[2]) free: $($q13Fi.Why)") }
+    }
+}
+Assert-True ($q13N -ge 20 -and $q13Bad.Count -eq 0) "Q13e band at Free.OsUseGb 0.5 to 8: a need between the probe's room and the empty room starts on the idle machine ($q13N cases, $($q13Bad.Count) stalls: $(@($q13Bad | Select-Object -First 4) -join ' | '))"
+# L1: a lease of ours that closed after the probe started is in the probe's free memory: the empty room adds it back (12 GB lease closed, a 2 GB live: a 10 GB need is not whole, "full: 7 GB free")
+$q13Rk5 = Import-Ranking ''; $q13Rk5.Needs = @{ t10 = @{ MemGb = 10; Threads = 2 }; p2 = @{ MemGb = 2; Threads = 2 } }; $q13Rk5.Classes = @{ t10 = @{ builder = @{ Run = 1 } }; p2 = @{ builder = @{ Run = 1 } } }
+$q13Ex5 = Expand-RankingForMachines $q13Rk5 @($q13Bld)
+$q13Live = [pscustomobject]@{ class = 'p2'; memGb = 2; threads = 2; exclusive = $false; admitted = ($q13T0 - [long]600e7) }
+$q13Gone = [pscustomobject]@{ class = 'p2'; memGb = 12; threads = 2; exclusive = $false; admitted = ($q13T0 - [long]600e7); closed = ($q13T0 - [long]5e7) }
+$q13R5 = Get-MachineRoom (& $q13Probe 32 13) @($q13Live) $q13Bld $q13Ex5 @($q13Gone); $q13N5 = Get-JobNeed 't10' $q13Bld $q13Ex5 $q13R5.Capacity; $q13F5 = Test-JobFits $q13N5 $q13R5
+Assert-True ($q13R5.ClosedAfterProbe -eq 1 -and $q13R5.EmptyMemGb -eq 21 -and -not (Test-NeedTakesWholeMachine $q13N5 $q13R5) -and -not $q13F5.Fits -and $q13F5.Why -eq 'full: 7 GB free, needs 10') "Q13e L1: with a 12 GB lease closed after the probe the empty room is 21, the 10 GB need is full, not whole (empty $($q13R5.EmptyMemGb): '$($q13F5.Why)')"
+# L2 and config 4: the wait estimate beside an orphan. A need above what the machine has with none of our jobs (the orphan's memory held by name) is full for the fit and is never estimated at "half a run"
+$q13M8 = & $q13Mach 'e' 'windows' 8 8 4
+$q13RkE = Expand-RankingForMachines (Get-PruneRanking "@{ Needs = @{ tiny = @{ MemGb = 0.5; Threads = 1 }; whole = @{ MemGb = 7; Threads = 1 } }; Classes = @{ tiny = @{ e = @{ Run = 60 } }; whole = @{ e = @{ Run = 60 } } } }") @($q13M8)
+$q13PE = & $q13Probe 8 3; $q13PE.Runners = 1; $q13PE | Add-Member -NotePropertyName Runs -NotePropertyValue @([pscustomobject]@{ Id = 'orph'; MemMb = 600; PeakMb = 600; Cores30 = 1; RunSec = 3600 })
+$q13RE = Get-MachineRoom $q13PE @() $q13M8 $q13RkE
+foreach ($q13Cl in 'tiny', 'whole') {
+    $q13WT = [pscustomobject]@{ Id = "t-$q13Cl"; Class = $q13Cl; Time = $q13T0 }
+    $q13W = Get-MachineWaitSeconds $q13WT ([pscustomobject]@{ Name = 'e'; Machine = $q13M8; Room = $q13RE; Leases = @() }) @() $q13RkE $null ([datetime]::new($q13T0, 'Utc'))
+    Assert-True ([double]::IsPositiveInfinity($q13W)) "Q13e config 4: $q13Cl beside an orphan on a machine whose empty room it exceeds: the wait estimate is infinite (is $q13W s)"
+}
+# F6: a 9 GB need beside an orphan (6 GB, the default) with 12 GB free of 32: full, and no estimate
+$q13P6 = & $q13Probe 32 12; $q13P6.Runners = 1
+$q13Rk6 = @{} + $q13Ex; $q13Rk6.Needs = @{ s4 = @{ MemGb = 9; Threads = 2 } }
+$q13R6 = Get-MachineRoom $q13P6 @() $q13Bld $q13Rk6; $q13N6 = Get-JobNeed 's4' $q13Bld $q13Rk6 $q13R6.Capacity
+$q13W6 = Get-MachineWaitSeconds ([pscustomobject]@{ Id = 't6'; Time = $q13T0; Class = 's4' }) ([pscustomobject]@{ Name = 'builder'; Machine = $q13Bld; Room = $q13R6; Leases = @() }) @() $q13Rk6 $null ([datetime]::new($q13T0, 'Utc'))
+Assert-True (-not (Test-JobFits $q13N6 $q13R6).Fits -and [double]::IsPositiveInfinity($q13W6)) "Q13e F6: a 9 GB need beside an orphan with 12 GB free is full and its wait estimate is infinite (was 60.5 s; is $q13W6)"
+# N2: a start that takes the whole machine without being an exclusive class is marked in the journal's placement
+$q13Pl = Get-PlacementReason 'c3' 'builder' @() @{} $q13Ex '' @() @{} $q13N24 $q13RI
+$q13Pl2 = Get-PlacementReason 'c3' 'builder' @() @{} $q13Ex '' @() @{} (Get-JobNeed 's4' $q13Bld $q13Ex $q13RI.Capacity) $q13RI
+Assert-True ($q13Pl.need['whole'] -eq $true -and -not $q13Pl2.need.Contains('whole')) 'Q13e N2: placement.need.whole is true for a whole-machine start (here by the probe) and left out for one that is not'
 
 Complete-Tests

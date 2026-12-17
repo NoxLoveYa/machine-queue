@@ -23,11 +23,13 @@ $env:MQ_FAKE_LEASE_RUN = '1'
 
 # A fake root for the learning scenarios: the builder with room for 10 GB of jobs, a class `mid` (5 GB, 8 threads), and optional Jobs keys of the ranking (text).
 $newLearn = {
-    param([string]$tag, [string]$jobsKeys = '')
+    param([string]$tag, [string]$jobsKeys = '', [bool]$builderOnly = $false)
     $r = & $newRoot $tag 'MaxJobs = 6; KeepFreeGb = 6; MemGb = 16; Threads = 16; TestThreads = 8' 16
     $rk = [IO.File]::ReadAllText("$r\ranking.psd1")
     $rk = $rk.Replace("'portable' = @{ MemGb = 2; Share = 0.25 }", "'portable' = @{ MemGb = 2; Share = 0.25 }; 'mid' = @{ MemGb = 5; Share = 0.25 }; 'tiny' = @{ MemGb = 1; Share = 0.03 }")
-    $rk = $rk.Replace("'desktop-only' = @{ desktop", "'mid' = @{ builder = @{ Run = 100; Sync = 3; Cold = 360 } }`r`n        'tiny' = @{ builder = @{ Run = 100; Sync = 3; Cold = 360 } }`r`n        'desktop-only' = @{ desktop")
+    $rk = $rk.Replace("'desktop-only' = @{ desktop", "'mid' = @{ builder = @{ Run = 60; Sync = 3; Cold = 400 } }`r`n        'tiny' = @{ builder = @{ Run = 60; Sync = 3; Cold = 400 } }`r`n        'desktop-only' = @{ desktop")
+    # builderOnly: class `test` loses its Split entry (the dispatcher would take a job whose wait is infinite: beside an orphan that holds the memory)
+    if ($builderOnly) { $rk = $rk -replace "(?m)^(\s*'test'\s*= @\{ builder = @\{[^}]*\}); desktop = @\{[^}]*\} \}", '$1 }' }
     if ($jobsKeys) { $rk = $rk.Replace('FallbackSeconds = 180', "FallbackSeconds = 180`r`n    Jobs = @{ $jobsKeys }") }
     [IO.File]::WriteAllText("$r\ranking.psd1", $rk)
     & $setProbe $r
@@ -178,7 +180,8 @@ New-Item "$rL8\g8a" -ItemType File | Out-Null
 [void](& $finish $a8)
 
 # 9. two orphan runs (past their ramp) the probe has lines for (0.5 GB, 1 core each) leave room for four 2-thread jobs; unsampled they hold Default (6 GB, 8 threads each)
-$rL9 = & $newLearn 'l9'
+# (class `test` has no Split entry here: with the orphans holding the memory the wait is unbounded and a Split dispatcher would take the jobs at once, which is not what this scenario looks at)
+$rL9 = & $newLearn 'l9' '' $true
 [void](& $learnOnce $rL9 'S9' 'g9' 'test' 500)
 Remove-Item "$rL9\g9" -ErrorAction SilentlyContinue
 & $setProbe $rL9 0 2
