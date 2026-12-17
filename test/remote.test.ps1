@@ -536,7 +536,8 @@ Check "stop file (Q13t 4): a plain stop over a hand one leaves hand ($($r4.A)), 
 # 5. under `Continue` a rename that fails (a temp a scanner holds open, no delete share) must not end the function silently: the exit file is written, and no error leaks into the runner's output
 $d5 = New-ScratchRun
 $held = New-Object IO.FileStream("$d5\exit.tmp", 'Create', 'ReadWrite', 'ReadWrite')
-$held2 = New-Object IO.FileStream("$d5\result.tmp", 'Create', 'ReadWrite', 'ReadWrite')
+[IO.File]::WriteAllText("$d5\result", 'old')
+$held2 = New-Object IO.FileStream("$d5\result", 'Open', 'Read', 'ReadWrite')      # a reader without the delete share (a scanner): the rename over `result` is refused
 $r5 = $null; $e5 = @()
 try {
     $e5 = @(& {
@@ -548,6 +549,6 @@ try {
         Write-Result 5
     } 2>&1 | Where-Object { $_ -is [Management.Automation.ErrorRecord] })
 } finally { $held.Dispose(); $held2.Dispose() }
-Check "runner files (Q13t 5): an exit.tmp that cannot be renamed still ends in an `exit` (3, got '$r5'); a failed result rename leaks no error record ($($e5.Count))" ($r5 -eq '3' -and $e5.Count -eq 0)
+Check "runner files (Q13t 5): an exit.tmp that cannot be renamed still ends in an `exit` (3, got '$r5'); a result rename that is refused leaks no error record ($($e5.Count)) and leaves the old result ($(Read-Plain "$d5\result"))" ($r5 -eq '3' -and $e5.Count -eq 0 -and (Read-Plain "$d5\result") -eq 'old')
 
 Complete-Tests
