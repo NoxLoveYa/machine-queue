@@ -296,7 +296,12 @@ if ($gzWire[$gzWire.Length - 1] -eq 0) {
     $ms = New-Object IO.MemoryStream (, [Convert]::FromBase64String([Text.Encoding]::ASCII.GetString($gzWire, 0, $gzWire.Length - 1)))
     $z = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionMode]::Decompress); $o = New-Object IO.MemoryStream; $z.CopyTo($o); $gzBack = [Text.Encoding]::UTF8.GetString($o.ToArray())
 }
-Check "call bytes (Q13t): a Windows poll's stdin is base64 of the gzip, one NUL at the end and none inside, and decompresses to the same text ($gzPlain bytes before, $($gzWire.Length) after)" ($gzBack -ceq $gzText -and @($gzWire | Where-Object { $_ -eq 0 }).Count -eq 1 -and $gzWire.Length -lt $gzPlain / 2)
+$gzStripped = Remove-ScriptComments $gzText
+$gzTok = $null; $gzErr = $null; [void][Management.Automation.Language.Parser]::ParseInput($gzBack, [ref]$gzTok, [ref]$gzErr)
+Check "call bytes (Q13t): a Windows poll's stdin is base64 of the gzip, one NUL at the end and none inside, and decompresses to the script without its comments ($gzPlain bytes before, $($gzWire.Length) after)" ($gzBack -ceq $gzStripped -and @($gzWire | Where-Object { $_ -eq 0 }).Count -eq 1 -and $gzWire.Length -lt $gzPlain / 3)
+Check 'call bytes (Q13t): the stripped script parses, has no comment left, keeps every line break (error line numbers stay the file''s) and its strings keep a `#`' (
+    $gzErr.Count -eq 0 -and @($gzTok | Where-Object { $_.Kind -eq 'Comment' }).Count -eq 0 -and ($gzBack.Split("`n").Count -eq $gzText.Split("`n").Count) -and
+    (Remove-ScriptComments "`$a = 'x # not a comment' # a comment`n<# block`nspans #>`n`$b = @'`n# in a here-string`n'@`n") -ceq "`$a = 'x # not a comment' `n`n`n`$b = @'`n# in a here-string`n'@`n")
 $gzMac = ConvertTo-CallBytes $b "echo hi`n"
 Check 'call bytes (Q13t): a macOS call is the script''s UTF-8 bytes, nothing added' ([Text.Encoding]::UTF8.GetString($gzMac) -ceq "echo hi`n")
 Check 'bootstrap: the text names no prefix and no project (it is the same for every project, so a leftover is found by it)' ($boot -notmatch 'mq|MQ_')

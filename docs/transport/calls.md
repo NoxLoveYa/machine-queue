@@ -9,8 +9,9 @@ controller sends the agent (or the runner) text with every call.
 
 - **Windows worker:** the command is a fixed bootstrap, `powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand <base64>`. It reads
   the script from stdin (at most 30 s; the script ends with a NUL byte so the read does not wait for the end of stdin) and runs it. The script travels as
-  **base64 of its gzip** (`ConvertTo-CallBytes`; the bootstrap decompresses it): a call's stdin is about 30 KB instead of 70 KB (agent, prelude and watchdog), because an sshd that stalls on large stdin
-  into a PowerShell child (seen at 60 KB and more) never did on this size. The agent and runner texts inside it are unchanged.
+  **base64 of its gzip** (`ConvertTo-CallBytes`; the bootstrap decompresses it), with the script's comments removed first (`Remove-ScriptComments`: the parser's own comment tokens, every line break kept, so an error's line number is the file's):
+  a poll's stdin is about 17 KB instead of 73 KB (agent, prelude and watchdog; 30 KB with the comments), because an sshd that stalls on large stdin into a PowerShell child (seen from 20 to 60 KB up on one machine) is
+  least likely to on a small one. The runner text a `start` carries (base64 in the prelude) is not stripped.
 - **macOS worker, not compressed:** the command `bash -s mq-call` reads the script as bash's own program text (about 55 KB, no stall seen). Compressing it would need another command line
   (`base64 -D | gunzip | bash`), which the recognition by `bash -s mq-call` (UNREG_CMD, the watchdog that is the script's first line, the leftover cleanup) depends on; not worth the risk for a size that works.
 - **macOS worker:** the command is `bash -s mq-call` (`mq-call` is an argument nothing reads: it makes our calls recognisable by their command line alone).

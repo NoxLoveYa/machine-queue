@@ -297,9 +297,25 @@ function Get-BootText([bool]$long = $false, [int]$readMs = $script:BootReadMs, [
     'Invoke-Expression ([Text.Encoding]::UTF8.GetString($rcO.ToArray()))' + $tail
 }
 function Get-BootB64([bool]$long = $false, [int]$readMs = $script:BootReadMs, [bool]$legacy = $false, [bool]$plain = $false) { [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-BootText $long $readMs $legacy $plain))) }
-# What goes on a call's stdin. Windows: base64 of the gzip of the UTF-8 script, then the NUL end mark (the bootstrap's read stops there). Other systems: the script's UTF-8 bytes.
+# The text of a PowerShell script without its comments (the parser's own Comment tokens: a `#` inside a string or here-string stays). Every line break stays, so the line numbers of an
+# error on the worker are the file's. A text that does not parse comes back as it was.
+function Remove-ScriptComments([string]$text) {
+    $tok = $null; $err = $null
+    [void][Management.Automation.Language.Parser]::ParseInput($text, [ref]$tok, [ref]$err)
+    if ($err.Count) { return $text }
+    $sb = New-Object Text.StringBuilder $text
+    foreach ($c in @($tok | Where-Object { $_.Kind -eq 'Comment' } | Sort-Object { $_.Extent.StartOffset } -Descending)) {
+        $e = $c.Extent; $t = $e.Text
+        # a block comment keeps its line breaks; a line comment has none
+        [void]$sb.Remove($e.StartOffset, $e.EndOffset - $e.StartOffset).Insert($e.StartOffset, ([string]::new([char]10, ([regex]::Matches($t, "`n")).Count)))
+    }
+    $sb.ToString()
+}
+# What goes on a call's stdin. Windows: base64 of the gzip of the UTF-8 script (comments removed: they are about half of the agent's text and a third of what is sent), then the NUL end mark (the bootstrap's
+# read stops there). Other systems: the script's UTF-8 bytes.
 function ConvertTo-CallBytes($m, [string]$text) {
     $utf8 = New-Object Text.UTF8Encoding $false
+    if ($m.Os -eq 'windows') { $text = Remove-ScriptComments $text }
     $raw = $utf8.GetBytes($text)
     if ($m.Os -ne 'windows') { return , $raw }
     $ms = New-Object IO.MemoryStream
