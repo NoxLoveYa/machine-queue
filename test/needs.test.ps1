@@ -1204,6 +1204,12 @@ foreach ($i in 1..5) {
 $badB = @(Get-Bad $dB)
 Assert-True ($badB.Count -eq 3 -and @($badB | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join ',' -ceq 'garbage 3,garbage 4,garbage 5') ('bad: five unreadable stores in a row leave the newest three (3, 4, 5) as needs.json.bad-<time>, none replaced by a later one (found: ' + (($badB | ForEach-Object { "$($_.Name)=$([IO.File]::ReadAllText($_.FullName))" }) -join '; ') + ')')
 Assert-True ((Get-Store $dB).schema -eq 'job-needs/1' -and @(Get-ChildItem $dB -Filter '*.tmp').Count -eq 0) 'bad: ... and the store is good'
+# Q14c N1: eleven in one second (needs.json.bad-<time>, -2 ... -11): the prune keeps the newest 3 by the number, not by the text (-10 sorts before -2 as text)
+$dB11 = New-TestRoot
+foreach ($i in 1..11) { [IO.File]::WriteAllText((Join-Path $dB11 $(if ($i -eq 1) { 'needs.json.bad-20260101-000000' } else { "needs.json.bad-20260101-000000-$i" })), "n$i") }
+[IO.File]::WriteAllText((Join-Path $dB11 'needs.json.bad-20251231-235959'), 'older')
+Remove-OldNeedBad (Join-Path $dB11 'needs.json')
+Assert-True ((@(Get-Bad $dB11) | ForEach-Object { [IO.File]::ReadAllText($_.FullName) } | Sort-Object { [int]($_ -replace '^n', '') }) -join ',' -ceq 'n9,n10,n11') ('bad (N1): of eleven in one second the newest three by number (9, 10, 11) stay (found: ' + ((Get-Bad $dB11 | ForEach-Object { $_.Name }) -join ', ') + ')')
 
 # ---- round 6 (Q6c) ----
 $min6 = 60000L

@@ -484,8 +484,8 @@ Assert-True ((Test-JobFits (Get-JobNeed 's05' $q13Bld $q13Ex $q13RI.Capacity) $q
 $q13Rk24 = @{} + $q13Ex; $q13Rk24.Needs = @{ s24 = @{ MemGb = 24; Threads = 2 } }
 $q13N24 = Get-JobNeed 's24' $q13Bld $q13Rk24 $q13RI.Capacity
 Assert-True (-not $q13N24.Whole -and (Test-NeedTakesWholeMachine $q13N24 $q13RI) -and (Test-JobFits $q13N24 $q13RI).Fits) 'Q13e: 24 GB on the idle 32 GB builder (28 free, empty 22, room 25: an idle OS''s 3 GB short) is whole by the probe and starts on the empty machine'
-$q13RF = Get-MachineRoom (& $q13Probe 32 27.9) @() $q13Bld $q13Ex
-Assert-True (-not (Test-NeedTakesWholeMachine $q13N24 $q13RF) -and -not (Test-JobFits $q13N24 $q13RF).Fits) 'Q13e: 0.1 GB more used than an idle OS (27.9 free): the same 24 GB is full'
+$q13RF = Get-MachineRoom (& $q13Probe 32 25.9) @() $q13Bld $q13Ex
+Assert-True (-not (Test-NeedTakesWholeMachine $q13N24 $q13RF) -and -not (Test-JobFits $q13N24 $q13RF).Fits) 'Q13e: 0.1 GB more used than an idle OS (Free.OsIdleGb.windows 6: 25.9 free of 32): the same 24 GB is full'
 # F3: placement: the loaded mini (4.5 GB free, needs 3, reserve 2) against the idle builder (26 free): the builder
 $q13St = { param($m, $p, $leases = @()) $room = Get-MachineRoom $p $leases $m $q13Ex; [pscustomobject]@{ Name = $m.Name; Free = $true; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $true; Worktrees = @(); Machine = $m; Room = $room; DispatcherHold = ''; Leases = @($leases); Jumps = $null } }
 $q13States = @((& $q13St $q13Mini (& $q13Probe 24 4.5)), (& $q13St $q13Bld (& $q13Probe 32 26)))
@@ -494,7 +494,10 @@ $q13A = Get-Assignments @($q13Tk) $q13States $q13Ex $null ([datetime]::new($q13T
 Assert-True ($q13A.Assign['t1'] -eq 'builder') "Q13e F3: a 3 GB job goes to the idle builder, not the mini with 4.5 GB free (assigned to '$($q13A.Assign['t1'])')"
 # F4: an old 4 GB ticket does not hold a builder where a foreign load keeps it off (6 GB free, a 2 GB lease of ours there): a fitting 0.5 GB ticket starts
 $q13Ls = [pscustomobject]@{ class = 'p2'; memGb = 2; threads = 2; exclusive = $false; admitted = ($q13T0 - [long]600e7); worktree = 'wl' }
-$q13SB = & $q13St $q13Bld (& $q13Probe 32 6) @($q13Ls)
+# (the lease's run line is in the probe: what it uses is known, so the rest of the memory in use is a load that is not ours; with no line it could be the lease's own, Q14c L1 below)
+$q13LsR = [pscustomobject]@{ class = 'p2'; memGb = 2; threads = 2; exclusive = $false; admitted = ($q13T0 - [long]600e7); worktree = 'wl'; run = 'rl' }
+$q13PF = & $q13Probe 32 6; $q13PF.Runners = 1; $q13PF | Add-Member -NotePropertyName Runs -NotePropertyValue @([pscustomobject]@{ Id = 'rl'; MemMb = 2048; PeakMb = 2048; Cores30 = 1; RunSec = 500 })
+$q13SB = & $q13St $q13Bld $q13PF @($q13LsR)
 $q13Old = [pscustomobject]@{ Id = 'old'; Time = ($q13T0 - [long]400e7); Worktree = 'wo'; Class = 's4'; Group = ''; Only = ''; Pinned = @(); Exclude = @(); Running = $false; Turn = 0 }
 $q13Young = [pscustomobject]@{ Id = 'young'; Time = ($q13T0 - [long]10e7); Worktree = 'wy'; Class = 's05'; Group = ''; Only = ''; Pinned = @(); Exclude = @(); Running = $false; Turn = 0 }
 $q13A4 = Get-Assignments @($q13Old, $q13Young) @($q13SB) $q13Ex $null ([datetime]::new($q13T0, 'Utc'))
@@ -522,16 +525,16 @@ $q13PC = & $q13Probe 32 30 8; $q13RC = Get-MachineRoom $q13PC @() $q13M $q13RkC
 Assert-True (-not (Test-JobFits (Get-JobNeed 'c6' $q13M $q13RkC $q13RC.Capacity) $q13RC).Fits -and $q13RC.EmptyCommitGb -eq 2) 'Q13e: a commit room of 2 GB (CommitFreeGb 8, reserve 6) never turns a 6 GB need whole'
 # Free.OsIdleGb: the default per OS, a table that names one OS keeps the other, a bad value is the default with a warning
 $q13Rk0 = Get-PruneRanking '@{ }'
-Assert-True ((Get-OsIdleGb 'windows' $q13Rk0) -eq 4 -and (Get-OsIdleGb 'macos' $q13Rk0) -eq 8 -and (Get-OsIdleGb 'linux' $q13Rk0) -eq 4 -and (Get-OsIdleGb 'windows' @{}) -eq 4 -and $q13Rk0.Free.OsIdleGb.windows -eq 4) 'Q13e: Free.OsIdleGb defaults to windows 4, macos 8 (any other OS reads as windows; a hand-made ranking too)'
+Assert-True ((Get-OsIdleGb 'windows' $q13Rk0) -eq 6 -and (Get-OsIdleGb 'macos' $q13Rk0) -eq 8 -and (Get-OsIdleGb 'linux' $q13Rk0) -eq 6 -and (Get-OsIdleGb 'windows' @{}) -eq 6 -and $q13Rk0.Free.OsIdleGb.windows -eq 6) 'Q14c M1: Free.OsIdleGb defaults to windows 6 (was 4), macos 8 (any other OS reads as windows; a hand-made ranking too)'
 $q13RkW = Get-PruneRanking '@{ Free = @{ OsIdleGb = @{ windows = 10 } } }'
 Assert-True ((Get-OsIdleGb 'windows' $q13RkW) -eq 10 -and (Get-OsIdleGb 'macos' $q13RkW) -eq 8 -and (Get-OsIdleSlackGb 'windows' $q13RkW) -eq 9 -and (Count-Match @(Get-RankingWarnings $q13RkW @()) 'OsIdleGb') -eq 0) 'Q13e: OsIdleGb = @{ windows = 10 } keeps the Mac''s 8, slack 9 (10 less OsUseGb 1), no warning'
 foreach ($q13V in '0', '-1', '2000', "'x'") {
     $q13RkB = Get-PruneRanking "@{ Free = @{ OsIdleGb = @{ windows = $q13V; macos = 6 } } }"
     $q13WB = @(Get-RankingWarnings $q13RkB @())
-    Assert-True ((Get-OsIdleGb 'windows' $q13RkB) -eq 4 -and (Get-OsIdleGb 'macos' $q13RkB) -eq 6 -and (Count-Match $q13WB 'Free\.OsIdleGb\.windows') -eq 1 -and (Count-Match $q13WB 'Free\.OsIdleGb\.macos') -eq 0) "Q13e: Free.OsIdleGb.windows = $q13V reads as 4 with one warning ($($q13WB -join ' | '))"
+    Assert-True ((Get-OsIdleGb 'windows' $q13RkB) -eq 6 -and (Get-OsIdleGb 'macos' $q13RkB) -eq 6 -and (Count-Match $q13WB 'Free\.OsIdleGb\.windows') -eq 1 -and (Count-Match $q13WB 'Free\.OsIdleGb\.macos') -eq 0) "Q13e: Free.OsIdleGb.windows = $q13V reads as 6 with one warning ($($q13WB -join ' | '))"
 }
 $q13RkN = Get-PruneRanking '@{ Free = @{ OsIdleGb = 5 } }'
-Assert-True ((Get-OsIdleGb 'windows' $q13RkN) -eq 4 -and (Count-Match @($q13RkN.ShapeProblems) 'Free\.OsIdleGb is not a table') -eq 1) 'Q13e: Free.OsIdleGb as a number is no table by OS: ignored with a warning'
+Assert-True ((Get-OsIdleGb 'windows' $q13RkN) -eq 6 -and (Count-Match @($q13RkN.ShapeProblems) 'Free\.OsIdleGb is not a table') -eq 1) 'Q13e: Free.OsIdleGb as a number is no table by OS: ignored with a warning'
 Assert-True ((Count-Match @(Get-RankingWarnings (Get-PruneRanking '@{ Free = @{ OsIdleGb = @{ windows = 6 } } }') @()) 'not a known key') -eq 0) 'Q13e: Free.OsIdleGb is a known key'
 # Free.OsIdleGb raised to what a heavy OS uses: the 6 GB test of the audit's first case (16 GB, 4 free) is then whole
 $q13M = & $q13Mach 'w' 'windows' 16 8 4
@@ -596,5 +599,70 @@ Assert-True (-not (Test-JobFits $q13N6 $q13R6).Fits -and [double]::IsPositiveInf
 $q13Pl = Get-PlacementReason 'c3' 'builder' @() @{} $q13Ex '' @() @{} $q13N24 $q13RI
 $q13Pl2 = Get-PlacementReason 'c3' 'builder' @() @{} $q13Ex '' @() @{} (Get-JobNeed 's4' $q13Bld $q13Ex $q13RI.Capacity) $q13RI
 Assert-True ($q13Pl.need['whole'] -eq $true -and -not $q13Pl2.need.Contains('whole')) 'Q13e N2: placement.need.whole is true for a whole-machine start (here by the probe) and left out for one that is not'
+
+# ---- Q14c ----
+# M1 (r14 A): an idle OS that uses a little more than Free.OsIdleGb brought the band stall back. Windows' default is 6 now; a need that does not fit an idle machine says which key to raise
+$q14Cls = 'n1', 'n4', 'n8', 'n12', 'n18'
+$q14Ent = (($q14Cls + 'other') | ForEach-Object { "$_ = @{ w = @{ Run = 60 } }" }) -join '; '
+$q14N = 0; $q14Fit = 0; $q14Named = 0; $q14Bad = New-Object Collections.ArrayList
+foreach ($q14C in @(@('windows', 16), @('windows', 32), @('macos', 16), @('macos', 24))) {
+    $q14M = & $q13Mach 'w' $q14C[0] $q14C[1] 16 4
+    $q14Idle = $(if ($q14C[0] -eq 'macos') { 8 } else { 6 })
+    $q14Rk = Expand-RankingForMachines (Get-PruneRanking "@{ Needs = @{ n1 = @{ MemGb = 1; Threads = 1 }; n4 = @{ MemGb = 4; Threads = 1 }; n8 = @{ MemGb = 8; Threads = 1 }; n12 = @{ MemGb = 12; Threads = 1 }; n18 = @{ MemGb = 18; Threads = 1 } }; Classes = @{ $q14Ent } }") @($q14M)
+    foreach ($q14D in -0.5, 0, 0.1, 1, 2) {
+        $q14Ro = Get-MachineRoom (& $q13Probe $q14C[1] ($q14C[1] - $q14Idle - $q14D)) @() $q14M $q14Rk
+        foreach ($q14Cl in 'n1', 'n4', 'other', 'n8', 'n12', 'n18') {
+            if (Get-MemoryRefusal $q14Cl $q14M $q14Rk $q14Ro.Capacity) { continue }
+            $q14N++; $q14F = Test-JobFits (Get-JobNeed $q14Cl $q14M $q14Rk $q14Ro.Capacity) $q14Ro
+            if ($q14F.Fits) { $q14Fit++ } elseif ($q14F.Why -like "full: * GB free, needs * (* GB in use, over Free.OsIdleGb.$($q14C[0]) $q14Idle)") { $q14Named++ } else { [void]$q14Bad.Add("$($q14C[0]) $($q14C[1]) GB, use $($q14Idle + $q14D), ${q14Cl}: '$($q14F.Why)'") }
+        }
+    }
+}
+Assert-True ($q14N -gt 90 -and $q14Fit -gt 40 -and $q14Named -gt 10 -and $q14Bad.Count -eq 0) "Q14c M1 (r14 A grid): $q14N cases, $q14Fit fit, $q14Named wait with a reason that names Free.OsIdleGb.<os>, $($q14Bad.Count) neither: $(@($q14Bad | Select-Object -First 4) -join ' | ')"
+$q14M16 = & $q13Mach 'w' 'windows' 16 16 4
+$q14Rk16 = Expand-RankingForMachines (Get-PruneRanking "@{ Classes = @{ other = @{ w = @{ Run = 60 } } } }") @($q14M16)
+$q14R5 = Get-MachineRoom (& $q13Probe 16 11) @() $q14M16 $q14Rk16; $q14R7 = Get-MachineRoom (& $q13Probe 16 9) @() $q14M16 $q14Rk16
+Assert-True ((Test-JobFits (Get-JobNeed 'other' $q14M16 $q14Rk16 $q14R5.Capacity) $q14R5).Fits -and (Test-JobFits (Get-JobNeed 'other' $q14M16 $q14Rk16 $q14R7.Capacity) $q14R7).Why -ceq 'full: 3 GB free, needs 6 (7 GB in use, over Free.OsIdleGb.windows 6)') 'Q14c M1: the default 6 GB class starts on a 16 GB Windows machine whose OS uses 5 GB; at 7 GB it is full and the reason names the key and the figures'
+$q14Rk4 = Expand-RankingForMachines (Get-PruneRanking "@{ Free = @{ OsIdleGb = @{ windows = 4 } }; Classes = @{ other = @{ w = @{ Run = 60 } } } }") @($q14M16)
+$q14R4 = Get-MachineRoom (& $q13Probe 16 11) @() $q14M16 $q14Rk4
+Assert-True ((Test-JobFits (Get-JobNeed 'other' $q14M16 $q14Rk4 $q14R4.Capacity) $q14R4).Why -ceq 'full: 5 GB free, needs 6 (5 GB in use, over Free.OsIdleGb.windows 4)') 'Q14c M1: with Free.OsIdleGb.windows 4 the OS at 5 GB is over it and the reason says so (the old default, r14 A)'
+# the note is for a machine none of our jobs run on: beside a lease the figure is not the OS's alone
+$q14RL = Get-MachineRoom (& $q13Probe 16 5) @([pscustomobject]@{ class = 'other'; memGb = 1; threads = 1; exclusive = $false; admitted = ($q13T0 - [long]600e7) }) $q14M16 $q14Rk16
+Assert-True ((Test-JobFits (Get-JobNeed 'other' $q14M16 $q14Rk16 $q14RL.Capacity) $q14RL).Why -notlike '*OsIdleGb*') 'Q14c M1: beside a lease of ours the reason does not blame the OS'
+# the use against Free.OsIdleGb, for -Status and `mq machine probe`
+$q14U1 = Get-IdleUse $q14M16 $q14Rk16 16 11; $q14U2 = Get-IdleUse $q14M16 $q14Rk16 16 4
+Assert-True ((Format-IdleUse $q14U1) -ceq 'use 5 GB, idle OS 6 (Free.OsIdleGb.windows)' -and -not $q14U1.Over -and $q14U2.Over -and (Format-IdleUse $q14U2) -like 'use 12 GB, idle OS 6 (Free.OsIdleGb.windows) OVER*' -and $null -eq (Get-IdleUse $q14M16 $q14Rk16 16 '') -and $null -eq (Get-IdleUse $q14M16 $q14Rk16 '' 4)) 'Q14c M1: Get-IdleUse / Format-IdleUse give the probe''s use against Free.OsIdleGb.<os>, nothing for a missing figure'
+
+# M2 (r14 G): a commit shortfall is never Whole, so a need between the commit room and the empty room never fitted the idle machine and waited. With none of our runs there it is refused at once
+$q14M32 = & $q13Mach 'w' 'windows' 32 16 4
+$q14RkG = Expand-RankingForMachines (Get-PruneRanking "@{ Needs = @{ n20 = @{ MemGb = 20; Threads = 2 }; n22 = @{ MemGb = 22; Threads = 2 }; n24 = @{ MemGb = 24; Threads = 2 }; n26 = @{ MemGb = 26; Threads = 2 } }; Classes = @{ n20 = @{ w = @{ Run = 60 } }; n22 = @{ w = @{ Run = 60 } }; n24 = @{ w = @{ Run = 60 } }; n26 = @{ w = @{ Run = 60 } } } }") @($q14M32)
+$q14Now = [datetime]::new($q13T0, 'Utc'); $q14Bad = New-Object Collections.ArrayList
+foreach ($q14G in @(@(34, 28, @()), @(27, 21, @('n22', 'n24')), @(25, 19, @('n20', 'n22', 'n24')))) {
+    $q14P = & $q13Probe 32 28 $q14G[0]; $q14Ro = Get-MachineRoom $q14P @() $q14M32 $q14RkG; $q14Fr = Get-MachineFree $q14P '' 0 $q14RkG $q14Now $q14M32
+    foreach ($q14Cl in 'n20', 'n22', 'n24', 'n26') {
+        $q14Ref = Get-MemoryRefusal $q14Cl $q14M32 $q14RkG $q14Ro.Capacity; $q14Bl = Get-JobBlockers $q14Cl @($q14M32) $q14RkG @{ w = $q14Fr } @() '' @() $q14Now 600
+        $q14Want = $q14G[2] -contains $q14Cl
+        if ($q14Want) { if ($q14Ref -notmatch "^commit headroom $($q14G[1]) GB " -or $q14Bl.Placeable -or $q14Bl.Text -notmatch "commit headroom $($q14G[1]) GB") { [void]$q14Bad.Add("commit $($q14G[0]) $q14Cl refused: '$q14Ref' / '$($q14Bl.Text)'") } }
+        elseif ($q14Ref -or -not $q14Bl.Placeable) { [void]$q14Bad.Add("commit $($q14G[0]) ${q14Cl}: refused '$q14Ref'") }
+        elseif ($q14Cl -ne 'n26' -and -not (Test-JobFits (Get-JobNeed $q14Cl $q14M32 $q14RkG $q14Ro.Capacity) $q14Ro).Fits) { [void]$q14Bad.Add("commit $($q14G[0]) ${q14Cl}: neither refused nor fits '$((Test-JobFits (Get-JobNeed $q14Cl $q14M32 $q14RkG $q14Ro.Capacity) $q14Ro).Why)'") }
+    }
+}
+Assert-True ($q14Bad.Count -eq 0) "Q14c M2 (r14 G): 28 GB free of 32, CommitFreeGb 34 / 27 / 25: a need above the commit headroom is refused at once and named, the others start (the table-Whole 26 GB keeps its trade-off): $(@($q14Bad | Select-Object -First 4) -join ' | ')"
+# a run of ours there: the commit headroom is not a limit of the machine alone (the run's commit is in it): not refused, and the reason names the commit
+$q14PC = & $q13Probe 32 28 27; $q14PC.Runners = 1; $q14PC | Add-Member -NotePropertyName Runs -NotePropertyValue @([pscustomobject]@{ Id = 'rc'; MemMb = 2048; PeakMb = 2048; Cores30 = 1; RunSec = 500 })
+$q14LC = [pscustomobject]@{ class = 'n20'; memGb = 2; threads = 2; exclusive = $false; admitted = ($q13T0 - [long]600e7); run = 'rc' }
+$q14RC = Get-MachineRoom $q14PC @($q14LC) $q14M32 $q14RkG
+$q14FC = Test-JobFits (Get-JobNeed 'n22' $q14M32 $q14RkG $q14RC.Capacity) $q14RC
+Assert-True ((Get-MemoryRefusal 'n22' $q14M32 $q14RkG $q14RC.Capacity) -eq '' -and -not $q14FC.Fits -and $q14FC.Why -like 'full: * GB of commit free, needs 22') "Q14c M2: with a run of ours there a 22 GB need is not refused and its reason names the commit ('$($q14FC.Why)')"
+
+# L1 (r14 F): a lease of ours with no run line yet (it syncs, an old agent) may use more than it reserved: the shortfall is not called a load that is not ours, the ticket holds and its wait is finite
+$q14RkL = Expand-RankingForMachines (Get-PruneRanking "@{ Needs = @{ n24 = @{ MemGb = 24; Threads = 2 }; p2 = @{ MemGb = 2; Threads = 2 }; s05 = @{ MemGb = 0.5; Threads = 1 } }; Classes = @{ n24 = @{ builder = @{ Run = 600 } }; p2 = @{ builder = @{ Run = 300 } }; s05 = @{ builder = @{ Run = 60 } } } }") @($q13Bld)
+$q14Ls = [pscustomobject]@{ class = 'p2'; memGb = 6; threads = 2; exclusive = $false; admitted = ($q13T0 - [long]600e7); worktree = 'wl' }
+$q14SL = $(& { $room = Get-MachineRoom (& $q13Probe 32 17) @($q14Ls) $q13Bld $q14RkL; [pscustomobject]@{ Name = 'builder'; Free = $true; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $true; Worktrees = @(); Machine = $q13Bld; Room = $room; DispatcherHold = ''; Leases = @($q14Ls); Jumps = $null } })
+$q14Big = [pscustomobject]@{ Id = 'big'; Time = ($q13T0 - [long]400e7); Worktree = 'wb'; Class = 'n24'; Group = ''; Only = ''; Pinned = @(); Exclude = @(); Running = $false; Turn = 0 }
+$q14Small = [pscustomobject]@{ Id = 'small'; Time = ($q13T0 - [long]10e7); Worktree = 'ws'; Class = 's05'; Group = ''; Only = ''; Pinned = @(); Exclude = @(); Running = $false; Turn = 0 }
+$q14AL = Get-Assignments @($q14Big, $q14Small) @($q14SL) $q14RkL $null $q14Now
+$q14WL = Get-MachineWaitSeconds $q14Big $q14SL @() $q14RkL $null $q14Now
+Assert-True ($q14SL.Room.LeasesNoLine -eq 1 -and $q14AL.Hold.ContainsKey('builder') -and $q14AL.Hold['builder'].Id -eq 'big' -and -not [double]::IsPositiveInfinity($q14WL)) "Q14c L1: a lease that reserves 6 and uses 9 with no run line: the 24 GB ticket holds the builder and its wait is finite (hold $(@($q14AL.Hold.Keys) -join ','), wait $q14WL)"
 
 Complete-Tests

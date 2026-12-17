@@ -103,7 +103,7 @@ try {
         # test on the builder: 100..900 s passing and one 2000 s run that hit the limit = 10 runs: median 550 s (between 500 and 600), p90 = the 9th of 10 = 900 s
         $st['test|builder'].N -eq 10 -and $st['test|builder'].Median -eq 550 -and $st['test|builder'].P90 -eq 900 -and $st['gate|builder'].N -eq 2 -and $st['gate|builder'].Median -eq 1200 -and $st['gate|builder'].P90 -eq 1800 -and $st['gate|desktop'].Median -eq 1200 -and $st.Count -eq 3 -and (Get-JournalRunStats @()).Count -eq 0
     }
-    Check 'short reasons: busy flag, unreachable, cpu, slot taken, long text cut' ((Get-ShortWhy 'busy flag (now)') -eq 'busy flag' -and (Get-ShortWhy 'unreachable: exit 255') -eq 'unreachable' -and (Get-ShortWhy 'cpu 85 % (limit 30)') -eq 'cpu 85 %' -and (Get-ShortWhy '') -eq 'slot taken' -and (Get-ShortWhy ('x' * 100)).Length -eq 60)
+    Check 'short reasons: busy flag, unreachable, cpu, slot taken, long text cut' ((Get-ShortWhy 'busy flag (now)') -eq 'busy flag' -and (Get-ShortWhy 'unreachable: exit 255') -eq 'unreachable' -and (Get-ShortWhy 'cpu 85 % (limit 30)') -eq 'cpu 85 %' -and (Get-ShortWhy '') -eq 'slot taken' -and (Get-ShortWhy ('x' * 150)).Length -eq 100 -and (Get-ShortWhy 'full: 3 GB free, needs 6 (7 GB in use, over Free.OsIdleGb.windows 6)') -eq 'full: 3 GB free, needs 6 (7 GB in use, over Free.OsIdleGb.windows 6)')
 
     # ---- label, kind, outcome ----
     Check 'label: the first 6 words, and the test filter of a long cargo test' ((Get-JournalLabel @('cargo', 'test', '-p', 'core', 'state::')) -eq 'cargo test -p core state::' -and (Get-JournalLabel @('cargo', 'test', '-p', 'app-locate', '--test', 'votes', 'some_name', '--', '--nocapture')) -eq 'cargo test -p app-locate --test votes some_name')

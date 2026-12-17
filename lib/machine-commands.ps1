@@ -163,7 +163,11 @@ function Write-MachineProbeResult($cfg, [string]$Name, $res) {
 function Show-MachineProbe($cfg, [string]$Name, [string]$Toolchain = '', [string]$ControllerId = '', $Setup = $null) {
     $res = Get-MachineProbeResult $cfg $Name $Toolchain $ControllerId
     $ok = Write-MachineProbeResult $cfg $Name $res
-    if ($Setup -and $res.Ran) { foreach ($note in @(Get-MachineAgentMemoryNotes $Setup $cfg.Machines[$Name] $res.Kv)) { Write-Host "  warning: $note" } }
+    if ($Setup -and $res.Ran) {
+        foreach ($note in @(Get-MachineAgentMemoryNotes $Setup $cfg.Machines[$Name] $res.Kv)) { Write-Host "  warning: $note" }
+        $iu = Get-MachineProbeIdleUse $Setup $cfg.Machines[$Name] $res.Kv
+        if ($iu) { Write-Host "  $(if ($iu.Over) { 'warning' } else { 'memory' }): $(Format-IdleUse $iu)" }
+    }
     $ok
 }
 
@@ -263,6 +267,16 @@ function Get-MachineAgentMemoryNotes($setup, $m, $kv) {
     if ($null -eq $mem) { return @() }
     try { $rk = Import-Ranking "$($setup.Project.Ranking)" $setup.Project } catch { return @() }
     @(Get-MachineMemoryNotes $mem $m $rk)
+}
+# What the agent's probe shows the OS using (the memory less mem_free_gb) against Free.OsIdleGb.<os>, for a machine none of our runs are on (runners=0): Get-IdleUse's, $null when the project's ranking cannot
+# be read or a figure is missing. Over it, a need that no longer fits the rest waits as full (Test-JobFits names the key).
+function Get-MachineProbeIdleUse($setup, $m, $kv) {
+    if ($null -eq $kv -or $null -eq $setup -or (Test-NoResourceModel $m)) { return $null }
+    $rn = ConvertTo-BoundedNumber $kv['runners'] 0 1e5
+    if ($null -eq $rn -or $rn -ne 0) { return $null }
+    try { $rk = Import-Ranking "$($setup.Project.Ranking)" $setup.Project } catch { return $null }
+    $mem = Get-MachineMemGb ([pscustomobject]@{ MemTotalGb = $kv['mem_total_gb'] }) $m
+    Get-IdleUse $m $rk $mem $kv['mem_free_gb']
 }
 function Show-MachineWarnings($cfg) {
     foreach ($w in $cfg.Warnings) { Write-Warning $w }
@@ -693,6 +707,7 @@ function Invoke-MachineMain([string[]]$ArgList = @(), [string]$Dir = '.', [datet
                             if ($res.Ran) {
                                 $checks = @($res.Checks | ForEach-Object { [ordered]@{ name = $_.Name; ok = $_.Ok; text = $_.Text; fix = $_.Fix } }); $agentOk = -not @($res.Checks | Where-Object { -not $_.Ok }).Count
                                 $warns += @(Get-MachineAgentMemoryNotes $setup $m $res.Kv)
+                                $iu = Get-MachineProbeIdleUse $setup $m $res.Kv; if ($iu -and $iu.Over) { $warns += (Format-IdleUse $iu) }
                             }
                         } else { $agentOk = Show-MachineProbe $cfg $n $tc $ctl $setup }
                         if ($agentOk -eq $false) { $bad++ }

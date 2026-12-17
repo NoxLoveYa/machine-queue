@@ -53,10 +53,10 @@ Copy-Item (Join-Path $FixtureDir 'machines') $proj -Recurse
 $mutation = ''
 $rp = Join-Path $proj 'ranking.psd1'
 if ($Mutate) {
-    # one ranking value: the mini's median for build 10 -> 100 s, so the builder (16 + 3) is the fastest free machine for it
-    $txt = [IO.File]::ReadAllText($rp); $new = $txt.Replace("'build'       = @{ mini = @{ Run = 10;", "'build'       = @{ mini = @{ Run = 100;")
+    # one ranking value: the mini's median for build 12 -> 100 s, so the builder (20 + 3) is the fastest free machine for it
+    $txt = [IO.File]::ReadAllText($rp); $new = $txt.Replace("'build'       = @{ mini = @{ Run = 12;", "'build'       = @{ mini = @{ Run = 100;")
     if ($new -eq $txt) { Write-Host 'parity: -Mutate: the ranking line to change was not found'; exit 1 }
-    [IO.File]::WriteAllText($rp, $new, $utf8); $mutation = 'ranking.psd1: Classes.build.mini.Run 10 -> 100'
+    [IO.File]::WriteAllText($rp, $new, $utf8); $mutation = 'ranking.psd1: Classes.build.mini.Run 12 -> 100'
 }
 $stateDir = Join-Path $work 'state'
 $env:MQ_PROJECT_CONFIG = Join-Path $proj 'project.psd1'; $env:MQ_MACHINES = $proj; $env:MQ_JOBS_DIR = $stateDir
