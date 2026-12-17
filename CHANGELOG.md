@@ -3,7 +3,7 @@
 A change to the agent/runner protocol (the run folder files, the poll line, the bootstrap text) is marked **PROTOCOL**,
 because old and new controllers share workers during an update.
 
-## Unreleased
+## 0.1.0 (2026-12-17)
 
 - **Q16 (round 16): a commit limit of 0 refused everything.** (Low) (1) A probe that could not read the commit limit reports `commit_limit_gb=0.0`; with `commit_growable=0` the headroom was 0 less an idle OS less the reserve, so every non-`Whole` need was refused and the job exited 3. `Get-MachineCapacity` (controller only; `remote/agent.ps1` is unchanged) now treats a limit as unknown unless it is above 0 and not below the machine's memory (a commit limit is RAM plus the page file, never below RAM); an unknown limit never refuses. Test: `test/config-ranking.test.ps1` (Q15c rows: limit 0, empty, below the memory; the fixed-page-file rows use a limit at or above the 32 GB memory). (2) Docs: the wire sizes (prepare 19,933 bytes, poll 18,217, start with the hash 19,085, start with the runner text 43,489) in `docs/transport/calls.md`, the Q15t item and the `lib/remote-main.ps1` comment; the probe fields `commit_limit_gb`, `commit_growable` (and the cache's `CommitLimitGb`, `CommitGrowable`) in `docs/transport/calls.md` and `docs/transport/limits-and-usage.md`; `docs/config.md` names the unknown limit. (3) `test/remote.test.ps1` notes that prepare has under 100 bytes of headroom: any growth of `agent.ps1` must be measured, the planned v0.1.1 fix sends each call only the shared agent part plus its own action's branch.
 
