@@ -11,13 +11,13 @@ controller sends the agent (or the runner) text with every call.
   the script from stdin (at most 30 s; the script ends with a NUL byte so the read does not wait for the end of stdin) and runs it. The script travels as
   **base64 of its gzip** (`ConvertTo-CallBytes`; the bootstrap decompresses it), with the script's comments removed first (`Remove-ScriptComments`: the parser's own comment tokens, every line break kept, so an error's line number is the file's):
   a poll's stdin is about 18 KB instead of 73 KB (agent, prelude and watchdog; 30 KB with the comments), because an sshd that stalls on large stdin into a PowerShell child (seen from 20 to 60 KB up on one machine) is
-  least likely to on a small one. Every call a run makes stays under 20 KB: prepare 19.7 KB, poll 18.0 KB, and a `start` that carries only the runner's hash (18.8 KB) (below; `test/remote.test.ps1` checks the three).
+  least likely to on a small one. Every call a run makes stays under 20 KB: prepare 19.9 KB, poll 18.2 KB, and a `start` that carries only the runner's hash (19.1 KB) (below; `test/remote.test.ps1` checks the three).
   The comments are removed once per process for each of our own files (`Get-ScriptFileText`: cached by path, write time and length), not per call; a script of a caller's own (`Invoke-RemoteText`) is stripped per call.
   An inline block comment with no line break leaves one space (`a<#c#>b` stays two words).
 - **The runner text of a Windows `start`** (`Get-RunnerPayload`) is its file without comments (86 KB to 63 KB) as base64 of its gzip, and the SHA-256 (hex) of that text. The worker keeps the text under
   `<root>\bin\runner-<sha>.ps1` (written whole through a rename; a file that does not hash to its name is deleted and written again by the next `start` that carries the text; a hit sets its write time to now; one older than 2 days, and a `runner-*.tmp` older than 1 hour, goes when a new one is written; nothing runs from it: every run has its own copy in its folder). The first `start`
   carries `RunnerSha` only, a call the size of a poll. A worker with no copy answers `RC-NEED-RUNNER` (exit 0, before anything is made: no run folder, no claim) and the controller asks again with `RunnerB64` too
-  (the one big call, 43.2 KB, once per runner version and worker; a stalled one is asked up to three times as every `start`). A text that does not hash to `RunnerSha` is refused (`RC-FAIL the runner text does not match its hash`), as a hash
+  (the one big call, 43.5 KB, once per runner version and worker; a stalled one is asked up to three times as every `start`). A text that does not hash to `RunnerSha` is refused (`RC-FAIL the runner text does not match its hash`), as a hash
   that is not 64 hex digits. An agent takes `RunnerB64` as plain base64 too (told by the gzip magic) and without `RunnerSha` (the tests do). macOS: `RunnerB64` is the file's base64, as before, in every start.
 - **macOS worker, not compressed:** the command `bash -s mq-call` reads the script as bash's own program text (about 55 KB, no stall seen). Compressing it would need another command line
   (`base64 -D | gunzip | bash`), which the recognition by `bash -s mq-call` (UNREG_CMD, the watchdog that is the script's first line, the leftover cleanup) depends on; not worth the risk for a size that works.
@@ -77,7 +77,7 @@ Actions and their answers (every answer is `RC...` lines; exit 3 with `RC-FAIL <
 ([Usage](limits-and-usage.md#usage)) joined by `,`, once the run has ended. A reader ignores fields it does not know, and a worker of before sends 8 fields: nothing is measured then.
 
 **Probe lines:** `host`, `rustc` (only with a `Channel`), `msvc` / `xwin` (only when asked), `free_gb` (the free space of `Root` itself; Windows: `GetDiskFreeSpaceEx`, a mounted folder and a UNC root included; when `Add-Type` cannot compile it (a full or missing `%TEMP%`) the drive's `Get-PSDrive` counter of a drive-letter `Root`, so the line is not empty and the admission and the prune's disk check still see the disk; that fallback reads the host drive, so a `Root` inside a mounted folder reports the volume of its letter, not the mounted one; the prune's folder-size walks fall back to a cmdlet walk too. Constrained Language Mode is not supported: the bootstrap itself (`[Console]::OpenStandardInput()`, `New-Object IO.MemoryStream`, the Stopwatch) is refused there, and the runner refuses it by name), `mem_free_gb`, `mem_total_gb`, `cpus`, `ac`,
-`busy`, `runners` (runs alive here), `run` (one line per live run that has a usage file, [Usage](limits-and-usage.md#usage)), `commit_free_gb` (Windows) and `mem_pressure` (macOS),
+`busy`, `runners` (runs alive here), `run` (one line per live run that has a usage file, [Usage](limits-and-usage.md#usage)), `commit_free_gb`, `commit_limit_gb` and `commit_growable` (Windows) and `mem_pressure` (macOS),
 `heavy`, `heavy_heap`, `heavy_cpu`, `cpu_pct`. A reader must not rely on the order..
 
 ### Heavy

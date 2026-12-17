@@ -328,6 +328,7 @@ $wirePoll = & $wireOf 'poll' ([ordered]@{ RunId = '20261215-130040-ff01'; Offset
 $wireStart = & $wireOf 'start' ([ordered]@{ RunId = '20261215-130040-ff01'; JobB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($wireJob)); Interactive = 0; RunnerSha = $wireRn.Sha })
 $wireStartFull = & $wireOf 'start' ([ordered]@{ RunId = '20261215-130040-ff01'; JobB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($wireJob)); Interactive = 0; RunnerSha = $wireRn.Sha; RunnerB64 = $wireRn.B64 })
 $wireRunnerPlain = (Get-RunnerText $a).Length
+# (prepare has under 100 bytes left of the 20000: any growth of agent.ps1 must be measured here; the planned v0.1.1 fix sends each call only the shared agent part plus its own action's branch)
 Check "call bytes (Q14t 1): prepare ($wirePrepare), poll ($wirePoll) and start with the runner's hash ($wireStart) are each under 20000 bytes on the wire; start with the runner text is $wireStartFull (runner file $wireRunnerPlain bytes)" ($wirePrepare -lt 20000 -and $wirePoll -lt 20000 -and $wireStart -lt 20000 -and $wireStartFull -lt $wireRunnerPlain)
 $rnBack = $null
 try { $z = New-Object IO.Compression.GZipStream((New-Object IO.MemoryStream (, [Convert]::FromBase64String($wireRn.B64))), [IO.Compression.CompressionMode]::Decompress); $o = New-Object IO.MemoryStream; $z.CopyTo($o); $rnBack = $o.ToArray() } catch { }

@@ -890,7 +890,9 @@ function Get-MachineCapacity($probe, $m, $Ranking) {
     # page file grows on demand, and the probe's free commit is a snapshot (foreign commit, an orphaned tree of ours), so it is never a reason to refuse (Get-MemoryRefusal); the waiting job
     # sees the shortfall as `full: N GB of commit free`. $null = not known to be fixed: a growable one, an old probe without the field, no commit limit, or the learning's probe terms off.
     $cap.CommitHeadroomGb = $null
+    # A limit of 0 (a probe's `[double]$null`) or one below the memory is no figure (a commit limit is RAM plus the page file, never below RAM): unknown never refuses.
     $cl = ConvertTo-BoundedNumber (Get-MachineProp $probe 'CommitLimitGb') 0 1e6; $cg = "$(Get-MachineProp $probe 'CommitGrowable')"
+    if ($null -ne $cl -and ($cl -le 0 -or ($null -ne $mem -and $cl -lt $mem))) { $cl = $null }
     if ($null -ne $cl -and $cg -in '0', 'False' -and (Get-LearnConfig $Ranking).ProbeTerms) { $cap.CommitHeadroomGb = [double]($cl - $cap.OsIdleGb - $cap.KeepFreeGb); $cap.CommitLimitGb = $cl }
     $cap
 }

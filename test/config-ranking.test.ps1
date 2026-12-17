@@ -637,7 +637,7 @@ Assert-True ((Format-IdleUse $q14U1) -ceq 'use 5 GB, idle OS 6 (Free.OsIdleGb.wi
 $q14M32 = & $q13Mach 'w' 'windows' 32 16 4
 $q14RkG = Expand-RankingForMachines (Get-PruneRanking "@{ Needs = @{ n20 = @{ MemGb = 20; Threads = 2 }; n22 = @{ MemGb = 22; Threads = 2 }; n24 = @{ MemGb = 24; Threads = 2 }; n26 = @{ MemGb = 26; Threads = 2 } }; Classes = @{ n20 = @{ w = @{ Run = 60 } }; n22 = @{ w = @{ Run = 60 } }; n24 = @{ w = @{ Run = 60 } }; n26 = @{ w = @{ Run = 60 } } } }") @($q14M32)
 $q14Now = [datetime]::new($q13T0, 'Utc'); $q14Bad = New-Object Collections.ArrayList
-foreach ($q14G in @(@(34, 28, @()), @(27, 21, @('n22', 'n24')), @(25, 19, @('n20', 'n22', 'n24')))) {
+foreach ($q14G in @(@(34, 28, @()), @(27, 21, @('n22', 'n24')), @(26, 20, @('n22', 'n24')))) {
     $q14P = & $q13Probe 32 28 $q14G[0]; $q14P | Add-Member -NotePropertyName CommitLimitGb -NotePropertyValue ($q14G[0] + 6); $q14P | Add-Member -NotePropertyName CommitGrowable -NotePropertyValue '0'; $q14Ro = Get-MachineRoom $q14P @() $q14M32 $q14RkG; $q14Fr = Get-MachineFree $q14P '' 0 $q14RkG $q14Now $q14M32
     foreach ($q14Cl in 'n20', 'n22', 'n24', 'n26') {
         $q14Ref = Get-MemoryRefusal $q14Cl $q14M32 $q14RkG $q14Ro.Capacity; $q14Bl = Get-JobBlockers $q14Cl @($q14M32) $q14RkG @{ w = $q14Fr } @() '' @() $q14Now 600
@@ -647,7 +647,7 @@ foreach ($q14G in @(@(34, 28, @()), @(27, 21, @('n22', 'n24')), @(25, 19, @('n20
         elseif ($q14Cl -ne 'n26' -and -not (Test-JobFits (Get-JobNeed $q14Cl $q14M32 $q14RkG $q14Ro.Capacity) $q14Ro).Fits) { [void]$q14Bad.Add("commit $($q14G[0]) ${q14Cl}: neither refused nor fits '$((Test-JobFits (Get-JobNeed $q14Cl $q14M32 $q14RkG $q14Ro.Capacity) $q14Ro).Why)'") }
     }
 }
-Assert-True ($q14Bad.Count -eq 0) "Q14c M2 (r14 G, Q15c: a fixed page file, limit = free + 6 charged): 28 GB free of 32, CommitFreeGb 34 / 27 / 25: a need above the commit headroom is refused at once and named, the others start (the table-Whole 26 GB keeps its trade-off): $(@($q14Bad | Select-Object -First 4) -join ' | ')"
+Assert-True ($q14Bad.Count -eq 0) "Q14c M2 (r14 G, Q15c: a fixed page file, limit = free + 6 charged): 28 GB free of 32, CommitFreeGb 34 / 27 / 26: a need above the commit headroom is refused at once and named, the others start (the table-Whole 26 GB keeps its trade-off): $(@($q14Bad | Select-Object -First 4) -join ' | ')"
 # a run of ours there: the commit headroom is not a limit of the machine alone (the run's commit is in it): not refused, and the reason names the commit
 $q14PC = & $q13Probe 32 28 27; $q14PC.Runners = 1; $q14PC | Add-Member -NotePropertyName Runs -NotePropertyValue @([pscustomobject]@{ Id = 'rc'; MemMb = 2048; PeakMb = 2048; Cores30 = 1; RunSec = 500 })
 $q14LC = [pscustomobject]@{ class = 'n20'; memGb = 2; threads = 2; exclusive = $false; admitted = ($q13T0 - [long]600e7); run = 'rc' }
@@ -659,13 +659,17 @@ Assert-True ((Get-MemoryRefusal 'n22' $q14M32 $q14RkG $q14RC.Capacity) -eq '' -a
 # FIXED page file refuses at once, measured from the commit limit less an idle OS's use (Free.OsIdleGb) and the reserve, never from the current free figure; an old probe without the field never refuses
 $q15Pr = { param($free, $limit, $growable) $p = & $q13Probe 32 28 $free; if ($null -ne $limit) { $p | Add-Member -NotePropertyName CommitLimitGb -NotePropertyValue $limit }; if ($null -ne $growable) { $p | Add-Member -NotePropertyName CommitGrowable -NotePropertyValue $growable }; $p }
 $q15Bad = New-Object Collections.ArrayList
-# (name, free commit, limit, growable, class, refused (a limit of 30 less an idle OS's 6 and the reserve 6 leaves 18 GB), fits now)
+# (name, free commit, limit, growable, class, refused (a limit of 32, the memory, less an idle OS's 6 and the reserve 6 leaves 20 GB), fits now)
+# (a limit of 0, an empty one or one below the 32 GB memory is no figure: never refused)
 foreach ($q15 in @(
         @('growable, almost no commit free', 3, 40, '1', 'n22', $false, $false),
         @('growable, foreign commit on a 40 GB limit', 10, 40, '1', 'n22', $false, $false),
         @('growable, commit free enough', 34, 40, '1', 'n22', $false, $true),
-        @('fixed, limit too small', 10, 30, '0', 'n22', $true, $false),
-        @('fixed, limit too small, a 20 GB need', 10, 30, '0', 'n20', $true, $false),
+        @('fixed, limit too small', 10, 32, '0', 'n22', $true, $false),
+        @('fixed, limit too small, a 24 GB need', 10, 32, '0', 'n24', $true, $false),
+        @('fixed, limit 0', 3, 0, '0', 'n22', $false, $false),
+        @('fixed, empty limit', 3, '', '0', 'n22', $false, $false),
+        @('fixed, limit below the memory', 3, 20, '0', 'n22', $false, $false),
         @('fixed, limit big enough, foreign commit now', 3, 40, '0', 'n22', $false, $false),
         @('fixed, limit exactly the need', 30, 34, '0', 'n22', $false, $true),
         @('probe without the field', 3, $null, $null, 'n22', $false, $false),
@@ -674,7 +678,7 @@ foreach ($q15 in @(
     $q15Ref = Get-MemoryRefusal $q15[4] $q14M32 $q14RkG $q15Ro.Capacity; $q15Bl = Get-JobBlockers $q15[4] @($q14M32) $q14RkG @{ w = $q15Fr } @() '' @() $q14Now 600
     $q15Fit = Test-JobFits (Get-JobNeed $q15[4] $q14M32 $q14RkG $q15Ro.Capacity) $q15Ro
     if ([bool]$q15Ref -ne $q15[5] -or $q15Bl.Placeable -eq $q15[5] -or $q15Fit.Fits -ne $q15[6]) { [void]$q15Bad.Add("$($q15[0]): refused '$q15Ref', placeable $($q15Bl.Placeable), fits $($q15Fit.Fits) '$($q15Fit.Why)'") }
-    elseif ($q15[5] -and $q15Ref -notmatch '^commit headroom 18 GB \(fixed page file: commit limit 30 GB less an idle OS''s 6 GB less the 6 GB kept free\)') { [void]$q15Bad.Add("$($q15[0]): text '$q15Ref'") }
+    elseif ($q15[5] -and $q15Ref -notmatch '^commit headroom 20 GB \(fixed page file: commit limit 32 GB less an idle OS''s 6 GB less the 6 GB kept free\)') { [void]$q15Bad.Add("$($q15[0]): text '$q15Ref'") }
     elseif (-not $q15[5] -and -not $q15[6] -and $q15Fit.Why -notlike 'full: * GB of commit free, needs *') { [void]$q15Bad.Add("$($q15[0]): the wait does not name the commit '$($q15Fit.Why)'") }
 }
 Assert-True ($q15Bad.Count -eq 0) "Q15c M1: a growable page file, foreign commit or an old probe is never refused (the wait names the commit); a fixed one is refused from its limit less an idle OS and the reserve: $(@($q15Bad | Select-Object -First 4) -join ' | ')"
