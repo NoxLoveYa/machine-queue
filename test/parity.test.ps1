@@ -471,9 +471,14 @@ $lines += "attempt: limit=$lim lost=$(Get-AttemptLost $class $mine $ranking) int
         Check 'diff engine: a changed section, a missing one and a new one are each named, the equal one is not' ((($d.Changed -join ',') -eq 'a') -and (($d.Missing -join ',') -eq 'c') -and (($d.New -join ',') -eq 'd') -and ($d.Detail[0] -match 'recorded: two' -and $d.Detail[0] -match 'now     : TWO'))
         Check 'diff engine: equal text, CRLF against LF and trailing blank lines are the same' (Test-MqSame (Compare-MqCorpus "== a ==`none`n" "== a ==`r`none`r`n`r`n"))
     }
+    # The code shows "since HH:mm:ss" in the machine's own time zone (it is read by a person). The recorded files hold that time as UTC, so they are the same wherever they are run.
+    function ConvertTo-MqUtcTimes([string]$t) {
+        $off = [TimeZoneInfo]::Local.GetUtcOffset($script:MqNow)
+        [regex]::Replace($t, '(?<=since )(\d\d:\d\d:\d\d)', { param($m) ([datetime]::ParseExact($m.Value, 'HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) - $off).ToString('HH:mm:ss') })
+    }
     foreach ($s in $sections) {
         $file = $files[$s]
-        $text = if ($sb.ContainsKey($file)) { $sb[$file].ToString() } else { '' }
+        $text = if ($sb.ContainsKey($file)) { ConvertTo-MqUtcTimes $sb[$file].ToString() } else { '' }
         if ($text -match '[^\x00-\x7F]') { Check "$s ($file): the output is ASCII" $false; continue }
         if ($text -match '(?i)[a-z]:\\users\\|\\appdata\\') { Check "$s ($file): the output holds no user path" $false; continue }
         if ($Record) {

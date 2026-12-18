@@ -1806,7 +1806,7 @@ desktop: free=True reason=[] reachable=True worktrees= room: jobs=0/1 mem=- thre
 == down-long/build ==
 capable: builder,mini,desktop
 assign: desktop
-placement: {"kind":"fallback","machine":"desktop","preferred":"mini","reason":"mini unreachable since 13:55:00, builder unreachable since 13:55:00","skipped":[{"machine":"mini","why":"unreachable"},{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
+placement: {"kind":"fallback","machine":"desktop","preferred":"mini","reason":"mini unreachable since 11:55:00, builder unreachable since 11:55:00","skipped":[{"machine":"mini","why":"unreachable"},{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
 attempt: limit=2400 lost=0 interactive=False fallback=True
 threads:  env: 
 == down-long/desktop-only ==
@@ -1818,13 +1818,13 @@ threads:  env:
 == down-long/gate ==
 capable: builder,desktop
 assign: desktop
-placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 13:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
+placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 11:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
 attempt: limit=3720 lost=0 interactive=False fallback=True
 threads:  env: 
 == down-long/portable ==
 capable: builder,mini,desktop
 assign: desktop
-placement: {"kind":"fallback","machine":"desktop","preferred":"mini","reason":"mini unreachable since 13:55:00, builder unreachable since 13:55:00","skipped":[{"machine":"mini","why":"unreachable"},{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
+placement: {"kind":"fallback","machine":"desktop","preferred":"mini","reason":"mini unreachable since 11:55:00, builder unreachable since 11:55:00","skipped":[{"machine":"mini","why":"unreachable"},{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
 attempt: limit=156 lost=0 interactive=False fallback=True
 threads:  env: 
 == down-long/prepared ==
@@ -1834,13 +1834,13 @@ why: builder=unreachable
 == down-long/release ==
 capable: builder,desktop
 assign: desktop
-placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 13:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
+placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 11:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
 attempt: limit=180 lost=0 interactive=False fallback=True
 threads:  env: 
 == down-long/script-test ==
 capable: builder,desktop
 assign: desktop
-placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 13:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
+placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 11:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
 attempt: limit=1020 lost=0 interactive=False fallback=True
 threads:  env: 
 == down-long/shell-test ==
@@ -1850,19 +1850,19 @@ why: builder=unreachable; mini=unreachable
 == down-long/stress ==
 capable: builder,desktop
 assign: desktop
-placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 13:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
+placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 11:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
 attempt: limit=1320 lost=0 interactive=False fallback=True
 threads:  env: 
 == down-long/test ==
 capable: builder,desktop
 assign: desktop
-placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 13:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
+placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 11:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
 attempt: limit=300 lost=0 interactive=False fallback=True
 threads:  env: 
 == down-long/timing ==
 capable: builder,desktop
 assign: desktop
-placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 13:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
+placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 11:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
 attempt: limit=2820 lost=0 interactive=False fallback=True
 threads:  env: 
 == down-long/unix-only ==
@@ -1872,7 +1872,7 @@ why: mini=unreachable
 == down-long/window ==
 capable: builder,desktop
 assign: desktop
-placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 13:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
+placement: {"kind":"fallback","machine":"desktop","preferred":"builder","reason":"builder unreachable since 11:55:00","skipped":[{"machine":"builder","why":"unreachable"}],"need":{"memGb":0,"exclusive":false},"room":{"jobs":0,"cap":1}}
 attempt: limit=660 lost=0 interactive=False fallback=True
 threads:  env: 
 == down-short/machines ==
