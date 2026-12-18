@@ -103,6 +103,17 @@ try {
         # test on the builder: 100..900 s passing and one 2000 s run that hit the limit = 10 runs: median 550 s (between 500 and 600), p90 = the 9th of 10 = 900 s
         $st['test|builder'].N -eq 10 -and $st['test|builder'].Median -eq 550 -and $st['test|builder'].P90 -eq 900 -and $st['gate|builder'].N -eq 2 -and $st['gate|builder'].Median -eq 1200 -and $st['gate|builder'].P90 -eq 1800 -and $st['gate|desktop'].Median -eq 1200 -and $st.Count -eq 3 -and (Get-JournalRunStats @()).Count -eq 0
     }
+    CheckTry 'run stats by kind: with the limit rules a run whose command matches a rule also counts under "<class>|<machine>|<the rule''s Match>" (a -Full gate runs for a multiple of the plain one), the class''s own entry still holds every run, the rules are kept in "@rules", and a table made without rules has neither' {
+        $mk = { param($cls, $cmd, [long]$ms) [pscustomobject]@{ kind = 'job'; class = $cls; command = $cmd; outcome = 'ok'; state = 'done'; attempts = @([pscustomobject]@{ machine = 'builder'; started = 1000; ended = (1000 + $ms); outcome = 'ok' }) } }
+        $full = '(?i)(^|\s)-Full(\s|$)'
+        $rules = @(Get-KindRules @{ Rules = @(@{ Class = 'gate'; Match = $full; Limit = 2700 }) })
+        $win = @((& $mk 'gate' 'run.ps1' 100000), (& $mk 'gate' 'run.ps1' 120000), (& $mk 'gate' 'run.ps1' 140000), (& $mk 'gate' 'run.ps1 -Full' 2500000), (& $mk 'gate' 'run.ps1 -Full' 2700000), (& $mk 'test' 'x -Full' 30000))
+        $st = Get-JournalRunStats $win $rules; $plain = Get-JournalRunStats $win
+        $k = $st["gate|builder|$full"]
+        # the class: 100, 120, 140, 2500, 2700 s = median 140, p90 = the 5th of 5 = 2700; the kind: 2500 and 2700 s = median 2600, p90 = the 2nd of 2 = 2700; the test class matches no rule (it is the gate's)
+        $st['gate|builder'].N -eq 5 -and $st['gate|builder'].Median -eq 140 -and $st['gate|builder'].P90 -eq 2700 -and $k.N -eq 2 -and $k.Median -eq 2600 -and $k.P90 -eq 2700 -and $st['test|builder'].N -eq 1 -and @($st['@rules']).Count -eq 1 -and $st['@rules'][0].Match -eq $full -and $st.Count -eq 4 -and
+            $plain.Count -eq 2 -and -not $plain.ContainsKey('@rules') -and (Get-JournalRunStats $win @()).Count -eq 2 -and (Get-JournalRunStats @() $rules).Count -eq 1
+    }
     Check 'short reasons: busy flag, unreachable, cpu, slot taken, long text cut' ((Get-ShortWhy 'busy flag (now)') -eq 'busy flag' -and (Get-ShortWhy 'unreachable: exit 255') -eq 'unreachable' -and (Get-ShortWhy 'cpu 85 % (limit 30)') -eq 'cpu 85 %' -and (Get-ShortWhy '') -eq 'slot taken' -and (Get-ShortWhy ('x' * 150)).Length -eq 100 -and (Get-ShortWhy 'full: 3 GB free, needs 6 (7 GB in use, over Free.OsIdleGb.windows 6)') -eq 'full: 3 GB free, needs 6 (7 GB in use, over Free.OsIdleGb.windows 6)')
 
     # ---- label, kind, outcome ----

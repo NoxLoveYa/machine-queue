@@ -119,7 +119,7 @@ function Get-JobMachines($cfg, $dispatcher, [string[]]$only = @(), [bool]$force 
 # From the job journal's finished jobs, cached 60 s per run; never throws: no journal = an empty table, and the ranking's `Run` stands in.
 function Get-JobRunDurations($S) {
     if ($S.DurSw -and $S.DurSw.Elapsed.TotalSeconds -lt 60) { return $S.DurTable }
-    try { $S.DurTable = Get-JournalRunStats (Select-JournalWindow (Read-JournalEntries)) } catch { $S.DurTable = @{} }
+    try { $S.DurTable = Get-JournalRunStats (Select-JournalWindow (Read-JournalEntries)) (Get-KindRules $S.Limits) } catch { $S.DurTable = @{} }
     $S.DurSw = [Diagnostics.Stopwatch]::StartNew()
     $S.DurTable
 }

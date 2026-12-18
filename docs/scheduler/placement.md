@@ -16,23 +16,31 @@ A class entry of the dispatcher is plain, `Fallback` or `Split`. The dispatcher 
   "dropped a job" all still mean alive: the job waits.
 - **`Split`**: the same, and also when every machine that could take the job is *full or held* (room, cap, an exclusive job's hold) and the estimated wait for them is over `SplitWaitMinutes`
   (60; `MQ_SPLIT_WAIT_MINUTES` overrides it). A machine that is busy-flagged, too busy on CPU, not yet probed, or running this worktree is not "full": the job waits.
-- **The wait estimate** (`Get-MachineWaitSeconds`) simulates the machine: the running jobs end after their class's p90 less the time they have run (at least 60 s; past the p90, the class limit),
-  the queued tickets ahead start in order when they fit, an exclusive job keeps everything else out. The statistics come from the job journal (`Get-RunStats`: median, p90, limit), else the
-  entry's `Run`. The shortest wait of the full machines counts; a machine that can never fit the job gives none. A placement of this kind has `kind = split`, reason `builder wait ~75 min > 60: desktop`.
+- **The wait estimate** (`Get-MachineWaitSeconds`) simulates the machine: the running jobs end after the p90 of their kind less the time they have run (at least 60 s), the queued tickets
+  ahead start in order when they fit and run for the median of their kind, an exclusive job keeps everything else out. The statistics come from the job journal (`Get-RunStats`: median, p90),
+  else the entry's `Run`. The shortest wait of the full machines counts; a machine that can never fit the job gives none. A placement of this kind has `kind = split`, reason `builder wait ~75 min > 60: desktop`.
+  - **A kind of command.** A limit rule of the `Limits` file (`Rules`, `Match` and `Limit` over 0: [limits](../transport/limits-and-usage.md)) says that a command runs for a multiple of its class's
+    usual time (a `-Full` gate). `Get-JournalRunStats` also counts a finished run that matches such a rule under `<class>|<machine>|<the rule's Match>` and keeps the rules in the table's `@rules`
+    entry; a lease and a ticket are put in the kind by their command (`Get-CommandKind`, the first rule that fires, as the limit's). A kind without history, or a command that matches no rule, uses the class's statistics.
+  - **Past the p90.** A run that has outlived the p90 of its kind has no known end (the class's limit is a stop, not an estimate; reading "limit less elapsed" made a long gate look nearly done for ever),
+    so a quarter of the time it has run is left (`Get-RemainingSeconds`): the estimate grows with the run, and a gate at 40 minutes is guessed 10 minutes from its end.
 - **Admission.** The hook `Test-DispatcherAdmission($Ticket, $Fresh)` says whether the dispatcher may take a job now: `$true` admits, a text is the reason it may not, anything else refuses.
   It is asked fresh, just BEFORE the dispatcher's admission lock is taken (a slow hook must not hold every other dispatcher up), and again just before the run; every hook has a time limit
   ([Nothing waits for ever](#nothing-waits-for-ever)). A refusal before the run gives the attempt back (`Requeue`, journal `abandoned`) and the
   ticket waits again. It guards only the Split path: `-Local` and the offline fallback ignore it. No hook admits.
 
-### Short jobs jump a held exclusive job
+### Short jobs jump a held job
 
-A ticket that fits nowhere and has waited `Jobs.HoldSeconds` (120; `MQ_HOLD_SECONDS`) **holds** its first-choice machine: later tickets are not admitted there. A non-exclusive job whose class median
-there is under `Jobs.ShortJobSeconds` (120; `MQ_SHORT_SECONDS`) still goes first when the holder is an exclusive class and the machine has room, until the jumpers have added
-`Jobs.JumpBudgetSeconds` (300) of expected run time (their p90) to the holder's wait (`lease/<machine>.jumps`, under the admission lock). A hold is made only when the ticket would fit
-an emptied machine. The jumps fill the **drain**: once the machine is empty (none of our jobs) no short job jumps a held exclusive job, so the quiet time of the duty cycle (above) is never restarted and the holder reaches its back-off. Tickets of the `First` classes go first; those that have waited the hold time go before younger ones.
+A ticket that fits nowhere and has waited `Jobs.HoldSeconds` (120; `MQ_HOLD_SECONDS`) **holds** its first-choice machine: later tickets are not admitted there. A non-exclusive job whose median
+there is under `Jobs.ShortJobSeconds` (120; `MQ_SHORT_SECONDS`; the median of its [kind](#fallback-and-split-the-dispatcher-policy) when its command matches a limit rule with history, else its class's)
+still goes first, before an exclusive holder and before a plain one (a gate or launcher class whose memory does not fit beside the running jobs: it waits for them to end, and the short jobs behind it
+would wait too), when the machine has room, until the jumpers have added `Jobs.JumpBudgetSeconds` (300) of expected run time (their p90) to the holder's wait (`lease/<machine>.jumps`, under the
+admission lock). Then the holder runs and no new short job jumps it: a holder waits at most the budget longer. An exclusive job never jumps. A hold is made only when the ticket would fit
+an emptied machine. The jumps fill the **drain**: once the machine is empty (none of our jobs) no short job jumps a held job, so the quiet time of the duty cycle (above) is never restarted and the holder reaches its back-off. Tickets of the `First` classes go first; those that have waited the hold time go before younger ones.
 
-**A holder that shares the machine** (a class that is not exclusive: a gate or launcher that runs beside other jobs) keeps no strict hold: any job, short or not, passes it when it still fits the room with
-the holder's need (and one more job) taken off it (`Test-JobBesideHolder`). The holder's room stays free, so it loses nothing; a job that would eat that room waits (`held for <class>`).
+**A holder that shares the machine** (a class that is not exclusive: a gate or launcher that runs beside other jobs) is passed by any job, short or not, that still fits the room with
+the holder's need (and one more job) taken off it (`Test-JobBesideHolder`; asked first, so such a job costs no budget). The holder's room stays free, so it loses nothing. A job that would eat that room
+waits (`held for <class>`) unless it is short and the holder's budget has room: then it jumps, as before an exclusive holder, and the jump is counted.
 
 ## Machines as the queue sees them
 

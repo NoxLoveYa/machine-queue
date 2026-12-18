@@ -113,15 +113,21 @@ function Get-JournalSplit($window, [string]$machine = '', [string]$class = '') {
 # too (a hung gate that hits the limit is exactly the one a "nearly done" guess must not hide). Infra (a drop, a preemption), stopped entries, groups and live
 # entries count for nothing: they ran no full job. P90 = the nearest rank, as -History -Needs. The wait estimate of the dispatcher's split (job-lib.ps1
 # Get-MachineWaitSeconds) reads it; a key without samples falls back to the ranking's `Run`.
-function Get-JournalRunStats($window) {
+# $Rules (optional; job-lib.ps1 Get-KindRules of the project's limit rules): a run whose command matches a rule also counts under "<class>|<machine>|<the rule's Match>" (its kind: a
+# `-Full` gate that runs for a multiple of the class's usual time), and the rules are kept in the table's '@rules' entry, so the estimate puts a running or waiting command in its kind.
+function Get-JournalRunStats($window, $Rules = $null) {
     $by = @{}
+    $rules = @($Rules | Where-Object { $_ })
     foreach ($e in @($window | Where-Object { "$($_.kind)" -ne 'group' -and "$($_.state)" -in 'done', 'failed' -and "$($_.outcome)" -in 'ok', 'failed', 'limit' })) {
         $a = @($e.attempts); if (-not $a.Count) { continue }
         $l = $a[-1]
         if (-not $l.started -or -not $l.ended -or [long]$l.ended -le [long]$l.started -or "$($l.outcome)" -notin 'ok', 'failed', 'limit') { continue }
-        $k = "$($e.class)|$($l.machine)"
-        if (-not $by.ContainsKey($k)) { $by[$k] = @() }
-        $by[$k] += [long]([long]$l.ended - [long]$l.started)
+        $keys = @("$($e.class)|$($l.machine)")
+        if ($rules.Count) { $kind = Get-CommandKind "$($e.class)" "$($e.command)" $rules; if ($kind) { $keys += "$($e.class)|$($l.machine)|$kind" } }
+        foreach ($k in $keys) {
+            if (-not $by.ContainsKey($k)) { $by[$k] = @() }
+            $by[$k] += [long]([long]$l.ended - [long]$l.started)
+        }
     }
     $out = @{}
     foreach ($k in $by.Keys) {
@@ -129,6 +135,7 @@ function Get-JournalRunStats($window) {
         $rank = [Math]::Max(1, [int][Math]::Ceiling(0.9 * $s.Count))
         $out[$k] = @{ Median = ([double](Get-JournalMedian ([long[]]$s)) / 1000.0); P90 = ([double]$s[$rank - 1] / 1000.0); N = $s.Count }
     }
+    if ($rules.Count) { $out['@rules'] = $rules }
     $out
 }
 function Format-JournalDuration([long]$ms) {
