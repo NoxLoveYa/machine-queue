@@ -1808,7 +1808,7 @@ Write-Output "TREE=$tree"; Write-Output "HEAD=$head"; Write-Output ("DIR=" + (Ge
         $q2b = Start-Ps $agentCall "stop `"$q2v`" `"$work\q12-stop-$n-b.txt`" 90" $repo @{ MQ_TEST_REPO = $repo }
         [void](Wait-Remote $q2a 120); [void](Wait-Remote $q2b 120)
         $oa = Get-Content -Raw "$work\q12-stop-$n-a.txt" -ErrorAction SilentlyContinue; $ob = Get-Content -Raw "$work\q12-stop-$n-b.txt" -ErrorAction SilentlyContinue
-        if (-not ($oa -match 'CODE=0' -and $ob -match 'CODE=0' -and $oa -match 'RC-STOPPED' -and $ob -match 'RC-STOPPED' -and (Read-File "$q2\exit") -eq '130' -and @(Get-ChildItem $q2 -Filter 'exit*').Count -eq 1 -and @(Get-ChildItem $q2 -Filter '*.tmp').Count -eq 0)) { $q2Bad++; Write-Host "  (two stops, round ${n}: a=$oa b=$ob)" }
+        if (-not ($oa -match 'CODE=0' -and $ob -match 'CODE=0' -and $oa -match 'RC-STOPPED' -and $ob -match 'RC-STOPPED' -and (Read-File "$q2\exit") -eq '130' -and @(Get-ChildItem $q2 -Filter 'exit*').Count -eq 1 -and @(Get-ChildItem $q2 -Filter '*.tmp').Count -eq 0)) { $q2Bad++; Write-Host "  (two stops, round ${n}: exit='$(Read-File "$q2\exit")' files=[$((Get-ChildItem $q2 -Force | ForEach-Object Name) -join ',')] a=$oa b=$ob)" }
     }
     Check "two stops of one dead run together (Q12t 2): both RC-STOPPED, one exit file (130), no temp file, in 3 rounds ($q2Bad bad)" ($q2Bad -eq 0)
     # (3) `stop` is written whole: a hand stop over a `stop` that stands is never seen empty by a reader polling the file meanwhile (bounded by the call)

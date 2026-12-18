@@ -141,7 +141,8 @@ function Write-Exit([string]$rd, [int]$code, [string]$infra) {
 # is 130; else the result the runner already classified (`result` = `<code>\n<infra>`; a file that does not parse is ignored); else a standing `hung`/`limit` is 124 with that
 # file's text; else 3, infrastructure, with $plainInfra. $handInfra = the reason a hand stop gives. (`result` before `limit`: the watchdog may write one after a natural exit.)
 function Close-Run([string]$rd, [string]$handInfra, [string]$plainInfra) {
-    if ((Read-Small "$rd\stop") -eq 'hand') { Write-Exit $rd 130 $handInfra; return }
+    # (`$hand` is the `stop` action's own: two hand stops of one run replace `stop` over each other, and the file is absent for an instant, which reads as a plain stop)
+    if ($hand -or (Read-Small "$rd\stop") -eq 'hand') { Write-Exit $rd 130 $handInfra; return }
     $res = @((Read-Small "$rd\result") -split "\r?\n", 2); $n = 0
     if ($res[0] -and [int]::TryParse($res[0].Trim(), [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) {
         Write-Exit $rd $n $(if ($res.Count -gt 1) { $res[1].Trim() } else { '' }); return
@@ -238,11 +239,10 @@ function Get-SubKey([string]$text) { (([Security.Cryptography.SHA1]::Create().Co
 # One git call with $text on its stdin (bytes, LF lines: a PowerShell pipe to a native program ends its lines with CR LF, and git would read the CR as part of a name), ended with what
 # it started (a hook) after $ms milliseconds. Returns its exit code, -1 when it was ended.
 function Invoke-GitBounded([string[]]$a, [string]$text, [int]$ms) {
-    $git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
-    $psi = New-Object Diagnostics.ProcessStartInfo $git.Source, (($a | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_.Replace('"', '\"') + '"' } else { $_ } }) -join ' ')
+    $psi = New-Object Diagnostics.ProcessStartInfo (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source, (($a | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_.Replace('"', '\"') + '"' } else { $_ } }) -join ' ')
     $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
     # a UTF-8 console code page would put a BOM in front of what git reads: the encoding is changed only when it has a preamble, and put back after the start (as Start-ProcessPlainStdin does)
-    $u = New-Object Text.UTF8Encoding $false
+    $u = New-Object Text.UTF8Encoding      # (no argument: no BOM)
     try { $c = [Console]::InputEncoding; if ($c.GetPreamble()) { [Console]::InputEncoding = $u; $ie = $c } } catch { }
     try { $p = [Diagnostics.Process]::Start($psi) } finally { if ($ie) { [Console]::InputEncoding = $ie } }
     $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
