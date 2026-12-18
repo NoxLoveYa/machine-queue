@@ -114,7 +114,9 @@ function Get-JournalSplit($window, [string]$machine = '', [string]$class = '') {
 # entries count for nothing: they ran no full job. P90 = the nearest rank, as -History -Needs. The wait estimate of the dispatcher's split (job-lib.ps1
 # Get-MachineWaitSeconds) reads it; a key without samples falls back to the ranking's `Run`.
 # $Rules (optional; job-lib.ps1 Get-KindRules of the project's limit rules): a run whose command matches a rule also counts under "<class>|<machine>|<the rule's Match>" (its kind: a
-# `-Full` gate that runs for a multiple of the class's usual time), and the rules are kept in the table's '@rules' entry, so the estimate puts a running or waiting command in its kind.
+# `-Full` gate that runs for a multiple of the class's usual time), a run that matches none under "<class>|<machine>|" (the plain runs: the class's own entry holds all of them, the
+# kind's long ones too), and the rules are kept in the table's '@rules' entry, so the estimate puts a running or waiting command in its kind. An entry's `cmdKind` (the kind of a command
+# the entry's text cut short, New-JournalEntry) is the kind when present.
 function Get-JournalRunStats($window, $Rules = $null) {
     $by = @{}
     $rules = @($Rules | Where-Object { $_ })
@@ -123,7 +125,11 @@ function Get-JournalRunStats($window, $Rules = $null) {
         $l = $a[-1]
         if (-not $l.started -or -not $l.ended -or [long]$l.ended -le [long]$l.started -or "$($l.outcome)" -notin 'ok', 'failed', 'limit') { continue }
         $keys = @("$($e.class)|$($l.machine)")
-        if ($rules.Count) { $kind = Get-CommandKind "$($e.class)" "$($e.command)" $rules; if ($kind) { $keys += "$($e.class)|$($l.machine)|$kind" } }
+        if ($rules.Count) {
+            # the kind: the entry's own (New-JournalEntry classifies the whole command, the stored text is cut), else the rules' reading of the command; a run of no kind counts under "<class>|<machine>|"
+            $kind = if ($e.PSObject.Properties['cmdKind']) { "$($e.cmdKind)" } else { Get-CommandKind "$($e.class)" "$($e.command)" $rules }
+            $keys += "$($e.class)|$($l.machine)|$kind"
+        }
         foreach ($k in $keys) {
             if (-not $by.ContainsKey($k)) { $by[$k] = @() }
             $by[$k] += [long]([long]$l.ended - [long]$l.started)

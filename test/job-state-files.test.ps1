@@ -137,10 +137,11 @@ CheckTry 'F2 reachable: Test-MachineReachable on a probe whose Time or DownSince
 CheckTry 'F2 jumps: a jumps file whose seconds is no number (or negative) is no account (the jumps start over); a good one is read; Add-Jumps over a bad one starts at the new seconds' {
     $d = New-Dir 'jumps'; $jf = Join-Path $d 'lease\builder.jumps'
     $r = @()
-    foreach ($txt in '{"id":"a","seconds":"lots"}', '{"id":"a","seconds":-5}', '{"id":"a","seconds":1e999}', '{"id":"a"}') { [IO.File]::WriteAllText($jf, $txt); $r += ($null -eq (Read-Jumps $d 'builder')) }
+    foreach ($txt in '{"id":"a","seconds":"lots"}', '{"id":"a","seconds":-5}', '{"id":"a","seconds":1e999}', '{"id":"a"}', '{"accounts":{"a":"lots"}}', '{"accounts":{"a":-5,"b":1e999}}', '{"accounts":"x"}', '{"accounts":{}}') { [IO.File]::WriteAllText($jf, $txt); $r += ($null -eq (Read-Jumps $d 'builder')) }
     [IO.File]::WriteAllText($jf, '{"id":"a","seconds":"lots"}'); Add-Jumps $d 'builder' 'a' 40
     $good = Read-Jumps $d 'builder'
-    @($r | Where-Object { -not $_ }).Count -eq 0 -and $good.Id -eq 'a' -and $good.Seconds -eq 40
+    [IO.File]::WriteAllText($jf, '{"accounts":{"a":"lots","b":30}}'); $part = Read-Jumps $d 'builder'
+    @($r | Where-Object { -not $_ }).Count -eq 0 -and $good.Count -eq 1 -and $good['a'] -eq 40 -and $part.Count -eq 1 -and $part['b'] -eq 30
 }
 CheckTry 'F2 stop marker: a marker whose time is text or has 20 digits is no stop (the lease keeps its normal end)' {
     $d = New-Dir 'stopbad'; New-Item -ItemType Directory -Force (Join-Path $d 'stopnow') | Out-Null

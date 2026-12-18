@@ -1201,7 +1201,7 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
         $u = $null; if ($learn.Live -and -not $excl -and $rid -and $adm -le $probeStart -and $runById.ContainsKey($rid)) { $u = $runById[$rid] }
         # a first run shrinks only after max(RampSeconds, 0.8 x its class's median run on this machine): the class is the lease's, none = the ramp alone
         $learnedL = ("$(Get-MachineProp $l 'from')" -eq 'history'); $after = 0.0
-        if ($u -and -not $learnedL -and $cls) { $after = 0.8 * [double](Get-RunStats $cls "$(Get-MachineProp $m 'Name')" $Ranking $Durations).Median }
+        if ($u -and -not $learnedL -and $cls) { $after = 0.8 * [double](Get-RunStats $cls "$(Get-MachineProp $m 'Name')" $Ranking $Durations (Get-DurationsKind $Durations $cls "$(Get-MachineProp $l 'command')")).Median }
         $eff = Get-EffectiveReservation $memN $thrN $u $learnedL $Ranking $after
         [pscustomobject]@{
             Mem = $memN; Thr = $thrN; Grant = $grantN; EffMem = $eff.Mem; EffThr = $eff.Thr; U = $u; RunId = $rid; Learned = $learnedL; Known = (Test-NeedKnown (Get-MachineProp $l 'from') (Get-MachineProp $l 'runs'))
@@ -1712,10 +1712,10 @@ function Test-JobBesideHolder($need, $room, $holder, $m, $Ranking) {
 }
 # May a SHORT job go onto machine state $s although it is held for $holder (@{ Id; Class })? A job that has waited holds a machine, and with several
 # jobs queued the holds chain, so a 30 s job waited behind all of them (behind exclusive gates, and behind a plain gate whose memory does not fit beside the running ones). So when the
-# machine has room (the caller's fit test follows), a non-exclusive job whose median there is under Jobs.ShortJobSeconds (120; its kind's, when its command matches a limit rule with
-# history: a `-Full` run is no short job of a short class) goes first, never an exclusive class, before a holder of either kind, only while a job of ours is still on the machine
+# machine has room (the caller's fit test follows), a non-exclusive job whose median there is under Jobs.ShortJobSeconds (120; a command that matches a limit rule is never short: a `-Full` run
+# is no short job of a short class, with history or none) goes first, never an exclusive class, before a holder of either kind, only while a job of ours is still on the machine
 # (the drain: never into its empty quiet time), and only while the jumpers have added less than Jobs.JumpBudgetSeconds (300) of expected run time (their p90, not the
-# median) to the holder's wait (`$s.Jumps` = @{ Id; Seconds }, the queue's lease\<machine>.jumps file, counted for this holder only): then the holder runs and no new
+# median) to the holder's wait (`$s.Jumps` = @{ <holder id> = seconds }, the queue's lease\<machine>.jumps file, counted for this holder only): then the holder runs and no new
 # short job jumps it, so a holder waits at most the budget longer. Pure.
 # @{ Allowed; Seconds (this job's p90: what it adds to the holder's wait); Total (the holder's jump seconds with this job) }.
 function Test-ShortJobMayJump([string]$class, $s, $holder, $Ranking, $Durations = $null, $ticket = $null) {
@@ -1735,13 +1735,15 @@ function Test-ShortJobMayJump([string]$class, $s, $holder, $Ranking, $Durations 
     if ($Ranking.Jobs) { $short = ConvertTo-NumberOrDefault $Ranking.Jobs.ShortJobSeconds 120.0 }
     if ("$env:MQ_SHORT_SECONDS" -match '^\d+(\.\d+)?$') { $short = [double]$env:MQ_SHORT_SECONDS }      # (the self test's knob: 0 = no job is short, the strict hold)
     if ($Ranking.Jobs) { $budget = ConvertTo-NumberOrDefault $Ranking.Jobs.JumpBudgetSeconds 300.0 }
-    $kind = Get-DurationsKind $Durations $class (Get-Field $ticket 'Command')
-    $stats = Get-RunStats $class "$($s.Name)" $Ranking $Durations $kind
+    # a command that a limit rule sets apart (a `-Full` run of a short class) is a long job whatever its history says: with none, or one fast failure, the class's or the failure's numbers
+    # would read short, and every such run would delay the holder by a whole run
+    if (Get-DurationsKind $Durations $class (Get-Field $ticket 'Command')) { return $no }
+    $stats = Get-RunStats $class "$($s.Name)" $Ranking $Durations
     if ([double]$stats.Median -ge $short) { return $no }
     # the budget counts the jumper's p90 (a slow run of a usually short job delays the holder by that, not by its median)
     $cost = [double]$stats.P90
     $used = 0.0
-    if ($s.PSObject.Properties['Jumps'] -and $s.Jumps -and "$($s.Jumps.Id)" -eq "$($holder.Id)") { $used = [double]$s.Jumps.Seconds }
+    if ($s.PSObject.Properties['Jumps'] -and $s.Jumps -is [Collections.IDictionary] -and $s.Jumps.Contains("$($holder.Id)")) { $used = [double]$s.Jumps["$($holder.Id)"] }
     if ($used + $cost -gt $budget + 1e-9) { return $no }
     @{ Allowed = $true; Seconds = $cost; Total = ($used + $cost) }
 }
@@ -1785,11 +1787,13 @@ function Get-ExpectedRunSeconds([string]$class, [string]$machine, $Ranking, $Dur
 # the class there, the ones that failed or hit the time limit as well as the passing ones: a failure is a run too, and a slow gate that fails is still a gate that took
 # its time) or a plain number (the median and the p90 both: tests). $kind (Get-CommandKind: the limit rule a command matches, '' = none): the table's "<class>|<machine>|<kind>"
 # entry first, so a command that a limit rule sets apart (a `-Full` gate) is not judged by the class's usual, much shorter run; no entry of the kind: the class's.
+# A command of no kind ('') in a table made with rules is judged by "<class>|<machine>|" first (the runs that matched no rule: the class's own entry also holds the kind's long runs), then the class's.
 # No history: the ranking's `Run` for both, else 300.
 function Get-RunStats([string]$class, [string]$machine, $Ranking, $Durations = $null, [string]$kind = '') {
     $med = $null; $p90 = $null
     if ($Durations) {
-        foreach ($k in @($(if ($kind) { "$class|$machine|$kind" }), "$class|$machine")) {
+        $first = if ($kind) { "$class|$machine|$kind" } elseif ($Durations.ContainsKey('@rules')) { "$class|$machine|" } else { $null }
+        foreach ($k in @($first, "$class|$machine")) {
             if (-not $k -or -not $Durations.ContainsKey($k)) { continue }
             $v = $Durations[$k]
             if ($v -is [Collections.IDictionary]) { $med = ConvertTo-OptionalNumber $v['Median']; $p90 = ConvertTo-OptionalNumber $v['P90'] } else { $med = ConvertTo-OptionalNumber $v; $p90 = $med }
@@ -1830,16 +1834,18 @@ function Get-DurationsKind($Durations, [string]$class, $Command) {
     if (-not $Durations -or -not $Durations.ContainsKey('@rules')) { return '' }
     Get-CommandKind $class $Command $Durations['@rules']
 }
-# Seconds a RUNNING job still has: its p90 less the time it has run (at least 60 s: it is still running). Past its p90 it is slower than nine in ten of its kind and nothing says when it
-# ends (the class's time limit is a stop, not an estimate: the one that stops a command a limit rule raised is not known here, and "limit less elapsed" read 60 s for ever once the run
-# neared the class's limit, so a long gate looked nearly done), so a quarter of the time it has run is left: the estimate grows with the run and never reads "almost over".
-function Get-RemainingSeconds($stats, [double]$elapsed) {
-    if ($elapsed -le [double]$stats.P90) { return [Math]::Max(60.0, [double]$stats.P90 - $elapsed) }
-    [Math]::Max(60.0, 0.25 * $elapsed)
+# Seconds a RUNNING job still has: max(60, p90 - elapsed, a quarter of the time it has run). Past its p90 it is slower than nine in ten of its kind and nothing says when it
+# ends, so a quarter of the time it has run is left: the estimate grows with the run and never reads "almost over" (and it has no step at the p90: the p90's remainder and the quarter meet
+# there). $limit (the attempt's time limit, a lease's `limit`; 0 = not known): the run stops at it, so no more than `limit - elapsed` is left (at least 60 s), else a run far past its p90
+# near its limit would be counted for a quarter of its age, and an old lease or a clock step would read as hours.
+function Get-RemainingSeconds($stats, [double]$elapsed, [double]$limit = 0) {
+    $left = [Math]::Max([double]$stats.P90 - $elapsed, 0.25 * $elapsed)
+    if ($limit -gt $elapsed) { $left = [Math]::Min($left, $limit - $elapsed) }
+    [Math]::Max(60.0, $left)
 }
 # Seconds until $ticket could be admitted on machine state $s: a small simulation of the machine. Running: its leases ($s.Leases: class, command, admitted), each with its
 # remaining time (Get-RemainingSeconds: the p90 of its KIND there (the class's, when the command matches no limit rule or the kind has no history) less the time it has run, at
-# least 60 s; past the p90 a quarter of the time it has run); a room that shows jobs no lease explains (other sessions') counts them as half a run of the ticket's class. A waiting
+# least 60 s; past the p90 a quarter of the time it has run, within the lease's time limit); a room that shows jobs no lease explains (other sessions') counts them as half a run of the ticket's class. A waiting
 # ticket that starts runs for the median of its kind. Queue: the tickets $ahead (the waiting ones
 # before it that would take this machine) in order, then $ticket. Only QUEUED tickets count: a gate nobody has started yet is invisible to the estimate.
 # Each start needs the job to FIT the room that is left (Test-JobFits: memory, threads, cap, and the exclusive classes need the empty machine and keep everything
@@ -1876,7 +1882,8 @@ function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durati
         $ln = & $needOf $cls
         $lm = ConvertTo-BoundedNumber (Get-MachineProp $l 'memGb') 0 1e6; $lt = ConvertTo-BoundedNumber (Get-MachineProp $l 'threads') 0 4096; $lx = Get-MachineProp $l 'exclusive'
         $need = @{ MemGb = $(if ($null -ne $lm) { $lm } else { $ln.MemGb }); Threads = $(if ($null -ne $lt) { [int]$lt } else { $ln.Threads }); Exclusive = $(if ($null -ne $lx) { [bool]$lx } else { [bool]$ln.Exclusive }); Whole = [bool]$ln.Whole }
-        [void]$run.Add(@{ End = (Get-RemainingSeconds (& $statsOf $cls "$(Get-MachineProp $l 'command')") $el); Need = $need })
+        $ll = ConvertTo-BoundedNumber (Get-MachineProp $l 'limit') 0 1e9
+        [void]$run.Add(@{ End = (Get-RemainingSeconds (& $statsOf $cls "$(Get-MachineProp $l 'command')") $el $(if ($null -ne $ll) { [double]$ll } else { 0.0 })); Need = $need })
     }
     # A gate that comes from what the machine does (a CPU over CpuFullPct in two probes, macOS memory pressure; Test-RoomForeignGate) holds every start while it lasts. With none of
     # our leases there nothing of ours can end it: the wait is infinite (the dispatcher may take the job). With ours, the CPU or the pressure may be theirs, so the clock starts
@@ -2024,7 +2031,7 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
         $cs = [pscustomobject]@{ Name = $_.Name; Free = $_.Free; FreeSlots = [int]$_.FreeSlots; Reachable = $(if ($null -eq $_.PSObject.Properties['Reachable']) { $true } else { [bool]$_.Reachable })
             Machine = $(if ($_.PSObject.Properties['Machine']) { $_.Machine } else { $null }); Room = $room; Worktrees = New-Object Collections.ArrayList(, @($_.Worktrees))
             DispatcherHold = $(if ($_.PSObject.Properties['DispatcherHold']) { "$($_.DispatcherHold)" } else { '' })
-            Jumps = $(if ($_.PSObject.Properties['Jumps'] -and $_.Jumps) { @{ Id = "$($_.Jumps.Id)"; Seconds = [double]$_.Jumps.Seconds } } else { $null })
+            Jumps = $(if ($_.PSObject.Properties['Jumps'] -and $_.Jumps -is [Collections.IDictionary]) { $jc = @{}; foreach ($jk in $_.Jumps.Keys) { $jc["$jk"] = [double]$_.Jumps[$jk] }; $jc } else { $null })
             Leases = New-Object Collections.ArrayList(, @($(if ($_.PSObject.Properties['Leases'] -and $_.Leases) { @($_.Leases) } else { @() }))) }
         if ($_.PSObject.Properties['Rustc']) { $cs | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($_.Rustc)" }      # (the probe's toolchain: Get-TicketToolchainRefusal)
         if ($_.PSObject.Properties['Toolchains']) { $cs | Add-Member -NotePropertyName Toolchains -NotePropertyValue $_.Toolchains }
@@ -2091,7 +2098,7 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
         if ($name) {
             $s = $copy | Where-Object { $_.Name -eq $name }
             # a short job that went first on a machine held for a gate: the jump counts against the holder's budget (the next ticket of this round sees it)
-            if ($w.ContainsKey('_jump')) { $jp = $w['_jump']; $jumped["$($t.Id)"] = $jp; $s.Jumps = @{ Id = "$($jp.Holder)"; Seconds = [double]$jp.Total } }
+            if ($w.ContainsKey('_jump')) { $jp = $w['_jump']; $jumped["$($t.Id)"] = $jp; if ($s.Jumps -isnot [Collections.IDictionary]) { $s.Jumps = @{} }; $s.Jumps["$($jp.Holder)"] = [double]$jp.Total }
             $s.FreeSlots--
             # the worktree's shared folder is taken by a shared class only: a per-run job has a folder of its own (Test-WorktreeTaken)
             if ((Get-ClassCheckout "$($t.Class)" $s.Name $Ranking) -eq 'shared') { [void]$s.Worktrees.Add("$($t.Worktree)") }

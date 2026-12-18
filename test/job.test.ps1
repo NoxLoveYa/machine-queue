@@ -910,7 +910,7 @@ CheckTry 'split: the wait limit is the Dispatcher''s SplitWaitMinutes (60), MQ_S
 # ---- run statistics (the p90), short jobs before a held exclusive job, a heavy run on a machine ----
 # The machine mini, with a Heavy key: a long analysis there reserves 16 GB and 4 threads.
 $miniHv = $miniM | Select-Object *; $miniHv | Add-Member -NotePropertyName Heavy -NotePropertyValue @{ MemGb = 16; Threads = 4 } -Force
-CheckTry 'estimate: a gate at elapsed 29 min with a p90 of 25 min is NOT nearly done: past the p90 a quarter of its age is left (7.25 min), not 60 s; before the p90 the p90 counts, not the median' {
+CheckTry 'estimate: a gate at elapsed 29 min with a p90 of 25 min is NOT nearly done: past the p90 a quarter of its age is left (7.25 min), not 60 s; before the p90 the larger of the p90''s remainder and a quarter of its age counts (22 min in: 5.5 min), not the median' {
     $gl = & $leaseOf 12 16 ($T0 - 29 * 60 * $S10) $true 'gate'
     $st = & $stateOf $bldM (& $probeAt 28) @($gl)
     $d = @{ 'gate|builder' = @{ Median = 1200; P90 = 1500 } }
@@ -918,14 +918,15 @@ CheckTry 'estimate: a gate at elapsed 29 min with a p90 of 25 min is NOT nearly 
     $gl2 = & $leaseOf 12 16 ($T0 - 22 * 60 * $S10) $true 'gate'
     $before = Get-MachineWaitSeconds (& $tkAt 'a' 0 'A') (& $stateOf $bldM (& $probeAt 28) @($gl2)) @() $ranking $d (& $nowAt 0)
     $stt = Get-RunStats 'gate' 'builder' $ranking $d; $none = Get-RunStats 'gate' 'builder' $ranking @{}
-    [Math]::Abs($past - 435) -lt 1 -and [Math]::Abs($before - 180) -lt 1 -and $stt.Median -eq 1200 -and $stt.P90 -eq 1500 -and $none.Median -eq 1200 -and $none.P90 -eq 1200 -and (Get-RemainingSeconds $stt 1740) -eq 435 -and (Get-RemainingSeconds $stt 99999) -eq 24999.75
+    [Math]::Abs($past - 435) -lt 1 -and [Math]::Abs($before - 330) -lt 1 -and $stt.Median -eq 1200 -and $stt.P90 -eq 1500 -and $none.Median -eq 1200 -and $none.P90 -eq 1200 -and (Get-RemainingSeconds $stt 1740) -eq 435 -and (Get-RemainingSeconds $stt 99999) -eq 24999.75
 }
 # ---- a kind of command (a limit rule): the wait estimate and the short-job rule read the kind's own history ----
 # `gate` here has a Run of 600, a plain gate runs 120 s, and a `-Full` gate (the limit rule's kind) 2,000 s. A class's statistics alone judged every gate by the plain one.
 $rkKind = @{} + $ranking; $rkKind.Classes = @{} + $ranking.Classes
 $rkKind.Classes['gate'] = @{ builder = @{ Run = 600; Sync = 3; Cold = 700 }; desktop = @{ Run = 600; Sync = 0; Split = $true } }
 $fullRule = '(?i)(^|\s)-Full(\s|$)'
-$kindDur = @{ 'gate|builder' = @{ Median = 120; P90 = 300 }; "gate|builder|$fullRule" = @{ Median = 2000; P90 = 2000 }; '@rules' = @(@{ Class = 'gate'; Match = $fullRule }) }
+# (as Get-JournalRunStats makes it from plain runs of 100, 120 and 300 s and one -Full run of 2,000 s: the class's own entry holds all four runs, the plain runs are under "<class>|<machine>|")
+$kindDur = @{ 'gate|builder' = @{ Median = 210; P90 = 2000 }; 'gate|builder|' = @{ Median = 120; P90 = 300 }; "gate|builder|$fullRule" = @{ Median = 2000; P90 = 2000 }; '@rules' = @(@{ Class = 'gate'; Match = $fullRule }) }
 $withCmd = { param($o, $cmd) $o | Add-Member -NotePropertyName Command -NotePropertyValue $cmd -Force -PassThru }
 $fullGate = { param($id, [double]$sec) & $withCmd (& $tkAt $id $sec "W$id" 'gate') 'run.ps1 -Full' }
 # the builder with one running gate (exclusive, as the class is) $elapsed seconds into its run
@@ -939,16 +940,42 @@ CheckTry 'kind: a -Full gate 1,500 s into a 2,000 s kind (the class: Run 600, a 
 }
 CheckTry 'kind: a plain gate (no -Full) and a -Full gate with no history of its kind are judged by the class''s statistics (the plain p90 300 s: 1,500 s in is past it, a quarter of 1,500 = 375 s); the kind''s own entry wins when there is one' {
     $plain = Get-MachineWaitSeconds (& $tkAt 'w' 2 'W') (& $gateRun 1500 'run.ps1') @() $rkKind $kindDur (& $nowAt 0)
-    $noKind = @{ 'gate|builder' = @{ Median = 120; P90 = 300 }; '@rules' = $kindDur['@rules'] }
+    # (no -Full run in the history: the class's entry and the plain entry hold the same runs)
+    $noKind = @{ 'gate|builder' = @{ Median = 120; P90 = 300 }; 'gate|builder|' = @{ Median = 120; P90 = 300 }; '@rules' = $kindDur['@rules'] }
     $nohist = Get-MachineWaitSeconds (& $tkAt 'w' 2 'W') (& $gateRun 1500) @() $rkKind $noKind (& $nowAt 0)
     $s1 = Get-RunStats 'gate' 'builder' $rkKind $kindDur $fullRule; $s2 = Get-RunStats 'gate' 'builder' $rkKind $kindDur ''; $s3 = Get-RunStats 'gate' 'builder' $rkKind $kindDur 'other'; $s4 = Get-RunStats 'gate' 'builder' $rkKind @{} $fullRule
-    [Math]::Abs($plain - 375) -lt 1 -and [Math]::Abs($nohist - 375) -lt 1 -and $s1.Median -eq 2000 -and $s1.P90 -eq 2000 -and $s2.Median -eq 120 -and $s2.P90 -eq 300 -and $s3.Median -eq 120 -and $s4.Median -eq 600
+    $s5 = Get-RunStats 'gate' 'builder' $rkKind @{ 'gate|builder' = @{ Median = 210; P90 = 2000 } } ''
+    [Math]::Abs($plain - 375) -lt 1 -and [Math]::Abs($nohist - 375) -lt 1 -and $s1.Median -eq 2000 -and $s1.P90 -eq 2000 -and $s2.Median -eq 120 -and $s2.P90 -eq 300 -and $s3.Median -eq 210 -and $s3.P90 -eq 2000 -and $s4.Median -eq 600 -and $s5.Median -eq 210
+}
+CheckTry 'M1: a running plain gate (200 s in) with a -Full gate ahead of the ticket is judged by the plain runs (p90 140 s: 60 s left), not by the class entry that also holds the -Full runs (p90 2,700 s: 2,500 s left): the wait is 60 + 2,600 s and the job stays on the builder' {
+    # (the table Get-JournalRunStats makes from plain runs of 100, 120 and 140 s and -Full runs of 2,500 and 2,700 s)
+    $dM = @{ 'gate|builder' = @{ Median = 140; P90 = 2700 }; 'gate|builder|' = @{ Median = 120; P90 = 140 }; "gate|builder|$fullRule" = @{ Median = 2600; P90 = 2700 }; '@rules' = $kindDur['@rules'] }
+    $w = Get-MachineWaitSeconds (& $tkAt 'w' 2 'W') (& $gateRun 200 'run.ps1') @((& $fullGate 'g1' 0)) $rkKind $dM (& $nowAt 0)
+    $a = Get-Assignments @((& $fullGate 'g1' 0), (& $tkAt 'w' 2 'W')) @((& $gateRun 200 'run.ps1'), $deskFree) $rkKind $null (& $nowAt 0) $dM
+    Write-Host "     plain gate in, -Full ahead: wait $w s, w -> '$($a.Assign['w'])' split '$($a.Why['w']['_split'])'"
+    [Math]::Abs($w - 2660) -lt 2 -and $a.Assign['w'] -ne 'desktop' -and -not $a.Why['w'].ContainsKey('_split')
 }
 CheckTry 'kind: a run past the p90 of its kind is not nearly done: at 2,300 s of a 2,000 s p90 a quarter of its age (575 s) is left, and it grows with the run (3,200 s: 800 s), not 60 s as when only the class''s limit (1,920 s) bounded it; before the p90 the p90 counts' {
     $at = { param($el) Get-MachineWaitSeconds (& $tkAt 'w' 2 'W') (& $gateRun $el) @() $rkKind $kindDur (& $nowAt 0) }
     $a = & $at 2300; $b = & $at 3200; $c = & $at 1500
     $s = @{ Median = 2000.0; P90 = 2000.0 }
-    [Math]::Abs($a - 575) -lt 1 -and [Math]::Abs($b - 800) -lt 1 -and [Math]::Abs($c - 500) -lt 1 -and (Get-RemainingSeconds $s 2000) -eq 60 -and (Get-RemainingSeconds @{ P90 = 30.0 } 20) -eq 60 -and (Get-RemainingSeconds $s 100000) -eq 25000
+    [Math]::Abs($a - 575) -lt 1 -and [Math]::Abs($b - 800) -lt 1 -and [Math]::Abs($c - 500) -lt 1 -and (Get-RemainingSeconds $s 2000) -eq 500 -and (Get-RemainingSeconds @{ P90 = 30.0 } 20) -eq 60 -and (Get-RemainingSeconds $s 100000) -eq 25000
+}
+CheckTry 'N1: the estimate of a running job has no step at the p90 (60 s at 1,499 s and 375 s at 1,501 s of a 1,500 s p90 before): max(60, p90 - age, a quarter of the age); it never falls once past 0.8 x the p90' {
+    $s = @{ Median = 1200.0; P90 = 1500.0 }
+    $a = Get-RemainingSeconds $s 1499; $b = Get-RemainingSeconds $s 1501
+    $prev = 0.0; $mono = $true
+    for ($el = 1200; $el -le 20000; $el += 7) { $v = Get-RemainingSeconds $s $el; if ($v -lt $prev - 1e-9) { $mono = $false }; $prev = $v }
+    [Math]::Abs($a - $b) -lt 2 -and $a -ge 374 -and $mono
+}
+CheckTry 'L1: past its p90 a run is counted for a quarter of its age only up to its time limit: p90 1,500 s, 3,700 s in, limit 3,720 s: 60 s (not 925 s); a lease''s `limit` reaches the wait estimate; no limit or a spent one (the run is past it): the quarter' {
+    $s = @{ Median = 1200.0; P90 = 1500.0 }
+    $l = & $leaseOf 12 16 ($T0 - 3700 * $S10) $true 'gate'; $l | Add-Member -NotePropertyName limit -NotePropertyValue 3720
+    $lNo = & $leaseOf 12 16 ($T0 - 3700 * $S10) $true 'gate'
+    $d = @{ 'gate|builder' = $s }
+    $w1 = Get-MachineWaitSeconds (& $tkAt 'a' 0 'A') (& $stateOf $bldM (& $probeAt 28) @($l)) @() $ranking $d (& $nowAt 0)
+    $w2 = Get-MachineWaitSeconds (& $tkAt 'a' 0 'A') (& $stateOf $bldM (& $probeAt 28) @($lNo)) @() $ranking $d (& $nowAt 0)
+    (Get-RemainingSeconds $s 3700 3720) -eq 60 -and (Get-RemainingSeconds $s 3700 4000) -eq 300 -and (Get-RemainingSeconds $s 3700 0) -eq 925 -and (Get-RemainingSeconds $s 3700 3000) -eq 925 -and [Math]::Abs($w1 - 60) -lt 1 -and [Math]::Abs($w2 - 925) -lt 1
 }
 CheckTry 'kind: Get-KindRules keeps the rules that give a limit (a Match and a Limit over 0, the class when the rule has one), Get-CommandKind names the first one that fires for the class and the command words, and a Match that is no regular expression fires nowhere' {
     $rules = @(Get-KindRules @{ Rules = @(@{ Class = 'gate'; Match = '-Full'; Limit = 2700 }, @{ Match = 'zero'; Limit = 0 }, @{ Match = 'x'; Limit = 'text' }, @{ Limit = 5 }, 'junk', @{ Match = 'bad('; Limit = 5 }, @{ Match = 'any'; Limit = 9 }) })
@@ -967,7 +994,7 @@ CheckTry 'jump (held plain job): a launch class that needs 20 GB (19 GB free bes
     $dj = @{ 'script-test|builder' = 100 }
     $tks = @((& $tkAt 'L' 0 'WL' 'launch')) + @(1..2 | ForEach-Object { & $tkAt "s$_" (100 + $_) "WS$_" 'script-test' })
     $r = Get-Assignments $tks @((& $bldHeld), $deskFree) $rkJ $null (& $nowAt 130) $dj
-    $q = Get-Assignments $tks @((& $bldHeld @{ Id = 'L'; Seconds = 200.0 }), $deskFree) $rkJ $null (& $nowAt 130) $dj
+    $q = Get-Assignments $tks @((& $bldHeld @{ L = 200.0 }), $deskFree) $rkJ $null (& $nowAt 130) $dj
     Write-Host "     held launch: why '$($r.Why['s1']['builder'])' / assigned $((@('s1', 's2') | ForEach-Object { "$_=$($r.Assign[$_])" }) -join ' ') / jumped $($r.Jumped['s1'].Total),$($r.Jumped['s2'].Total) / with 200 s used: $($q.Assign['s1']),$($q.Assign['s2']) '$($q.Why['s2']['builder'])'"
     $r.Hold['builder'].Id -eq 'L' -and -not $r.Assign.ContainsKey('L') -and $r.Assign['s1'] -eq 'builder' -and $r.Assign['s2'] -eq 'builder' -and $r.Jumped['s1'].Holder -eq 'L' -and $r.Jumped['s1'].Total -eq 100 -and $r.Jumped['s2'].Total -eq 200 -and
         $q.Hold['builder'].Id -eq 'L' -and $q.Assign['s1'] -eq 'builder' -and $q.Jumped['s1'].Total -eq 300 -and -not $q.Assign.ContainsKey('s2') -and $q.Why['s2']['builder'] -eq 'held for launch'
@@ -975,9 +1002,10 @@ CheckTry 'jump (held plain job): a launch class that needs 20 GB (19 GB free bes
 CheckTry 'jump (held plain job): the budget counts for this holder only (270 s used + 100 s does not jump, 200 s + 100 s does, the account of ANOTHER holder does not count); a job whose kind is long, an exclusive class and MQ_SHORT_SECONDS 0 never jump' {
     $dj = @{ 'script-test|builder' = 100 }
     $tks = @((& $tkAt 'L' 0 'WL' 'launch'), (& $tkAt 's1' 100 'WS1' 'script-test'))
-    $a = Get-Assignments $tks @((& $bldHeld @{ Id = 'L'; Seconds = 200.0 }), $deskFree) $rkJ $null (& $nowAt 130) $dj
-    $b = Get-Assignments $tks @((& $bldHeld @{ Id = 'L'; Seconds = 270.0 }), $deskFree) $rkJ $null (& $nowAt 130) $dj
-    $c = Get-Assignments $tks @((& $bldHeld @{ Id = 'other'; Seconds = 290.0 }), $deskFree) $rkJ $null (& $nowAt 130) $dj
+    $a = Get-Assignments $tks @((& $bldHeld @{ L = 200.0 }), $deskFree) $rkJ $null (& $nowAt 130) $dj
+    $b = Get-Assignments $tks @((& $bldHeld @{ L = 270.0 }), $deskFree) $rkJ $null (& $nowAt 130) $dj
+    $c = Get-Assignments $tks @((& $bldHeld @{ other = 290.0 }), $deskFree) $rkJ $null (& $nowAt 130) $dj
+    $e = Get-Assignments $tks @((& $bldHeld @{ other = 290.0; L = 200.0 }), $deskFree) $rkJ $null (& $nowAt 130) $dj
     $st = & $bldHeld; $holder = @{ Id = 'L'; Class = 'launch' }
     $dk = @{ 'script-test|builder' = 100; "script-test|builder|$fullRule" = 500; '@rules' = @(@{ Match = $fullRule }) }
     $long = Test-ShortJobMayJump 'script-test' $st $holder $rkJ $dk (& $withCmd (& $tkAt 'f' 100 'WF' 'script-test') 'x -Full')
@@ -985,8 +1013,22 @@ CheckTry 'jump (held plain job): the budget counts for this holder only (270 s u
     $ex = Test-ShortJobMayJump 'gate' $st $holder $rkJ @{ 'gate|builder' = 30 }
     $saved = $env:MQ_SHORT_SECONDS
     try { $env:MQ_SHORT_SECONDS = '0'; $zero = Test-ShortJobMayJump 'script-test' $st $holder $rkJ $dk } finally { if ($null -eq $saved) { Remove-Item Env:MQ_SHORT_SECONDS -ErrorAction SilentlyContinue } else { $env:MQ_SHORT_SECONDS = $saved } }
-    $a.Assign['s1'] -eq 'builder' -and $a.Jumped['s1'].Total -eq 300 -and -not $b.Assign.ContainsKey('s1') -and $b.Why['s1']['builder'] -eq 'held for launch' -and $c.Assign['s1'] -eq 'builder' -and $c.Jumped['s1'].Total -eq 100 -and
+    $a.Assign['s1'] -eq 'builder' -and $a.Jumped['s1'].Total -eq 300 -and -not $b.Assign.ContainsKey('s1') -and $b.Why['s1']['builder'] -eq 'held for launch' -and $c.Assign['s1'] -eq 'builder' -and $c.Jumped['s1'].Total -eq 100 -and $e.Jumped['s1'].Total -eq 300 -and
         -not $long.Allowed -and $short.Allowed -and $short.Seconds -eq 100 -and -not $ex.Allowed -and -not $zero.Allowed
+}
+CheckTry 'H1: a command that a limit rule sets apart (a -Full run of a short class) never jumps a held plain job: not with no history of its kind, not after one fast failure of it (the class''s or the failure''s numbers would read short); the plain command of the class still jumps; a round with three -Full tickets places none of them before the holder' {
+    $rules = @(@{ Class = 'script-test'; Match = $fullRule })
+    $plainStats = @{ Median = 100.0; P90 = 100.0 }
+    $noHist = @{ 'script-test|builder' = $plainStats; 'script-test|builder|' = $plainStats; '@rules' = $rules }
+    $oneFail = @{ 'script-test|builder' = $plainStats; 'script-test|builder|' = $plainStats; "script-test|builder|$fullRule" = @{ Median = 40.0; P90 = 40.0 }; '@rules' = $rules }
+    $st = & $bldHeld; $holder = @{ Id = 'L'; Class = 'launch' }
+    $fullT = & $withCmd (& $tkAt 'f' 100 'WF' 'script-test') 'run.ps1 -Full'; $plainT = & $withCmd (& $tkAt 'p' 100 'WP' 'script-test') 'run.ps1'
+    $a = Test-ShortJobMayJump 'script-test' $st $holder $rkJ $noHist $fullT
+    $b = Test-ShortJobMayJump 'script-test' $st $holder $rkJ $oneFail $fullT
+    $c = Test-ShortJobMayJump 'script-test' $st $holder $rkJ $noHist $plainT
+    $tks = @((& $tkAt 'L' 0 'WL' 'launch')) + @(1..3 | ForEach-Object { & $withCmd (& $tkAt "f$_" (100 + $_) "WF$_" 'script-test') 'run.ps1 -Full' })
+    $r = Get-Assignments $tks @((& $bldHeld), $deskFree) $rkJ $null (& $nowAt 130) $noHist
+    -not $a.Allowed -and -not $b.Allowed -and $c.Allowed -and $c.Seconds -eq 100 -and $r.Hold['builder'].Id -eq 'L' -and @(1..3 | Where-Object { $r.Assign["f$_"] -eq 'builder' }).Count -eq 0
 }
 CheckTry 'R3: a 30 s test goes before a gate that holds the builder (the builder has room, the gate waited 121 s); the jump is recorded against the gate, the gate keeps its hold' {
     $d = @{ 'test|builder' = 30 }
@@ -995,7 +1037,7 @@ CheckTry 'R3: a 30 s test goes before a gate that holds the builder (the builder
 }
 CheckTry 'R3: after about 5 minutes of short jobs the gate goes: 270 s used + a 30 s job = 300 s still jumps, 290 s + 30 s does not ("held for gate"); a budget spent for ANOTHER holder does not count' {
     $d = @{ 'test|builder' = 30 }
-    $mk = { param($id, $sec) $l = & $bldRuns 1; if ($id) { $l | Add-Member -NotePropertyName Jumps -NotePropertyValue @{ Id = $id; Seconds = $sec } -Force }; $l }
+    $mk = { param($id, $sec) $l = & $bldRuns 1; if ($id) { $l | Add-Member -NotePropertyName Jumps -NotePropertyValue @{ "$id" = [double]$sec } -Force }; $l }
     $a = & $wait @((& $tkAt 'g' 0 'G' 'gate'), (& $tkAt 's' 100 'S')) @((& $mk 'g' 270), $deskFree) $d 121
     $b = & $wait @((& $tkAt 'g' 0 'G' 'gate'), (& $tkAt 's' 100 'S')) @((& $mk 'g' 290), $deskFree) $d 121
     $c = & $wait @((& $tkAt 'g' 0 'G' 'gate'), (& $tkAt 's' 100 'S')) @((& $mk 'someone-else' 290), $deskFree) $d 121
@@ -1019,20 +1061,32 @@ CheckTry 'R3: the gate is never starved: 20 short jobs queued behind a holding g
         $took = @($left | Where-Object { $r.Assign.ContainsKey($_.Id) -and $r.Assign[$_.Id] -eq 'builder' })
         if ($r.Assign.ContainsKey('g')) { break }
         if ($took.Count -eq 0) { break }
-        foreach ($t in $took) { $went++; $jj = $r.Jumped[$t.Id]; $jumps = @{ Id = "$($jj.Holder)"; Seconds = [double]$jj.Total } }
+        foreach ($t in $took) { $went++; $jj = $r.Jumped[$t.Id]; $jumps = @{ "$($jj.Holder)" = [double]$jj.Total } }
         $left = @($left | Where-Object { $took.Id -notcontains $_.Id })
     }
     $final = & $wait (@((& $tkAt 'g' 0 'G' 'gate')) + $left) @((& $bldRuns 0), $deskFree) $d 400
-    $went -ge 10 -and $went -le 11 -and $jumps.Seconds -le 300 -and $final.Assign['g'] -eq 'builder' -and -not $final.Assign.ContainsKey($left[0].Id)
+    $went -ge 10 -and $went -le 11 -and $jumps['g'] -le 300 -and $final.Assign['g'] -eq 'builder' -and -not $final.Assign.ContainsKey($left[0].Id)
 }
-CheckTry 'R3: the jump account (lease\<machine>.jumps): jumps for the same holder add up, a new holder starts again, a machine with none reads $null' {
+CheckTry 'R3: the jump account (lease\<machine>.jumps): one account per holder: jumps for the same holder add up, a new holder has an account of its own, a machine with none reads $null' {
     $jd = Join-Path ([IO.Path]::GetTempPath()) ('mq-job-jumps-' + [Guid]::NewGuid().ToString('N'))
     try {
         New-Item -ItemType Directory -Force (Join-Path $jd 'lease') | Out-Null
         $none = Read-Jumps $jd 'builder'
         Add-Jumps $jd 'builder' 'g1' 30; Add-Jumps $jd 'builder' 'g1' 90; $a = Read-Jumps $jd 'builder'
         Add-Jumps $jd 'builder' 'g2' 30; $b = Read-Jumps $jd 'builder'
-        $null -eq $none -and $a.Id -eq 'g1' -and $a.Seconds -eq 120 -and $b.Id -eq 'g2' -and $b.Seconds -eq 30 -and $null -eq (Read-Jumps $jd 'mini')
+        $null -eq $none -and $a['g1'] -eq 120 -and $a.Count -eq 1 -and $b['g1'] -eq 120 -and $b['g2'] -eq 30 -and $b.Count -eq 2 -and $null -eq (Read-Jumps $jd 'mini')
+    } finally { Remove-Item -Recurse -Force $jd -ErrorAction SilentlyContinue }
+}
+CheckTry 'M2: a plain holder that changes between rounds keeps its account: jumps for L 250, L2 100, L 250 leave L at 500 (not 250), so a fourth 100 s jump for L is refused (budget 300); an account of a ticket that no longer waits is dropped; the old { id, seconds } file reads as one account' {
+    $jd = Join-Path ([IO.Path]::GetTempPath()) ('mq-job-jumps-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Force (Join-Path $jd 'lease') | Out-Null
+        Add-Jumps $jd 'builder' 'L' 250; Add-Jumps $jd 'builder' 'L2' 100; Add-Jumps $jd 'builder' 'L' 250; $r = Read-Jumps $jd 'builder'
+        $st = & $bldHeld $r
+        $four = Test-ShortJobMayJump 'script-test' $st @{ Id = 'L'; Class = 'launch' } $rkJ @{ 'script-test|builder' = 100 } (& $tkAt 's' 100 'WS' 'script-test')
+        Add-Jumps $jd 'builder' 'L3' 10 @('L', 'L3'); $dropped = Read-Jumps $jd 'builder'
+        [IO.File]::WriteAllText((Join-Path $jd 'lease\old.jumps'), '{"id":"X","seconds":120}'); $old = Read-Jumps $jd 'old'
+        $r['L'] -eq 500 -and $r['L2'] -eq 100 -and -not $four.Allowed -and $dropped.Count -eq 2 -and $dropped['L'] -eq 500 -and $dropped['L3'] -eq 10 -and -not $dropped.ContainsKey('L2') -and $old.Count -eq 1 -and $old['X'] -eq 120
     } finally { Remove-Item -Recurse -Force $jd -ErrorAction SilentlyContinue }
 }
 CheckTry 'R5: a mini with a heavy run (9 GB free, 4 of 8 threads busy; the machine''s Heavy key: 16 GB, 4 threads) is free; a build job is admitted there; a job that needs the whole machine waits ("a heavy run is there"); the run is reserved in the room' {

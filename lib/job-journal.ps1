@@ -9,6 +9,7 @@
 $script:JournalWho = 'job'            # the tool's name in the one warning line (mq remote sets its own)
 $script:JournalOriginName = 'desktop' # the controller's name in `origin.machine` (the project's Dispatcher.Name; job-main and remote-main set it)
 $script:JournalKinds = @{}            # class -> kind (test, build, run) for the classes whose name does not say it (the ranking's optional `Kinds` table; job-main sets it)
+$script:JournalKindRules = @()        # the limit rules (Get-KindRules) that set a kind of command apart; a command cut for the entry is classified whole (job-main sets it)
 $script:JournalWarned = $false
 $script:JournalOff = $false           # set by a lasting save error, or the 3rd busy one in a row: every later save, prune and sweep of this process returns at once
 $script:JournalFailStreak = 0         # failed saves in a row because the file was busy (a sharing violation)
@@ -114,6 +115,8 @@ function New-JournalEntry([hashtable]$f) {
         }
         # the worktree's key (the one the leases name, Get-WorktreeKey): `worktree` is only a label. Left out when unknown (an adopted run), read as ''.
         if ("$($f.WorktreeKey)") { $e['worktreeKey'] = Limit-JournalText "$($f.WorktreeKey)" 80 }
+        # the command is cut for the entry, a limit rule may match past the cut: the kind (the rule's Match, '' = none) is read off the whole command, only for a cut one (the reader classifies the rest)
+        if (($cmd -join ' ').Length -gt 1500 -and @($script:JournalKindRules).Count) { try { $e['cmdKind'] = "$(Get-CommandKind "$($f.Class)" ($cmd -join ' ') $script:JournalKindRules)" } catch { } }
         if ($f.Adopted) { $e['adopted'] = $true }
         if ("$($f.Expect)" -eq 'fail') { $e['expect'] = 'fail' }
         Save-JournalEntry $e

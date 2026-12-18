@@ -610,7 +610,7 @@ function Invoke-JobSelfTest {
         Check 'short jump: the gate waits with "waits for the machine to empty"' (& $waitOf $rU 'UG' 'waits for the machine to empty')
         [void](& $until { $tg = @(Get-Tickets "$rU\state" | Where-Object { $_.Worktree -eq 'UG' }); $tg.Count -eq 1 -and ((([DateTime]::UtcNow.Ticks - [long]$tg[0].Time) / 1e7) -ge 2.5) })
         $uS = & $session 'US' 'US' 'test' $quick @() $h2 $rU
-        Check 'short jump: the later small job runs before the held gate, beside the first job, and the jump is on the gate''s account' (((& $finish $uS) -eq 0) -and (& $logOf $rU) -contains 'US|builder|exit 0' -and (& $logOf $rU) -notcontains 'UG|builder|start' -and (Read-Jumps "$rU\state" 'builder').Seconds -gt 0)
+        Check 'short jump: the later small job runs before the held gate, beside the first job, and the jump is on the gate''s account' (((& $finish $uS) -eq 0) -and (& $logOf $rU) -contains 'US|builder|exit 0' -and (& $logOf $rU) -notcontains 'UG|builder|start' -and (@((Read-Jumps "$rU\state" 'builder').Values) | Measure-Object -Sum).Sum -gt 0)
         New-Item "$rU\go6ua" -ItemType File | Out-Null; New-Item "$rU\go6ug" -ItemType File | Out-Null
         Check 'short jump: then the first job ends and the gate runs (exit 0)' (((& $finish $uA) -eq 0) -and ((& $finish $uG) -eq 0) -and (& $logOf $rU) -contains 'UG|builder|exit 0')
 

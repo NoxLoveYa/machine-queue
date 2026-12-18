@@ -111,8 +111,31 @@ try {
         $st = Get-JournalRunStats $win $rules; $plain = Get-JournalRunStats $win
         $k = $st["gate|builder|$full"]
         # the class: 100, 120, 140, 2500, 2700 s = median 140, p90 = the 5th of 5 = 2700; the kind: 2500 and 2700 s = median 2600, p90 = the 2nd of 2 = 2700; the test class matches no rule (it is the gate's)
-        $st['gate|builder'].N -eq 5 -and $st['gate|builder'].Median -eq 140 -and $st['gate|builder'].P90 -eq 2700 -and $k.N -eq 2 -and $k.Median -eq 2600 -and $k.P90 -eq 2700 -and $st['test|builder'].N -eq 1 -and @($st['@rules']).Count -eq 1 -and $st['@rules'][0].Match -eq $full -and $st.Count -eq 4 -and
+        $st['gate|builder'].N -eq 5 -and $st['gate|builder'].Median -eq 140 -and $st['gate|builder'].P90 -eq 2700 -and $k.N -eq 2 -and $k.Median -eq 2600 -and $k.P90 -eq 2700 -and $st['test|builder'].N -eq 1 -and @($st['@rules']).Count -eq 1 -and $st['@rules'][0].Match -eq $full -and $st.Count -eq 6 -and
             $plain.Count -eq 2 -and -not $plain.ContainsKey('@rules') -and (Get-JournalRunStats $win @()).Count -eq 2 -and (Get-JournalRunStats @() $rules).Count -eq 1
+    }
+    CheckTry 'M1: with the rules a run that matches none also counts under "<class>|<machine>|" (the plain runs: the class''s own entry holds the kind''s long runs too), and the estimate reads it for a command of no kind' {
+        $mk = { param($cls, $cmd, [long]$ms) [pscustomobject]@{ kind = 'job'; class = $cls; command = $cmd; outcome = 'ok'; state = 'done'; attempts = @([pscustomobject]@{ machine = 'builder'; started = 1000; ended = (1000 + $ms); outcome = 'ok' }) } }
+        $full = '(?i)(^|\s)-Full(\s|$)'
+        $rules = @(Get-KindRules @{ Rules = @(@{ Class = 'gate'; Match = $full; Limit = 2700 }) })
+        $win = @((& $mk 'gate' 'run.ps1' 100000), (& $mk 'gate' 'run.ps1' 120000), (& $mk 'gate' 'run.ps1' 140000), (& $mk 'gate' 'run.ps1 -Full' 2500000), (& $mk 'gate' 'run.ps1 -Full' 2700000))
+        $st = Get-JournalRunStats $win $rules
+        $p = Get-RunStats 'gate' 'builder' $ranking $st ''; $f = Get-RunStats 'gate' 'builder' $ranking $st (Get-DurationsKind $st 'gate' 'run.ps1 -Full'); $none = Get-RunStats 'gate' 'builder' $ranking (Get-JournalRunStats $win) ''
+        $st['gate|builder|'].N -eq 3 -and $st['gate|builder|'].Median -eq 120 -and $st['gate|builder|'].P90 -eq 140 -and $st['gate|builder'].P90 -eq 2700 -and $p.Median -eq 120 -and $p.P90 -eq 140 -and $f.Median -eq 2600 -and $f.P90 -eq 2700 -and $none.P90 -eq 2700
+    }
+    CheckTry 'L2: a command cut for the entry (1,500 characters) is classified whole: a 2,000-character command with -Full at the end lands in the kind, a short one with none of the cut text''s kind has no `cmdKind`' {
+        $full = '(?i)(^|\s)-Full(\s|$)'
+        $rules = @(Get-KindRules @{ Rules = @(@{ Class = 'gate'; Match = $full; Limit = 2700 }) })
+        $script:JournalKindRules = $rules
+        try {
+            [void](New-JournalEntry @{ Id = 'l2long'; Class = 'gate'; Command = @('powershell', '-File', 'run.ps1', ('x' * 2000), '-Full') })
+            [void](New-JournalEntry @{ Id = 'l2plain'; Class = 'gate'; Command = @('powershell', '-File', 'run.ps1', ('x' * 2000)) })
+            [void](New-JournalEntry @{ Id = 'l2short'; Class = 'gate'; Command = @('run.ps1', '-Full') })
+            $es = @('l2long', 'l2plain', 'l2short' | ForEach-Object { Read-Entry $_ })
+            foreach ($x in $es) { $x.state = 'done'; $x.outcome = 'ok'; $x.attempts = @([pscustomobject]@{ machine = 'builder'; started = 1000; ended = 2001000; outcome = 'ok' }) }
+            $st = Get-JournalRunStats $es $rules
+            $es[0].command.Length -eq 1500 -and $es[0].cmdKind -eq $full -and $es[1].cmdKind -eq '' -and -not $es[2].PSObject.Properties['cmdKind'] -and $st["gate|builder|$full"].N -eq 2 -and $st['gate|builder|'].N -eq 1 -and $st['gate|builder'].N -eq 3
+        } finally { $script:JournalKindRules = @(); Remove-Item -ErrorAction SilentlyContinue (Join-Path (Get-JournalDir) 'l2*.json') }
     }
     Check 'short reasons: busy flag, unreachable, cpu, slot taken, long text cut' ((Get-ShortWhy 'busy flag (now)') -eq 'busy flag' -and (Get-ShortWhy 'unreachable: exit 255') -eq 'unreachable' -and (Get-ShortWhy 'cpu 85 % (limit 30)') -eq 'cpu 85 %' -and (Get-ShortWhy '') -eq 'slot taken' -and (Get-ShortWhy ('x' * 150)).Length -eq 100 -and (Get-ShortWhy 'full: 3 GB free, needs 6 (7 GB in use, over Free.OsIdleGb.windows 6)') -eq 'full: 3 GB free, needs 6 (7 GB in use, over Free.OsIdleGb.windows 6)')
 
