@@ -1,0 +1,27 @@
+name: diag
+on:
+  push:
+    branches: [ci]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: probe
+        shell: bash
+        run: |
+          sw_vers; uname -a; id
+          bash -c 'echo before: $(ps -o nice= -p $$); renice -n 10 -p $$; echo rc=$?; echo after-renice: $(ps -o nice= -p $$); taskpolicy -b -p $$; echo rc=$?; echo after-taskpolicy: $(ps -o nice= -p $$)'
+          bash -c 'renice -n 10 -p $$ >/dev/null 2>&1; echo after-renice-only: $(env -u TZ LC_ALL=C ps -o nice= -p $$ | tr -d " ")'
+          bash -c 'renice -n 10 -p $$ >/dev/null 2>&1; echo A; ps -o pid,ni,nice,pri,command -p $$'
+          # stubgit-style TERM ignoring child
+          cat > /tmp/stub.sh <<'EOS'
+          #!/bin/bash
+          trap '' TERM; echo $$ > /tmp/stub.pid; sleep 40 & wait
+          EOS
+          sed -i '' 's/^ *//' /tmp/stub.sh
+          chmod +x /tmp/stub.sh
+          /tmp/stub.sh > /dev/null 2>&1 &
+          sleep 1; P=$(cat /tmp/stub.pid); echo stubpid=$P; kill -TERM $P; sleep 1; kill -0 $P && echo alive-after-TERM; kill -9 $P; sleep 1; kill -0 $P && echo alive-after-KILL || echo gone-after-KILL
