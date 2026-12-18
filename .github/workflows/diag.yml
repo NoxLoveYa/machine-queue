@@ -7,21 +7,24 @@ permissions:
 jobs:
   mac:
     runs-on: macos-latest
-    timeout-minutes: 10
+    timeout-minutes: 40
     steps:
-      - name: probe
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: remote-mac with a debug dump after section 13d
         shell: bash
         run: |
-          sw_vers; uname -a; id
-          bash -c 'echo before: $(ps -o nice= -p $$); renice -n 10 -p $$; echo rc=$?; echo after-renice: $(ps -o nice= -p $$); taskpolicy -b -p $$; echo rc=$?; echo after-taskpolicy: $(ps -o nice= -p $$)'
-          bash -c 'renice -n 10 -p $$ >/dev/null 2>&1; echo after-renice-only: $(env -u TZ LC_ALL=C ps -o nice= -p $$ | tr -d " ")'
-          bash -c 'renice -n 10 -p $$ >/dev/null 2>&1; echo A; ps -o pid,ni,nice,pri,command -p $$'
-          # stubgit-style TERM ignoring child
-          cat > /tmp/stub.sh <<'EOS'
-          #!/bin/bash
-          trap '' TERM; echo $$ > /tmp/stub.pid; sleep 40 & wait
+          cat > /tmp/dump.sh <<'EOS'
+          { echo "DEBUG GSTUB=[$GSTUB] pidfile=[$(cat "$W/stubgit.pid" 2>&1)] runnerpid=[$(cat "$RD13H/pid" 2>&1)]"
+            echo "DEBUG ls:"; ls -la "$RD13H"
+            echo "DEBUG log:"; cat "$RD13H/log" 2>&1
+            echo "DEBUG stop out:"; cat "$W/stop-$R13H.out" 2>&1
+            echo "DEBUG exit=[$(cat "$RD13H/exit" 2>&1)] lock:"; ls -la "$W/root/lock" 2>&1
+            echo "DEBUG ps:"; ps -axo pid,ppid,pgid,stat,etime,command | grep -E 'stubgit|sleep 40|runner' | grep -v grep
+            kill -0 "$GSTUB" && echo "DEBUG GSTUB alive"
+          } | sed 's/^/DBG /' >&2
           EOS
-          sed -i '' 's/^ *//' /tmp/stub.sh
-          chmod +x /tmp/stub.sh
-          /tmp/stub.sh > /dev/null 2>&1 &
-          sleep 1; P=$(cat /tmp/stub.pid); echo stubpid=$P; kill -TERM $P; sleep 1; kill -0 $P && echo alive-after-TERM; kill -9 $P; sleep 1; kill -0 $P && echo alive-after-KILL || echo gone-after-KILL
+          sed -i '' 's/^ *//' /tmp/dump.sh
+          sed '1038r /tmp/dump.sh' test/remote-mac.test.sh > test/remote-mac.diag.sh
+          sed -n '1036,1050p' test/remote-mac.diag.sh | cut -c1-100
+          bash test/remote-mac.diag.sh 2>&1 | tee /tmp/diag.log | grep -E 'DBG|FAIL|passed' || true
+          grep -E 'DBG|FAIL|passed' /tmp/diag.log | tail -80
