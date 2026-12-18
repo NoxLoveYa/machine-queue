@@ -5,13 +5,14 @@ side on GitHub's hosted runners; the Node version is the `engines` one of `packa
 
 | Job | Runner | Steps | Time limit |
 |---|---|---|---|
-| `windows` | `windows-latest` | `powershell -NoProfile -File test\run.ps1`, `node --test`, `node dev/leakcheck.mjs --history` (full history checked out) | 120 min (the PowerShell suites run one after the other; `job-duty-sim` alone takes about 27 min) |
-| `macos` | `macos-latest` | `bash test/run.sh`, `node --test` | 45 min (about 20 min once it has a runner; a macOS runner can wait in the queue first) |
+| `windows` | `windows-latest` | `powershell -NoProfile -File test\run.ps1`, `node --test`, `node dev/leakcheck.mjs --history` (full history checked out) | 120 min (a run takes about 57 min: the PowerShell suites run one after the other, `job-duty-sim` alone about 27 min) |
+| `macos` | `macos-latest` | `bash test/run.sh`, `node --test` | 45 min (a run takes about 19 min once it has a runner; a macOS runner can wait in the queue first) |
 
 ## Rules
 
 - `permissions: contents: read`; every action is pinned by commit SHA (a version comment says which release), and the
   checkout does not keep its token.
+- A step after the suites runs even when an earlier step failed (`if: ${{ !cancelled() }}`), so one failing check does not hide the\n  others.
 - No secrets, no self-hosted runners, nothing that reaches a private machine. Every test uses fake or local workers.
 - The leak step uses the built-in patterns only: `.leakcheck.local` is never committed, so CI cannot read your private
   words. Run the full check before you push ([CONTRIBUTING.md](../CONTRIBUTING.md#the-leak-check)).
@@ -48,5 +49,5 @@ A new skip needs its reason in the output and a line in this table.
 ## Checking the leak step
 
 The leak step is proved by a branch with a fake private IPv4 address in one file: its run fails at `Leak check (full
-history, built-in patterns)` and nothing else. Make such a branch from your change, push it with `--no-verify` (the local
+history, built-in patterns)`, and `node --test` fails too (`test/leakcheck.test.mjs` scans the files). Make such a branch from your change, push it with `--no-verify` (the local
 hook would stop it), open a draft PR, read the run, then close the PR and delete the branch.

@@ -22,8 +22,10 @@ jobs:
       - name: PowerShell suites
         run: powershell -NoProfile -File test\run.ps1
       - name: Node tests
+        if: ${{ !cancelled() }}
         run: node --test
       - name: Leak check (full history, built-in patterns)
+        if: ${{ !cancelled() }}
         run: node dev/leakcheck.mjs --history
 
   macos:
@@ -39,4 +41,5 @@ jobs:
       - name: Shell suites
         run: bash test/run.sh
       - name: Node tests
+        if: ${{ !cancelled() }}
         run: node --test
