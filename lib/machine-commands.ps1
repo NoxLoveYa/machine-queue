@@ -300,7 +300,9 @@ function Start-MqRemoteStop([string]$Machine, [string]$Run, [string]$Cwd) {
     $psi.WorkingDirectory = $wd; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
     try {
-        $p = New-Object Diagnostics.Process; $p.StartInfo = $psi; [void]$p.Start(); $p.StandardInput.Close()
+        $p = New-Object Diagnostics.Process; $p.StartInfo = $psi
+        if (Get-Command Start-ProcessPlainStdin -ErrorAction SilentlyContinue) { Start-ProcessPlainStdin $p } else { [void]$p.Start() }      # (lib/remote-lib.ps1 is not loaded in every process that loads this file)
+        $p.StandardInput.Close()
         New-MqStopHandle $p
     } catch { @{ Process = $null; Fail = $_.Exception.Message } }
 }

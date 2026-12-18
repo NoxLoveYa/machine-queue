@@ -242,8 +242,10 @@ function Invoke-GitBounded([string[]]$a, [string]$text, [int]$ms) {
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $git.Source; $psi.Arguments = (($a | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_.Replace('"', '\"') + '"' } else { $_ } }) -join ' ')
     $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
-    try { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false } catch { }      # a UTF-8 console code page would put a BOM in front of what git reads
-    $p = [Diagnostics.Process]::Start($psi)
+    # a UTF-8 console code page would put a BOM in front of what git reads: the encoding is changed only when it has a preamble, and put back after the start (as Start-ProcessPlainStdin does)
+    $old = $null
+    try { $cur = [Console]::InputEncoding; if ($cur.GetPreamble().Length) { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false; $old = $cur } } catch { }
+    try { $p = [Diagnostics.Process]::Start($psi) } finally { if ($old) { try { [Console]::InputEncoding = $old } catch { } } }
     $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
     if ($text) { $bytes = (New-Object Text.UTF8Encoding $false).GetBytes($text); $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length) }
     $p.StandardInput.Close()

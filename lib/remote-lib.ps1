@@ -427,7 +427,7 @@ function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60, [bool]$comm
     $p = New-Object Diagnostics.Process; $p.StartInfo = $psi
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $bytes = ConvertTo-CallBytes $m $text
-    try { Start-ProcessPlainStdin $p } catch { return [pscustomobject]@{ Code = 255; Out = ''; Err = $_.Exception.Message; Secs = 0; Bytes = $bytes.Length } }
+    try { Start-ProcessPlainStdin $p -Strict } catch { return [pscustomobject]@{ Code = 255; Out = ''; Err = $_.Exception.Message; Secs = 0; Bytes = $bytes.Length } }
     $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
     # The write of the script is inside the timeout too: a child that never reads its stdin (a stalled ssh, a full pipe) would block a synchronous write for ever. The write is
     # asynchronous; the write and the child's exit share one deadline, and a child still there at it is ended.
@@ -456,11 +456,19 @@ function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60, [bool]$comm
 
 # Starts a process whose stdin is redirected. With a UTF-8 console input code page (chcp 65001, the system-wide UTF-8 setting) .NET gives that pipe's writer an encoding with a
 # preamble, and Start writes a UTF-8 BOM into the pipe before the first byte of ours (the bootstrap's base64 would not decode). The code page is set to UTF-8 without a BOM around
-# the start, and put back after. A console that cannot be set (none attached) is left as it is.
-function Start-ProcessPlainStdin([Diagnostics.Process]$p) {
-    $old = $null
-    try { $old = [Console]::InputEncoding; if ($old.GetPreamble().Length) { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false } else { $old = $null } } catch { $old = $null }
-    try { [void]$p.Start() } finally { if ($old) { try { [Console]::InputEncoding = $old } catch { } } }
+# the start, and put back after; a console whose encoding has no preamble is not touched. With a preamble that cannot be removed (no console attached, a system code page of 65001) the
+# bootstrap would still get the BOM: -Strict (the transport's calls) then throws and does not start the process; the other callers (stdin closed at once) start it as it is.
+# Not thread-safe: the console input encoding is process-wide.
+function Get-ConsoleInputEncoding { [Console]::InputEncoding }
+function Set-ConsoleInputEncoding([Text.Encoding]$e) { [Console]::InputEncoding = $e }
+function Start-ProcessPlainStdin([Diagnostics.Process]$p, [switch]$Strict) {
+    $old = $null; $bom = $false
+    try { $cur = Get-ConsoleInputEncoding; $bom = [bool]$cur.GetPreamble().Length } catch { }
+    if ($bom) {
+        try { Set-ConsoleInputEncoding (New-Object Text.UTF8Encoding $false); $old = $cur }
+        catch { if ($Strict) { throw 'rc: the console input encoding adds a BOM and cannot be changed (no console)' } }
+    }
+    try { [void]$p.Start() } finally { if ($old) { try { Set-ConsoleInputEncoding $old } catch { } } }
 }
 
 # Runs a program with stdin closed and stdout and stderr captured, and waits at most $timeoutSec seconds: past it the program and everything it started is ended (taskkill /T:
@@ -472,7 +480,7 @@ function Invoke-BoundedProcess([string]$file, [string[]]$arguments, [int]$timeou
     $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     if ($workDir) { $psi.WorkingDirectory = $workDir }
     $p = New-Object Diagnostics.Process; $p.StartInfo = $psi
-    try { [void]$p.Start() } catch { return @{ Code = 127; Out = ''; Err = $_.Exception.Message; TimedOut = $false } }
+    try { Start-ProcessPlainStdin $p } catch { return @{ Code = 127; Out = ''; Err = $_.Exception.Message; TimedOut = $false } }
     $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
     try { $p.StandardInput.Close() } catch { }
     $timedOut = $false

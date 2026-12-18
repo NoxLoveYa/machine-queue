@@ -520,6 +520,47 @@ try {
     # (the 3000 blobs above are unreachable: packed away and pruned now, so that no later push finds repo.git over git's own auto-gc threshold)
     & { $ErrorActionPreference = 'Continue'; git --git-dir $gcGit config --unset gc.auto *> $null; git --git-dir $gcGit gc --prune=now --quiet *> $null }
 
+    # 13b. A UTF-8 console input encoding (chcp 65001, a hosted CI runner's console) gives a redirected stdin a BOM unless the start is plain (Start-ProcessPlainStdin; the agent's Invoke-GitBounded
+    # does the same inline). The encoding of THIS process's console is forced to UTF-8 here, so a regression shows on a normal console (437, 850, 1252) and not on CI only; it is put back in the finally.
+    Add-Type -Namespace MqTest -Name Cp -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint GetConsoleCP();'
+    $bomKeep = $null; $bomCanSet = $true
+    try { $bomKeep = [Console]::InputEncoding; [Console]::InputEncoding = [Text.Encoding]::UTF8 } catch { $bomCanSet = $false }
+    if (-not $bomCanSet) { Write-Host 'SKIP: console input encoding (13b): this process has no console whose encoding can be set' } else {
+        try {
+            $bomRepo = Join-Path $work 'bomrepo'; New-Item -ItemType Directory $bomRepo | Out-Null
+            & { $ErrorActionPreference = 'Continue'; git -C $bomRepo init -q *> $null; git -C $bomRepo -c user.name=t -c user.email=t@t commit -q --allow-empty -m init *> $null; git -C $bomRepo update-ref refs/heads/bom1 HEAD *> $null; git -C $bomRepo update-ref refs/heads/bom2 HEAD *> $null; git -C $bomRepo update-ref refs/heads/bom3 HEAD *> $null }
+            $bomText = $agentAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-GitBounded' }, $true) | ForEach-Object { $_.Extent.Text }
+            . ([scriptblock]::Create($bomText))
+            $bomRef = { param($n) & { $ErrorActionPreference = 'Continue'; "$(git -C $bomRepo rev-parse --verify -q "refs/heads/$n" 2>$null)".Trim() } }
+            # a UTF-8 console: the call reaches the worker's script whole (a BOM before the base64 bootstrap ended every call with 1), the console's encoding is the one it was
+            $bomR = Invoke-RemoteText $m 'Write-Output "bom-ok"' 60
+            Check "console input encoding (13b): with a UTF-8 console Invoke-RemoteText gets through (code $($bomR.Code), '$($bomR.Out.Trim())' $($bomR.Err.Trim())) and the console's encoding keeps its preamble" ($bomR.Code -eq 0 -and $bomR.Out -match 'bom-ok' -and [Console]::InputEncoding.GetPreamble().Length -eq 3)
+            # the agent's git call: `update-ref --stdin` with one delete line (git read a BOM as part of the command, `unknown command`)
+            $bomG = Invoke-GitBounded @('-C', $bomRepo, 'update-ref', '--stdin') "delete refs/heads/bom1`n" 30000
+            Check "console input encoding (13b): with a UTF-8 console Invoke-GitBounded's update-ref --stdin deletes the ref (code $bomG) and the console's encoding keeps its preamble" ($bomG -eq 0 -and -not (& $bomRef 'bom1') -and (& $bomRef 'bom2') -and [Console]::InputEncoding.GetPreamble().Length -eq 3)
+            # a console without a preamble (437) is left alone: its code page is the same after the call (the agent used to set UTF-8 on every call: 437 became 65001)
+            [Console]::InputEncoding = [Text.Encoding]::GetEncoding(437)
+            $bomCp0 = [MqTest.Cp]::GetConsoleCP()
+            $bomG2 = Invoke-GitBounded @('-C', $bomRepo, 'update-ref', '--stdin') "delete refs/heads/bom2`n" 30000
+            Check "console input encoding (13b): a 437 console keeps its code page across Invoke-GitBounded ($bomCp0 before, $([MqTest.Cp]::GetConsoleCP()) after; code $bomG2)" ($bomCp0 -eq 437 -and [MqTest.Cp]::GetConsoleCP() -eq 437 -and $bomG2 -eq 0 -and -not (& $bomRef 'bom2'))
+            $bomR2 = Invoke-RemoteText $m 'Write-Output "bom-ok"' 60
+            Check "console input encoding (13b): a 437 console keeps its code page across Invoke-RemoteText (code $($bomR2.Code); $([MqTest.Cp]::GetConsoleCP()) after)" ($bomR2.Code -eq 0 -and $bomR2.Out -match 'bom-ok' -and [MqTest.Cp]::GetConsoleCP() -eq 437)
+            # no console (the setter throws) and a UTF-8 getter: the BOM cannot be removed, so the call is not started: 255 with the reason. A getter without a preamble starts it as it is.
+            $bomNo = & {
+                function Get-ConsoleInputEncoding { [Text.Encoding]::UTF8 }
+                function Set-ConsoleInputEncoding([Text.Encoding]$e) { throw 'test: no console' }
+                Invoke-RemoteText $m 'Write-Output "bom-ok"' 60
+            }
+            Check "console input encoding (13b): a BOM that cannot be removed (no console) ends the call before it starts: 255 'rc: the console input encoding adds a BOM and cannot be changed (no console)' (code $($bomNo.Code); '$($bomNo.Err.Trim())')" ($bomNo.Code -eq 255 -and $bomNo.Err -eq 'rc: the console input encoding adds a BOM and cannot be changed (no console)' -and -not $bomNo.Out)
+            $bomPlain = & {
+                function Get-ConsoleInputEncoding { [Text.Encoding]::GetEncoding(437) }
+                function Set-ConsoleInputEncoding([Text.Encoding]$e) { throw 'test: no console' }
+                Invoke-RemoteText $m 'Write-Output "bom-ok"' 60
+            }
+            Check "console input encoding (13b): an encoding without a preamble that cannot be set is no reason to refuse (code $($bomPlain.Code))" ($bomPlain.Code -eq 0 -and $bomPlain.Out -match 'bom-ok')
+        } finally { try { [Console]::InputEncoding = $bomKeep } catch { } }
+    }
+
     # 14. the sync commit refuses files that must not travel (a scratch repository; objects counted before and after)
     $scratch = Join-Path $work 'scratch'; New-Item -ItemType Directory $scratch | Out-Null
     git -C $scratch init -q; Set-Content "$scratch\a.txt" 'a'; git -C $scratch add -A | Out-Null; git -C $scratch -c user.name=t -c user.email=t@t commit -q -m init

@@ -28,6 +28,7 @@ echo "$ME" > "$RUNDIR/pid"
 date +%s > "$RUNDIR/polled"      # the poller's clock starts now
 [ -n "$JOB_TEST_DISK_FULL" ] && : > "$RUNDIR/testfull"      # test hook: the run folder cannot be written (see testfull below)
 eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null)"
+[ -z "$JOB_TEST_PATH_FRONT" ] || PATH="$JOB_TEST_PATH_FRONT:$PATH"      # test hook: a folder of stubs in front of what `brew shellenv` put first (Homebrew's git)
 # The machine's PathAppend goes last, so what the system provides still wins.
 PFX="${JOB_PREFIX:-mq}"
 IFS=: read -r -a PA <<EOF

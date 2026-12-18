@@ -27,6 +27,7 @@ elapsed() {
   if [ -n "$MONO0" ] && t="$(mono_perl)" && [ -n "$t" ]; then echo $((t - MONO0)); else echo "$SECONDS"; fi
 }
 eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null)"
+[ -z "$JOB_TEST_PATH_FRONT" ] || PATH="$JOB_TEST_PATH_FRONT:$PATH"      # test hook: a folder of stubs in front of what `brew shellenv` put first (Homebrew's git)
 PFX="${MQ_PREFIX:-mq}"
 case "$PFX" in *[!A-Za-z0-9_-]*) echo 'RC-FAIL bad prefix'; exit 3 ;; esac
 # $1 = colon-separated folders (a leading `~/` is $HOME), appended to PATH.

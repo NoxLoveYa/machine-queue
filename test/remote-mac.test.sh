@@ -1029,11 +1029,9 @@ case " \$* " in *" fetch "*) trap '' TERM; echo \$\$ > "$W/stubgit.pid"; sleep 4
 exec "$REALGIT" "\$@"
 EOS
 chmod +x "$W/stubgit/git"
-# the runner runs `brew shellenv`, which puts /opt/homebrew/bin in front of PATH: where Homebrew has a git (a hosted CI runner) the stub is never run, and the checks below would prove nothing
-git_stub_wins() { [ "$(PATH="$W/stubgit:$PATH" bash -c 'eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null)"; command -v git')" = "$W/stubgit/git" ]; }
-if git_stub_wins; then
 R13H=20261215-100007-bbb8; RD13H="$W/root/run/$R13H"
-START_PATH="$W/stubgit"; start_with "$R13H" gt1 "bash -c 'sleep 60 # neverrun-gt1'" "JOB_IDLE_SECONDS=0"; START_PATH=
+# (the runner's `brew shellenv` puts Homebrew's git first in PATH, where there is one, e.g. a hosted CI runner: JOB_TEST_PATH_FRONT puts the stub folder before it)
+start_with "$R13H" gt1 "bash -c 'sleep 60 # neverrun-gt1'" "$(printf 'JOB_IDLE_SECONDS=0\nJOB_TEST_PATH_FRONT=%q' "$W/stubgit")"
 wait_for "$W/stubgit.pid" '^[0-9]+$' 150; wait_for "$RD13H/sync" '^[0-9]+ [A-Z][a-z][a-z] ' 150
 GSTUB="$(cat "$W/stubgit.pid" 2>/dev/null)"; track "$GSTUB" "$(cut -d' ' -f1 "$RD13H/pid")" "$(cpid "$RD13H/sync")"
 kill -9 "$(cut -d' ' -f1 "$RD13H/pid")"
@@ -1041,9 +1039,6 @@ wait_for "$RD13H/log" 'the runner died' 100
 env ACTION=stop ROOT="$W/root" RUN_ID="$R13H" bash "$REMOTE_DIR/agent.sh" > "$W/stop-$R13H.out" 2>&1
 check "sync file (L2): when the stop answers, the git that ignores TERM is gone (the lock is freed only after it)" gone_pid "$GSTUB"
 check "sync file (L2): the run is closed (exit 3), no sync file, the worktree lock is freed" bash -c "[ \"\$(cat '$RD13H/exit')\" = 3 ] && [ ! -e '$RD13H/sync' ] && [ ! -d '$W/root/lock/gt1' ]"
-else
-echo "SKIP: sync file (L2): Homebrew's git (/opt/homebrew/bin) comes before the test's git stub in the runner's PATH, so the stub that ignores TERM never runs"
-fi
 
 # 13e. (L3) a stop outlasts the old 12 s: the command ignores TERM (5 s until KILL) and the first usage tick stalls (14 s) holding the usage lock. The runner waits 2 s for that lock, not
 # 10 s, and writes the final line; the agent waits for it: 'stopped by -Stop', not 'the runner was killed by pid'. The late tick writes nothing over the final line.

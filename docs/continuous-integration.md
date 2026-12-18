@@ -1,6 +1,7 @@
 # Continuous integration
 
-One GitHub Actions workflow, `.github/workflows/test.yml`, runs on every push and pull request. Its two jobs run side by
+One GitHub Actions workflow, `.github/workflows/test.yml`, runs on every push to `main` and every pull request (a branch
+without a pull request is not tested; a new push to the same ref cancels the run still going). Its two jobs run side by
 side on GitHub's hosted runners; the Node version is the `engines` one of `package.json` (22).
 
 | Job | Runner | Steps | Time limit |
@@ -26,14 +27,17 @@ Each of these made a test fail on the runner and not on the maintainer's machine
 
 - **A UTF-8 console code page** (the runner's console is code page 65001): .NET starts a redirected stdin with a BOM
   when the input encoding has a preamble, so every call's bootstrap began with `EF BB BF`. `Start-ProcessPlainStdin`
-  (`lib/remote-lib.ps1`) sets a no-BOM input encoding around `Process.Start`; `Invoke-GitBounded` in `remote/agent.ps1`
-  does the same for the worker's git calls. A test that starts a bootstrap by hand uses the function too.
+  (`lib/remote-lib.ps1`) sets a no-BOM input encoding around `Process.Start` (only when the console's has a preamble, and
+  puts it back; with a BOM that cannot be removed the call is not started: exit 255); `Invoke-GitBounded` in
+  `remote/agent.ps1` does the same for the worker's git calls. Everything that starts a process with a redirected stdin uses
+  the function. `test/remote-local.test.ps1` forces a UTF-8 console input encoding, so the check does not wait for CI.
 - **The time zone is UTC.** The parity corpus holds `unreachable since HH:mm:ss` as UTC (`ConvertTo-MqUtcTimes` in
   `test/parity.test.ps1`); the code still shows local time to a person.
 - **A runner's jobs start at nice -10.** `renice -n 10` adds to the starting value, so the prune-nice test wants
   that start plus 10 (at most 20).
-- **Homebrew's git comes first in PATH** (the macOS runner runs `brew shellenv`), so the test's git stub is never run:
-  the L2 checks of `test/remote-mac.test.sh` print `SKIP` there.
+- **Homebrew's git comes first in PATH** (the macOS runner runs `brew shellenv`), so the test's git stub would never run:
+  the L2 checks of `test/remote-mac.test.sh` set the test hook `JOB_TEST_PATH_FRONT` (the stub folder, put in front of
+  PATH after `brew shellenv` in `runner.sh` and `agent.sh`).
 
 ## Skips
 
@@ -42,7 +46,6 @@ A test that cannot run on a hosted runner prints a line that starts with `SKIP` 
 | Where | Skipped | Reason |
 |---|---|---|
 | `test/run.sh` (not macOS) | the whole shell suite | the worker's scripts use macOS `ps`, `stat` and `vm_stat` |
-| `test/remote-mac.test.sh` | `sync file (L2)`, two checks | Homebrew's git is first in PATH on the runner, the stub that ignores TERM never runs |
 | `test/parity.test.ps1` (PowerShell 7) | the parity corpus | recorded with Windows PowerShell 5.1; the steps use 5.1 |
 
 A new skip needs its reason in the output and a line in this table.
