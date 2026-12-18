@@ -119,7 +119,7 @@ function Get-JobMachines($cfg, $dispatcher, [string[]]$only = @(), [bool]$force 
 # From the job journal's finished jobs, cached 60 s per run; never throws: no journal = an empty table, and the ranking's `Run` stands in.
 function Get-JobRunDurations($S) {
     if ($S.DurSw -and $S.DurSw.Elapsed.TotalSeconds -lt 60) { return $S.DurTable }
-    try { $S.DurTable = Get-JournalRunStats (Select-JournalWindow (Read-JournalEntries)) } catch { $S.DurTable = @{} }
+    try { $S.DurTable = Get-JournalRunStats (Select-JournalWindow (Read-JournalEntries)) (Get-KindRules $S.Limits) } catch { $S.DurTable = @{} }
     $S.DurSw = [Diagnostics.Stopwatch]::StartNew()
     $S.DurTable
 }
@@ -635,6 +635,7 @@ function Invoke-JobMainCore($o) {
     $toolchain = "$($project.Toolchain)"
     $toolchainId = if ($o.Fake) { '' } elseif ($toolchain) { Get-ControllerToolchainId $toolchain } else { '' }
     $limits = Import-JobLimits $project.Limits
+    $script:JournalKindRules = @(Get-KindRules $limits)      # (a journal entry of a long command is classified before its text is cut: New-JournalEntry)
     $S = @{
         Dir = $dir; Top = $top; Setup = $setup; Project = $project; Ranking = $ranking; Machines = $machines; DispatcherName = $dn; Local = $Local; Fake = "$($o.Fake)"; Name = "$($o.Name)"
         Toolchain = $toolchain; ToolchainId = $toolchainId; Limits = $limits; LimitArg = [int]$o.Limit; WorktreeName = $worktreeName; Prefix = "$($project.Prefix)"; Apply = [bool]$o.Apply
@@ -693,7 +694,7 @@ function Invoke-JobMainCore($o) {
     }.GetNewClosure()
     $ctx = @{
         Dir = $dir; Top = $top; Worktree = $worktreeName; WorktreePath = "$top"; Class = $info.Class; Command = $o.Command; Machines = $machines; Ranking = $ranking
-        Toolchain = $toolchainId; Channel = $toolchain; Now = { Get-Date }; Probe = { param($m) Get-JobProbe $S $m }.GetNewClosure()
+        Limits = $S.Limits; LimitArg = $S.LimitArg; Toolchain = $toolchainId; Channel = $toolchain; Now = { Get-Date }; Probe = { param($m) Get-JobProbe $S $m }.GetNewClosure()
         Attempt = { param($m, $cmd, $ticket, $runId, $need, $placement) Invoke-JobAttempt $S $m $cmd $ticket $runId $need $placement }.GetNewClosure()
         Say = { param($t) Write-JobLine $t }; PollMs = $o.PollMs; Group = $o.Group; Only = $(if ($Local) { $dn } else { '' }); IdleMs = 30000
         Durations = { Get-JobRunDurations $S }.GetNewClosure()
