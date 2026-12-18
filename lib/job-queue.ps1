@@ -104,20 +104,26 @@ function New-LeaseWriteError($err) {
     while ($e.InnerException -and $e -is [Management.Automation.MethodInvocationException]) { $e = $e.InnerException }
     New-Object IO.IOException ("cannot write the lease: " + (Format-MqOneLine $e.Message))
 }
-# The short-job jump account of a machine (R3, dynamic-jobs.md "Short jobs before a waiting gate"): `lease\<machine>.jumps` = { id, seconds }: the expected run seconds of the
-# short jobs that went first on the machine while it was held for the ticket `id`. Written only under the machine's admission lock. $null = none.
+# The short-job jump accounts of a machine (R3, dynamic-jobs.md "Short jobs before a waiting gate"): `lease\<machine>.jumps` = { accounts: { <ticket id>: seconds } }: per held ticket, the
+# expected run seconds of the short jobs that went first on the machine while it was held for that ticket. A holder that changes between rounds keeps its account. An older queue's file
+# { id, seconds } is one account. Written only under the machine's admission lock. Returns @{ <ticket id> = seconds }, $null = none.
 function Read-Jumps([string]$dir, [string]$machine) {
     $j = Read-JsonFile (Join-Path $dir "lease\$machine.jumps")
-    if (-not ($j -and $j.id)) { return $null }
-    # (a file whose `seconds` is no number is no account: the jumps start over)
-    $s = ConvertTo-OptionalNumber $j.seconds
-    if ($null -eq $s -or [double]::IsNaN($s) -or [double]::IsInfinity($s) -or $s -lt 0) { return $null }
-    @{ Id = "$($j.id)"; Seconds = [double]$s }
+    if (-not $j) { return $null }
+    $out = @{}
+    # (an account whose seconds is no number is no account: that holder's jumps start over)
+    $add = { param($id, $v) $s = ConvertTo-OptionalNumber $v; if ("$id" -and $null -ne $s -and -not [double]::IsNaN($s) -and -not [double]::IsInfinity($s) -and $s -ge 0) { $out["$id"] = [double]$s } }
+    if ($j.PSObject.Properties['accounts'] -and $j.accounts -is [Management.Automation.PSCustomObject]) { foreach ($p in @($j.accounts.PSObject.Properties)) { & $add $p.Name $p.Value } }
+    elseif ($j.PSObject.Properties['id'] -and $j.id) { & $add "$($j.id)" $j.seconds }
+    if ($out.Count -eq 0) { return $null }
+    $out
 }
-function Add-Jumps([string]$dir, [string]$machine, [string]$holder, [double]$seconds) {
-    $old = Read-Jumps $dir $machine
-    $total = $seconds; if ($old -and $old.Id -eq $holder) { $total += $old.Seconds }
-    Write-AtomicText (Join-Path $dir "lease\$machine.jumps") ((@{ id = $holder; seconds = $total } | ConvertTo-Json -Compress))
+# $live (optional): the ids of the tickets that still wait; the accounts of the others are dropped (a ticket that ran or went away needs none). The asked holder always stays.
+function Add-Jumps([string]$dir, [string]$machine, [string]$holder, [double]$seconds, [string[]]$live = $null) {
+    $acc = Read-Jumps $dir $machine; if (-not $acc) { $acc = @{} }
+    if ($null -ne $live) { foreach ($k in @($acc.Keys)) { if ($k -ne $holder -and @($live) -notcontains $k) { $acc.Remove($k) } } }
+    $acc[$holder] = $seconds + $(if ($acc.ContainsKey($holder)) { [double]$acc[$holder] } else { 0.0 })
+    Write-AtomicText (Join-Path $dir "lease\$machine.jumps") ((@{ accounts = $acc } | ConvertTo-Json -Compress))
 }
 # Takes the first free slot of the machine (from $firstSlot up to $slots): the file is opened for writing with FileShare.Read, so a second opener (even in the
 # same process) fails while the first lives. Returns @{ Stream; Slot; Info } or $null. A slot whose last holder closed it less than
@@ -889,7 +895,14 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
             # `threads` is the reservation (what the room counts), `grant` the threads the job is told to use (a lease without it, an older queue version's, grants its `threads`);
             # `run` is the run id the attempt is given (`mq remote -RunId`): the probe's `run=` line of the run is matched to the lease by it, and `mq machine disable --now` stops the run by it
             # (every transport but self and fake gets one, journal or not); `cwd` the folder the job was started from; `from` and `runs` say where the reservation came from (history, class or default; how many runs)
-            $info = [ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = $ticket.Id; worktree = $c.Worktree; class = $ticket.Class; command = ($c.Command -join ' '); since = (Get-Date).ToString('s'); slot = 0
+            # `limit`: the attempt's time limit in seconds (the one Invoke-JobAttempt gives it), 0 = not known: the wait estimate stops counting a run past it (Get-RemainingSeconds)
+            $limit = 0
+            try {
+                if ([int]$c.LimitArg -gt 0) { $limit = [int]$c.LimitArg }
+                elseif ($c.Limits -and $m.Transport -eq 'self') { $limit = [int](Get-DispatcherLimit "$($ticket.Class)" $m.Name $c.Ranking $c.Limits @($c.Command)) }
+                elseif ($c.Limits) { $limit = [int](Get-ClassLimit "$($ticket.Class)" $m.Name $c.Ranking $c.Limits @($c.Command)) }
+            } catch { $limit = 0 }
+            $info = [ordered]@{ pid = $PID; start = (Get-ProcessStart $PID); ticket = $ticket.Id; worktree = $c.Worktree; class = $ticket.Class; command = ($c.Command -join ' '); since = (Get-Date).ToString('s'); slot = 0; limit = $limit
                 memGb = $need.MemGb; threads = $need.Threads; grant = (Get-NeedGrant $need); exclusive = [bool]$need.Exclusive; admitted = [DateTime]::UtcNow.Ticks
                 from = "$($need.From)"; runs = [int]$need.Runs; checkout = (Get-ClassCheckout "$($ticket.Class)" $m.Name $c.Ranking) }
             # (the self test's fake machines have none, but MQ_FAKE_LEASE_RUN gives them one so that a scripted probe can name the run of a lease)
@@ -911,7 +924,7 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
                 }
             }
             # a short job that went first on a machine held for a gate adds its expected run to that gate's wait account (still under the lock)
-            if ($lease) { $jp = $res2.Jumped["$($ticket.Id)"]; if ($jp) { try { Add-Jumps $dir $m.Name "$($jp.Holder)" ([double]$jp.Seconds) } catch { } } }
+            if ($lease) { $jp = $res2.Jumped["$($ticket.Id)"]; if ($jp) { try { Add-Jumps $dir $m.Name "$($jp.Holder)" ([double]$jp.Seconds) @($tickets2 | ForEach-Object { "$($_.Id)" }) } catch { } } }
             # an exclusive job on the machine ends its empty time (the duty cycle counts afresh from the end of the run: its own tail is no foreign load)
             if ($lease -and $need.Exclusive) { try { Remove-ExclusiveEmptyTime $dir $m.Name } catch { } }
             $out.Lease = $lease; $out.Need = $need
