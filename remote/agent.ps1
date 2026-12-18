@@ -239,15 +239,14 @@ function Get-SubKey([string]$text) { (([Security.Cryptography.SHA1]::Create().Co
 # it started (a hook) after $ms milliseconds. Returns its exit code, -1 when it was ended.
 function Invoke-GitBounded([string[]]$a, [string]$text, [int]$ms) {
     $git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
-    $psi = New-Object Diagnostics.ProcessStartInfo
-    $psi.FileName = $git.Source; $psi.Arguments = (($a | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_.Replace('"', '\"') + '"' } else { $_ } }) -join ' ')
+    $psi = New-Object Diagnostics.ProcessStartInfo $git.Source, (($a | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_.Replace('"', '\"') + '"' } else { $_ } }) -join ' ')
     $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
     # a UTF-8 console code page would put a BOM in front of what git reads: the encoding is changed only when it has a preamble, and put back after the start (as Start-ProcessPlainStdin does)
-    $old = $null
-    try { $cur = [Console]::InputEncoding; if ($cur.GetPreamble().Length) { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false; $old = $cur } } catch { }
-    try { $p = [Diagnostics.Process]::Start($psi) } finally { if ($old) { try { [Console]::InputEncoding = $old } catch { } } }
+    $u = New-Object Text.UTF8Encoding $false
+    try { $c = [Console]::InputEncoding; if ($c.GetPreamble()) { [Console]::InputEncoding = $u; $ie = $c } } catch { }
+    try { $p = [Diagnostics.Process]::Start($psi) } finally { if ($ie) { [Console]::InputEncoding = $ie } }
     $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
-    if ($text) { $bytes = (New-Object Text.UTF8Encoding $false).GetBytes($text); $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length) }
+    if ($text) { $bytes = $u.GetBytes($text); $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length) }
     $p.StandardInput.Close()
     if ($p.WaitForExit($ms)) { return $p.ExitCode }
     & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null      # the git and what it started (a hook)
