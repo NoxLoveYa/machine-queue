@@ -1,5 +1,7 @@
 # machine-queue
 
+[![test](https://github.com/NoxLoveYa/machine-queue/actions/workflows/test.yml/badge.svg)](https://github.com/NoxLoveYa/machine-queue/actions/workflows/test.yml)
+
 A job queue, a remote runner and a gate runner for building and testing a project on several machines from one
 controller. `mq job -- <command>` picks a free worker for the command, copies your working tree there (committed and
 uncommitted files, nothing else), runs the command, streams the log back and returns its exit code. When no worker is
