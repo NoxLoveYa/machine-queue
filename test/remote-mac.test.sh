@@ -1541,7 +1541,9 @@ gc_prune 1 > "$GC/p2.out"
 check "prune gc: a git gc that fails is a line (GC|failed|exit N) and the prune still ends RC-OK" bash -c "grep -qE '^GC\|failed\|exit [0-9]+\$' '$GC/p2.out' && grep -qx 'RC-OK pruned' '$GC/p2.out'"
 
 # Q7t S3 (load): the unattended prune runs beside jobs: the agent is niced (+10, `taskpolicy -b` too when there) and git packs with 2 threads (the hook reads the `-c` option through git's own environment).
-check "prune load (Q7t S3): the agent shell is niced by 10 or more during the prune (nice [$(cat "$GC/nice" 2>/dev/null)]) and gc ran with pack.threads=2 (hook saw [$(cat "$GC/gc-threads" 2>/dev/null)])" bash -c "[ \"\$(cat '$GC/nice')\" -ge 10 ] && [ \"\$(cat '$GC/gc-threads')\" = 2 ]"
+# `renice -n 10` adds 10 to the nice the agent started with, which is this test's own (a CI runner starts its jobs at -10): the agent must be 10 above it, at most 20 (the highest nice)
+GC_WANT=$(( $(ps -o nice= -p $$ | tr -d ' ') + 10 )); [ "$GC_WANT" -le 20 ] || GC_WANT=20
+check "prune load (Q7t S3): the agent shell is niced by 10 or more during the prune (nice [$(cat "$GC/nice" 2>/dev/null)], wanted at least $GC_WANT) and gc ran with pack.threads=2 (hook saw [$(cat "$GC/gc-threads" 2>/dev/null)])" bash -c "[ \"\$(cat '$GC/nice')\" -ge $GC_WANT ] && [ \"\$(cat '$GC/gc-threads')\" = 2 ]"
 
 # Q7t S1 (disk): a gc that was ended leaves objects/pack/tmp_pack_* (git removes it only after 2 weeks). Before gc the prune deletes the ones older than an hour (tmp_pack_*, tmp_idx_*, .tmp-*-pack*, objects/tmp_obj_*),
 # never a younger one (a push in flight writes its own); without APPLY nothing is deleted. A disk with less free than the objects' size + 1 GB skips the gc (`GC|skipped|low disk`; the hook TEST_GC_FREE_MB is the reading).

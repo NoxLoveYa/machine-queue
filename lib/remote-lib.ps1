@@ -427,7 +427,7 @@ function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60, [bool]$comm
     $p = New-Object Diagnostics.Process; $p.StartInfo = $psi
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $bytes = ConvertTo-CallBytes $m $text
-    try { [void]$p.Start() } catch { return [pscustomobject]@{ Code = 255; Out = ''; Err = $_.Exception.Message; Secs = 0; Bytes = $bytes.Length } }
+    try { Start-ProcessPlainStdin $p } catch { return [pscustomobject]@{ Code = 255; Out = ''; Err = $_.Exception.Message; Secs = 0; Bytes = $bytes.Length } }
     $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
     # The write of the script is inside the timeout too: a child that never reads its stdin (a stalled ssh, a full pipe) would block a synchronous write for ever. The write is
     # asynchronous; the write and the child's exit share one deadline, and a child still there at it is ended.
@@ -452,6 +452,15 @@ function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60, [bool]$comm
     # the watchdog writes nothing (a stderr write could block its exit): its exit code says it
     if ($p.ExitCode -eq 124 -and -not $err.Trim()) { $err = 'rc: this call was ended by its watchdog (exit 124)' }
     [pscustomobject]@{ Code = $p.ExitCode; Out = $out; Err = $err; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length }
+}
+
+# Starts a process whose stdin is redirected. With a UTF-8 console input code page (chcp 65001, the system-wide UTF-8 setting) .NET gives that pipe's writer an encoding with a
+# preamble, and Start writes a UTF-8 BOM into the pipe before the first byte of ours (the bootstrap's base64 would not decode). The code page is set to UTF-8 without a BOM around
+# the start, and put back after. A console that cannot be set (none attached) is left as it is.
+function Start-ProcessPlainStdin([Diagnostics.Process]$p) {
+    $old = $null
+    try { $old = [Console]::InputEncoding; if ($old.GetPreamble().Length) { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false } else { $old = $null } } catch { $old = $null }
+    try { [void]$p.Start() } finally { if ($old) { try { [Console]::InputEncoding = $old } catch { } } }
 }
 
 # Runs a program with stdin closed and stdout and stderr captured, and waits at most $timeoutSec seconds: past it the program and everything it started is ended (taskkill /T:

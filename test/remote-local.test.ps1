@@ -506,7 +506,7 @@ try {
     $lateCall = Get-CallArgs $m $false
     $latePsi = New-Object Diagnostics.ProcessStartInfo $lateCall.File, $lateCall.Args
     $latePsi.RedirectStandardInput = $true; $latePsi.RedirectStandardOutput = $true; $latePsi.RedirectStandardError = $true; $latePsi.UseShellExecute = $false; $latePsi.CreateNoWindow = $true
-    $lateP = [Diagnostics.Process]::Start($latePsi)
+    $lateP = New-Object Diagnostics.Process; $lateP.StartInfo = $latePsi; Start-ProcessPlainStdin $lateP
     $lateOut = $lateP.StandardOutput.ReadToEndAsync(); $lateErr = $lateP.StandardError.ReadToEndAsync()
     try {
         [void]$lateP.WaitForExit(8000)      # (the process stays: it is waiting for the script)
@@ -1041,7 +1041,7 @@ Write-Output ("CODE=$($r.Code) OUT=$($r.Out.Trim()) ERR=$($r.Err.Trim())")
     function Start-Boot([string]$b64, [switch]$NoRead) {     # -NoRead: nobody reads its output (a pipe that fills up)
         $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $b64"
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-        $p = New-Object Diagnostics.Process; $p.StartInfo = $psi; [void]$p.Start(); [void]$started.Add($p)
+        $p = New-Object Diagnostics.Process; $p.StartInfo = $psi; Start-ProcessPlainStdin $p; [void]$started.Add($p)
         if ($NoRead) { return [pscustomobject]@{ P = $p; Out = $null; Err = $null } }
         [pscustomobject]@{ P = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
     }
@@ -1100,7 +1100,7 @@ $kid.WaitForExit()
     function Start-Leftover([string]$b64, [string]$script) {
         $psi = New-Object Diagnostics.ProcessStartInfo 'powershell', "-NoProfile -c `"powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $b64`""
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-        $p = New-Object Diagnostics.Process; $p.StartInfo = $psi; [void]$p.Start(); [void]$started.Add($p)
+        $p = New-Object Diagnostics.Process; $p.StartInfo = $psi; Start-ProcessPlainStdin $p; [void]$started.Add($p)
         [void]$p.StandardOutput.ReadToEndAsync(); [void]$p.StandardError.ReadToEndAsync()
         $bytes = ConvertTo-CallBytes $m $script
         $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length); $p.StandardInput.Flush()

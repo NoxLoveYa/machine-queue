@@ -5,16 +5,13 @@ on:
 permissions:
   contents: read
 jobs:
-  win:
-    runs-on: windows-latest
+  mac:
+    runs-on: macos-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: via pwsh step shell
-        run: powershell -NoProfile -File diag-win.ps1
-      - name: via cmd step shell
-        shell: cmd
-        run: powershell -NoProfile -File diag-win.ps1
-      - name: via powershell step shell
-        shell: powershell
-        run: .\diag-win.ps1
+      - name: brew path
+        shell: bash
+        run: |
+          ls -la /opt/homebrew/bin/git /usr/bin/git; command -v git
+          mkdir -p /tmp/stub && printf '#!/bin/sh\necho STUB\n' > /tmp/stub/git && chmod +x /tmp/stub/git
+          PATH="/tmp/stub:$PATH" bash -c 'eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null)"; echo "PATH=$PATH"; command -v git; git --version'
