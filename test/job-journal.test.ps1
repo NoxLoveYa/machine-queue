@@ -1,4 +1,4 @@
-# Test of the job journal (docs/dev/build-pipeline/job-journal.md): the writers' functions (scripts\lib\job-journal.ps1), the placement reasons
+# Test of the job journal (docs/journal.md): the writers' functions (scripts\lib\job-journal.ps1), the placement reasons
 # (Get-PlacementReason), the cap and the sweep, concurrent saves by 4 processes, and `mq job -History` (scripts\lib\job-journal-history.ps1) on the shared
 # fixture scripts\tests\fixtures\journal-100 against its expected.json. The queue's own hooks (attempts, waits, kinds of placement as a job runs, drops,
 # the kill) are in `scripts\job.ps1 -SelfTest`. No network, no cargo, no git; about 40 s (the 4 writers).

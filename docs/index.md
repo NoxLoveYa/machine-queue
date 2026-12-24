@@ -15,8 +15,6 @@ Start with the [README](../README.md) (what it is, the quick start) and [setup.m
 | [needs.md](needs.md) | Measured job use: the learning key (exact and family), the `job-needs/1` store, its limits and writers |
 | [continuous-integration.md](continuous-integration.md) | The GitHub Actions workflow: its jobs, rules and skips |
 | [history.md](history.md) | Superseded designs |
-| [dev/build-pipeline/job-journal.md](dev/build-pipeline/job-journal.md) | Pointer: what the job journal tests cover |
-| [dev/build-pipeline/dynamic-jobs.md](dev/build-pipeline/dynamic-jobs.md) | Pointer: what the dynamic-jobs tests cover |
 
 Outside `docs/`: [CONTRIBUTING.md](../CONTRIBUTING.md) (tests, leak check, authorship), [CHANGELOG.md](../CHANGELOG.md),
 and the files to copy in [examples/](../examples/): [project](../examples/project.example.psd1),
