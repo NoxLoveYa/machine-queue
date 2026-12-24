@@ -31,5 +31,5 @@ A command that cannot be started ends with exit 127 and one line `hidden-run: ca
 | `MQ_REMOTE_STALE_SECONDS` (30), `MQ_REMOTE_SYNC_LIMIT` (600) | the poller's heartbeat age and `syncing` time after which it stops the run (the tests shorten them; a whole number of 1 or more, else the default; `SyncLimit` in a machine or class row comes first) |
 | `MQ_REMOTE_TEST_<NAME>` | a test hook of the agent or runner |
 | `MQ_LIMITS` | the limits file when no path is given |
-| `MQ_TEST_ROOT` | the base folder of `test/remote-local.test.ps1`'s per-run folders (default `C:\mq-test`) |
+| `MQ_TEST_ROOT` | the base folder of the `test/remote-local-*.test.ps1` suites' per-run folders (default `C:\mq-test`) |
 | `MQ_REMOTE_RUN` | set by the runner for the command: its run id |

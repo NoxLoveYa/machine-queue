@@ -13,7 +13,7 @@ if [ "$(uname -s)" != Darwin ]; then echo "SKIP: the macOS fault suite needs mac
 ROOT_TMP="$(mktemp -d)"
 # Every process the suite starts or finds has `<pid> <start>` appended to $ROOT_TMP/pids; the end (the EXIT trap, and before the last check) ends them by pid AND start, never by name
 # and never a pid that now belongs to somebody else: TERM first (a runner's trap ends its own command), a bounded wait, then KILL; a tracked process that leads a group of its own gets
-# the signal for its whole group. (Same functions as test/remote-mac.test.sh.)
+# the signal for its whole group. (Same functions as test/mac-fixture.sh.)
 pstart_of() { /usr/bin/env -u TZ LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed -E 's/^ +//; s/ +$//; s/ +/ /g'; }
 pgid_of() { ps -o pgid= -p "$1" 2>/dev/null | tr -d ' '; }
 track() { local p s; for p in "$@"; do [ -n "$p" ] || continue; s="$(pstart_of "$p")"; [ -n "$s" ] && echo "$p $s" >> "$ROOT_TMP/pids"; done; return 0; }

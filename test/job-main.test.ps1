@@ -286,11 +286,13 @@ try {
     }
 
     # M2: a `mq remote` that never ends is ended at the attempt's bound, its run is stopped, and the attempt comes back abandoned with the reason
-    $never = Join-Path $scratch 'never.cmd'; [IO.File]::WriteAllText($never, "@echo off`r`nping -n 300 -l 31337 127.0.0.1 > nul`r`n")
+    # (the ping's size marks it: one of this run's own, so a run beside this one is not seen)
+    $mkNever = Get-Random -Minimum 1000 -Maximum 58000
+    $never = Join-Path $scratch 'never.cmd'; [IO.File]::WriteAllText($never, "@echo off`r`nping -n 300 -l $mkNever 127.0.0.1 > nul`r`n")
     $S3 = $S.Clone(); $S3.Dir = $jobs; $S3.Exe = $never; $S3.RemoteBound = 3; $S3.StopBound = 3
     $sw.Restart()
     $res3 = Invoke-JobAttempt $S3 $mb @('make') ([pscustomobject]@{ Id = 'id-m2'; Class = 'test' }) '' $null $null
-    $left = @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object { $_.CommandLine -like '*-l 31337*' })
+    $left = @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object { $_.CommandLine -like "*-l $mkNever *" })
     Assert-True ($res3.Abandoned -and $res3.Code -eq 3 -and $res3.Reason -match '^mq remote did not end within 3 s \(ended; run \d{8}-\d{6}-[0-9a-f]{8}: (stopped|the stop did not end within 3 s either)\)$' -and $sw.Elapsed.TotalSeconds -lt 60) "remote attempt: a `mq remote` that never ends is ended at the bound and the attempt is abandoned with the reason ($($res3.Reason); $([int]$sw.Elapsed.TotalSeconds) s)"
     Assert-True ($left.Count -eq 0) 'remote attempt: the processes of the ended `mq remote` (and of the stop that followed) are gone, not left running'
     $b0 = Get-RemoteAttemptBound @{} 100 60
@@ -533,7 +535,6 @@ $ctxL = @{ Dir = $qdL; Worktree = 'w-disk'; Class = 'shell-test'; Command = @('x
     PruneDisk = { param($m) [void]$pruned.Add("$($m.Name)") }.GetNewClosure() }
 $codeL = -99; try { $codeL = [int]@(Invoke-JobQueue $ctxL)[-1] } catch { }
 Assert-True ($codeL -eq 3 -and $pruned.Count -ge 1 -and @($pruned | Where-Object { $_ -ne 'builder' }).Count -eq 0) "wait loop: a worker refused for its disk (5 GB free, floor 20) is handed to ctx.PruneDisk (exit $codeL, $($pruned.Count) call(s))"
-if ($null -ne $savedRemoteRun) { $env:MQ_REMOTE_RUN = $savedRemoteRun }
 
 # the detached start: no window, and none of the caller's pipes (a caller that reads this process's output to the end does not wait for the child)
 . (Join-Path $repo 'lib\job-object.ps1')
@@ -576,11 +577,12 @@ $st = Read-PruneStamp $S 'ssh1'
 Assert-True (-not $st.Ok -and $st.Result -match '^failed \(exit 3\); see prune-ssh1\.out\.log$') 'prune child: a worker that fails is the stamp''s result (Ok false)'
 # the cap: a worker that runs on is ended with its whole tree and the result says so
 $S.PruneCapSeconds = 3
-$S.PruneWorker = @{ Exe = "$env:SystemRoot\System32\PING.EXE"; Args = '-n 120 -l 41 127.0.0.1' }
+$mkPrune = Get-Random -Minimum 1000 -Maximum 58000
+$S.PruneWorker = @{ Exe = "$env:SystemRoot\System32\PING.EXE"; Args = "-n 120 -l $mkPrune 127.0.0.1" }
 $swc = [Diagnostics.Stopwatch]::StartNew()
 [void](@(& { Invoke-AutoPruneChild $S } 6>&1))
 $st = Read-PruneStamp $S 'ssh1'
-$left = @(Get-CimInstance Win32_Process -Filter "Name = 'PING.EXE'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '-l 41 127\.0\.0\.1' })
+$left = @(Get-CimInstance Win32_Process -Filter "Name = 'PING.EXE'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match "-l $mkPrune 127\.0\.0\.1" })
 Assert-True (-not $st.Ok -and $st.Result -eq 'ended after the 3 s cap' -and $swc.Elapsed.TotalSeconds -lt 60 -and $left.Count -eq 0) 'prune child: a worker past the cap is ended with its tree (no process of it is left) and the stamp says "ended after the 3 s cap"'
 # another prune of the machine runs: nothing to do, no stamp change
 $before = Read-PruneStamp $S 'ssh1'
@@ -707,6 +709,7 @@ $seenOuter = $script:prefixSeen; $prefixBack = $env:MQ_PRUNE_PREFIX; Remove-Item
 $script:prefixSeen = $null
 [void](@(& { Invoke-AutoPruneAfterJob $SE } 6>&1))
 Assert-True ($seenOuter -eq 'branchp' -and $prefixBack -eq 'outer' -and $script:prefixSeen -eq 'branchp' -and -not $env:MQ_PRUNE_PREFIX) 'prune child (Q8c-6): the trigger sets MQ_PRUNE_PREFIX to the job''s Prefix for the child it starts and puts the environment back (as it was, or unset)'
+if ($null -ne $savedRemoteRun) { $env:MQ_REMOTE_RUN = $savedRemoteRun }
 $projP = Join-Path $jobs 'project-prefix.psd1'; Write-TestFile $projP "@{ Name = 'app'; Prefix = 'mainp'; Ranking = '$($rankingFile.Replace("'", "''"))' }"
 $envP = @{ MQ_MACHINES = $mhome; MQ_PROJECT_CONFIG = $projP; MQ_JOBS_DIR = (Join-Path $jobs 'state-q8c6'); MQ_REMOTE_RUN = ''; MQ_PRUNE_CHILD = '1'; MQ_PRUNE_PREFIX = '' }
 $withPrefix = { param($p) $c = @{} + $envP; $c['MQ_PRUNE_PREFIX'] = $p; $c }
@@ -733,11 +736,16 @@ $k1 = Get-PruneCloneKey @{ Top = $s2Wt }; $k2 = Get-PruneCloneKey @{ Top = $l2.T
 Assert-True ($k1 -match '^[0-9a-f]{8}$' -and $k1 -eq $k2) 'prune child (S2): the stamp key the child computes (from the main worktree) is the key the starting process computes (from its linked worktree)'
 $s2Log = Join-Path $S2.Dir 'stub.log'; $ping = "$env:SystemRoot\System32\PING.EXE"
 $pidOk = Start-DetachedHidden $ping '-n 60 127.0.0.1' $l2.Cwd $s2Log          # the child's way: started in the jobs folder, runs on
-$pidCtl = Start-DetachedHidden $ping '-n 60 127.0.0.1' $s2Ctl $s2Log          # control: started in a worktree
+$s2CtlLog = Join-Path $S2.Dir 'stub-ctl.log'
+$pidCtl = Start-DetachedHidden $ping '-n 60 127.0.0.1' $s2Ctl $s2CtlLog       # control: started in a worktree
+# a process takes its working folder while it starts, not at once: both pings have printed before a folder is removed
+$s2Up = Wait-Until { (Get-Content -LiteralPath $s2Log -ErrorAction SilentlyContinue) -and (Get-Content -LiteralPath $s2CtlLog -ErrorAction SilentlyContinue) } 60
 try {
     $ctlFailed = $false; try { Remove-Item -LiteralPath $s2Ctl -Recurse -Force -ErrorAction Stop } catch { $ctlFailed = $true }
-    $okFailed = $false; try { Remove-Item -LiteralPath $s2Wt -Recurse -Force -ErrorAction Stop } catch { $okFailed = $true }
-    Assert-True ($ctlFailed -and -not $okFailed -and -not (Test-Path -LiteralPath $s2Wt)) 'prune child (S2): the worktree the job ran in is removed while the child runs on (a process started in a worktree holds it: the control fails to remove its own)'
+    # (tried until it works: on a loaded machine a scanner or a late git holds the folder for a moment; the child's ping would hold it for its whole 59 s)
+    $script:s2Why = ''; $okFailed = -not (Wait-Until { try { if (Test-Path -LiteralPath $s2Wt) { Remove-Item -LiteralPath $s2Wt -Recurse -Force -ErrorAction Stop }; $true } catch { $script:s2Why = "$_"; $false } } 20)
+    if (-not $ctlFailed -or $okFailed) { Write-Host "  control removal failed: $ctlFailed; worktree left: $(Test-Path -LiteralPath $s2Wt); last error: $script:s2Why; pings alive: $(@(Get-Process -Id $pidOk, $pidCtl -ErrorAction SilentlyContinue).Count)" }
+    Assert-True ($s2Up -and $ctlFailed -and -not $okFailed -and -not (Test-Path -LiteralPath $s2Wt)) 'prune child (S2): the worktree the job ran in is removed while the child runs on (a process started in a worktree holds it: the control fails to remove its own)'
 } finally {
     foreach ($p in @($pidOk, $pidCtl)) { try { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue } catch { } }
 }

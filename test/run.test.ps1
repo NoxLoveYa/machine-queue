@@ -60,8 +60,43 @@ Assert-True ($r.Code -eq 1 -and $r.Text -match 'TOTAL files=1 passed=1 failed=1 
 $r = Invoke-Run @('-Dir', $dir, '-Name', 'noresult')
 Assert-True ($r.Code -eq 1 -and $r.Text -match 'hello, and no result line' -and $r.Text -match 'TOTAL files=1 passed=0 failed=0 broken=1' -and $r.Text -match 'broken or failing: noresult\.test\.ps1') 'a suite that prints no RESULT line is broken: exit 1'
 $r = Invoke-Run @('-Dir', $dir)
-Assert-True ($r.Code -eq 1 -and $r.Text -match 'TOTAL files=4 passed=6 failed=1 broken=2') 'every suite of the folder runs, in name order (the gate is open now), and the totals add up'
+Assert-True ($r.Code -eq 1 -and $r.Text -match 'TOTAL files=4 passed=6 failed=1 broken=2') 'every suite of the folder runs (the gate is open now) and the totals add up'
+Assert-True ($r.Text -match '(?m)^TIMES \(slowest first\)\r?$' -and $r.Text -match '(?m)^ +\d+\.\d s  good\.test\.ps1\r?$') 'the time of each suite is printed'
+Assert-True ($r.Text -match '(?m)^==== failed: failing\.test\.ps1 \(exit code 1\)\r?\nFAIL - x\r?$') 'a failed suite''s output is printed again at the end'
+$r = Invoke-Run @('-Dir', $dir, '-Jobs', '1')
+Assert-Equal @([regex]::Matches($r.Text, '(?m)^== (\S+)') | ForEach-Object { $_.Groups[1].Value }) @('failing.test.ps1', 'good.test.ps1', 'noresult.test.ps1', 'slow.test.ps1') '-Jobs 1: one after another, in name order'
+Assert-True ($r.Code -eq 1 -and $r.Text -match 'TOTAL files=4 passed=6 failed=1 broken=2' -and $r.Text -match '(?m)^RESULT passed=2 failed=0\r?$') '-Jobs 1: the same totals, no suite name before a line'
+$names = @(foreach ($i in 1, 2) { $t = (Invoke-Run @('-Dir', $dir, '-Jobs', '1', '-Shard', "$i/2")).Text; [regex]::Matches($t, '(?m)^== (\S+)') | ForEach-Object { $_.Groups[1].Value } })
+Assert-Equal @($names | Sort-Object) @('failing.test.ps1', 'good.test.ps1', 'noresult.test.ps1', 'slow.test.ps1') '-Shard: every suite is in exactly one part'
+$r = Invoke-Run @('-Dir', $dir, '-Shard', '3/2')
+Assert-True ($r.Code -ne 0 -and $r.Text -match 'i/n') '-Shard 3/2 is refused'
 $r = Invoke-Run @('-Dir', (Join-Path $dir 'empty'))
 Assert-True ($r.Code -ne 0) 'a folder with no suites: not a pass'
+# two suites that each wait for the other to have started: they pass only when both run at once
+$both = New-TestRoot
+foreach ($pair in @('a', 'b'), @('b', 'a')) {
+    $mine = (Join-Path $both "$($pair[0]).started").Replace("'", "''"); $other = (Join-Path $both "$($pair[1]).started").Replace("'", "''")
+    Write-TestFile (Join-Path $both "$($pair[0]).test.ps1") @"
+New-Item -ItemType File '$mine' | Out-Null
+`$t = Get-Date
+while (-not (Test-Path -LiteralPath '$other') -and ((Get-Date) - `$t).TotalSeconds -lt 120) { Start-Sleep -Milliseconds 50 }
+if (Test-Path -LiteralPath '$other') { Write-Host 'RESULT passed=1 failed=0' } else { Write-Host 'RESULT passed=0 failed=1'; exit 1 }
+"@
+}
+$p = Start-Run @('-Dir', $both, '-Jobs', '2')
+$out = $p.StandardOutput.ReadToEnd(); [void]$p.WaitForExit(60000)
+Assert-True ($p.ExitCode -eq 0 -and $out -match 'TOTAL files=2 passed=2 failed=0 broken=0') '-Jobs 2: the suites run at the same time'
+Assert-True ($out -match '(?m)^\[a\] RESULT passed=1 failed=0\r?$' -and $out -match '(?m)^\[b\] RESULT passed=1 failed=0\r?$') '-Jobs 2: every line starts with its suite''s name'
+
+# a suite of the `$alone list (it looks at every process of the machine) starts only when the others have ended
+$solo = New-TestRoot
+foreach ($n in 'a', 'remote-local-stale-lock', 'z') { Write-TestFile (Join-Path $solo "$n.test.ps1") "Write-Host 'RESULT passed=1 failed=0'" }
+$r = Invoke-Run @('-Dir', $solo, '-Jobs', '3')
+$order = @([regex]::Matches($r.Text, '(?m)^== (\S+)( ended)?') | ForEach-Object { $_.Groups[1].Value + $_.Groups[2].Value })
+Assert-True ($r.Code -eq 0 -and $order.Count -ge 5 -and $order[-1] -eq 'remote-local-stale-lock.test.ps1' -and @($order | Where-Object { $_ -like '* ended' }).Count -eq 2) 'an alone suite runs after the others have ended'
+
+# `-Name a,z` through `powershell -File` (one string there) picks both
+$r = Invoke-Run @('-Dir', $solo, '-Name', 'a,z')
+Assert-True ($r.Code -eq 0 -and $r.Text -match 'TOTAL files=2 passed=2 ') '-Name a,z picks two suites'
 
 Complete-Tests
