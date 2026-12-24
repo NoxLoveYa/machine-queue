@@ -182,7 +182,7 @@ function Get-UserConfig([string]$MachinesPath = '') {
 
 # ---- the project config ----
 $script:ProjectKeys = @('Name', 'Ranking', 'Limits', 'Hooks', 'Presets', 'Classify', 'CargoClasses', 'Cargo', 'Toolchain', 'SyncDenyPath', 'SyncMaxMb', 'Prefix', 'Dispatcher', 'MachineDefaults', 'NeedKey')
-$script:NeedKeyKeys = @('Wrappers', 'Window', 'MaxAgeDays', 'MaxEntries')
+$script:NeedKeyKeys = @('Wrappers', 'Window', 'MaxAgeDays', 'MaxEntries', 'Scope')
 # (a value past these would only make the store too big to keep; past Int32 it threw. Window 100: an entry (its key, 170 bytes and about 130 per sample) must fit the 16 KB the store allows one,
 # and 100 samples leave room for a key of about 3 KB; a longer key keeps fewer samples)
 $script:NeedKeyCaps = @{ Window = 100; MaxAgeDays = 3650; MaxEntries = 100000 }
@@ -254,6 +254,7 @@ function Test-ProjectConfig($Raw) {
         else {
             foreach ($k in (Get-MqUnknownKeys $Raw.NeedKey $script:NeedKeyKeys)) { $warn.Add("NeedKey.$k is not a known key") }
             if ($Raw.NeedKey.ContainsKey('Wrappers') -and -not (Test-MqStringList $Raw.NeedKey.Wrappers)) { $err.Add('NeedKey.Wrappers must be a list of script names') }
+            if ($Raw.NeedKey.ContainsKey('Scope') -and $Raw.NeedKey.Scope -isnot [string]) { $err.Add('NeedKey.Scope must be text') }
             foreach ($k in 'Window', 'MaxAgeDays', 'MaxEntries') {
                 $cap = $script:NeedKeyCaps[$k]
                 if (-not $Raw.NeedKey.ContainsKey($k)) { continue }

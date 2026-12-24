@@ -252,6 +252,8 @@ Write-TestFile (Join-Path $d3 'machine-queue.psd1') "@{ NeedKey = @{ Window = 20
 $pc3 = $null; try { $pc3 = Get-ProjectConfig -Dir $d3 } catch { }
 Assert-True ($null -ne $pc3 -and $pc3.NeedKey.Window -eq 100 -and $pc3.NeedKey.MaxAgeDays -eq 7 -and @($pc3.Warnings | Where-Object { "$_" -match 'NeedKey\.Window = 200' }).Count -eq 1) 'L3: Get-ProjectConfig with NeedKey.Window = 200 loads, warns once and gives Window 100 (it threw)'
 Assert-True (@((Test-ProjectConfig @{ NeedKey = @{ Window = 0 } }).Errors).Count -eq 1 -and @((Test-ProjectConfig @{ NeedKey = @{ Window = 'x' } }).Errors).Count -eq 1) 'L3: a Window below 1 or no number is still an error'
+$sc = Test-ProjectConfig @{ NeedKey = @{ Scope = 'mine' } }
+Assert-True (@($sc.Errors).Count -eq 0 -and @($sc.Warnings).Count -eq 0 -and @((Test-ProjectConfig @{ NeedKey = @{ Scope = 1 } }).Errors).Count -eq 1) 'NeedKey.Scope is a known key and text'
 
 # ---- the cargo preset's default Toolchain: the channel of rust-toolchain.toml ----
 $d = New-TestRoot
@@ -286,7 +288,7 @@ Assert-Equal (Get-ProjectConfig -Dir $d).Toolchain 'nightly-2026-04-04' 'cargo p
 . (Join-Path $repo 'lib\job-lib.ps1')
 $doc = [IO.File]::ReadAllText((Join-Path $repo 'docs\scheduler\classes.md'))
 $block = [regex]::Match($doc, '(?s)### The smallest useful ranking.*?```powershell\r?\n(.*?)```')
-Assert-True $block.Success 'the smallest useful ranking: the block is found in docs/scheduler.md'
+Assert-True $block.Success 'the smallest useful ranking: the block is found in docs/scheduler/classes.md'
 $sr = New-TestRoot
 Write-TestFile (Join-Path $sr 'ranking.psd1') $block.Groups[1].Value
 Write-TestFile (Join-Path $sr 'machine-queue.psd1') "@{ Ranking = 'ranking.psd1' }"

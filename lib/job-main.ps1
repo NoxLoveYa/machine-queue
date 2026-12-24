@@ -20,7 +20,7 @@
 #   `Dispatcher` (3600 s); past it the run's whole process tree is ended (exit 124), and so it is when its tree used no CPU for the hang rule's window (the class's `Idle`).
 # Exit code: the command's; 124 = the attempt's time limit ran out or its command was hung (no CPU for the window): a failure, never retried; 130 = stopped by hand
 # (mq remote -Stop), never retried; 3 = infrastructure (every capable machine dropped the job, or none exists or can ever take it, or the machine it is pinned to stayed
-# unreachable for 10 minutes, or an attempt gave no result); 1 = refused or bad use; 2 = -SelfTest refused. Remote attempts report through `mq remote -ResultFile`: only an
+# unreachable for 10 minutes, or an attempt gave no result); 1 = refused or bad use; 2 = -SelfTest refused, -Seed, or an -Auto given by hand. Remote attempts report through `mq remote -ResultFile`: only an
 # attempt the infrastructure ended (infra = true) moves to the next machine, a command that exits 3 itself is a result.
 # (No param block: Windows PowerShell 5.1 reads `--` and a command's own `-p` as parameter names, so the arguments are parsed by hand, by Invoke-JobMain.)
 #
@@ -525,7 +525,7 @@ function Invoke-JobMain([string[]]$ArgList = @()) {
     $ErrorActionPreference = 'Continue'
     $o = ConvertFrom-JobArgs $ArgList
     if ($o.Error) { Write-JobError $o.Error; return 1 }
-    if ($o.Seed) { Write-JobError '-Seed is not in v0.1: learned sizes come from real runs'; return 2 }      # (importing past journal runs is planned for v0.2; the switch is parsed only to say so)
+    if ($o.Seed) { Write-JobError '-Seed is not in this release: learned sizes come from real runs'; return 2 }      # (the switch is parsed only to say so)
     # -Auto is the automatic prune's own child (lib/job-prune.ps1 sets MQ_PRUNE_CHILD): by hand, `-Prune -Auto` would delete without -Apply, and a job with -Auto is no job
     if ($o.Auto -and -not ($o.Prune -and $o.Apply -and "$env:MQ_PRUNE_CHILD" -eq '1')) { Write-JobError '-Auto is only for the automatic prune''s own child (mq job -Prune -Apply -Auto -Machine <m>, started by mq job itself): refused'; return 2 }
     $names = 'MQ_JOBS_DIR', 'MQ_MACHINES', 'MQ_PROJECT_CONFIG'
