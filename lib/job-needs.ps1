@@ -133,6 +133,13 @@ function Read-NeedCommand([string[]]$t) {
 # Worktree (its path) and WorktreeName; Home (the home folder shown as `~`, default $HOME) }. Family '' = none (a command line that is only text has no readable parts).
 # The rules are in docs/needs.md.
 function Get-NeedKey($Command, [string]$Class = '', $Machine = $null, $Config = $null) {
+    $k = Get-NeedCommandKey $Command $Class $Machine $Config
+    # Config.Scope (the default project config sets it per repository): two repositories that run the same command keep their own history
+    $scope = if ($Config -is [hashtable]) { "$($Config.Scope)" } else { '' }
+    if ($scope) { foreach ($f in 'Exact', 'Family') { if ("$($k[$f])") { $k[$f] = "[$scope] $($k[$f])" } } }
+    $k
+}
+function Get-NeedCommandKey($Command, [string]$Class, $Machine, $Config) {
     $cfg = if ($Config -is [hashtable]) { $Config } else { @{} }
     $words = if ($Command -is [string]) { @($Command -split '\s+' | Where-Object { $_ }) } else { @($Command | ForEach-Object { "$_" }) }
     $os = "$($cfg.Os)"
@@ -184,6 +191,7 @@ function Get-NeedKeyConfig($Source) {
     $nk = if ($Source -is [hashtable] -and $Source.NeedKey -is [hashtable]) { $Source.NeedKey } else { @{} }
     $c = @{ Wrappers = @($nk.Wrappers | Where-Object { $_ }); Presets = $(if ($Source -is [hashtable]) { @($Source.Presets) } else { @() }) }
     foreach ($k in 'Window', 'MaxAgeDays', 'MaxEntries') { if ($nk.ContainsKey($k)) { try { $c[$k] = [int]$nk[$k] } catch { } } }      # (a value past Int32 is left out: the default stands; Test-ProjectConfig names it)
+    if ($nk.Scope) { $c.Scope = "$($nk.Scope)" }
     $c
 }
 

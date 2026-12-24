@@ -12,7 +12,7 @@
 # one $Ranking): Dispatcher (Name, Penalty, SplitWaitMinutes, Required, Wrapper, Env), Classify, Presets, CargoClasses, Cargo, Toolchain, Hooks, ProjectName, NeedKey.
 $script:RankingTableKeys = @('Free', 'Jobs', 'Limit')
 # What a ranking file may hold (Get-RankingWarnings names every other key: a typo is never silently ignored). A project's own keys go under `Project`, which the queue never reads.
-$script:RankingFileKeys = @('Free', 'Jobs', 'Limit', 'Needs', 'Classes', 'First', 'Unforced', 'DefaultClass', 'FallbackSeconds', 'Kinds', 'Project', 'DesktopPenalty', 'DesktopWaitMinutes', 'Dispatcher')
+$script:RankingFileKeys = @('Free', 'Jobs', 'Limit', 'Needs', 'Classes', 'First', 'Unforced', 'DefaultClass', 'FallbackSeconds', 'Kinds', 'Project', 'DesktopPenalty', 'DesktopWaitMinutes', 'Dispatcher', 'Env')
 # The keys Import-Ranking adds to the table from the project config (a ranking made by hand has them too).
 $script:RankingAddedKeys = @('Classify', 'Presets', 'CargoClasses', 'Cargo', 'Toolchain', 'Hooks', 'ProjectName', 'NeedKey', 'NeedStore', 'FileKeys', 'ShapeProblems', 'EntryOrigin')
 $script:RankingSubKeys = @{
@@ -1510,13 +1510,18 @@ function Get-AttemptInteractive([string]$class, [string]$machine, $Ranking) {
 
 # The environment the runner sets for the command (mq remote -Env, the job file's `env`): the class entry's `Env`, `{root}` replaced by the
 # machine's root: a class entry's `Env` is how a project points a job at a prepared folder on that machine (`{root}\data`) and says the job needs it.
-# The runner sets the variables for the command only.
+# The runner sets the variables for the command only. The ranking's own `Env` is for every class on every worker (never the dispatcher: it has no
+# build root); a class entry's wins.
 function Get-AttemptEnv([string]$class, [string]$machine, $m, $Ranking) {
     $table = $Ranking.Classes[$class]
     $out = [ordered]@{}
-    if (-not $table -or -not $table.ContainsKey($machine) -or -not $table[$machine].ContainsKey('Env')) { return $out }
+    if (-not $table -or -not $table.ContainsKey($machine)) { return $out }
     $root = if ($m -and $m.PSObject.Properties['Root']) { "$($m.Root)".TrimEnd('\', '/') } else { '' }
-    foreach ($k in @($table[$machine].Env.Keys | Sort-Object)) { $out[$k] = "$($table[$machine].Env[$k])".Replace('{root}', $root) }
+    $all = if ($machine -ne (Get-DispatcherName $Ranking)) { $Ranking.Env } else { $null }
+    foreach ($e in @($all, $table[$machine].Env)) {
+        if ($e -isnot [hashtable]) { continue }
+        foreach ($k in @($e.Keys | Sort-Object)) { $out[$k] = "$($e[$k])".Replace('{root}', $root) }
+    }
     $out
 }
 

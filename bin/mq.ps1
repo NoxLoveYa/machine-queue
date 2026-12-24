@@ -61,6 +61,7 @@ usage: mq <command> [args]
   job        run a command on a free machine of the queue (mq job -Plan -- <command> shows where)
   remote     run or follow a command on one machine
   machine    list, probe, add, disable, enable, remove and import machines (mq machine help)
+  init       write the default project config, for repositories without one (never overwrites)
 '@
 
 $sub = if ($args.Count) { "$($args[0])" } else { '' }
@@ -72,6 +73,7 @@ try {
             foreach ($lib in 'remote-lib', 'job-lib', 'job-queue') { . (Join-Path $root "lib\$lib.ps1") }
             $code = Invoke-MachineMain $rest
         }
+        'init' { . (Join-Path $root 'lib\init.ps1'); $out = @(Invoke-MqInit $rest); $code = [int]$out[-1] }
         'job' { . (Join-Path $root 'lib\job-main.ps1'); $out = @(Invoke-JobMain $rest); $code = [int]$out[-1] }
         'remote' { . (Join-Path $root 'lib\remote-main.ps1'); $out = @(Invoke-RemoteMain $rest); $code = [int]$out[-1] }
         { $_ -in 'help', '--help', '-h' } { Write-Host $usage; $code = 0 }

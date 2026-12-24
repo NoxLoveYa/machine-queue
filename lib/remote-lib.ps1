@@ -273,7 +273,9 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     # macOS: the variables are `JOB_ENV+=(NAME=value)` lines, which the runner hands to `env` for the command alone (an `export` line would also change the runner's own
     # `ps` start times, limits and folders: TZ, LC_ALL, JOB_LIMIT, RUNDIR ...). JOB_* and MQ_* (the runner's own names) were refused above, on both systems.
     foreach ($k in $envMap.Keys) {
-        if ("$k" -cmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $lines += "JOB_ENV+=($k=$(QSh "$($envMap[$k])"))" }
+        # a leading `~/` is the worker's home, as in Root (`{root}` of a `~/mq` root: a tool like go refuses a path it cannot read as absolute)
+        $v = "$($envMap[$k])"
+        if ("$k" -cmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $lines += "JOB_ENV+=($k=$(if ($v.StartsWith('~/')) { '"$HOME"' + (QSh $v.Substring(1)) } else { QSh $v }))" }
     }
     # The runner starts the command through `env -- ...`: a first word with `=` would be read as a variable (`FOO=1 make` runs make with FOO), not run as a program. Refused with the way out.
     $firstWord = "$(@($j.Command)[0])"

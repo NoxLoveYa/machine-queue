@@ -436,7 +436,9 @@ Assert-True (@($suC.Machines.Machines['typo'].Warnings) -match "Classes: the pro
 Assert-Equal (@($suC.Machines.Machines['fine'].Warnings).Count + @($suC.Machines.Machines['open'].Warnings).Count) 0 'M1: a machine whose classes the ranking has, or with no Classes, has no warning'
 Assert-Equal @($suC.Machines.Machines['typo'].Errors).Count 0 'M1: the warning does not make the machine invalid'
 Assert-Equal (@(Get-RankingClassNames $suC.Project) | Sort-Object) @('gate', 'test') 'M1: Get-RankingClassNames reads the class names of the ranking file'
+$env:MQ_MACHINES = New-TestRoot      # (no default config of this controller's user, which has a ranking)
 Assert-Equal @(Get-RankingClassNames (Get-ProjectConfig -Dir (New-TestRoot))).Count 0 'M1: a project with no ranking has no class names (nothing is warned)'
+Remove-Item Env:MQ_MACHINES
 $pr2 = New-TestRoot; Write-TestFile (Join-Path $pr2 'machine-queue.psd1') "@{ Ranking = 'broken.psd1' }"; Write-TestFile (Join-Path $pr2 'broken.psd1') '@{ Classes = '
 Assert-Equal @(Get-RankingClassNames (Get-ProjectConfig -Dir $pr2)).Count 0 'M1: a ranking file that does not parse gives no class names (and no crash)'
 Assert-Equal @(Get-MqSetup -Dir $pr2 -Now $now -MachinesPath $rootC -NoSnapshot).Count 1 'M1: setup still works then'

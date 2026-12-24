@@ -27,6 +27,7 @@ Assert-True (-not (Test-MqStringList @{ a = 1 })) 'a hashtable is not a list of 
 Assert-True (-not (Test-MqRegex '(unclosed')) 'a bad regular expression is refused'
 
 # ---- project config: discovery ----
+$env:MQ_MACHINES = New-TestRoot      # (no default config of this controller's user: test/default-config.test.ps1 has that step)
 $d = New-TestRoot
 Assert-Equal (Get-ProjectConfigPath $d) '' 'no project config found'
 $p = Get-ProjectConfig -Dir $d

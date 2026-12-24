@@ -11,6 +11,7 @@ file is a PowerShell data file (`.psd1`): literals only, no commands. Names in t
 | Machines | `~/.machine-queue/machines/<name>.psd1`, one file per machine | what a machine is and whether it is enabled |
 | User config | `~/.machine-queue/config.psd1` | `Default` machine, the dispatcher's `Wrapper` and `Node` |
 | Project config | `<worktree top>/machine-queue.psd1`, else `<top>/.machine-queue/project.psd1` | how this project uses the machines |
+| Default config | `~/.machine-queue/default/machine-queue.psd1` and its `ranking.psd1` | the same, for every repository without its own ([below](#default-project-config)) |
 | Jobs dir | `<temp>/machine-queue/` | queue state, journal, `machines.json` (the snapshot) |
 
 Machines and the user config are per user: every project on the controller shares them. The project config is per repository.
@@ -20,7 +21,8 @@ Machines and the user config are per user: every project on the controller share
 - Machines: `$env:MQ_MACHINES` (a folder of the shape above, or a legacy single file), else `~/.machine-queue`. An explicit
   path that does not exist is an error. The default folder not existing yet is only a warning.
 - Project config: `$env:MQ_PROJECT_CONFIG`, then `machine-queue.psd1` at the top of the worktree that holds the current
-  folder, then `.machine-queue/project.psd1` there. With none, the defaults apply.
+  folder, then `.machine-queue/project.psd1` there, then `default/machine-queue.psd1` in the machines folder. With none,
+  built-in defaults apply (no classes).
 - Jobs dir: `$env:MQ_JOBS_DIR`, else `machine-queue` under the temp folder.
 
 ## Machine files
@@ -96,9 +98,24 @@ programs installed on this controller. A wrong value is ignored with a warning; 
 
 Every key is optional; paths are absolute or relative to the config file. The repository's own `machine-queue.psd1` is an example (its tests go through its own queue).
 
+### Default project config
+
+`mq init` copies [`examples/default/`](../examples/default/) to `default/` in the machines folder and never overwrites a
+file there. Then `mq job` works in any git repository. Its classes, and which commands get which, are written in those two
+files; `-Class <name>` picks another. A repository with its own config never reads it.
+
+Because one file serves many repositories:
+
+- the project's name is the main worktree's folder name, so every worktree of a clone shares it (a `Name` in this file is
+  ignored);
+- what the queue learns ([needs.md](needs.md)) is kept per clone, so two repositories that both run `cargo test`, or
+  that have the same folder name, never share a history;
+- the package caches of a job on a worker are in the build root: `<root>/cache/npm`, `pip`, `go-build`, `go-mod`, `uv`
+  and `bun` (the ranking's `Env`). A job on the controller uses the controller's own.
+
 | Key | Meaning |
 |---|---|
-| `Name` | project name for the journal; default the top folder's name |
+| `Name` | project name for the journal; default the top folder's name (in the default config: the repository's) |
 | `Prefix` | text put in front of the names `mq` creates on a machine; default `mq` |
 | `Ranking`, `Limits`, `Hooks` | paths of the class table, the limits and the hooks file |
 | `Presets` | built-in presets by name (`lib/presets/<name>.ps1`) |
@@ -186,6 +203,7 @@ rename; a failure is a warning). The monitor reads it.
 | `mq machine list [--json]` | one line per machine: name (`*` marks the default), transport and alias, OS, capacity, classes, the last cached probe and its age, state. `--json` prints one JSON document, warnings included |
 | `mq machine probe [<name>...] [--json] [--config-only]` | checks the config of each machine, then calls it (works on disabled machines); exit 1 when one is invalid, a check fails or a name is unknown |
 | `mq machine add`, `disable`, `enable`, `remove`, `import` | change the machines folder without a code change: [machines.md](machines.md). A legacy single file is read only: they refuse it and name `mq machine import` |
+| `mq init` | writes the [default project config](#default-project-config); files that exist are kept |
 | `mq job [switches] -- <command>` | `Invoke-JobMain` in `lib/job-main.ps1`: run a command on a free machine; also `-Plan`, `-Status`, `-Prune`, `-History`, `-SelfTest` ([scheduler.md](scheduler.md)) |
 | `mq remote [switches] -- <command>` | `Invoke-RemoteMain` in `lib/remote-main.ps1`: run or follow a command on one machine ([transport/mq-remote.md](transport/mq-remote.md)) |
 

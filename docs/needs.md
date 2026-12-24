@@ -26,6 +26,7 @@ wrapper script keeps one history.
    (after it they are the test binary's), and writes `-r` as `--release`. It keeps the profile, `--features`, `--manifest-path`, `--target`, `--exclude`, the target selectors and
    the filters. Without the preset in the project's `Presets` nothing is dropped.
 5. The words joined by single spaces.
+6. Under the [default project config](config.md#default-project-config) both keys start with `[<name>-<8 hex of the main worktree's path>] `, so each repository has its own history.
 
 **Family key:** a cargo command is `cargo [+toolchain] [xwin] <sub> [<word>] <-p packages sorted | --workspace> [--exclude names sorted] <selectors> [--manifest-path <p>]
 [--target <t>] <profile>`: the selectors are `--lib --bins --bin <n> --test <n> --tests --doc --benches --bench <n> --examples --example <n> --all-targets --no-run`

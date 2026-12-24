@@ -87,14 +87,35 @@ function Get-ProjectTop([string]$Dir = '.') {
     $full
 }
 
-# MQ_PROJECT_CONFIG, then <top>/machine-queue.psd1, then <top>/.machine-queue/project.psd1; '' when there is none.
+# The user's config for every repository that has none of its own (`mq init` writes it).
+function Get-DefaultProjectConfigPath { Join-Path (Join-Path (Get-MachinesPath) 'default') 'machine-queue.psd1' }
+
+# MQ_PROJECT_CONFIG, then <top>/machine-queue.psd1, then <top>/.machine-queue/project.psd1, then the user's default config; '' when there is none.
 function Get-ProjectConfigPath([string]$Dir = '.') {
     if ($env:MQ_PROJECT_CONFIG) { return $env:MQ_PROJECT_CONFIG }
     $top = Get-ProjectTop $Dir
-    foreach ($c in @((Join-Path $top 'machine-queue.psd1'), (Join-Path (Join-Path $top '.machine-queue') 'project.psd1'))) {
+    foreach ($c in @((Join-Path $top 'machine-queue.psd1'), (Join-Path (Join-Path $top '.machine-queue') 'project.psd1'), (Get-DefaultProjectConfigPath))) {
         if (Test-Path -LiteralPath $c -PathType Leaf) { return $c }
     }
     ''
+}
+
+# The main worktree of the repository that holds $Top: one folder for all of its worktrees ($Top when git cannot say). `x\.git` and `x\.bare` are x.
+function Get-MainWorktree([string]$Top) {
+    $first = ''
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $first = "$(@(& git -C $Top worktree list --porcelain 2>$null)[0])" } catch { $first = '' } finally { $ErrorActionPreference = $old }
+    if ($first -notlike 'worktree *') { return $Top }
+    $p = [IO.Path]::GetFullPath($first.Substring(9)).TrimEnd('\', '/')
+    if ((Split-Path -Leaf $p) -in '.git', '.bare') { $p = Split-Path -Parent $p }
+    $p
+}
+
+# A project name from a folder path.
+function Get-FolderProjectName([string]$Path) {
+    $name = ((Split-Path -Leaf $Path) -replace '\.git$', '') -replace '[^A-Za-z0-9._-]', '-'
+    if ($name -cnotmatch '^[A-Za-z0-9]') { $name = "p$name" }
+    $name
 }
 
 # ---- the dispatcher (the controller as a machine) ----
@@ -316,13 +337,23 @@ function Get-ProjectConfig([string]$Path = '', [string]$Dir = '.', [hashtable]$U
     $toolchain = & $get 'Toolchain' ''
     if (-not $toolchain -and $presets -contains 'cargo') { $toolchain = Get-CargoToolchainDefault $top }
     $name = & $get 'Name' ''
-    if (-not $name) { $name = (Split-Path -Leaf $top) -replace '[^A-Za-z0-9._-]', '-'; if ($name -cnotmatch '^[A-Za-z0-9]') { $name = "p$name" } }
+    $needKey = & $nk
+    # The default config serves many repositories: its name comes from the repository, and what the queue learns is kept per repository (two may have the same folder name).
+    if ($Path -and $Path -ieq [IO.Path]::GetFullPath((Get-DefaultProjectConfigPath))) {
+        if ($name) { $warn.Add('Name is ignored in the default config: it comes from the repository') }
+        $repo = Get-MainWorktree $top
+        $name = Get-FolderProjectName $repo
+        $sha = [Security.Cryptography.SHA1]::Create()
+        $hash = ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($repo.Replace('/', '\').TrimEnd('\').ToLowerInvariant())) | Select-Object -First 4 | ForEach-Object { '{0:x2}' -f $_ }) -join ''
+        $needKey = @{} + $needKey; $needKey.Scope = "$name-$hash"
+    }
+    if (-not $name) { $name = Get-FolderProjectName $top }
     @{
         Source = $Path; Top = $top; Dir = $cfgDir; Name = $name
         Ranking = (& $abs 'Ranking'); Limits = (& $abs 'Limits'); Hooks = (& $abs 'Hooks')
         Presets = $presets; Classify = @(& $get 'Classify' @())
         CargoClasses = (& $get 'CargoClasses' @{}); Cargo = (& $get 'Cargo' @{}); Toolchain = $toolchain
         SyncDenyPath = @(& $get 'SyncDenyPath' @()); SyncMaxMb = (& $get 'SyncMaxMb' $null); Prefix = (& $get 'Prefix' 'mq')
-        Dispatcher = $disp; DispatcherSet = @($dispSet); DispatcherProblem = $dispProblem; MachineDefaults = (& $get 'MachineDefaults' @{}); NeedKey = (& $nk); Warnings = @($warn)
+        Dispatcher = $disp; DispatcherSet = @($dispSet); DispatcherProblem = $dispProblem; MachineDefaults = (& $get 'MachineDefaults' @{}); NeedKey = $needKey; Warnings = @($warn)
     }
 }
