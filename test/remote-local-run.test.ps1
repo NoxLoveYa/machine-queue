@@ -79,7 +79,9 @@ try {
     }
     $r = Wait-Remote (Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"exit 0"'))
     Check 'leftover: the job ran' ($r.Code -eq 0)
-    Check 'leftover: the image under the worktree was stopped, by pid, and logged' (-not (Alive $left) -and $r.Out -match "stopping leftover pid $left ")
+    $leftStopped = -not (Alive $left) -and $r.Out -match "stopping leftover pid $left "
+    if (-not $leftStopped) { Write-Host "info - leftover: decoy pid $left alive: $(Alive $left); the run printed:`n$($r.Out)" }
+    Check 'leftover: the image under the worktree was stopped, by pid, and logged' $leftStopped
     Check 'leftover: the image outside the worktree was left alone' (Alive $keep)
 
     # 4. detach, heartbeat, simulated drop: kill the poller mid-run, the run goes on, -Attach gets the same result
