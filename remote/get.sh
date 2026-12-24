@@ -25,6 +25,17 @@ get_inside() {
   inside "$REAL" || fail "'$1' is a link that leaves the build folder: nothing is copied"
 }
 file_entry() { echo "F|$(b64 "$1")|$(stat -f %z "$2")|$(shasum -a 256 < "$2" | cut -d' ' -f1)"; }
+# Another controller with the same worktree path shares the folder's name: its files are not this one's (a marker with only a computer name is ours).
+other_owner() {
+  local f who=
+  f="$(ls -t "$BASE"/.*-owner 2>/dev/null | head -1)"
+  [ -n "$f" ] && who="$(sed -n 's/^controller=//p' "$f" | tail -1 | tr -d '\r')"
+  [ -n "$who" ] || return 0
+  case "$(printf %s "$who" | tr '[:upper:]' '[:lower:]')" in
+    "$(printf %s "$CONTROLLER" | tr '[:upper:]' '[:lower:]')"|"$(printf %s "${CONTROLLER%%/*}" | tr '[:upper:]' '[:lower:]')") return 0 ;;
+  esac
+  fail "the build folder $FOLDER was last used by another controller ($who): if your run is on another machine, name it with -Machine"
+}
 tree() {
   local top="$1" p r t
   while IFS= read -r -d '' -u 4 p; do
@@ -79,6 +90,7 @@ main() {
       case "$FOLDER" in */*|''|.|..) fail "'$FOLDER' is not a folder of this worktree" ;; "$WORKTREE"|"$WORKTREE"@[0-9]*) ;; *) fail "'$FOLDER' is not a folder of this worktree" ;; esac
       [ -d "$ROOT/wt/$FOLDER" ] && [ ! -L "$ROOT/wt/$FOLDER" ] || fail 'the build folder was cleaned already'
       BASE="$(real "$ROOT/wt/$FOLDER")" || fail 'the build folder cannot be read'
+      other_owner
       path="$(unb64 "$PATH_B64")"
       if [ "$ACTION" = list ]; then
         get_inside "$path"

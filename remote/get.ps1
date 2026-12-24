@@ -1,5 +1,5 @@
 # get.ps1 -- the part of `mq get` that runs ON a Windows worker (PowerShell 5.1). Reads only. docs/clean.md "Getting built files back".
-# Vars: Action, Root, Worktree (the controller worktree's folder key), RunId ('' = the last finished run), Folder, PathB64, ItemsB64.
+# Vars: Action, Root, Worktree (the controller worktree's folder key), RunId ('' = the last finished run), Folder, PathB64, ItemsB64, Controller (`<computer>/<user>`).
 #   find : `RUN|<id>|<b64 folder>|<id of a later run in the same folder, or ''>`
 #   list : `KIND|file` or `KIND|dir`, `D|<b64 rel>`, `F|<b64 rel>|bytes|sha256`, `N|<b64 note>` (rel '' = the path itself, a file)
 #   read : ItemsB64 = lines `<b64 rel>|offset|length`; answers `C|<line number>|<base64>`
@@ -94,6 +94,11 @@ switch ($Action) {
         if (-not $wt -or -not $wt.PSIsContainer -or (Test-Link $wt)) { Fail 'the build folder was cleaned already' }
         $script:base = Resolve-Real $wt.FullName
         if (-not $script:base) { Fail 'the build folder cannot be read' }
+        # another controller with the same worktree path shares the folder's name: its files are not this one's (a marker with only a computer name is ours)
+        $mark = @(Get-ChildItem -LiteralPath $script:base -Force -File -Filter '.*-owner' | Sort-Object LastWriteTimeUtc | Select-Object -Last 1)
+        $who = ''
+        if ($mark.Count) { foreach ($l in @(Get-Content -LiteralPath $mark[0].FullName)) { if ($l -match '^controller=(.*)$') { $who = $Matches[1].Trim() } } }
+        if ($who -and $who -ne $Controller -and $who -ne ($Controller -split '/')[0]) { Fail "the build folder $Folder was last used by another controller ($who): if your run is on another machine, name it with -Machine" }
         $path = ConvertFrom-B64 $PathB64
         if ($Action -eq 'list') {
             $real = Get-Inside $path

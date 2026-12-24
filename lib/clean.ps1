@@ -107,11 +107,10 @@ function Get-ControllerPathState([string]$path) {
 function Set-CleanPlan($scan, [hashtable]$limit, [long]$here, [scriptblock]$pathState = { param($p) Get-ControllerPathState $p }, [string]$controller = (Get-ControllerName)) {
     $skewed = [Math]::Abs([double]($scan.Now - $here)) -gt $script:CleanSkewSec
     $old = { param($item, $days) (-not $skewed) -and ($scan.Now - $item.Used) -gt $days * 86400 }
-    # $marked: every folder with a marker (the budget counts them all); $mine: those a rule may delete. A folder another controller's marker names is
-    # never deleted: its path says nothing about this machine's disk. A marker without a name (an older runner's) is ours unless that build root
-    # shows another controller.
-    $marked = @(); $mine = @(); $unnamed = 0
-    $shared = [bool]@($scan.Items | Where-Object { $_.Kind -eq 'wt' } | ForEach-Object { (Read-OwnerMarker $_.Extra $_.Name).Controller } | Where-Object { $_ -and $_ -ne $controller }).Count
+    # A folder whose marker names this controller goes when its worktree is gone, by age, or over the budget; only these count towards the budget. One with
+    # no name (an older mq wrote it) may be another PC's: its path says nothing here, so it goes by age only. One that names another controller stays.
+    $names = $controller, ($controller -replace '/.*$', '')      # (a marker with the computer name alone is ours too)
+    $mine = @(); $others = [double]0; $unnamed = 0
     foreach ($i in $scan.Items) {
         $i.Why = ''; $i.Note = $(if ($i.State) { $i.State } else { '' })
         if ($i.State -eq 'link') { continue }
@@ -120,28 +119,31 @@ function Set-CleanPlan($scan, [hashtable]$limit, [long]$here, [scriptblock]$path
             'wt' {
                 $mk = Read-OwnerMarker $i.Extra $i.Name
                 if (-not $mk) { $i.Note = 'foreign'; continue }
-                $marked += $i
-                if ($mk.Controller -and $mk.Controller -ne $controller) { $i.Note = "belongs to controller $($mk.Controller)"; continue }
-                if (-not $mk.Controller) {
-                    $unnamed++
-                    if ($shared) { $i.Note = 'no controller name in its marker, and another controller uses this build root'; continue }
-                }
-                $mine += $i
-                if ($i.State -eq 'locked') { continue }
-                $st = & $pathState $mk.Path
-                if ($st -eq 'gone') { $i.Why = "worktree gone ($($mk.Path))" }
-                else {
+                if ($mk.Controller -and $names -contains $mk.Controller) {
+                    $mine += $i
+                    if ($i.State -eq 'locked') { continue }
+                    $st = & $pathState $mk.Path
+                    if ($st -eq 'gone') { $i.Why = "worktree gone ($($mk.Path))"; continue }
                     if ($st -eq 'unknown') { $i.Note = 'unknown path' }
-                    if (& $old $i $limit.KeepDays) { $i.Why = "not used for $([int][Math]::Floor(($scan.Now - $i.Used) / 86400)) days" }
+                } else {
+                    $others += $i.Bytes
+                    if ($mk.Controller) { $i.Note = "belongs to controller $($mk.Controller)"; continue }
+                    $unnamed++
+                    if ($i.State -eq 'locked') { continue }
+                    $i.Note = 'no controller name'
                 }
+                if (& $old $i $limit.KeepDays) { $i.Why = "not used for $([int][Math]::Floor(($scan.Now - $i.Used) / 86400)) days" }
             }
             'tmp' { if (& $old $i $script:CleanScratchDays) { $i.Why = "scratch older than $($script:CleanScratchDays) day" } }
-            'run' { if ($i.State -ne 'locked' -and (& $old $i $script:CleanRunDays)) { $i.Why = "run older than $($script:CleanRunDays) days" } }
+            'run' {
+                if (-not (Test-RunId $i.Name)) { $i.Note = 'not a run folder' }
+                elseif ($i.State -ne 'locked' -and (& $old $i $script:CleanRunDays)) { $i.Why = "run older than $($script:CleanRunDays) days" }
+            }
             'tool' { if (& $old $i $script:CleanToolDays) { $i.Why = "tool not used for $($script:CleanToolDays) days" } }
         }
     }
-    # over the budget (all marked folders of all projects, a locked one counts): the least recently used go first
-    $total = [double]0; foreach ($i in $marked) { if (-not $i.Why) { $total += $i.Bytes } }
+    # over the budget (our folders of all projects, a locked one counts): the least recently used go first
+    $total = [double]0; foreach ($i in $mine) { if (-not $i.Why) { $total += $i.Bytes } }
     foreach ($i in @($mine | Where-Object { -not $_.Why -and $_.State -ne 'locked' } | Sort-Object Used)) {
         if ($total -le [double]$limit.BudgetGb * 1GB) { break }
         $i.Why = "over the budget of $($limit.BudgetGb) GB"; $total -= $i.Bytes
@@ -152,7 +154,7 @@ function Set-CleanPlan($scan, [hashtable]$limit, [long]$here, [scriptblock]$path
         if ($total -le [double]$limit.CacheGb * 1GB) { break }
         $i.Why = "caches over $($limit.CacheGb) GB"; $total -= $i.Bytes
     }
-    $scan.Skewed = $skewed; $scan.Shared = $shared; $scan.Unnamed = $unnamed
+    $scan.Skewed = $skewed; $scan.Others = $others; $scan.Unnamed = $unnamed
 }
 function Get-CleanLimits($machine) {
     @{
@@ -191,19 +193,20 @@ function Invoke-CleanMachine($setup, [string]$jobsDir, $machine, [bool]$apply) {
         if ($null -ne $scan.Free) { $head += "; $(Format-CleanSize $scan.Free) free" }
         Write-Host "$head) $(if ($apply) { 'deleting' } else { 'dry run: -Apply deletes' }):"
         if ($scan.Skewed) { Write-Host '  warning: its clock and this one are more than a day apart: nothing goes because of its age' }
-        if ($scan.Unnamed) { Write-Host "  $($scan.Unnamed) folder(s) with no controller name in the owner marker (an older mq wrote it): $(if ($scan.Shared) { 'kept, another controller uses this build root' } else { 'judged as this controller''s' })" }
-        $results = @{}; $free = $scan.Free
+        if ($scan.Unnamed) { Write-Host "  $($scan.Unnamed) folder(s) with no controller name in the owner marker (an older mq wrote it): they go by age only" }
+        if ($scan.Others) { Write-Host "  not counted in the budget (other controllers' and unnamed folders): $(Format-CleanSize $scan.Others)" }
+        $results = @{}; $free = $scan.Free; $ended = $true
         if ($apply -and $go.Count) {
             # trash first (it frees room at once), tools last (they need an idle machine)
             $order = @{ trash = 0; wt = 1; tmp = 2; run = 3; cache = 4; tool = 5 }
             $items = @($go | Sort-Object { $order[$_.Kind] }, Used | ForEach-Object { "$($_.Kind)|$(ConvertTo-CleanB64 $_.Name)|$($_.Used)" }) -join "`n"
             $leased = @(Get-HeldLeases $jobsDir $name | ForEach-Object { $_.worktree }) -join ','
-            $d = Invoke-CleanCall $m 'delete' @{ Leased = $leased; ItemsB64 = (ConvertTo-CleanB64 $items); Slots = [int]$m.MaxJobs; BudgetSec = $script:CleanDeleteSec }
+            $d = Invoke-CleanCall $m 'delete' @{ Leased = $leased; ItemsB64 = (ConvertTo-CleanB64 $items); BudgetSec = $script:CleanDeleteSec }
             foreach ($l in ($d.Out -split "`r?`n")) {
                 if ($l -match '^D\|(\w+)\|([A-Za-z0-9+/=]+)\|(.*)$') { $results["$($Matches[1])|$(ConvertFrom-CleanB64 $Matches[2])"] = $Matches[3] }
                 elseif ($l -match '^FREE\|(\d+)$') { $free = [long]$Matches[1] }
             }
-            if ($d.Code -ne 0 -or $d.Out -notmatch '(?m)^RC-OK') { Write-Host "  the delete did not end, $(Get-CleanCallError $d): the next run goes on" }
+            if ($d.Code -ne 0 -or $d.Out -notmatch '(?m)^RC-OK') { $ended = $false; Write-Host "  the delete did not end, $(Get-CleanCallError $d): the next run goes on" }
         }
         $freed = [long]0; $done = 0; $bad = 0
         foreach ($i in $go) {
@@ -214,7 +217,7 @@ function Invoke-CleanMachine($setup, [string]$jobsDir, $machine, [bool]$apply) {
         }
         $kept = @($scan.Items | Where-Object { -not $_.Why })
         foreach ($i in @($kept | Where-Object { $_.Note -and $_.Note -ne 'locked' })) {
-            $text = @{ foreign = 'foreign (no owner marker), never touched'; link = 'a junction or symlink, never touched'; 'unknown path' = 'unknown: its drive or share is not there' }[$i.Note]
+            $text = @{ foreign = 'foreign (no owner marker), never touched'; link = 'a junction or symlink, never touched'; 'unknown path' = 'unknown: its drive or share is not there'; 'no controller name' = 'no controller name in its marker: goes by age only' }[$i.Note]
             Write-Host (Format-CleanRow $i "kept: $(if ($text) { $text } else { $i.Note })")
         }
         $bytes = [double]0; foreach ($i in $go) { $bytes += $i.Bytes }
@@ -223,8 +226,9 @@ function Invoke-CleanMachine($setup, [string]$jobsDir, $machine, [bool]$apply) {
         Write-Host "  $($go.Count) to delete ($(Format-CleanSize $bytes)); $($kept.Count) kept ($(Format-CleanSize $keptBytes)$(if ($locked) { ", $locked in use" }))"
         $result = "$done of $($go.Count) deleted, $(Format-CleanSize $freed) freed"
         if ($bad) { $result += ", $bad failed" }
+        if (-not $ended) { $result += ', the delete did not end' }
         if ($apply) { Write-Host "  $result$(if ($null -ne $free) { "; $(Format-CleanSize $free) free" })" }
-        @{ Result = $result; Code = $(if ($bad) { 3 } else { 0 }); Freed = $freed; Free = $free; Ran = $true }
+        @{ Result = $result; Code = $(if ($bad -or -not $ended) { 3 } else { 0 }); Freed = $freed; Free = $free; Ran = $ended }
     } finally { $lock.Dispose() }
 }
 
@@ -274,6 +278,7 @@ function Register-CleanTask([int]$hours) {
     $line = "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$mq`" clean -Apply"
     if ($env:MQ_MACHINES) { $line += " -MachinesPath `"$([IO.Path]::GetFullPath($env:MQ_MACHINES).TrimEnd('\'))`"" }
     if ($env:MQ_JOBS_DIR) { $line += " -JobsDir `"$([IO.Path]::GetFullPath($env:MQ_JOBS_DIR).TrimEnd('\'))`"" }
+    if ($env:MQ_SSH) { $line += " -Ssh `"$($env:MQ_SSH)`"" }
     $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument $line -WorkingDirectory $HOME
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours $hours)
     $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
@@ -295,7 +300,7 @@ function Show-CleanStatus($setup, [string]$dir, [object[]]$machines) {
             } catch { }
         } else { $free = "$((Get-MachineAbsence $m).Reason)" }
         Write-Host "$($m.Name): $line; $free"
-        if ($st -and $st.Result -like 'skipped*') { Write-Host "  last try $((ConvertTo-PruneTime $st.Tried).ToLocalTime().ToString('yyyy-MM-dd HH:mm')): $($st.Result)" }
+        if ($st -and $st.Result -and "$($st.Tried)" -ne "$($st.At)") { Write-Host "  last try $((ConvertTo-PruneTime $st.Tried).ToLocalTime().ToString('yyyy-MM-dd HH:mm')): $($st.Result)" }
     }
     $task = Get-ScheduledTask -TaskName (Get-CleanTaskName) -ErrorAction SilentlyContinue
     if ($task) {
@@ -317,6 +322,7 @@ function Invoke-CleanMain([string[]]$a = @()) {
             # (the scheduled task's: the folders of the shell that made it)
             '^-MachinesPath$' { $i++; $env:MQ_MACHINES = "$($a[$i])" }
             '^-JobsDir$' { $i++; $env:MQ_JOBS_DIR = "$($a[$i])" }
+            '^-Ssh$' { $i++; $env:MQ_SSH = "$($a[$i])" }
             '^(schedule|unschedule)$' { $verb = $a[$i] }
             default { Write-Host "mq clean: unknown argument $($a[$i])"; Write-Host 'usage: mq clean [-Machine a,b] [-Apply] | mq clean -Status | mq clean schedule [-EveryHours 6] | mq clean unschedule'; return 1 }
         }
@@ -341,9 +347,11 @@ function Invoke-CleanMain([string[]]$a = @()) {
     $machines = @($all | Where-Object { -not $names.Count -or $names -contains $_.Name })
     if (-not $machines.Count) { Write-Host 'mq clean: no worker machine'; return 1 }
     if ($status) { Show-CleanStatus $setup $dir $machines; return 0 }
+    # the limits come from the machine files, never the current project's MachineDefaults: the scheduled run stands in no project
+    $files = Get-MachinesConfig -Path (Get-MachinesPath) -DispatcherName $setup.Project.Dispatcher.Name
     $code = 0
     foreach ($m in $machines) {
-        try { $run = Invoke-CleanMachine $setup $dir $m $apply }
+        try { $run = Invoke-CleanMachine $setup $dir $files.Machines[$m.Name] $apply }
         catch { Write-Host "$($m.Name): failed ($(Format-MqOneLine $_.Exception.Message))"; $run = @{ Result = "failed: $($_.Exception.Message)"; Code = 3; Freed = 0; Free = $null; Ran = $false } }
         if ($run.Code) { $code = $run.Code }
         if ($apply) {

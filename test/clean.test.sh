@@ -42,9 +42,10 @@ state_of() { line_of "$1" "$2" "$3" | cut -d'|' -f6; }
 delete() {
   local scan="$1" kind="$2" name="$3" items; shift 3
   items="$kind|$(b64 "$name")|$(used_of "$scan" "$kind" "$name")"
-  call clean ACTION=delete LEASED= SLOTS=1 BUDGET_SEC=600 "ITEMS_B64=$(b64 "$items")" "$@" | sed -n 's/^D|[a-z]*|[^|]*|//p'
+  call clean ACTION=delete LEASED= BUDGET_SEC=600 "ITEMS_B64=$(b64 "$items")" "$@" | sed -n 's/^D|[a-z]*|[^|]*|//p'
 }
 old() { find "$1" -exec touch -h -t 202001010000 {} +; }
+mkdir -p "$ROOT/repo.git"; echo 'ref: refs/heads/main' > "$ROOT/repo.git/HEAD"      # (a build root of ours: only there are tmp/ and cache/ cleaned)
 wt() {      # wt <name> <controller path|''>
   local d="$ROOT/wt/$1"
   mkdir -p "$d/.git" "$d/out dir"; echo i > "$d/.git/index"; echo built > "$d/out dir/app.bin"
@@ -86,7 +87,7 @@ check 'delete: a folder without a marker' test "$(delete "$scan" wt foreign-44)"
 check 'delete: a symlink' test "$(delete "$scan" wt linked-55)" = refused
 check 'delete: a symlinked cache' test "$(delete "$scan" cache npm)" = refused
 for name in .. . '../outside' ''; do
-  r="$(call clean ACTION=delete LEASED= SLOTS=1 BUDGET_SEC=600 "ITEMS_B64=$(b64 "wt|$(b64 "$name")|0")" | sed -n 's/^D|[a-z]*|[^|]*|//p')"
+  r="$(call clean ACTION=delete LEASED= BUDGET_SEC=600 "ITEMS_B64=$(b64 "wt|$(b64 "$name")|0")" | sed -n 's/^D|[a-z]*|[^|]*|//p')"
   check "delete: the name '$name' is refused" test "$r" = refused
 done
 touch "$ROOT/wt/used-33/.git/index"
@@ -97,6 +98,9 @@ kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
 check 'delete: the gone folder, read-only files inside and all' test "$(delete "$scan" wt 'gone one-11')" = deleted
 check 'delete: and it is gone' test ! -e "$ROOT/wt/gone one-11"
 check 'delete: trash' test "$(delete "$scan" trash .trash-1)" = deleted
+( cd "$ROOT/tmp/old job" && exec sleep 120 ) & HOLDER=$!
+check 'delete: scratch a process still works in' test "$(delete "$scan" tmp 'old job')" = busy
+kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
 check 'delete: scratch' test "$(delete "$scan" tmp 'old job')" = deleted
 check 'delete: a run folder' test "$(delete "$scan" run 20260101-000000-aaaa)" = deleted
 check 'delete: a cache, no job running' test "$(delete "$scan" cache pip)" = deleted
@@ -105,12 +109,22 @@ check 'delete: nothing behind a symlink was touched' test "$(cat "$OUT/precious.
 check 'delete: no trash left' test -z "$(ls -d "$ROOT/wt"/.trash-* 2>/dev/null)"
 
 real="$ROOT"
-for bad_root in '' / "$HOME" "$(dirname "$HOME")" /usr/local /tmp /Volumes; do
+for bad_root in '' / "$HOME" "$(dirname "$HOME")" mq-build "$(dirname "$HOME")/Shared" /usr/local /tmp /Volumes; do
   ROOT="$bad_root"
   has "$(call clean ACTION=scan LEASED=)" 'RC-FAIL build root' "refused root: '$bad_root'"
 done
 ln -s "$real" "$TMP/root link"; ROOT="$TMP/root link"
 has "$(call clean ACTION=scan LEASED=)" 'RC-FAIL build root' 'refused root: a symlink'
+ROOT="$real"
+
+# a root no run made into a build root (no repo.git): its tmp/ and cache/ are somebody else's; run/ only holds run ids
+ROOT="$TMP/plain"; mkdir -p "$ROOT/tmp/theirs" "$ROOT/cache/pip" "$ROOT/run/notes"
+plain="$(call clean ACTION=scan LEASED=)"
+check 'no repo.git: tmp and cache are not listed' test -z "$(line_of "$plain" tmp theirs)$(line_of "$plain" cache pip)"
+check 'no repo.git: tmp is refused' test "$(delete "$plain" tmp theirs)" = refused
+check 'no repo.git: cache is refused' test "$(delete "$plain" cache pip)" = refused
+check 'a run folder that is no run id is refused' test "$(delete "$plain" run notes)" = refused
+check 'all three are still there' test -d "$ROOT/tmp/theirs" -a -d "$ROOT/cache/pip" -a -d "$ROOT/run/notes"
 ROOT="$real"
 
 # ---- tools: brew, cargo and npm are stubs; a package is a file in state/ ----
@@ -120,9 +134,10 @@ S="$(dirname "$0")/state"
 echo "brew $*" >> "$S/../calls"
 case "$1" in
   shellenv) exit 0 ;;
-  list) if [ "$3" = -1 ]; then ls "$S" | sed -n 's/^brew\.//p'; else [ -f "$S/brew.$4" ] && echo "$4 1.0"; fi ;;
+  list) [ -f "$S/../fail-brew" ] && exit 1
+        if [ "$3" = -1 ]; then ls "$S" | sed -n 's/^brew\.//p'; elif [ -n "$4" ]; then [ -f "$S/brew.$4" ] || exit 1; echo "$4 1.0"; fi ;;
   # (`app` brings `libapp`, which nothing else needs)
-  install) : > "$S/brew.$3"; [ "$3" = app ] && : > "$S/brew.libapp"; printf '#!/bin/sh\n' > "$S/../$3-cli"; chmod +x "$S/../$3-cli" ;;
+  install) : > "$S/brew.$3"; [ "$3" = app ] && : > "$S/brew.libapp"; printf '#!/bin/sh\n' > "$S/../$3-cli"; chmod +x "$S/../$3-cli"; [ "$3" = half ] && exit 1 ;;
   uninstall) rm -f "$S/brew.$3" ;;
   autoremove) [ "$2" = --dry-run ] || exit 9; [ -f "$S/brew.app" ] || { [ -f "$S/brew.libapp" ] && echo libapp; [ -f "$S/brew.orphan" ] && echo orphan; } ;;
 esac
@@ -132,7 +147,14 @@ cat > "$STUBS/npm" <<'EOF'
 #!/bin/bash
 S="$(dirname "$0")/state"; for n; do :; done
 key="$S/npm.$(printf %s "$n" | tr / '~')"
-case "$1" in ls) [ -f "$key" ] ;; install) : > "$key" ;; uninstall) rm -f "$key" ;; esac
+case "$1" in
+  ls)
+    [ -f "$S/../fail-npm" ] && { echo '{ "error": { "code": "EACCES" } }'; exit 1; }
+    deps="$(ls "$S" | sed -n 's/^npm\.//p' | tr '~' / | sed 's/.*/"&": { "version": "1.0.0" }/' | paste -sd, -)"
+    echo "{ \"name\": \"lib\", \"dependencies\": { $deps } }" ;;
+  install) : > "$key" ;;
+  uninstall) rm -f "$key" ;;
+esac
 EOF
 chmod +x "$STUBS/brew" "$STUBS/npm"
 # a dependency that was unneeded before mq: it is never ours to remove
@@ -145,11 +167,25 @@ has "$(tool brew orphan)" 'RC-OK present' 'tool add: a tool that was there'
 check 'tool add: is not recorded' test ! -f "$ROOT/tools/brew.orphan"
 has "$(tool brew app)" 'RC-OK renewed' 'tool add again: renews'
 has "$(tool npm '@app/alice')" 'RC-OK installed' 'tool add: a scoped npm name'
+# a manager that cannot say is no "not installed"
+for m in brew npm; do
+  : > "$STUBS/fail-$m"
+  has "$(tool $m unsure)" "RC-FAIL $m could not say whether unsure is installed" "tool add: $m cannot list: an error"
+  check "tool add: $m cannot list: no install, no record" test ! -f "$STUBS/state/$m.unsure" -a ! -f "$ROOT/tools/$m.unsure"
+  rm "$STUBS/fail-$m"
+done
+has "$(tool brew half)" 'RC-FAIL brew could not install half' 'tool add: an install that exits with an error'
+check 'tool add: leaves no record, even when the package is there' test ! -f "$ROOT/tools/brew.half"
+rm -f "$STUBS/state/brew.half"
 has "$(tool npm '--prefix=x')" 'RC-FAIL' 'tool add: a switch as a name is refused'
 has "$(tool winget x)" 'RC-FAIL' 'tool add: winget is not on macOS'
 scan="$(call clean ACTION=tools LEASED=)"
 check 'tools: lists what mq installed, not the dependencies' test "$(printf '%s\n' "$scan" | grep -c '^E|tool|')" = 2
 check 'tool remove: not while a lease is held' test "$(delete "$scan" tool brew.app LEASED=x)" = busy
+: > "$STUBS/fail-brew"
+has "$(delete "$scan" tool brew.app)" 'failed: brew could not say' 'tool remove: a manager that cannot say: failed'
+check 'tool remove: and keeps the records' test -f "$ROOT/tools/brew.app" -a -f "$ROOT/tools/dep.brew.libapp" -a -f "$STUBS/state/brew.app"
+rm "$STUBS/fail-brew"
 check 'tool remove' test "$(delete "$scan" tool brew.app)" = deleted
 check 'tool remove: the package, its dependency and the records' test ! -f "$STUBS/state/brew.app" -a ! -f "$STUBS/state/brew.libapp" -a ! -f "$ROOT/tools/brew.app" -a ! -f "$ROOT/tools/dep.brew.libapp"
 check 'tool remove: never what was there before' test -f "$STUBS/state/brew.orphan"
@@ -165,7 +201,7 @@ echo 0 > "$ROOT/run/20260201-000000-aaaa/exit"
 mkdir -p "$ROOT/run/20260202-000000-bbbb"
 printf "JOB_WORKTREE='mine-77'\nJOB_CHECKOUT='per-run'\n" > "$ROOT/run/20260202-000000-bbbb/job.sh"
 echo 'remote: per-run folder mine-77@2' > "$ROOT/run/20260202-000000-bbbb/log"
-get() { call get WORKTREE=mine-77 "$@"; }
+get() { call get WORKTREE=mine-77 CONTROLLER=PC/me "$@"; }
 r="$(get ACTION=find RUN_ID=)"
 has "$r" "RUN|20260201-000000-aaaa|$(b64 mine-77)|" 'get: the last finished run (one still running is passed over)'
 echo 0 > "$ROOT/run/20260202-000000-bbbb/exit"
@@ -186,6 +222,15 @@ has "$(files read 'out dir' "ITEMS_B64=$(b64 "$(b64 leak)|0|5")")" 'link that le
 rm "$W/out dir/away" "$W/out dir/leak"; mkdir "$W/out dir/sub"; ln -s sub "$W/out dir/inner"
 has "$(files list 'out dir')" "N|$(b64 'not followed: inner (a link to a folder of the build folder)')" 'get: a link inside is named, not followed'
 has "$(get ACTION=list FOLDER=used-33 "PATH_B64=$(b64 x)")" 'not a folder of this worktree' 'get: another worktree'
+for who in OTHERPC/me other; do
+  echo "controller=$who" > "$ROOT/wt/mine-77/.mq-owner"
+  has "$(get ACTION=list FOLDER=mine-77 "PATH_B64=$(b64 x)")" "another controller ($who)" "get: the build folder of $who is refused"
+done
+for who in pc/ME pc; do
+  echo "controller=$who" > "$ROOT/wt/mine-77/.mq-owner"
+  has "$(get ACTION=list FOLDER=mine-77 "PATH_B64=$(b64 x)")" 'is not in the build folder' "get: the marker $who is ours"
+done
+rm -f "$ROOT/wt/mine-77/.mq-owner"
 rm -rf "$W"
 has "$(files list 'out dir')" 'the build folder was cleaned already' 'get: a cleaned folder'
 

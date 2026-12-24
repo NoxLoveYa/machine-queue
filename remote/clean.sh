@@ -6,7 +6,7 @@ renice -n 10 -p $$ > /dev/null 2>&1
 command -v taskpolicy > /dev/null 2>&1 && taskpolicy -b -p $$ > /dev/null 2>&1      # background CPU and disk I/O
 [ -z "$TEST_CLEAN_NICE_FILE" ] || lps -o nice= -p $$ | tr -d ' ' > "$TEST_CLEAN_NICE_FILE"      # test hook
 eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null)"
-PATH="$PATH:/usr/local/bin:$HOME/.cargo/bin"
+PATH="$PATH:/usr/local/bin:$HOME/.cargo/bin:/usr/sbin"      # (lsof)
 OLD_IFS="$IFS"; IFS=:
 for d in $PATH_APPEND; do case "$d" in "~/"*) d="$HOME/${d:2}" ;; esac; [ -n "$d" ] && PATH="$PATH:$d"; done
 IFS="$OLD_IFS"
@@ -34,6 +34,7 @@ refusal() {
   [ -n "$r" ] || r=/
   h="$(cd "$HOME" 2>/dev/null && pwd -P)"
   case "$h/" in "${r%/}/"*) echo 'it is a home folder or holds one'; return ;; esac
+  [ "$(dirname "$r")" != /Users ] || { echo 'it is a folder directly under the users folder'; return; }
   case "$r" in
     /|/Users|/Volumes|/private|/private/var|/private/tmp|/private/etc|/Library|/Applications|/opt|/bin|/sbin|/System|/System/*|/usr|/usr/*) echo 'it is a system folder' ;;
     /Volumes/*/*) ;;
@@ -50,6 +51,8 @@ read_locks() {
     owner_alive "$(small "$l/pid")" && LOCKED="$LOCKED${l##*/},"
   done
 }
+# tmp/ and cache/ are only cleaned where a run made this a build root (its repo.git): a `Root` set to some other folder keeps them.
+build_root() { [ -f "$ROOT/repo.git/HEAD" ]; }
 # a per-run folder `<name>@<n>` is held with its worktree `<name>` too
 is_locked() { case "$LOCKED" in *",$1,"*|*",${1%@*},"*) return 0 ;; esac; return 1; }
 
@@ -77,6 +80,7 @@ scan() {
     entry wt "$n" "$(size_of "$p")" "$(last_use "$p")" "$st" "$text"
   done
   for sub in tmp run; do
+    [ "$sub" = tmp ] && ! build_root && continue
     children "$ROOT/$sub" | while IFS= read -r -d '' p; do
       n="${p##*/}"
       if [ -L "$p" ]; then entry "$sub" "$n" 0 "$(mtime "$p")" link ''; continue; fi
@@ -86,7 +90,7 @@ scan() {
   done
   for n in npm pip go-build go-mod uv bun; do
     p="$ROOT/cache/$n"
-    [ -L "$ROOT/cache" ] && break
+    { [ -L "$ROOT/cache" ] || ! build_root; } && break
     if [ -L "$p" ]; then entry cache "$n" 0 "$(mtime "$p")" link ''; continue; fi
     [ -d "$p" ] && entry cache "$n" "$(size_of "$p")" "$(newest "$p")" '' ''
   done
@@ -103,8 +107,9 @@ while_idle() {
   local i d t held= busy=
   [ -z "$LEASED" ] || { echo busy; return; }
   mkdir -p "$ROOT/slot" "$ROOT/lock"
+  # (all 64 whatever MaxJobs this controller has: a controller with more must not start a job meanwhile)
   i=1
-  while [ "$i" -le "${SLOTS:-1}" ]; do
+  while [ "$i" -le 64 ]; do
     if take_lock "$ROOT/slot/$i"; then held="$held $i"; else busy=1; break; fi
     i=$((i + 1))
   done
@@ -126,28 +131,40 @@ name_ok() {
   printf '%s\n' "$1" | grep -qE '^(@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*|[A-Za-z0-9][A-Za-z0-9._+@-]{0,127})$'
 }
 manager_ok() { case "$1" in brew|cargo|npm) command -v "$1" > /dev/null 2>&1 ;; *) return 1 ;; esac; }
+# 0 installed, 1 not installed, 2 the manager cannot say: an error read as "not installed" would record, or forget, a tool of the user's.
 installed() {
+  local out rc
   case "$1" in
-    brew) [ -n "$(brew list --formula --versions "$2" 2>/dev/null)" ] ;;
-    cargo) cargo install --list 2>/dev/null | awk -v n="$2" '$1 == n && $2 ~ /^v/ {f = 1} END {exit !f}' ;;
-    npm) npm ls -g --depth=0 "$2" > /dev/null 2>&1 ;;
+    brew)
+      [ -n "$(brew list --formula --versions "$2" 2>/dev/null)" ] && return 0      # (by name: an alias resolves; a missing one exits 1 too)
+      brew list --formula --versions > /dev/null 2>&1 && return 1 ;;
+    cargo)
+      if out="$(cargo install --list 2>/dev/null)"; then printf '%s\n' "$out" | awk -v n="$2" '$1 == n && $2 ~ /^v/ {f = 1} END {exit !f}'; return; fi ;;
+    npm)
+      npm ls -g --depth=0 --json 2>/dev/null | node -e 'let j; try { j = JSON.parse(require("fs").readFileSync(0, "utf8")) } catch (e) { process.exit(2) } process.exit(j.error ? 2 : Object.prototype.hasOwnProperty.call(j.dependencies || {}, process.argv[1]) ? 0 : 1)' -- "$2" 2>/dev/null
+      rc=$?; [ "$rc" -le 1 ] && return "$rc" ;;
   esac
+  return 2
 }
 programs() { local IFS=: d; for d in $PATH; do ls -1 "$d" 2>/dev/null; done | sort -u; }
-formulae() { brew list --formula -1 2>/dev/null | sort; }
+formulae() { local o; o="$(brew list --formula -1 2>/dev/null)" || return 1; printf '%s\n' "$o" | sed '/^$/d' | sort; }
 
 add_tool() {
   local file before fb log rc canon dep bins
   manager_ok "$MANAGER" || { echo "RC-FAIL $MANAGER was not found on this machine"; exit 3; }
   name_ok "$NAME" || { echo 'RC-FAIL bad package name'; exit 3; }
   file="$ROOT/tools/$MANAGER.$(printf %s "$NAME" | tr / '~')"
-  if installed "$MANAGER" "$NAME"; then
-    if [ -f "$file" ]; then touch "$file"; echo 'RC-OK renewed'; else echo 'RC-OK present'; fi
-    return
-  fi
+  installed "$MANAGER" "$NAME"
+  case $? in
+    0) if [ -f "$file" ]; then touch "$file"; echo 'RC-OK renewed'; else echo 'RC-OK present'; fi
+       return ;;
+    1) ;;
+    *) echo "RC-FAIL $MANAGER could not say whether $NAME is installed"; exit 3 ;;
+  esac
   before="$(mktemp)"; fb="$(mktemp)"; log="$(mktemp)"
   programs > "$before"
-  [ "$MANAGER" = brew ] && formulae > "$fb"
+  # (without the list from before, every formula of the user's would be recorded as brought by this install)
+  if [ "$MANAGER" = brew ] && ! formulae > "$fb"; then echo 'RC-FAIL brew could not list its formulae'; rm -f "$before" "$fb" "$log"; exit 3; fi
   case "$MANAGER" in
     brew) brew install --formula "$NAME" > "$log" 2>&1 ;;
     cargo) cargo install "$NAME" > "$log" 2>&1 ;;
@@ -162,7 +179,7 @@ add_tool() {
       [ -n "$dep" ] && [ "$dep" != "$NAME" ] && [ "$dep" != "$canon" ] && : > "$ROOT/tools/dep.brew.$dep"
     done
   fi
-  if installed "$MANAGER" "$NAME"; then
+  if [ "$rc" = 0 ] && installed "$MANAGER" "$NAME"; then
     bins="$(programs | comm -13 "$before" -)"
     [ -n "$bins" ] || bins="${NAME##*/}"
     printf '%s\n' "$bins" | sed 's/^/bin=/' > "$file"
@@ -182,7 +199,8 @@ sweep_brew_deps() {
     for f in "$ROOT"/tools/dep.brew.*; do
       [ -f "$f" ] || continue
       p="${f##*/dep.brew.}"
-      installed brew "$p" || { rm -f "$f"; continue; }
+      installed brew "$p"
+      case $? in 0) ;; 1) rm -f "$f"; continue ;; *) continue ;; esac
       printf '%s\n' "$unneeded" | grep -qxF -- "$p" || continue
       brew uninstall --formula "$p" > /dev/null 2>&1 && { rm -f "$f"; did=1; }
     done
@@ -195,15 +213,20 @@ remove_tool() {
   m="${leaf%%.*}"; n="$(printf %s "${leaf#*.}" | tr '~' /)"
   name_ok "$n" || { echo refused; return; }
   manager_ok "$m" || { echo "failed: $m was not found"; return; }
-  if installed "$m" "$n"; then
-    case "$m" in
-      brew) brew uninstall --formula "$n" > /dev/null 2>&1 ;;
-      cargo) cargo uninstall "$n" > /dev/null 2>&1 ;;
-      npm) npm uninstall -g "$n" > /dev/null 2>&1 ;;
-    esac
-    installed "$m" "$n" && { echo failed; return; }
-    res=deleted
-  fi
+  installed "$m" "$n"
+  case $? in
+    0)
+      case "$m" in
+        brew) brew uninstall --formula "$n" > /dev/null 2>&1 ;;
+        cargo) cargo uninstall "$n" > /dev/null 2>&1 ;;
+        npm) npm uninstall -g "$n" > /dev/null 2>&1 ;;
+      esac
+      installed "$m" "$n"
+      [ $? = 1 ] || { echo failed; return; }
+      res=deleted ;;
+    1) ;;
+    *) echo "failed: $m could not say whether $n is installed"; return ;;
+  esac
   rm -f "$1"
   [ "$m" = brew ] && sweep_brew_deps
   echo "$res"
@@ -219,6 +242,8 @@ remove_listed() {
   p="$ROOT/$sub/$name"
   [ -L "$p" ] && { echo refused; return; }
   [ -e "$p" ] || { echo gone; return; }
+  case "$kind" in tmp|cache) build_root || { echo refused; return; } ;; esac
+  [ "$kind" != run ] || printf '%s\n' "$name" | grep -qE '^[0-9]{8}-[0-9]{6}-([0-9a-f]{4}|[0-9a-f]{8})$' || { echo refused; return; }
   TRASHED="$ROOT/wt/.trash-$$-$RANDOM"
   case "$kind" in
     trash)
@@ -247,6 +272,8 @@ remove_listed() {
       return ;;
     run)
       owner_alive "$(small "$p/pid")" && { echo locked; return; } ;;
+    tmp)
+      [ -z "$(lsof -t +D "$p" 2>/dev/null)" ] || { echo busy; return; } ;;      # (a process still works in it)
   esac
   [ "$(newest "$p")" -le "$seen" ] || { echo changed; return; }
   res="$(move_to_trash "$p")"

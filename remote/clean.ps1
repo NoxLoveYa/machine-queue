@@ -3,7 +3,7 @@
 # agent.ps1 functions: Read-Small Get-StartTicks Test-SameStart Get-PidInfo Test-Alive Add-MqSize Get-FreeBytes Lock-Dir Remove-Worktree
 #
 # It decides nothing about age or size (lib/clean.ps1 does): it lists what is under the build root and deletes what it is told to, after checking every
-# rule that protects a folder again. Vars: Action, Root, Leased (folder names a controller lease holds, comma apart), ItemsB64, Slots, BudgetSec,
+# rule that protects a folder again. Vars: Action, Root, Leased (folder names a controller lease holds, comma apart), ItemsB64, BudgetSec,
 # Manager, Name (tool-add).
 #   scan / tools : `NOW|<unix s>`, `FREE|<bytes>`, one `E|kind|<b64 name>|bytes|last-use unix s|state|<b64 extra>` per thing. Changes nothing.
 #   delete       : ItemsB64 = lines `kind|<b64 name>|last-use`; answers `D|kind|<b64 name>|result` per line.
@@ -26,9 +26,11 @@ function Test-Link($item) { [bool]($item.Attributes -band [IO.FileAttributes]::R
 # Why nothing under $root may be touched, '' when it may.
 function Get-RootRefusal([string]$root) {
     if (-not "$root".Trim()) { return 'it is empty' }
+    if ($root -notmatch '^([A-Za-z]:[\\/]|\\\\)') { return 'it is not an absolute path' }
     try { $r = [IO.Path]::GetFullPath($root).TrimEnd('\') } catch { return 'it is not a path' }
     if ($r -match '^[A-Za-z]:$' -or $r -match '^\\\\[^\\]+(\\[^\\]+)?$') { return 'it is a drive or share root' }
     if ("$env:USERPROFILE\".StartsWith("$r\", [StringComparison]::OrdinalIgnoreCase)) { return 'it is a home folder or holds one' }
+    if ([IO.Path]::GetDirectoryName($r) -eq [IO.Path]::GetDirectoryName($env:USERPROFILE)) { return 'it is a folder directly under the users folder' }
     foreach ($s in $env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData) {
         if ($s -and "$r\".StartsWith($s.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return 'it is a system folder' }
     }
@@ -76,6 +78,8 @@ function Get-Entries([string]$sub) {
     @(Get-ChildItem -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue)
 }
 
+# tmp\ and cache\ are only cleaned where a run made this a build root (its repo.git): a `Root` set to some other folder keeps them.
+function Test-BuildRoot { Test-Path -LiteralPath "$Root\repo.git\HEAD" -PathType Leaf }
 # The folder names a live lock or a controller lease holds (a per-run folder `<name>@<n>` is held with `<name>` too: see Test-Locked).
 function Get-LockedNames {
     $l = @{}
@@ -106,14 +110,15 @@ function Invoke-Scan {
         $text = if ($mk) { Read-Small $mk.FullName } else { '' }
         Write-Entry 'wt' $d.Name (Measure-Entry $d.FullName)[0] (Get-LastUse $d) $(if (Test-Locked $locked $d.Name) { 'locked' }) $text
     }
-    foreach ($sub in 'tmp', 'run') {
+    $ours = Test-BuildRoot
+    foreach ($sub in @(if ($ours) { 'tmp' }) + 'run') {
         foreach ($d in Get-Entries $sub) {
             if (Test-Link $d) { Write-Entry $sub $d.Name 0 (ConvertTo-Unix $d.LastWriteTimeUtc) 'link'; continue }
             $m = Measure-Entry $d.FullName
             Write-Entry $sub $d.Name $m[0] $m[1] $(if ($sub -eq 'run' -and (Test-Alive (Read-Small "$($d.FullName)\pid"))) { 'locked' })
         }
     }
-    foreach ($d in Get-Entries 'cache') {
+    foreach ($d in @(if ($ours) { Get-Entries 'cache' })) {
         if ($d.Name -notin 'npm', 'pip', 'go-build', 'go-mod', 'uv', 'bun' -or -not $d.PSIsContainer) { continue }
         if (Test-Link $d) { Write-Entry 'cache' $d.Name 0 (ConvertTo-Unix $d.LastWriteTimeUtc) 'link'; continue }
         $m = Measure-Entry $d.FullName
@@ -142,7 +147,8 @@ function Invoke-WhileIdle([scriptblock]$work) {
     New-Item -ItemType Directory -Force "$Root\slot", "$Root\lock" | Out-Null
     $held = @()
     try {
-        for ($i = 1; $i -le [int]$Slots; $i++) { if (Lock-Dir "$Root\slot\$i") { $held += "$Root\slot\$i" } else { return 'busy' } }
+        # (all 64 whatever MaxJobs this controller has: a controller with more must not start a job meanwhile)
+        for ($i = 1; $i -le 64; $i++) { if (Lock-Dir "$Root\slot\$i") { $held += "$Root\slot\$i" } else { return 'busy' } }
         foreach ($d in @(Get-Entries 'lock') + @(Get-Entries 'slot')) {
             if ($held -notcontains $d.FullName -and $d.Name -notlike '*.stale.*' -and (Test-Alive (Read-Small "$($d.FullName)\pid"))) { return 'busy' }
         }
@@ -153,8 +159,8 @@ function Invoke-WhileIdle([scriptblock]$work) {
 # ---- tools ----
 function Invoke-Tool([string]$exe, [string[]]$a) {
     $ErrorActionPreference = 'Continue'      # (a tool that writes to stderr is not an error)
-    $out = @(& $exe @a 2>&1 | ForEach-Object { "$_" })
-    @{ Code = $LASTEXITCODE; Out = $out }
+    $out = @(& $exe @a 2>&1)
+    @{ Code = $LASTEXITCODE; Out = @($out | ForEach-Object { "$_" }); StdOut = @($out | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" }) }
 }
 function Get-ManagerPath([string]$manager) {
     if ($manager -notin 'winget', 'cargo', 'npm') { throw "$manager does not run on Windows" }
@@ -162,10 +168,21 @@ function Get-ManagerPath([string]$manager) {
     if (-not $c) { throw "$manager was not found on this machine" }
     $c.Source
 }
+# $true or $false; throws when the manager cannot say: an error read as "not installed" would record, or forget, a tool of the user's.
 function Test-Installed([string]$manager, [string]$exe, [string]$name) {
-    if ($manager -eq 'winget') { return (Invoke-Tool $exe @('list', '--exact', '--id', $name, '--accept-source-agreements', '--disable-interactivity')).Code -eq 0 }
-    if ($manager -eq 'npm') { return (Invoke-Tool $exe @('ls', '-g', '--depth=0', $name)).Code -eq 0 }
-    [bool](@((Invoke-Tool $exe @('install', '--list')).Out) -match "^$([regex]::Escape($name)) v")
+    if ($manager -eq 'winget') {
+        $r = Invoke-Tool $exe @('list', '--exact', '--id', $name, '--accept-source-agreements', '--disable-interactivity')
+        if ($r.Code -eq 0) { return $true }
+        if ($r.Code -eq -1978335212) { return $false }      # 0x8A150014: no package found
+    } elseif ($manager -eq 'npm') {
+        $r = Invoke-Tool $exe @('ls', '-g', '--depth=0', '--json')
+        $j = $null; try { $j = ($r.StdOut -join "`n") | ConvertFrom-Json } catch { }
+        if ($j -and -not $j.error) { return [bool]($j.dependencies -and $j.dependencies.PSObject.Properties[$name]) }
+    } else {
+        $r = Invoke-Tool $exe @('install', '--list')
+        if ($r.Code -eq 0) { return [bool](@($r.Out) -match "^$([regex]::Escape($name)) v") }
+    }
+    throw "$manager could not say whether $name is installed (exit $($r.Code))"
 }
 # The program names on PATH (the machine's and the user's as they are now: an installer changes them, not this process's).
 function Get-Programs {
@@ -187,7 +204,7 @@ function Add-Tool([string]$manager, [string]$name) {
         'npm' { @('install', '-g', $name) }
     }
     $r = Invoke-Tool $exe $a
-    if (-not (Test-Installed $manager $exe $name)) { Out-Line "RC-FAIL $manager could not install $name (exit $($r.Code)): $(@($r.Out | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' / ')"; exit 3 }
+    if ($r.Code -ne 0 -or -not (Test-Installed $manager $exe $name)) { Out-Line "RC-FAIL $manager could not install $name (exit $($r.Code)): $(@($r.Out | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' / ')"; exit 3 }
     $bins = @(Get-Programs | Where-Object { $before -notcontains $_ } | Select-Object -Unique)
     if (-not $bins.Count) { $bins = @(($name -split '[./]')[-1]) }
     New-Item -ItemType Directory -Force "$Root\tools" | Out-Null
@@ -222,6 +239,8 @@ function Remove-Listed([string]$kind, [string]$name, [long]$seen) {
     if (-not $name -or $name -in '.', '..' -or $name -match '[\\/:]') { return 'refused' }
     $sub = @{ wt = 'wt'; trash = 'wt'; tmp = 'tmp'; run = 'run'; cache = 'cache'; tool = 'tools' }[$kind]
     if (-not $sub) { return 'refused' }
+    if ($kind -in 'tmp', 'cache' -and -not (Test-BuildRoot)) { return 'refused' }
+    if ($kind -eq 'run' -and $name -cnotmatch '^\d{8}-\d{6}-([0-9a-f]{4}|[0-9a-f]{8})\z') { return 'refused' }
     $item = @(Get-Entries $sub | Where-Object { $_.Name -ceq $name })[0]
     if (-not $item) { return 'gone' }
     if (Test-Link $item) { return 'refused' }
@@ -278,7 +297,7 @@ switch ($Action) {
         }
         Out-Line "FREE|$(Get-FreeBytes $Root)"
     }
-    'tool-add' { Add-Tool $Manager $Name; return }
+    'tool-add' { try { Add-Tool $Manager $Name } catch { Out-Line "RC-FAIL $($_.Exception.Message -replace '[\r\n]+', ' ')"; exit 3 }; return }
     default { Out-Line "RC-FAIL unknown action '$Action'"; exit 3 }
 }
 Out-Line 'RC-OK'

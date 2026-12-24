@@ -87,12 +87,12 @@ function Receive-GetFiles($m, $vars, [bool]$isDir, [object[]]$files, [string]$te
 
 # Copies $path out of the folder $folder of machine $m into $dest. Returns @{ Files; Bytes; To }.
 function Copy-FromMachine($m, [string]$worktree, [string]$folder, [string]$path, [string]$dest) {
-    $vars = @{ Worktree = $worktree; Folder = $folder; PathB64 = (ConvertTo-CleanB64 $path) }
-    $isDir = $false; $files = @(); $dirs = @()
+    $vars = @{ Worktree = $worktree; Folder = $folder; PathB64 = (ConvertTo-CleanB64 $path); Controller = (Get-ControllerName) }
+    $isDir = $false; $files = New-Object System.Collections.Generic.List[object]; $dirs = New-Object System.Collections.Generic.List[object]
     foreach ($l in (Get-GetLines (Invoke-GetCall $m 'list' $vars $script:CleanCallSec))) {
         if ($l -eq 'KIND|dir') { $isDir = $true }
-        elseif ($l -match '^D\|([A-Za-z0-9+/=]+)$') { $dirs += ConvertFrom-CleanB64 $Matches[1] }
-        elseif ($l -match '^F\|([A-Za-z0-9+/=]*)\|(\d+)\|([0-9a-f]{64})$') { $files += [pscustomobject]@{ Rel = (ConvertFrom-CleanB64 $Matches[1]); Size = [long]$Matches[2]; Sha = $Matches[3] } }
+        elseif ($l -match '^D\|([A-Za-z0-9+/=]+)$') { $dirs.Add((ConvertFrom-CleanB64 $Matches[1])) }
+        elseif ($l -match '^F\|([A-Za-z0-9+/=]*)\|(\d+)\|([0-9a-f]{64})$') { $files.Add([pscustomobject]@{ Rel = (ConvertFrom-CleanB64 $Matches[1]); Size = [long]$Matches[2]; Sha = $Matches[3] }) }
         elseif ($l -match '^N\|([A-Za-z0-9+/=]+)$') { Write-Host "mq get: $(ConvertFrom-CleanB64 $Matches[1])" }
     }
     if (Test-Path -LiteralPath $dest -PathType Leaf) { throw "$dest is a file, not a folder" }
@@ -104,7 +104,7 @@ function Copy-FromMachine($m, [string]$worktree, [string]$folder, [string]$path,
     $temp = Join-Path $dest ('.mq-get-' + [Guid]::NewGuid().ToString('N'))
     try {
         if ($isDir) { [void](New-Item -ItemType Directory $temp); foreach ($d in $dirs) { [void](New-Item -ItemType Directory -Force (Join-Path $temp (ConvertTo-LocalRel $d))) } }
-        Receive-GetFiles $m $vars $isDir $files $temp
+        Receive-GetFiles $m $vars $isDir $files.ToArray() $temp
         if ($isDir) { [IO.Directory]::Move($temp, $to) }
         elseif (Test-Path -LiteralPath $to) { [IO.File]::Replace($temp, $to, [NullString]::Value) }
         else { [IO.File]::Move($temp, $to) }
@@ -128,7 +128,9 @@ function Invoke-GetMain([string[]]$a = @()) {
     if ($run -and $run -notmatch '^[A-Za-z0-9-]{1,64}$') { Write-Host "mq get: '$run' is not a run id"; return 1 }
     # (the local folder is the caller's: relative to where the command was started, not to the worktree's top)
     $dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($words[1])
-    try { $top = "$(git rev-parse --show-toplevel 2>$null)" } catch { $top = '' }      # (under 'Stop' git's "fatal: not a git repository" throws)
+    # (under 'Stop' anything git writes to stderr throws, a warning of a working call too)
+    $was = $ErrorActionPreference
+    try { $ErrorActionPreference = 'Continue'; $top = "$(git rev-parse --show-toplevel 2>$null)" } finally { $ErrorActionPreference = $was }
     if (-not $top) { Write-Host 'mq get: not inside a git worktree'; return 1 }
     $worktree = Get-WorktreeKey $top
     $setup = Get-MqSetup -Dir $top -ProjectDefaults
@@ -146,6 +148,11 @@ function Invoke-GetMain([string[]]$a = @()) {
         } catch { $errors += "${n}: $(Format-MqOneLine $_.Exception.Message)" }
     }
     foreach ($e in $errors) { Write-Host "mq get: $e" }
+    # (a machine that did not answer may hold the newest run: nothing is copied from an older one unasked)
+    if ($errors.Count -and -not $name -and -not $run) {
+        Write-Host 'mq get: not every machine could be asked, so the newest run is not known: name the machine with -Machine or the run with -Run'
+        return 3
+    }
     if (-not $found) {
         Write-Host $(if ($run) { "mq get: run $run of this worktree is not on $($names -join ', ') (its run folder was cleaned already?)" } else { "mq get: no finished run of this worktree on $($names -join ', ')" })
         return 1

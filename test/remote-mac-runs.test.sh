@@ -126,20 +126,20 @@ check "prune: with its prefix (zz) the marker is ours: stale, nothing deleted (A
 check "prune: with the default prefix (mq) a .zz-owner marker is no marker: foreign" [ "$(prune_line)" = 'foreign|0' ]
 check "prune: the folder is still there (APPLY=0)" [ -d "$W/root/wt/pn" ]
 
-# ---- 9c. prune and other controllers (as `mq clean`): another controller's folder is never touched by either rule, nor counted; an unnamed one is ours only while no marker names another ----
+# ---- 9c. prune and other controllers (as `mq clean`): another controller's folder is never touched by either rule, nor counted; an unnamed one goes by age only ----
 PC="$ROOT_TMP/prune-ctl"; mkdir -p "$PC/stub" "$PC/root/lock"      # (a delete takes its lock there)
 printf '#!/bin/sh\ncase "$2" in *-big) echo "2000000 $2" ;; *) exec /usr/bin/du "$@" ;; esac\n' > "$PC/stub/du"; chmod +x "$PC/stub/du"      # (a `-big` folder is 2 GB to the prune)
 marked() { mkdir -p "$PC/root/wt/$1"; printf 'repo=R1\npath=%s\nclone=/c\nname=%s\ncontroller=%s\n' "$2" "$1" "$3" > "$PC/root/wt/$1/.mq-owner"; }      # name, worktree, controller
-marked theirs /p/gone OTHER-PC; marked unnamed /p/gone ''; marked mine /p/gone Me-PC; marked theirs-big /p/other OTHER-PC; marked mine-kept /p/other me-pc
-ctl_prune() { env ACTION=prune ROOT="$PC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY="$1" BUDGET_GB=1 CONTROLLER="$2" JOB_TEST_PATH_FRONT="$PC/stub" bash "$REMOTE_DIR/agent.sh" 2>&1; }
+marked theirs /p/gone OTHER-PC; marked unnamed /p/gone ''; marked mine /p/gone Me-PC/me; marked mine-short /p/gone ME-pc; marked unnamed-old /p/other ''; marked theirs-big /p/other OTHER-PC; marked mine-kept /p/other me-pc/ME
+touch -t "$(date -v-8d +%Y%m%d%H%M)" "$PC/root/wt/unnamed-old"
+ctl_prune() { env ACTION=prune ROOT="$PC/root" KEEP_B64="$(printf '/p/other\n' | base64 | tr -d '\n')" REPO=R1 CLONE=/c APPLY="$1" BUDGET_GB=1 CONTROLLER="$2" KEEP_SEC=604800 CTL_NOW="${3:-$(date +%s)}" JOB_TEST_PATH_FRONT="$PC/stub" bash "$REMOTE_DIR/agent.sh" 2>&1; }
 ctl_prune 0 '' > "$PC/p0.out"
 check "prune, no controller name sent (an older controller): no name is judged (theirs is stale)" has "$PC/p0.out" '^WT\|theirs\|.*\|stale\|0$'
-ctl_prune 1 me-pc > "$PC/p1.out"
+ctl_prune 0 me-pc/me "$(( $(date +%s) - 172800 ))" > "$PC/p2.out"
+check "prune: with the two clocks days apart an unnamed folder does not go by age" has "$PC/p2.out" '^WT\|unnamed-old\|.*\|keep\|0$'
+ctl_prune 1 me-pc/me > "$PC/p1.out"
 check "prune: another controller's folders survive the 'worktree gone' rule and the budget rule, and are not counted (mine-kept stays)" bash -c "grep -qE '^WT\|theirs\|.*\|foreign\|0\$' '$PC/p1.out' && grep -qE '^WT\|theirs-big\|.*\|foreign\|0\$' '$PC/p1.out' && grep -qE '^WT\|mine-kept\|.*\|keep\|0\$' '$PC/p1.out' && [ -d '$PC/root/wt/theirs' ] && [ -d '$PC/root/wt/theirs-big' ]"
-check "prune: an unnamed folder stays while another controller's marker is there; mine (the name in another case) goes" bash -c "grep -qE '^WT\|unnamed\|.*\|foreign\|0\$' '$PC/p1.out' && [ -d '$PC/root/wt/unnamed' ] && [ ! -e '$PC/root/wt/mine' ]"
-rm -rf "$PC/root/wt/theirs" "$PC/root/wt/theirs-big"
-ctl_prune 1 me-pc > "$PC/p2.out"
-check "prune: with no other name in the build root the unnamed folder is ours and goes" bash -c "grep -qE '^WT\|unnamed\|.*\|stale\|1\$' '$PC/p2.out' && [ ! -e '$PC/root/wt/unnamed' ]"
+check "prune: an unnamed folder is not stale though its worktree is gone; one not used for KEEP_SEC goes; mine (other case, computer name alone too) go" bash -c "grep -qE '^WT\|unnamed\|.*\|keep\|0\$' '$PC/p1.out' && [ -d '$PC/root/wt/unnamed' ] && grep -qE '^WT\|unnamed-old\|.*\|old\|1\$' '$PC/p1.out' && [ ! -e '$PC/root/wt/unnamed-old' ] && [ ! -e '$PC/root/wt/mine' ] && [ ! -e '$PC/root/wt/mine-short' ]"
 
 # ---- 10. the hang rule (CPU of the command's process group), the runner's own time limit and a stop by hand: exit 124 / 130, not infrastructure ----
 # Each run starts the way the controller starts it (agent start), with the job file's JOB_IDLE_SECONDS / JOB_IDLE_CPU / JOB_LIMIT shortened to seconds. The idle command

@@ -52,6 +52,12 @@ function Invoke-ToolMain([string[]]$a = @()) {
     if ($absent) { Write-Host "mq tool: $machine is not available ($($absent.Reason))"; return 1 }
     $why = Get-ToolRefusal $m.Os $manager $name
     if ($why) { Write-Host "mq tool: $why"; return 1 }
+    # one clean, prune or tool change of a machine at a time: two package managers at once, or a removal during an install, go wrong
+    $dir = Get-JobsDir
+    [void](New-Item -ItemType Directory -Force $dir)
+    $lock = Enter-PruneLock $dir $machine 200
+    if (-not $lock) { Write-Host "mq tool: $machine is being cleaned or pruned by another process: try again when it has ended"; return 3 }
+    try {
     if ($verb -eq 'add') {
         Write-Host "${machine}: installing $name with $manager"
         $r = Invoke-CleanCall $m 'tool-add' @{ Manager = $manager; Name = $name } $script:CleanCallSec
@@ -67,11 +73,12 @@ function Invoke-ToolMain([string[]]$a = @()) {
     $entry = @((Get-ToolEntries $m).Items | Where-Object { $_.Name -ceq "$manager.$($name.Replace('/', '~'))" })[0]
     if (-not $entry) { Write-Host "mq tool: mq did not install $name with $manager on ${machine}: not removed"; return 1 }
     $items = "tool|$(ConvertTo-CleanB64 $entry.Name)|$($entry.Used)"
-    $leased = @(Get-HeldLeases (Get-JobsDir) $machine | ForEach-Object { $_.worktree }) -join ','
-    $r = Invoke-CleanCall $m 'delete' @{ Leased = $leased; ItemsB64 = (ConvertTo-CleanB64 $items); Slots = [int]$m.MaxJobs; BudgetSec = $script:CleanDeleteSec }
+    $leased = @(Get-HeldLeases $dir $machine | ForEach-Object { $_.worktree }) -join ','
+    $r = Invoke-CleanCall $m 'delete' @{ Leased = $leased; ItemsB64 = (ConvertTo-CleanB64 $items); BudgetSec = $script:CleanDeleteSec }
     $res = if ($r.Out -match '(?m)^D\|tool\|[^|]+\|([^\r\n]*)') { $Matches[1] } else { Get-CleanCallError $r }
     if ($res -eq 'deleted') { Write-Host "${machine}: $name removed"; return 0 }
     if ($res -eq 'gone') { Write-Host "${machine}: $name was not installed any more: its record is removed"; return 0 }
     Write-Host "mq tool: $name not removed: $(if ($res -eq 'busy') { "a job runs on $machine" } else { $res })"
     3
+    } finally { $lock.Dispose() }
 }

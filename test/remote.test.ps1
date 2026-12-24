@@ -128,7 +128,7 @@ Check 'job file: limit, idleSeconds and idleCpuSeconds reach the runner (JSON on
 $jc = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = @('x'); Clone = 'e:\p\.git' })) | ConvertFrom-Json
 $jcm = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'wip/w'; Command = @('x'); Clone = 'e:\p\.git' })
 Check 'job file: the clone (common git dir) goes into the marker data, on both OS' ($jc.clonePath -eq 'e:\p\.git' -and $jcm -match "(?m)^JOB_CLONE_PATH='e:\\p\\\.git'$")
-Check 'job file: the controller''s name goes into the marker data, on both OS' ($jc.controller -ceq [Environment]::MachineName -and $jcm -match "(?m)^JOB_CONTROLLER='$([regex]::Escape([Environment]::MachineName))'$")
+Check 'job file: the controller''s name goes into the marker data, on both OS' ($jc.controller -ceq (Get-ControllerName) -and $jcm -match "(?m)^JOB_CONTROLLER='$([regex]::Escape((Get-ControllerName)))'$")
 $env:MQ_REMOTE_TEST_DELAY_BEFORE_RUN_MS = '3000'; $env:MQ_REMOTE_TEST_START_UNREADABLE = '1'
 $jh = (New-JobFile $a ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') })) | ConvertFrom-Json
 $jhm = New-JobFile $b ([ordered]@{ RunId = 'r1'; Worktree = 'w'; Ref = 'r'; Command = @('x') })

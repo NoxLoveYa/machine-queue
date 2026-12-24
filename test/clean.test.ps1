@@ -28,9 +28,10 @@ Assert-Equal (Get-ControllerPathState "$work\junction\app") 'unknown' 'path stat
 [IO.Directory]::Delete("$work\junction")
 
 $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-function New-Item1([string]$kind, [string]$name, [double]$ageDays = 0, [long]$bytes = 100, [string]$state = '', [string]$path = 'C:\src\there') {
+$ctlName = Get-ControllerName
+function New-Item1([string]$kind, [string]$name, [double]$ageDays = 0, [long]$bytes = 100, [string]$state = '', [string]$path = 'C:\src\there', [string]$by = $ctlName) {
     [pscustomobject]@{ Kind = $kind; Name = $name; Bytes = $bytes; Used = [long]($now - $ageDays * 86400); State = $state
-        Extra = $(if ($kind -eq 'wt') { "repo=r`npath=$path`nclone=c`nname=$name" }); Why = ''; Note = '' }
+        Extra = $(if ($kind -eq 'wt') { "repo=r`npath=$path`nclone=c`nname=$name`ncontroller=$by" }); Why = ''; Note = '' }
 }
 $states = { param($p) switch -Wildcard ($p) { '*gone*' { 'gone' } '*unknown*' { 'unknown' } default { 'there' } } }
 function Get-Plan([object[]]$items, [hashtable]$limit = @{ KeepDays = 7; CacheGb = 10; BudgetGb = 120 }, [long]$workerNow = $now) {
@@ -41,7 +42,7 @@ function Get-Plan([object[]]$items, [hashtable]$limit = @{ KeepDays = 7; CacheGb
 Assert-Equal (Get-Plan @((New-Item1 wt g 0 -path 'C:\gone'), (New-Item1 wt u 0 -path 'C:\unknown'), (New-Item1 wt t 0))) 'g' 'rules: only the folder whose worktree is gone'
 Assert-Equal (Get-Plan @((New-Item1 wt old 8), (New-Item1 wt young 6), (New-Item1 wt uo 8 -path 'C:\unknown'))) 'old uo' 'rules: not used for KeepDays, an unknown path too'
 Assert-Equal (Get-Plan @((New-Item1 wt old 8)) @{ KeepDays = 30; CacheGb = 10; BudgetGb = 120 }) '' 'rules: KeepDays of the machine'
-Assert-Equal (Get-Plan @((New-Item1 wt l 30 -state locked -path 'C:\gone'), (New-Item1 wt k 30 -state link -path 'C:\gone'), (New-Item1 run r 30 -state locked))) '' 'rules: locked and links stay'
+Assert-Equal (Get-Plan @((New-Item1 wt l 30 -state locked -path 'C:\gone'), (New-Item1 wt k 30 -state link -path 'C:\gone'), (New-Item1 run '20260101-000000-aaaa' 30 -state locked), (New-Item1 run 'my notes' 30))) '' 'rules: locked, links and a folder of run\ that is no run id stay'
 $foreign = New-Item1 wt f 30; $foreign.Extra = ''
 Assert-Equal (Get-Plan @($foreign)) '' 'rules: a folder without a marker stays'
 Assert-Equal $foreign.Note 'foreign' 'rules: and is named foreign'
@@ -49,28 +50,25 @@ $gb = [long]1GB
 Assert-Equal (Get-Plan @((New-Item1 wt c 1 $gb), (New-Item1 wt a 3 $gb), (New-Item1 wt b 2 $gb)) @{ KeepDays = 7; CacheGb = 10; BudgetGb = 1.5 }) 'a b' 'rules: over the budget the least recently used go'
 Assert-Equal (Get-Plan @((New-Item1 wt a 3 $gb locked), (New-Item1 wt b 2 $gb)) @{ KeepDays = 7; CacheGb = 10; BudgetGb = 1.5 }) 'b' 'rules: a locked folder counts in the budget and stays'
 Assert-Equal (Get-Plan @((New-Item1 cache npm 1 $gb), (New-Item1 cache pip 5 $gb), (New-Item1 cache uv 2 $gb)) @{ KeepDays = 7; CacheGb = 2; BudgetGb = 1 }) 'pip' 'rules: caches over their cap, least recently used first, not in the budget'
-Assert-Equal (Get-Plan @((New-Item1 tmp t1 0.5), (New-Item1 tmp t2 1.1), (New-Item1 run r1 13), (New-Item1 run r2 15), (New-Item1 tool 'npm.a' 6), (New-Item1 tool 'npm.b' 8), (New-Item1 trash '.trash-1' 0))) 't2 r2 npm.b .trash-1' 'rules: scratch, run folders, tools and trash'
+Assert-Equal (Get-Plan @((New-Item1 tmp t1 0.5), (New-Item1 tmp t2 1.1), (New-Item1 run '20260101-000000-aaaa' 13), (New-Item1 run '20260102-000000-bbbbbbbb' 15), (New-Item1 tool 'npm.a' 6), (New-Item1 tool 'npm.b' 8), (New-Item1 trash '.trash-1' 0))) 't2 20260102-000000-bbbbbbbb npm.b .trash-1' 'rules: scratch, run folders, tools and trash'
 Assert-Equal (Get-Plan @((New-Item1 wt future -5), (New-Item1 tmp ft -5))) '' 'rules: a write time in the future counts as just used'
 Assert-Equal (Get-Plan @((New-Item1 wt old 30), (New-Item1 wt g 30 -path 'C:\gone'), (New-Item1 tmp t 30)) -workerNow ($now + 3 * 86400)) 'g' 'rules: clocks days apart: nothing goes because of its age'
 
 # ---- the controller a marker names ----
 function New-Item2([string]$name, [string]$controller, [double]$ageDays = 0, [long]$bytes = 100, [string]$path = 'C:\gone') {
-    $i = New-Item1 wt $name $ageDays $bytes -path $path
-    if ($controller) { $i.Extra += "`ncontroller=$controller" }
-    $i
+    New-Item1 wt $name $ageDays $bytes -path $path -by $controller
 }
-$me = Get-ControllerName
+Assert-Equal $ctlName "$([Environment]::MachineName)/$([Environment]::UserName)" 'controller: named by computer and user'
 $theirs = New-Item2 theirs 'other-box' 30
-Assert-Equal (Get-Plan @((New-Item2 mine $me.ToLowerInvariant()), $theirs, (New-Item2 theirs-old 'other-box' 30 -path 'C:\src\there'))) 'mine' 'controller: another one''s folder is not gone here and does not age out'
+Assert-Equal (Get-Plan @((New-Item2 mine $ctlName.ToLowerInvariant()), (New-Item2 computer-only ([Environment]::MachineName)), $theirs, (New-Item2 other-user "$([Environment]::MachineName)/someone-else"), (New-Item2 theirs-old 'other-box' 30 -path 'C:\src\there'))) 'mine computer-only' 'controller: another one''s folder is not gone here and does not age out'
 Assert-Equal $theirs.Note 'belongs to controller other-box' 'controller: and is named as that one''s'
-Assert-Equal (Get-Plan @((New-Item2 theirs 'other-box' 3 $gb), (New-Item2 mine $me 1 $gb -path 'C:\src\there')) @{ KeepDays = 7; CacheGb = 10; BudgetGb = 1.5 }) 'mine' 'controller: another one''s folder counts in the budget and stays'
-Assert-Equal (Get-Plan @((New-Item2 unnamed ''), (New-Item2 mine $me))) 'unnamed mine' 'controller: a marker without a name is ours while the build root shows no other controller'
-$u = New-Item2 unnamed '' 30
-Assert-Equal (Get-Plan @($u, (New-Item2 unnamed-old '' 30 -path 'C:\src\there'), (New-Item2 theirs 'other-box'))) '' 'controller: with another controller there a marker without a name is kept, gone or old'
-Assert-Match $u.Note 'no controller name' 'controller: and says why'
-$off = @{ Now = $now; Free = 0; Items = @((New-Item2 named $me -path "${free}:\src\app"), (New-Item2 unnamed '' -path "${free}:\src\app")) }
+Assert-Equal (Get-Plan @((New-Item2 theirs 'other-box' 3 $gb), (New-Item2 unnamed '' 3 $gb), (New-Item2 mine $ctlName 1 $gb -path 'C:\src\there')) @{ KeepDays = 7; CacheGb = 10; BudgetGb = 1.5 }) '' 'controller: only our own folders count towards the budget, and an unnamed one never goes for it'
+$u = New-Item2 unnamed ''
+Assert-Equal (Get-Plan @($u, (New-Item2 unnamed-old '' 30 -path 'C:\src\there'), (New-Item2 mine $ctlName))) 'unnamed-old mine' 'controller: a marker without a name goes by age only, never because its path is gone'
+Assert-Equal $u.Note 'no controller name' 'controller: and says why'
+$off = @{ Now = $now; Free = 0; Items = @((New-Item2 named $ctlName -path "${free}:\src\app"), (New-Item2 unnamed '' -path "${free}:\src\app")) }
 Set-CleanPlan $off @{ KeepDays = 7; CacheGb = 10; BudgetGb = 120 } $now
-Assert-Equal (@($off.Items | ForEach-Object { "$($_.Why)|$($_.Note)" }) -join ';') '|unknown path;|unknown path' 'controller: nothing is gone while the drive of its path is not mounted'
+Assert-Equal (@($off.Items | ForEach-Object { "$($_.Why)|$($_.Note)" }) -join ';') '|unknown path;|no controller name' 'controller: nothing is gone while the drive of its path is not mounted'
 
 # ---- real folders ----
 $tag = [Guid]::NewGuid().ToString('N').Substring(0, 6)
@@ -82,6 +80,7 @@ $env:MQ_MACHINES = $mhome
 $env:MQ_JOBS_DIR = Join-Path $work 'jobs'
 [void](New-Item -ItemType Directory -Force $env:MQ_JOBS_DIR, $ctl, $outside, "$root\wt")
 [IO.File]::WriteAllText("$outside\precious.txt", 'keep me')
+Write-TestFile "$root\repo.git\HEAD" 'ref: refs/heads/main'      # (a build root of ours: only there are tmp\ and cache\ cleaned)
 function Set-Machine([string]$name, [string]$text) { Write-TestFile (Join-Path $mhome "machines\$name.psd1") $text }
 Write-TestFile (Join-Path $mhome 'config.psd1') "@{ Default = 'builder' }"
 Set-Machine 'builder' "@{ Transport = 'local'; Os = 'windows'; Root = '$root'; CacheGb = 0 }"
@@ -93,11 +92,11 @@ function Set-Age([string]$path, [double]$days) {
     foreach ($i in @(Get-ChildItem -LiteralPath $path -Recurse -Force -Attributes !ReparsePoint) + (Get-Item -LiteralPath $path -Force)) { $i.LastWriteTime = $t }
 }
 # A worktree folder as the runner leaves it; $ctlPath '' = no marker.
-function New-Wt([string]$name, [string]$ctlPath, [double]$days = 0) {
+function New-Wt([string]$name, [string]$ctlPath, [double]$days = 0, [string]$by = $ctlName) {
     $d = "$root\wt\$name"
     Write-TestFile "$d\.git\index" 'i'
     Write-TestFile "$d\out dir\build.bin" ('x' * 2000)
-    if ($ctlPath) { Write-TestFile "$d\.mq-owner" "repo=abc`npath=$ctlPath`nclone=$ctl`nname=$name`n" }
+    if ($ctlPath) { Write-TestFile "$d\.mq-owner" "repo=abc`npath=$ctlPath`nclone=$ctl`nname=$name`ncontroller=$by`n" }
     Set-Age $d $days
     $d
 }
@@ -109,6 +108,8 @@ $mine = Join-Path $ctl 'my app'
 [void](New-Item -ItemType Directory -Force $mine)
 $gone = New-Wt 'gone one-11111111' (Join-Path $ctl 'was removed')
 [void](cmd /c mklink /J "$gone\out dir\to outside" "$outside")
+$noName = New-Wt 'noname-12121212' (Join-Path $ctl 'was removed') 0 -by ''
+$noNameOld = New-Wt 'noname-old-13131313' $mine 30 -by ''
 $fresh = New-Wt 'fresh-22222222' $mine
 $old = New-Wt 'old-33333333' $mine 8
 $foreign = New-Wt 'foreign-44444444' '' 30
@@ -137,7 +138,13 @@ Assert-Match $r.Text 'gone one-11111111.*worktree gone' 'dry run: says why the g
 Assert-Match $r.Text 'old-33333333.*not used for 8 days' 'dry run: says why the old folder goes'
 Assert-Match $r.Text 'foreign-44444444.*foreign' 'dry run: lists the foreign folder'
 Assert-Match $r.Text 'linked-88888888.*junction' 'dry run: lists the junction'
-Assert-Match $r.Text '\d+ folder\(s\) with no controller name .*: judged as this controller''s' 'dry run: says that markers have no name'
+Assert-Match $r.Text '2 folder\(s\) with no controller name .*: they go by age only' 'dry run: says that markers have no name'
+Assert-Match $r.Text 'not counted in the budget \(other controllers'' and unnamed folders\): \d+ MB' 'dry run: the total of the folders that are not ours'
+# the limits come from the machine files, never the current project's MachineDefaults
+$proj = New-TestRoot; Write-TestFile "$proj\machine-queue.psd1" "@{ Name = 'p'; MachineDefaults = @{ KeepDays = 1000; BudgetGb = 999; CacheGb = 999 } }"
+Push-Location $proj
+try { $pr = Invoke-Clean @('-Machine', 'builder') } finally { Pop-Location }
+Assert-Match $pr.Text 'keep 7 d, budget 120 GB, caches 0 GB' 'limits: the current project''s MachineDefaults do not reach mq clean'
 Assert-True ((Test-Path $gone) -and (Test-Path $old) -and (Test-Path "$root\wt\.trash-0000") -and (Test-Path "$root\cache\pip")) 'dry run: deletes nothing'
 Assert-True (-not (Test-Path "$env:MQ_JOBS_DIR\clean.log")) 'dry run: writes no log line'
 
@@ -152,6 +159,7 @@ $env:MQ_REMOTE_TEST_CLEAN_PRIORITY_FILE = $null
 $held.Dispose(); $heldTrash.Dispose()
 Assert-Equal (Get-Content (Join-Path $work 'priority') -Raw).Trim() 'BelowNormal' 'apply: the worker runs below normal priority'
 Assert-Match $r.Text 'cache/pip.*\[busy\]' 'apply: a held lease means a job runs: no cache is removed'
+Assert-True ((Test-Path $noName) -and -not (Test-Path $noNameOld)) 'apply: a folder with no controller name goes by age, not because its worktree is gone'
 foreach ($p in $gone, $old, "$root\wt\.trash-0000", "$root\tmp\old job", "$root\run\20260101-000000-aaaa") { Assert-True (-not (Test-Path -LiteralPath $p)) "apply: deleted $($p.Substring($root.Length + 1))" }
 foreach ($p in $fresh, $foreign, $hostile, $locked, $leased, "$root\wt\linked-88888888", "$root\tmp\new job", "$root\run\20260102-000000-bbbb", "$root\cache\other", "$root\cache\npm", "$root\keep.txt") {
     Assert-True (Test-Path -LiteralPath $p) "apply: kept $($p.Substring($root.Length + 1))"
@@ -205,31 +213,52 @@ Assert-True ((Test-Path $starts) -and (Test-Path $used) -and (Test-Path "$root\c
 Remove-Item -Recurse -Force "$root\lock\starts-11111111", "$root\slot\1"
 
 # ---- a second controller on the same build root ----
-$other = New-Wt 'other-11111111' (Join-Path $ctl 'was removed') 30
-Add-Content -LiteralPath "$other\.mq-owner" "controller=other-box"
+$other = New-Wt 'other-11111111' (Join-Path $ctl 'was removed') 30 -by 'other-box'
 $named = New-Wt 'named-22222222' (Join-Path $ctl 'was removed')
-Add-Content -LiteralPath "$named\.mq-owner" "controller=$(Get-ControllerName)"
-$unnamed = New-Wt 'unnamed-33333333' (Join-Path $ctl 'was removed') 30
+$unnamed = New-Wt 'unnamed-33333333' (Join-Path $ctl 'was removed') -by ''
 $r = Invoke-Clean @('-Apply', '-Machine', 'builder')
 Assert-Match $r.Text 'other-11111111.*kept: belongs to controller other-box' 'second controller: its folder is listed as its own'
 Assert-Match $r.Text 'unnamed-33333333.*kept: no controller name' 'second controller: an unnamed marker is kept and listed'
-Assert-Match $r.Text 'no controller name .*: kept, another controller uses this build root' 'second controller: says so'
 Assert-True ((Test-Path $other) -and (Test-Path $unnamed) -and -not (Test-Path $named)) 'second controller: only the folder that names this one is deleted'
-Remove-Item -Recurse -Force $other, $unnamed
+Remove-Item -Recurse -Force $other, $unnamed, $noName
+
+# ---- a delete call that does not end ----
+$cut = New-Wt 'cut-11111111' (Join-Path $ctl 'was removed')
+$before = (Read-JsonFile (Get-CleanStampPath $env:MQ_JOBS_DIR 'builder')).At
+$realCall = ${function:Invoke-CleanCall}
+function Invoke-CleanCall($m, [string]$action, [System.Collections.IDictionary]$vars = @{}, [int]$timeoutSec = 1800) {
+    $res = & $realCall $m $action $vars $timeoutSec
+    if ($action -eq 'delete') { $res.Out = $res.Out -replace '(?m)^RC-OK\r?$', ''; $res.Code = 255 }
+    $res
+}
+try { $r = Invoke-Clean @('-Apply', '-Machine', 'builder') } finally { ${function:Invoke-CleanCall} = $realCall }
+$stamp = Read-JsonFile (Get-CleanStampPath $env:MQ_JOBS_DIR 'builder')
+Assert-True ($r.Code -eq 3 -and $stamp.At -eq $before -and $stamp.Result -match 'the delete did not end') 'a delete that does not end: exit 3, said, and no stamp of a clean'
 
 # ---- machines that are skipped ----
+$spared = New-Wt 'spared-11111111' (Join-Path $ctl 'was removed')
 $r = Invoke-Clean @('-Apply', '-Machine', 'resting,away')
 Assert-Match $r.Text 'resting: skipped \(disabled: on holiday\)' 'skip: a disabled machine, with its reason'
 Assert-Match $r.Text 'away: skipped \(unreachable' 'skip: an unreachable machine, with its reason'
-Assert-True (Test-Path $starts) 'skip: the disabled machine''s root was not touched'
+Assert-True (Test-Path $spared) 'skip: the disabled machine''s root was not touched'
 Assert-Match (Invoke-Clean @('-Machine', 'nobody')).Text "no machine 'nobody'" 'an unknown machine name is refused'
 
 # ---- roots that are refused (scan only: it changes nothing) ----
-foreach ($bad in @(@('empty', ''), @('a drive root', 'C:\'), @('the home folder', $env:USERPROFILE), @('above the home folder', (Split-Path $env:USERPROFILE)), @('a system folder', "$env:SystemRoot\Temp"), @('a junction', "$root\cache\npm"))) {
+foreach ($bad in @(@('empty', ''), @('a relative path', 'mq-build'), @('a folder directly under the users folder', (Join-Path (Split-Path $env:USERPROFILE) 'Public')), @('a drive root', 'C:\'), @('the home folder', $env:USERPROFILE), @('above the home folder', (Split-Path $env:USERPROFILE)), @('a system folder', "$env:SystemRoot\Temp"), @('a junction', "$root\cache\npm"))) {
     $m = [pscustomobject]@{ Name = 'x'; Transport = 'local'; Os = 'windows'; Root = $bad[1]; PathAppend = @() }
     $res = Invoke-CleanCall $m 'scan' @{} 60
     Assert-Match $res.Out 'RC-FAIL build root .* is refused' "refused root: $($bad[0])"
 }
+
+# a root no run ever made into a build root (no repo.git): its tmp\ and cache\ are somebody else's
+$plain = Join-Path $work 'plain root'
+foreach ($f in 'tmp\theirs\a', 'cache\pip\a', 'run\notes\a') { Write-TestFile "$plain\$f" 'x' }
+$m = [pscustomobject]@{ Name = 'x'; Transport = 'local'; Os = 'windows'; Root = $plain; PathAppend = @() }
+$listed = @((ConvertFrom-CleanScan (Invoke-CleanCall $m 'scan' @{} 60).Out).Items | ForEach-Object { "$($_.Kind)/$($_.Name)" })
+Assert-Equal ($listed -join ' ') 'run/notes' 'a root without repo.git: tmp and cache are not listed'
+$items = @('tmp|theirs', 'cache|pip', 'run|notes' | ForEach-Object { $k, $n = $_ -split '\|'; "$k|$(ConvertTo-CleanB64 $n)|9999999999" }) -join "`n"
+$d = Invoke-CleanCall $m 'delete' @{ Leased = ''; ItemsB64 = (ConvertTo-CleanB64 $items); BudgetSec = 60 } 60
+Assert-True (@([regex]::Matches($d.Out, '(?m)^D\|[^|]+\|[^|]+\|refused\r?$')).Count -eq 3 -and (Test-Path "$plain\tmp\theirs\a") -and (Test-Path "$plain\cache\pip\a") -and (Test-Path "$plain\run\notes\a")) 'a root without repo.git, a run folder that is no run id: the worker refuses to delete them'
 
 # ---- status, warnings and the machine keys ----
 $r = Invoke-Clean @('-Status', '-Machine', 'builder,away')
@@ -252,8 +281,10 @@ foreach ($k in "KeepDays = 0", "KeepDays = 'x'", "CacheGb = -1") {
 $env:MQ_CLEAN_TASK = "mq-test-clean-$tag"
 $late = New-Wt 'task-11111111' (Join-Path $ctl 'was removed')
 try {
-    $r = Invoke-Clean @('schedule', '-EveryHours', '12')
+    $sshWas = $env:MQ_SSH; $env:MQ_SSH = "$work\no such ssh.exe"
+    try { $r = Invoke-Clean @('schedule', '-EveryHours', '12') } finally { $env:MQ_SSH = $sshWas }
     $t = Get-ScheduledTask -TaskName $env:MQ_CLEAN_TASK
+    Assert-Match "$($t.Actions[0].Arguments)" '-Ssh ".*no such ssh\.exe"' 'schedule: MQ_SSH travels on the command line'
     Assert-Equal "$($t.Triggers[0].Repetition.Interval)" 'PT12H' 'schedule: every 12 hours'
     Assert-True ($t.Settings.StartWhenAvailable -and -not $t.Settings.DisallowStartIfOnBatteries -and -not $t.Settings.StopIfGoingOnBatteries) 'schedule: catches up, also on battery'
     Assert-Equal "$($t.Settings.MultipleInstances)" 'IgnoreNew' 'schedule: never two at once'

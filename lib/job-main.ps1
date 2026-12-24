@@ -487,9 +487,10 @@ function Invoke-JobPrune($S) {
         }
         $leased = @(Get-HeldLeases $S.Dir $m.Name | ForEach-Object { $_.worktree })
         $budget = if ($m.BudgetGb) { [int]$m.BudgetGb } else { 120 }
+        $keepSec = [long]($(if ($m.KeepDays) { [double]$m.KeepDays } else { 7 }) * 86400)      # (only folders with no controller name go by age)
         $rm = $null
         try { $rm = Resolve-Machine $S.Setup.Machines $m.Name } catch { Write-JobLine "$($m.Name): prune failed ($($_.Exception.Message))"; $bad++; continue }
-        $r = Invoke-Agent $rm 'prune' ([ordered]@{ KeepB64 = $keepB64; Repo = $repoId; Clone = $cloneDir; Leased = ($leased -join ','); BudgetGb = $budget; Apply = $(if ($S.Apply) { 1 } else { 0 }); Controller = (Get-ControllerName) }) (Get-PruneCallSeconds)
+        $r = Invoke-Agent $rm 'prune' ([ordered]@{ KeepB64 = $keepB64; Repo = $repoId; Clone = $cloneDir; Leased = ($leased -join ','); BudgetGb = $budget; Apply = $(if ($S.Apply) { 1 } else { 0 }); Controller = (Get-ControllerName); KeepSec = $keepSec; CtlNow = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }) (Get-PruneCallSeconds)
         if ($r.Code -ne 0) { Write-JobLine "$($m.Name): prune failed (exit $($r.Code)) $($r.Out.Trim()) $($r.Err.Trim())"; $bad++; continue }
         Write-JobLine "$($m.Name) (budget $budget GB, $(if ($S.Apply) { 'deleting' } else { 'dry run: -Apply deletes' })):"
         $sum = @{ folders = 0; freedMb = 0; refs = 0; bases = 0; gc = '' }

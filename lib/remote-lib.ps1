@@ -303,7 +303,7 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
 }
 
 # The controller's name, written into the owner marker of a worktree folder: `mq clean` judges only its own controller's folders.
-function Get-ControllerName { [Environment]::MachineName }
+function Get-ControllerName { "$([Environment]::MachineName)/$([Environment]::UserName)" }
 
 # ---- ssh ----
 # Every call ends itself on the machine (measured 2026-12-13, on a Windows worker: a call whose client died, killed by our own timeout or by the keep-alive,
