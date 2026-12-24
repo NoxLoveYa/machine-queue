@@ -35,7 +35,7 @@ controller sends the agent (or the runner) text with every call.
 
 **The bootstrap is frozen** byte for byte. A controller of an older release recognises our leftovers by it and the reverse. `test/remote.test.ps1`
 pins the base64 of the four variants of the plain (no gzip) bootstrap (short, long, unbounded legacy, the 3 s read of the tests). A change to the text needs the old text added to the
-legacy list (`BootLong`) first. The current bootstrap (gzip, 2026-12-17, `Get-BootText`) is `BootShort`; `BootLong` is its long variant, then the plain long and short ones and the unbounded legacy one
+legacy list (`BootLong`) first. The current bootstrap (gzip, `Get-BootText`) is `BootShort`; `BootLong` is its long variant, then the plain long and short ones and the unbounded legacy one
 (a session still on older code makes them, and a healthy call of it lasts long). An older controller does not recognise the gzip bootstrap: a stale call of a newer controller is stopped by a newer one only.
 
 ## The agent
