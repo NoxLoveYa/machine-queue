@@ -35,6 +35,29 @@ try {
     if (-not $markerOk) { Write-Host "  marker text of $root\wt\${wtName}: [$($ownerText -replace "`r", '\r' -replace "`n", '\n')]"; Write-Host "  expected clone=[$cloneDir] name=[$wtName]" }
     Remove-Item -Recurse -Force "$root\wt\other-clone", "$root\wt\copied", "$root\wt\old-marker" -ErrorAction SilentlyContinue
 
+    # 13d. other controllers, as `mq clean`: their folders are never touched by either rule, nor counted; an unnamed one is ours only while no marker names another
+    $me = Get-ControllerName
+    $curPath = [regex]::Match((Read-File "$root\wt\$wtName\.mq-owner"), '(?m)^path=(.*?)\r?$').Groups[1].Value
+    function New-Marked([string]$n, [string]$path, [string]$by) {
+        New-Item -ItemType Directory -Force "$root\wt\$n" | Out-Null; Set-Content "$root\wt\$n\file.txt" 'x'
+        [IO.File]::WriteAllText("$root\wt\$n\.mq-owner", "repo=$repoId`npath=$path`nclone=$cloneDir`nname=$n`ncontroller=$by`n")
+    }
+    New-Marked 'theirs' 'c:\no\such\worktree' 'OTHER-PC'
+    New-Marked 'unnamed' 'c:\no\such\worktree' ''
+    New-Marked 'mine' 'c:\no\such\worktree' $me.ToLowerInvariant()
+    New-Marked 'theirs-big' $curPath 'OTHER-PC'
+    $fsb = [IO.File]::Create("$root\wt\theirs-big\big.bin"); $fsb.SetLength(1100MB); $fsb.Dispose()      # over the budget of 1 GB alone, and the least recently used
+    (Get-Item "$root\wt\theirs-big").LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-2)
+    $r = Invoke-Agent $m 'prune' (Get-PruneVars 0) 120
+    Check 'prune, no controller name sent (an older controller): no name is judged (theirs is stale)' ((Get-WtLine $r.Out 'theirs') -match '\|stale\|0$')
+    $ctlV = Get-PruneVars 1; $ctlV['BudgetGb'] = 1; $ctlV['Controller'] = $me
+    $r = Invoke-Agent $m 'prune' $ctlV 120
+    Check "prune: another controller's folders survive the 'worktree gone' rule and the budget rule, and are not counted (the current worktree stays)" ((Get-WtLine $r.Out 'theirs') -match '\|foreign\|0$' -and (Get-WtLine $r.Out 'theirs-big') -match '\|foreign\|0$' -and (Get-WtLine $r.Out $wtName) -match '\|keep\|0$' -and (Test-Path "$root\wt\theirs\file.txt") -and (Test-Path "$root\wt\theirs-big\big.bin"))
+    Check "prune: an unnamed folder stays while another controller's marker is there; mine (the name in another case) goes" ((Get-WtLine $r.Out 'unnamed') -match '\|foreign\|0$' -and (Test-Path "$root\wt\unnamed\file.txt") -and -not (Test-Path "$root\wt\mine"))
+    Remove-Item -Recurse -Force "$root\wt\theirs", "$root\wt\theirs-big" -ErrorAction SilentlyContinue
+    $r = Invoke-Agent $m 'prune' $ctlV 120
+    Check 'prune: with no other name in the build root the unnamed folder is ours and goes' ((Get-WtLine $r.Out 'unnamed') -match '\|stale\|1$' -and -not (Test-Path "$root\wt\unnamed"))
+
     # 13b. QP: -Apply also runs `git gc --auto` in repo.git (bounded; a failure is a line, not an error); without -Apply no gc runs. The proof that git ran it is a pre-auto-gc hook (git calls it
     # only when an auto gc is needed: gc.auto = 1 and more than one loose object in objects\17, which 3000 blobs make certain): it writes a marker and refuses the gc, so the repository stays as it was.
     $gcGit = "$root\repo.git"

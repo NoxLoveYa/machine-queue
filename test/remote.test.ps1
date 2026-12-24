@@ -329,7 +329,7 @@ $wirePoll = & $wireOf 'poll' ([ordered]@{ RunId = '20261215-130040-ff01'; Offset
 $wireStart = & $wireOf 'start' ([ordered]@{ RunId = '20261215-130040-ff01'; JobB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($wireJob)); Interactive = 0; RunnerSha = $wireRn.Sha })
 $wireStartFull = & $wireOf 'start' ([ordered]@{ RunId = '20261215-130040-ff01'; JobB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($wireJob)); Interactive = 0; RunnerSha = $wireRn.Sha; RunnerB64 = $wireRn.B64 })
 $wireRunnerPlain = (Get-RunnerText $a).Length
-# (prepare has under 100 bytes left of the 20000: any growth of agent.ps1 must be measured here; the planned v0.1.1 fix sends each call only the shared agent part plus its own action's branch)
+# (the agent's `prune` branch goes with a prune alone; any growth of the rest of agent.ps1 counts on every call and is measured here)
 Check "call bytes (Q14t 1): prepare ($wirePrepare), poll ($wirePoll) and start with the runner's hash ($wireStart) are each under 20000 bytes on the wire; start with the runner text is $wireStartFull (runner file $wireRunnerPlain bytes)" ($wirePrepare -lt 20000 -and $wirePoll -lt 20000 -and $wireStart -lt 20000 -and $wireStartFull -lt $wireRunnerPlain)
 $rnBack = $null
 try { $z = New-Object IO.Compression.GZipStream((New-Object IO.MemoryStream (, [Convert]::FromBase64String($wireRn.B64))), [IO.Compression.CompressionMode]::Decompress); $o = New-Object IO.MemoryStream; $z.CopyTo($o); $rnBack = $o.ToArray() } catch { }
@@ -346,6 +346,11 @@ foreach ($os in $a, $b) {
     Check "watchdog ($($os.Os)): ASCII, parses, names its limit$(if ($os.Os -eq 'windows') { ', exits 124' } else { ', skips a runner, names the caller''s timeout (MQ_CALL_SEC = limit less the 20 s margin)' })" $ok
 }
 $pre = Get-AgentScript $a 'prepare' ([ordered]@{ Interactive = 0 })
+$vars = [ordered]@{ Interactive = 0 }
+$pru = Get-AgentScript $a 'prune' $vars; $pol = Get-AgentScript $a 'poll' $vars
+$polErr = $null; [void][Management.Automation.Language.Parser]::ParseInput($pol, [ref]$null, [ref]$polErr)
+Check 'agent script (Windows): the prune branch goes with a prune alone; without it the script parses and keeps its line numbers' (
+    $pru -match "(?m)^    'prune' \{" -and $pol -notmatch "(?m)^    'prune' \{" -and $polErr.Count -eq 0 -and $pol.Split("`n").Count -eq $pru.Split("`n").Count)
 $legacyB = [regex]::Escape((Get-BootB64 $false 30000 $true)); $curB = [regex]::Escape((Get-BootB64 $false)); $longB = [regex]::Escape((Get-BootB64 $true))
 $plainShortB = [regex]::Escape((Get-BootB64 $false 30000 $false $true)); $plainLongB = [regex]::Escape((Get-BootB64 $true 30000 $false $true))
 Check 'agent prepare (Windows): BootShort is the current bootstrap; the long one, the plain (no gzip) ones and the unbounded one of before (healthy calls of old code last long) are judged by the long limit; poll carries none' ($pre -match "(?m)^\`$BootShort = '$curB'\r?$" -and $pre -match "(?m)^\`$BootLong = '$longB\|$plainLongB\|$plainShortB\|$legacyB'\r?$" -and $pre -match 'StaleShortSec = 600' -and $pre -match 'StaleLongSec = 2400' -and (Get-AgentScript $a 'poll' ([ordered]@{ RunId = 'r1'; Offset = '0' })) -notmatch '\$BootShort = ')

@@ -188,8 +188,16 @@ function Get-AgentScript($m, [string]$action, [System.Collections.IDictionary]$v
     if ($m.Os -eq 'macos' -and $action -in 'prepare', 'probe') { $v['BootCmd'] = $script:MacCallCommand; $v['StaleLongSec'] = $script:StaleLongSec }
     foreach ($k in $script:AgentHooks.Keys) { $h = Get-TestHook $script:AgentHooks[$k]; if ($h) { $v[$k] = $h } }
     $file = Join-Path $script:RemoteDir $(if ($m.Os -eq 'windows') { 'agent.ps1' } else { 'agent.sh' })
-    # Windows: the file without its comments (Get-ScriptFileText: stripped once per process); the prelude has none
-    if ($m.Os -eq 'windows') { return (New-Prelude $m.Os $v) + (Get-ScriptFileText $file) }
+    # Windows: the file without its comments (Get-ScriptFileText: stripped once per process); the prelude has none. The `prune` branch goes with a prune alone, so every other call stays
+    # under 20,000 bytes on the wire (docs/transport/calls.md); its line breaks stay, so an error's line number is still the file's.
+    if ($m.Os -eq 'windows') {
+        $text = Get-ScriptFileText $file
+        if ($action -ne 'prune') {
+            $from = $text.IndexOf("`n    'prune' {"); $to = $text.IndexOf("`n    'probe' {")
+            if ($from -ge 0 -and $to -gt $from) { $text = $text.Remove($from, $to - $from).Insert($from, ($text.Substring($from, $to - $from) -replace '[^\n]')) }
+        }
+        return (New-Prelude $m.Os $v) + $text
+    }
     ((New-Prelude $m.Os $v) + [IO.File]::ReadAllText($file)).Replace("`r`n", "`n") + "`n# end`n"
 }
 function Get-RunnerText($m) {

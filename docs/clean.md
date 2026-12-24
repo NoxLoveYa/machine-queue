@@ -48,7 +48,9 @@ controller's marker is in the same build root: then it is kept until a job runs 
 A second controller that has only unnamed markers cannot be seen: update both before you rely on this. After a controller is renamed, its old
 folders count as another controller's; delete them by hand.
 
-The [automatic prune](config.md#the-automatic-prune) does not read the name: it tells controllers apart by the clone's path only.
+The [automatic prune](config.md#the-automatic-prune) (and `mq job -Prune`) reads the name the same way: another controller's folder, and an unnamed one while another
+controller's marker is in the build root, is `foreign` to it and is never deleted. It does not count such a folder towards `BudgetGb`, which `mq clean` does. The
+prune of a controller on an older `mq` sends no name and judges none: update both.
 
 Scratch, run folders, caches and tools have no marker and go by their own rules whoever made them.
 
