@@ -661,4 +661,15 @@ $agentText = [IO.File]::ReadAllText($agentPs)
 Check "stop proof (Q14t 3): a pid nobody holds is gone ($($r7.Dead)), a live one with its start is not ($($r7.Live)), one with another start is a stranger's, so gone ($($r7.Stranger)); no CIM call in the proof, and the wait is bounded by Get-RefMs 5000" (
     $r7.Dead -eq $true -and $r7.Live -eq $false -and $r7.Stranger -eq $true -and $r7.NoStart -eq $true -and $r7.NoPid -eq $true -and $proofText -notmatch 'Cim' -and $agentText -match 'proofMs = Get-RefMs 5000' -and $agentText -notmatch 'for \(\$i = 0; \$i -lt 20; \$i\+\+\) \{ if \(\(Get-RunnerState')
 
+# native stderr under 'Stop' (what `mq clean`, `tool`, `get` and `machine` run with): a line on stderr is neither a failure of the toolchain question nor the end of taskkill
+function rustc { cmd.exe /c 'echo warning: test 1>&2'; 'commit-hash: abc123' }
+$tc = Get-ControllerToolchainId 'stable'
+Remove-Item Function:\rustc
+Check "toolchain id: a warning on rustc's stderr under 'Stop' still gives the commit hash (got '$tc')" ($tc -eq 'abc123')
+$script:tkDone = $false
+function taskkill.exe { cmd.exe /c 'echo ERROR: test 1>&2'; $script:tkDone = $true }
+$bp = Invoke-BoundedProcess 'ping.exe' @('-n', '30', '127.0.0.1') 1
+Remove-Item Function:\taskkill.exe
+Check "bounded process: a taskkill that writes to stderr runs to its end, and the process is ended (code $($bp.Code))" ($script:tkDone -and $bp.TimedOut -and $bp.Code -eq 124)
+
 Complete-Tests

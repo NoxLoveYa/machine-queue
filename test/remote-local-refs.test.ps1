@@ -44,10 +44,17 @@ try {
         foreach ($rf in $oldRefs) { git -C $seed push -q --force "$root\repo.git" "HEAD:refs/heads/$rf" *> $null }
         git -C $seed -c user.name=t -c user.email=t@t commit -q --allow-empty -m young *> $null
         git -C $seed push -q --force "$root\repo.git" "HEAD:refs/heads/wip-run/29990101-000000-beef" *> $null }
+    # (a ref git cannot read makes for-each-ref warn on stderr, which under the agent's 'Stop' skipped the whole deletion; the file is there for the prune only)
+    $brokenDir = "$root\repo.git\refs\heads\wip-run\broken"
+    $setBroken = { New-Item -ItemType Directory -Force $brokenDir | Out-Null; Set-Content "$brokenDir\x" 'not a sha' }
+    & $setBroken
     $pDry = (Invoke-Agent $m 'prune' (Get-PruneVars 0) 120).Out
+    Remove-Item -Recurse -Force $brokenDir
     $stillThere = @(& git --git-dir "$root\repo.git" for-each-ref --format='%(refname)' refs/heads/ 2>$null)
     Check 'prune refs: without -Apply nothing is deleted and the stale refs are counted (REFS|4|stale)' ($pDry -match '(?m)^REFS\|4\|stale' -and @($oldRefs | Where-Object { $stillThere -contains "refs/heads/$_" }).Count -eq 4)
+    & $setBroken
     $pApply = (Invoke-Agent $m 'prune' (Get-PruneVars 1) 120).Out
+    Remove-Item -Recurse -Force $brokenDir -ErrorAction SilentlyContinue
     $afterRefs = @(& git --git-dir "$root\repo.git" for-each-ref --format='%(refname)' refs/heads/ 2>$null)
     Check "prune refs: -Apply deletes the 4 old refs (dead run, older layout, submodule refs of both), keeps the young run ref and the hand-made wip/two-starts (REFS|4|deleted; left: $($afterRefs -join ' '))" ($pApply -match '(?m)^REFS\|4\|deleted' -and @($oldRefs | Where-Object { $afterRefs -contains "refs/heads/$_" }).Count -eq 0 -and $afterRefs -contains 'refs/heads/wip-run/29990101-000000-beef')
     & { $ErrorActionPreference = 'Continue'; git --git-dir "$root\repo.git" update-ref -d refs/heads/wip-run/29990101-000000-beef *> $null }

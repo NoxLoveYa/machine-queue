@@ -132,7 +132,8 @@ function Move-ToTrash([string]$path) {
 }
 function Remove-Trash([string]$trash) {
     if (Test-Path -LiteralPath $trash -PathType Leaf) { Remove-Item -LiteralPath $trash -Force -ErrorAction SilentlyContinue }
-    else { & cmd.exe /c rd /s /q "`"$trash`"" 2>&1 | Out-Null }
+    else { & cmd.exe /c rd /s /q "`"$trash`"" | Out-Null }      # (no 2>&1: under 'Stop' its first error line throws and ends rd there)
+    if (Test-Path -LiteralPath $trash) { throw "not all of it could be deleted: $trash" }      # (rd exits 0 whatever it left)
 }
 
 # Runs $work while every slot of the machine is held, so no job runs and none starts: 'busy' when one runs or a lease is held.

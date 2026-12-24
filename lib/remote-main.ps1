@@ -446,7 +446,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 if ($rn.Sha) { $startVars['RunnerSha'] = $rn.Sha } else { $startVars['RunnerB64'] = $rn.B64 }
                 # the lease comes before the start: from the moment the runner may be there, the room counts the run (a machine that does not take the job gives it back below)
                 Open-RunLease $m $runId $jClass $Command $name
-                if ($env:MQ_TEST_THROW_AFTER_LEASE) { throw 'test hook: MQ_TEST_THROW_AFTER_LEASE' }      # test hook (test/remote-local.test.ps1): a throw, as a Ctrl+C is, reaches the finally block below
+                if ($env:MQ_TEST_THROW_AFTER_LEASE) { throw 'test hook: MQ_TEST_THROW_AFTER_LEASE' }      # test hook (test/remote-local-lease.test.ps1): a throw, as a Ctrl+C is, reaches the finally block below
                 # the biggest call (the job and the runner travel in it): SSH stalls on it now and then, so it is asked up to three times (the agent answers a run it started already)
                 for ($try = 1; $try -le 3; $try++) {
                     $r = Invoke-Agent $m 'start' $startVars 90

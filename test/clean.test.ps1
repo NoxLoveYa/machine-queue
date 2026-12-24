@@ -142,9 +142,14 @@ Assert-True ((Test-Path $gone) -and (Test-Path $old) -and (Test-Path "$root\wt\.
 Assert-True (-not (Test-Path "$env:MQ_JOBS_DIR\clean.log")) 'dry run: writes no log line'
 
 $env:MQ_REMOTE_TEST_CLEAN_PRIORITY_FILE = Join-Path $work 'priority'
+# (a leftover trash folder with a file rd cannot delete: rd goes on with the rest, and the delete counts as failed. Under the worker script's 'Stop' a redirected stderr ended rd at
+# its first error line, with the rest still there; many files after the held one, so rd cannot be through them before it would be ended)
+Write-TestFile "$root\wt\.trash-1111\a\held.txt" 'x'
+[void](New-Item -ItemType Directory -Force "$root\wt\.trash-1111\z"); foreach ($n in 1..2000) { [IO.File]::WriteAllText("$root\wt\.trash-1111\z\f$n", 'x') }
+$heldTrash = New-Object IO.FileStream "$root\wt\.trash-1111\a\held.txt", 'Open', 'Read', 'Read'
 $r = Invoke-Clean @('-Apply', '-Machine', 'builder')
 $env:MQ_REMOTE_TEST_CLEAN_PRIORITY_FILE = $null
-$held.Dispose()
+$held.Dispose(); $heldTrash.Dispose()
 Assert-Equal (Get-Content (Join-Path $work 'priority') -Raw).Trim() 'BelowNormal' 'apply: the worker runs below normal priority'
 Assert-Match $r.Text 'cache/pip.*\[busy\]' 'apply: a held lease means a job runs: no cache is removed'
 foreach ($p in $gone, $old, "$root\wt\.trash-0000", "$root\tmp\old job", "$root\run\20260101-000000-aaaa") { Assert-True (-not (Test-Path -LiteralPath $p)) "apply: deleted $($p.Substring($root.Length + 1))" }
@@ -154,7 +159,8 @@ foreach ($p in $fresh, $foreign, $hostile, $locked, $leased, "$root\wt\linked-88
 Assert-True ((Test-Path "$inUse\out dir\build.bin") -and (Test-Path "$inUse\.mq-owner")) 'apply: a folder with an open file stays whole'
 Assert-Equal (Get-Content "$outside\precious.txt" -Raw) 'keep me' 'apply: nothing behind a junction is touched'
 Assert-Equal $r.Code 3 'apply: exit 3 when a delete failed'
-Assert-Match (Get-Content "$env:MQ_JOBS_DIR\clean.log" -Raw) 'builder: \d+ of \d+ deleted, .* 1 failed, .* free' 'apply: one log line with the result'
+Assert-Match (Get-Content "$env:MQ_JOBS_DIR\clean.log" -Raw) 'builder: \d+ of \d+ deleted, .* 2 failed, .* free' 'apply: one log line with the result (the folder in use and the held trash)'
+Assert-True (-not (Test-Path "$root\wt\.trash-1111\z")) 'apply: a trash folder with a held file still loses everything else'
 # the jobs end: no lease, no lock
 Remove-Item -Recurse "$env:MQ_JOBS_DIR\lease\builder-1.lease", "$root\lock\locked-66666666"
 $r = Invoke-Clean @('-Apply', '-Machine', 'builder')
