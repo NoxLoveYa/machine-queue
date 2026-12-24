@@ -30,8 +30,8 @@ try {
 
     # a direct run: a lease before it starts, with its run id, the class's threads and memory; the room has 0 orphans and the class's threads off it
     $d1 = Start-Remote @('-Machine', 'local', '--', 'ping.exe', '-n', '300', '-l', "$mk3", '127.0.0.1') $repo $lv
-    $got = Wait-Until { Get-RunOfLease } 120
-    $run1 = Get-RunOfLease
+    $script:run1 = ''
+    $got = Wait-Until { $script:run1 = Get-RunOfLease; $script:run1 } 120
     $l1 = @(Get-LeaseFiles | Where-Object { "$($_.run)" -eq $run1 })[0]
     Check "direct lease: a direct run opens a lease named by its run id ($run1), class leasetest, 3 threads, 0.2 GB, direct, held by the run's own process" ($got -and $run1 -and $l1.class -eq 'leasetest' -and [int]$l1.threads -eq 3 -and [double]$l1.memGb -eq 0.2 -and $l1.direct -eq $true -and [int]$l1.pid -eq $d1.P.Id -and $l1.worktree -eq $wtName)
     Check 'direct lease: the run is running on the machine' (Wait-Until { (Read-File "$root3\run\$run1\state") -eq 'running' } 90)
@@ -69,14 +69,16 @@ try {
     Check "direct lease: a machine that is busy (the prepare fails: exit $($r.Code)) opens no lease" ($r.Code -eq 3 -and (Get-LeaseView 0).Held.Count -eq 0 -and @(Get-LeaseFiles).Count -eq $filesBefore)
     # the queue's own run: one lease, the queue's (no `direct` field), not a second one from `mq remote` (it is given -Journal and --force)
     $qj = Start-Ps $mqps "job -Machine local -Class leasetest -Poll 300 -- ping.exe -n 300 -l $mk4 127.0.0.1" $repo $lv
-    $qgot = Wait-Until { Get-RunOfLease } 120
-    $qrun = Get-RunOfLease
-    Check "direct lease: a queue job's run has the queue's lease only (one live lease, no direct field, run $qrun)" ($qgot -and (Wait-Until { (Read-File "$root3\run\$qrun\state") -eq 'running' } 90) -and @(Get-LeaseFiles | Where-Object { -not $_.closed -and $_.run }).Count -eq 1 -and $null -eq @(Get-LeaseFiles | Where-Object { "$($_.run)" -eq $qrun })[0].direct)
+    # (the run id the wait saw: a second reading can find the lease file in the middle of being replaced)
+    $script:qrun = ''
+    $qgot = Wait-Until { $script:qrun = Get-RunOfLease; $script:qrun } 120
+    $qok = $qgot -and (Wait-Until { (Read-File "$root3\run\$qrun\state") -eq 'running' } 90)
+    Check "direct lease: a queue job's run has the queue's lease only (one live lease, no direct field, run $qrun)" ($qok -and @(Get-LeaseFiles | Where-Object { -not $_.closed -and $_.run }).Count -eq 1 -and $null -eq @(Get-LeaseFiles | Where-Object { "$($_.run)" -eq $qrun })[0].direct)
     $v4 = Get-LeaseView 1
     Check 'direct lease: and the room has 0 orphans for it' ($v4.Held.Count -eq 1 -and $v4.Room.Orphans -eq 0)
     [void](Wait-Remote (Start-Remote @('-Stop', $qrun, '-Machine', 'local') $repo $lv) 120)
     $qres = Wait-Remote $qj 120
-    if (-not $qgot) { Write-Host "  the queue job printed:
+    if (-not $qok) { Write-Host "  the queue job printed:
 $($qres.Out)" }
     Check "direct lease: the queue job ends (exit $($qres.Code)) and nothing is left held" ((Wait-Until { (Get-LeaseView 0).Held.Count -eq 0 } 20))
 
