@@ -60,6 +60,16 @@ $giveBackAttempt = { param($m, $command, $ticket, $runId, $need, $placement)
 }
 $giveBack = { param([int]$times, [bool]$abandoned = $true) $script:giveTimes = $times; $script:giveAbandoned = $abandoned; $script:calls = @(); $script:seen = @(); $giveBackAttempt }
 
+# ---- an Overflow entry does not stop the give-up clock: the only worker is down and this controller stays busy ----
+$exO = Expand-RankingForMachines (Import-Ranking $rankingFile) @($mBuilder)
+$exO.Classes['prepared']['desktop'] = @{ Run = 60; Overflow = $true }
+$env:MQ_CONTROLLER_LOAD = '99,0'
+try { $script:calls = @(); $code = & $runLoop 'overflow-down' 'prepared' @($mBuilder, $mDesk) $pDown { param($m) $script:calls += $m.Name; @{ Code = 0 } } @{ Ranking = $exO; BlockedSeconds = 0 } }
+finally { Remove-Item Env:MQ_CONTROLLER_LOAD }
+CheckTry "give-up: with an Overflow entry too the job ends once the workers have been out for BlockedSeconds (exit $code, ran $($script:calls -join ','))" {
+    $code -eq 3 -and $script:calls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -match '^job: builder unreachable for 0 s: giving up' }).Count -eq 1
+}
+
 # ---- Requeue: the attempt never ran, the job goes back to the queue ----
 $code = & $runLoop 'requeue' 'prepared' @($mBuilder, $mDesk) $pUp (& $giveBack 3)
 $qd = $script:qDir

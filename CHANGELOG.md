@@ -21,15 +21,18 @@ Changes from 0.1.0, as a user of 0.1.0 meets them.
 - `mq job -Status` shows the controller's CPU and free memory, and the GPU load of each machine.
 - Machine key `SshPath` and variable `MQ_SSH` name another ssh program (Git for Windows' `ssh.exe` stalls less than the
   one built into Windows).
-- Ranking key `Env`: variables for every job on a worker. A leading `~/` in a job's variable is the home of a macOS worker.
+- Ranking key `Env`: variables for every job on a worker. On a macOS worker whose `Root` starts with `~/`, a value that starts with `{root}` is under the home folder; a value written with `~/` is passed as written.
+- Project key `NeedKey.Scope`: keeps the learned needs of projects that run the same command apart.
 - For contributors: a GitHub Actions workflow runs the test suites, the leak check and `node --test` on every push and
   pull request.
 
 ### Changed
 
 - **PROTOCOL: the automatic prune and `mq clean` judge only their own controller's worktree folders.** A worker shared
-  by two controllers no longer loses the other controller's folders. The controller's computer name travels in the job
-  file (`JOB_CONTROLLER`) and in the owner marker.
+  by two controllers no longer loses the other controller's folders. The controller (`<computer>/<user>`) travels in the
+  job file (`JOB_CONTROLLER`) and in the owner marker. A folder that 0.1.0 marked has no name: it goes only when unused
+  for `KeepDays`, and no longer because its worktree is gone or the disk budget is full.
+- The disk budget (`BudgetGb`) counts only this controller's marked folders.
 - A ticket carries its class definition. Several projects on one jobs folder each judge a job by their own ranking.
 - A short job (median under `Jobs.ShortJobSeconds`, 120 s) now goes ahead of a held plain job too, within
   `Jobs.JumpBudgetSeconds` (300 s). Exclusive classes and jobs that match a limit rule never jump.
@@ -40,6 +43,9 @@ Changes from 0.1.0, as a user of 0.1.0 meets them.
 
 ### Fixed
 
+- Leftover processes of an earlier run are found and ended more reliably on a Windows worker, and a sync that fails
+  leaves a folder the prune knows.
+- `mq machine add` and `probe` said git was missing when the call for it had failed.
 - A leftover `index.lock` blocked a worktree while other projects used git on the worker. Windows and macOS workers
   now remove a stale one, by the same rule.
 - A line on stderr from a native program ended what was under way (Windows PowerShell 5.1 with `ErrorActionPreference`
@@ -56,6 +62,7 @@ Changes from 0.1.0, as a user of 0.1.0 meets them.
 ### What to do when you update
 
 - Update every controller that shares a worker. Until then an old controller still judges folders by the old rule.
+- Worktree folders from 0.1.0 whose worktree you deleted stay until `KeepDays` have passed.
   Workers need nothing installed: the agent scripts are sent with each call.
 - Optional: `mq init` for each repository that has no `machine-queue.psd1`.
 - Optional: `SshPath` (or `MQ_SSH`) when the Windows ssh stalls on a call that sends a script.

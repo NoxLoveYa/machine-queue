@@ -20,7 +20,7 @@
 #   `Dispatcher` (3600 s); past it the run's whole process tree is ended (exit 124), and so it is when its tree used no CPU for the hang rule's window (the class's `Idle`).
 # Exit code: the command's; 124 = the attempt's time limit ran out or its command was hung (no CPU for the window): a failure, never retried; 130 = stopped by hand
 # (mq remote -Stop), never retried; 3 = infrastructure (every capable machine dropped the job, or none exists or can ever take it, or the machine it is pinned to stayed
-# unreachable for 10 minutes, or an attempt gave no result); 1 = refused or bad use; 2 = -SelfTest refused. Remote attempts report through `mq remote -ResultFile`: only an
+# unreachable for 10 minutes, or an attempt gave no result); 1 = refused or bad use; 2 = -SelfTest refused, -Seed, or an -Auto given by hand. Remote attempts report through `mq remote -ResultFile`: only an
 # attempt the infrastructure ended (infra = true) moves to the next machine, a command that exits 3 itself is a result.
 # (No param block: Windows PowerShell 5.1 reads `--` and a command's own `-p` as parameter names, so the arguments are parsed by hand, by Invoke-JobMain.)
 #
@@ -487,9 +487,10 @@ function Invoke-JobPrune($S) {
         }
         $leased = @(Get-HeldLeases $S.Dir $m.Name | ForEach-Object { $_.worktree })
         $budget = if ($m.BudgetGb) { [int]$m.BudgetGb } else { 120 }
+        $keepSec = [long]($(if ($m.KeepDays) { [double]$m.KeepDays } else { 7 }) * 86400)      # (only folders with no controller name go by age)
         $rm = $null
         try { $rm = Resolve-Machine $S.Setup.Machines $m.Name } catch { Write-JobLine "$($m.Name): prune failed ($($_.Exception.Message))"; $bad++; continue }
-        $r = Invoke-Agent $rm 'prune' ([ordered]@{ KeepB64 = $keepB64; Repo = $repoId; Clone = $cloneDir; Leased = ($leased -join ','); BudgetGb = $budget; Apply = $(if ($S.Apply) { 1 } else { 0 }); Controller = (Get-ControllerName) }) (Get-PruneCallSeconds)
+        $r = Invoke-Agent $rm 'prune' ([ordered]@{ KeepB64 = $keepB64; Repo = $repoId; Clone = $cloneDir; Leased = ($leased -join ','); BudgetGb = $budget; Apply = $(if ($S.Apply) { 1 } else { 0 }); Controller = (Get-ControllerName); KeepSec = $keepSec; CtlNow = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }) (Get-PruneCallSeconds)
         if ($r.Code -ne 0) { Write-JobLine "$($m.Name): prune failed (exit $($r.Code)) $($r.Out.Trim()) $($r.Err.Trim())"; $bad++; continue }
         Write-JobLine "$($m.Name) (budget $budget GB, $(if ($S.Apply) { 'deleting' } else { 'dry run: -Apply deletes' })):"
         $sum = @{ folders = 0; freedMb = 0; refs = 0; bases = 0; gc = '' }
@@ -524,7 +525,7 @@ function Invoke-JobMain([string[]]$ArgList = @()) {
     $ErrorActionPreference = 'Continue'
     $o = ConvertFrom-JobArgs $ArgList
     if ($o.Error) { Write-JobError $o.Error; return 1 }
-    if ($o.Seed) { Write-JobError '-Seed is not in v0.1: learned sizes come from real runs'; return 2 }      # (importing past journal runs is planned for v0.2; the switch is parsed only to say so)
+    if ($o.Seed) { Write-JobError '-Seed is not in this release: learned sizes come from real runs'; return 2 }      # (the switch is parsed only to say so)
     # -Auto is the automatic prune's own child (lib/job-prune.ps1 sets MQ_PRUNE_CHILD): by hand, `-Prune -Auto` would delete without -Apply, and a job with -Auto is no job
     if ($o.Auto -and -not ($o.Prune -and $o.Apply -and "$env:MQ_PRUNE_CHILD" -eq '1')) { Write-JobError '-Auto is only for the automatic prune''s own child (mq job -Prune -Apply -Auto -Machine <m>, started by mq job itself): refused'; return 2 }
     $names = 'MQ_JOBS_DIR', 'MQ_MACHINES', 'MQ_PROJECT_CONFIG'
@@ -620,9 +621,11 @@ function Invoke-JobMainCore($o) {
     # ---- -Machine: only these machines; the dispatcher's own name is -Local ----
     $only = @($o.Machines)
     if ($only.Count -eq 1 -and $only[0] -eq $dn) { $Local = $true }     # -Machine <dispatcher> is -Local: a Fallback entry never places on its own
-    # `mq desktop on`: this repository's jobs run here; naming another machine needs --force
+    # `mq desktop on`: this repository's jobs run here; naming another machine needs --force. A job whose class cannot run here (macOS only) still goes to a worker.
     if (-not $Local -and $gitTop -and -not $o.Status -and -not $o.Prune -and (Test-DesktopSwitch $top)) {
-        if (-not $only.Count) { $Local = $true; Write-JobLine "job: mq desktop is on for this repository: running on $dn (mq desktop off uses the workers)" }
+        $cls = if ($o.Command.Count) { "$((Resolve-JobInfo $o.Command $ranking $o.Class).Class)" } else { '' }
+        if ($cls -and $ranking.Classes.ContainsKey($cls) -and -not $ranking.Classes[$cls].ContainsKey($dn)) { Write-JobLine "job: mq desktop is on for this repository, but class $cls cannot run on ${dn}: using the workers" }
+        elseif (-not $only.Count) { $Local = $true; Write-JobLine "job: mq desktop is on for this repository: running on $dn (mq desktop off uses the workers)" }
         elseif (-not $o.Force) { Write-JobError "mq desktop is on for this repository: -Machine $($only -join ',') is refused (mq desktop off, or --force)"; return 1 }
     }
     if ($Local) { $only = @($dn) }

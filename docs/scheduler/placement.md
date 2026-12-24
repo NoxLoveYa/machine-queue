@@ -19,7 +19,7 @@ A class entry of the dispatcher is plain, `Fallback`, `Split` or `Overflow`. The
 - **`Overflow`** (the [default project config](../config.md#default-project-config)'s): the dispatcher takes the job when no other machine of the class can take it now or within
   `OverflowWaitMinutes` (2), and this controller has the room: CPU under `OverflowCpuPct` (60) and free memory for the class's `MemGb`. A machine that is not free (busy flag, disk, battery,
   unreachable) or that dropped the job is not waited for; a full one, or one running this worktree, is when its estimate is within the wait. A busy controller takes nothing: the job waits for
-  whichever is free first, and does not give up after `BlockedSeconds` while the workers are out. Everything said of a split below (estimate, admission, `kind = split`) holds for it too.
+  whichever is free first. While the workers are out it still gives up after `BlockedSeconds` if the controller has not taken it. Everything said of a split below (estimate, admission, `kind = split`) holds for it too.
   The controller's load is read by `Get-ControllerLoad` (`lib/controller-load.ps1`).
 - **The wait estimate** (`Get-MachineWaitSeconds`) simulates the machine: the running jobs end after the p90 of their kind less the time they have run (at least 60 s), the queued tickets
   ahead start in order when they fit and run for the median of their kind, an exclusive job keeps everything else out. The statistics come from the job journal (`Get-RunStats`: median, p90),

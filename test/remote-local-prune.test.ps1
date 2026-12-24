@@ -22,7 +22,7 @@ try {
     $sz = Invoke-Agent $m 'prune' ([ordered]@{ KeepB64 = $keepB64; Repo = $repoId; Clone = $cloneDir; Leased = ''; BudgetGb = 0; Apply = 0 }) 120
     $goneMb = if ($sz.Out -match '(?m)^WT\|gone\|(\d+)\|') { [int]$Matches[1] } else { -1 }
     Check "prune: the size walk does not follow a junction (gone is $goneMb MB, not 60)" ($goneMb -ge 0 -and $goneMb -lt 5)
-    Check 'prune: the current worktree has its owner marker (the runner wrote it, with the controller''s name)' ((Read-File "$root\wt\$wtName\.mq-owner") -match "repo=$repoId" -and (Read-File "$root\wt\$wtName\.mq-owner") -match "(?m)^controller=$([regex]::Escape([Environment]::MachineName))$")
+    Check 'prune: the current worktree has its owner marker (the runner wrote it, with the controller''s name)' ((Read-File "$root\wt\$wtName\.mq-owner") -match "repo=$repoId" -and (Read-File "$root\wt\$wtName\.mq-owner") -match "(?m)^controller=$([regex]::Escape((Get-ControllerName)))$")
     $r = Invoke-Agent $m 'prune' (Get-PruneVars 0) 120
     Check 'prune (list): gone is stale, bench and other-repo are foreign, nothing deleted' ($r.Code -eq 0 -and (Get-WtLine $r.Out 'gone') -match '\|stale\|0$' -and (Get-WtLine $r.Out 'bench') -match '\|foreign\|0$' -and (Get-WtLine $r.Out 'other-repo') -match '\|foreign\|0$' -and (Test-Path "$root\wt\gone") -and $r.Out -match 'RC-OK pruned')
     $r = Invoke-Agent $m 'prune' (Get-PruneVars 1) 120
@@ -35,7 +35,7 @@ try {
     if (-not $markerOk) { Write-Host "  marker text of $root\wt\${wtName}: [$($ownerText -replace "`r", '\r' -replace "`n", '\n')]"; Write-Host "  expected clone=[$cloneDir] name=[$wtName]" }
     Remove-Item -Recurse -Force "$root\wt\other-clone", "$root\wt\copied", "$root\wt\old-marker" -ErrorAction SilentlyContinue
 
-    # 13d. other controllers, as `mq clean`: their folders are never touched by either rule, nor counted; an unnamed one is ours only while no marker names another
+    # 13d. other controllers, as `mq clean`: their folders are never touched by either rule, nor counted; an unnamed one goes by age only
     $me = Get-ControllerName
     $curPath = [regex]::Match((Read-File "$root\wt\$wtName\.mq-owner"), '(?m)^path=(.*?)\r?$').Groups[1].Value
     function New-Marked([string]$n, [string]$path, [string]$by) {
@@ -45,18 +45,23 @@ try {
     New-Marked 'theirs' 'c:\no\such\worktree' 'OTHER-PC'
     New-Marked 'unnamed' 'c:\no\such\worktree' ''
     New-Marked 'mine' 'c:\no\such\worktree' $me.ToLowerInvariant()
+    New-Marked 'mine-short' 'c:\no\such\worktree' ([Environment]::MachineName)
+    New-Marked 'unnamed-old' $curPath ''
+    (Get-Item "$root\wt\unnamed-old").LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-8)
     New-Marked 'theirs-big' $curPath 'OTHER-PC'
     $fsb = [IO.File]::Create("$root\wt\theirs-big\big.bin"); $fsb.SetLength(1100MB); $fsb.Dispose()      # over the budget of 1 GB alone, and the least recently used
     (Get-Item "$root\wt\theirs-big").LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-2)
     $r = Invoke-Agent $m 'prune' (Get-PruneVars 0) 120
     Check 'prune, no controller name sent (an older controller): no name is judged (theirs is stale)' ((Get-WtLine $r.Out 'theirs') -match '\|stale\|0$')
-    $ctlV = Get-PruneVars 1; $ctlV['BudgetGb'] = 1; $ctlV['Controller'] = $me
+    $ctlV = Get-PruneVars 1; $ctlV['BudgetGb'] = 1; $ctlV['Controller'] = $me; $ctlV['KeepSec'] = [long]604800; $ctlV['CtlNow'] = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 2 * 86400
+    $r = Invoke-Agent $m 'prune' $ctlV 120
+    Check 'prune: with the two clocks days apart an unnamed folder does not go by age' ((Get-WtLine $r.Out 'unnamed-old') -match '\|keep\|0$')
+    $ctlV['CtlNow'] = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    New-Marked 'mine' 'c:\no\such\worktree' $me.ToLowerInvariant()
     $r = Invoke-Agent $m 'prune' $ctlV 120
     Check "prune: another controller's folders survive the 'worktree gone' rule and the budget rule, and are not counted (the current worktree stays)" ((Get-WtLine $r.Out 'theirs') -match '\|foreign\|0$' -and (Get-WtLine $r.Out 'theirs-big') -match '\|foreign\|0$' -and (Get-WtLine $r.Out $wtName) -match '\|keep\|0$' -and (Test-Path "$root\wt\theirs\file.txt") -and (Test-Path "$root\wt\theirs-big\big.bin"))
-    Check "prune: an unnamed folder stays while another controller's marker is there; mine (the name in another case) goes" ((Get-WtLine $r.Out 'unnamed') -match '\|foreign\|0$' -and (Test-Path "$root\wt\unnamed\file.txt") -and -not (Test-Path "$root\wt\mine"))
-    Remove-Item -Recurse -Force "$root\wt\theirs", "$root\wt\theirs-big" -ErrorAction SilentlyContinue
-    $r = Invoke-Agent $m 'prune' $ctlV 120
-    Check 'prune: with no other name in the build root the unnamed folder is ours and goes' ((Get-WtLine $r.Out 'unnamed') -match '\|stale\|1$' -and -not (Test-Path "$root\wt\unnamed"))
+    Check "prune: an unnamed folder is not stale though its worktree is gone; one not used for KeepSec goes" ((Get-WtLine $r.Out 'unnamed') -match '\|keep\|0$' -and (Test-Path "$root\wt\unnamed\file.txt") -and (Get-WtLine $r.Out 'unnamed-old') -match '\|old\|1$' -and -not (Test-Path "$root\wt\unnamed-old") -and -not (Test-Path "$root\wt\mine") -and -not (Test-Path "$root\wt\mine-short"))
+    Remove-Item -Recurse -Force "$root\wt\theirs", "$root\wt\theirs-big", "$root\wt\unnamed" -ErrorAction SilentlyContinue
 
     # 13b. QP: -Apply also runs `git gc --auto` in repo.git (bounded; a failure is a line, not an error); without -Apply no gc runs. The proof that git ran it is a pre-auto-gc hook (git calls it
     # only when an auto gc is needed: gc.auto = 1 and more than one loose object in objects\17, which 3000 blobs make certain): it writes a marker and refuses the gc, so the repository stays as it was.

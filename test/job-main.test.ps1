@@ -68,7 +68,7 @@ $env1 = @{ MQ_MACHINES = $mhome; MQ_PROJECT_CONFIG = $proj; MQ_JOBS_DIR = (Join-
 $r = Invoke-Main @('-Machine', 'mini', '-Class', 'build', '--', 'make') $env1
 Assert-True ($r.Code -eq 1 -and $r.OneInt -and $r.Text -match "job: machine 'mini' is disabled: moved to another desk \(until 2099-01-.*\); --force runs it there anyway") 'job -Machine <disabled>: refused, exit 1, the reason and the end of the disable and --force are said'
 $r = Invoke-Main @('-History', '-Needs', '-Seed') $env1
-Assert-True ($r.Code -eq 2 -and $r.OneInt -and $r.Text -ceq 'job: -Seed is not in v0.1: learned sizes come from real runs') 'job -History -Needs -Seed: not in v0.1, exit 2 and one line, nothing thrown'
+Assert-True ($r.Code -eq 2 -and $r.OneInt -and $r.Text -ceq 'job: -Seed is not in this release: learned sizes come from real runs') 'job -History -Needs -Seed: not in this release, exit 2 and one line, nothing thrown'
 $r = Invoke-Main @('-Machine', 'broken', '--force', '-Class', 'build', '--', 'make') $env1
 Assert-True ($r.Code -eq 1 -and $r.Text -match "job: machine 'broken' is invalid: .*Os must be") 'job -Machine <invalid> --force: still refused, exit 1'
 $r = Invoke-Main @('-Machine', 'builder,ci-box', '-Class', 'build', '--', 'make') $env1
@@ -852,7 +852,7 @@ Assert-True ($txt -match 'git gc --auto in repo\.git: failed: exit 1' -and $txt 
 Assert-True ($sum.folders -eq 2 -and $sum.freedMb -eq 3072 -and $sum.refs -eq 4 -and $sum.bases -eq 2 -and $sum.gc -eq 'failed|exit 1') 'prune: the summary file holds the deleted folders (2), the MB freed (3072), the refs, the bases and the gc line'
 Assert-True (-not (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-ssh1-0123abcd.json')) -and -not (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-old-mac-mini-89abcdef.json')) -and (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-ssh1-4567abcd.json')) -and (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-ssh1.out.log')) -and (Test-Path -LiteralPath (Join-Path $PSt.Dir 'prune-ssh1.summary.json'))) 'prune (N4): housekeeping removes the stamp of a clone not pruned for 30 days (machine names with a dash too) and keeps a younger one, the out log and files that are no stamp'
 Assert-True ($script:AgentVars.Apply -eq 1 -and $script:AgentVars.BudgetGb -eq 120) 'prune: -Apply goes to the agent as Apply = 1, the budget defaults to 120 GB'
-Assert-True ($script:AgentVars.Controller -ceq (Get-ControllerName)) 'prune: the agent gets this controller''s name (it judges only our folders)'
+Assert-True ($script:AgentVars.Controller -ceq (Get-ControllerName) -and $script:AgentVars.KeepSec -eq 604800 -and $script:AgentVars.CtlNow -gt 0) 'prune: the agent gets this controller''s name (it judges only our folders), KeepDays in seconds (7 by default) and our clock'
 # Q9e: a stamp is kept for 30 days or twice EveryHours when that is longer (a stamp that went early made the next job prune at once); an EveryHours too big for a date is capped at 10 years, not an error
 $stampKeep = {
     param([string]$rankingBody, $ages)

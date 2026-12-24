@@ -26,15 +26,26 @@ $manager = $args[0]; $rest = @($args | Select-Object -Skip 1)
 $state = "$PSScriptRoot\state\$manager."
 function Get-Key($n) { $state + $n.Replace('/', '~') }
 $verb = $rest[0]
+# (`fail-<manager>` beside the stubs: the manager cannot list, as with a broken source or no access)
+if (($verb -in 'list', 'ls' -or $rest[1] -eq '--list') -and (Test-Path "$PSScriptRoot\fail-$manager")) { if ($manager -eq 'npm') { '{ "error": { "code": "EACCES" } }' }; exit 1 }
+if ($verb -eq 'ls') {
+    $deps = @(Get-ChildItem "$state*" | ForEach-Object { '"' + $_.Name.Substring($manager.Length + 1).Replace('~', '/') + '": { "version": "1.0.0" }' })
+    [Console]::Error.WriteLine('npm warn something on stderr')
+    "{ `"name`": `"lib`", `"dependencies`": { $($deps -join ', ') } }"; exit 0
+}
 if ($verb -eq 'install' -and $rest[1] -eq '--list') { Get-ChildItem "$state*" | ForEach-Object { "$($_.Name.Substring($manager.Length + 1)) v1.0.0:" }; exit 0 }
 $name = if ($manager -eq 'winget') { $rest[[Array]::IndexOf($rest, '--id') + 1] } else { $rest[-1] }
 switch ($verb) {
-    { $_ -in 'list', 'ls' } { exit $(if (Test-Path (Get-Key $name)) { 0 } else { 1 }) }
+    'list' { exit $(if (Test-Path (Get-Key $name)) { 0 } else { -1978335212 }) }
     'install' {
         if ($name -eq 'broken') { [Console]::Error.WriteLine('no such package'); exit 1 }
         Set-Content (Get-Key $name) 'x'; Set-Content "$PSScriptRoot\$(($name -split '/')[-1])-cli.cmd" '@exit 0'
+        if ($name -eq 'half') { exit 1 }
     }
-    'uninstall' { Remove-Item (Get-Key $name) }
+    'uninstall' {
+        [IO.File]::WriteAllText("$PSScriptRoot\slots.txt", "$(@(Get-ChildItem (Join-Path (Split-Path $PSScriptRoot) 'root\slot')).Count)")
+        Remove-Item (Get-Key $name)
+    }
 }
 exit 0
 '@
@@ -66,6 +77,18 @@ Assert-Match (Invoke-Tool1 @('add', 'builder', 'cargo', 'there')).Text 'was ther
 Assert-True (-not (Test-Path "$root\tools\cargo.there")) 'add: and is not recorded'
 $r = Invoke-Tool1 @('add', 'builder', 'winget', 'broken')
 Assert-True ($r.Code -eq 3 -and -not (Test-Path "$root\tools\winget.broken")) 'add: a failed install is an error and leaves no record'
+# a manager that cannot say is no "not installed": nothing is installed, recorded or forgotten
+foreach ($m in 'winget', 'npm', 'cargo') {
+    Set-Content "$stubs\fail-$m" 'x'
+    $r = Invoke-Tool1 @('add', 'builder', $m, 'unsure')
+    Assert-True ($r.Code -eq 3 -and $r.Text -match "$m could not say whether unsure is installed" -and -not (Test-Path "$root\tools\$m.unsure") -and -not (Test-Path "$stubs\state\$m.unsure")) "add: $m cannot list: an error, no install, no record"
+    Remove-Item "$stubs\fail-$m"
+}
+$r = Invoke-Tool1 @('add', 'builder', 'winget', 'half')
+Assert-True ($r.Code -eq 3 -and -not (Test-Path "$root\tools\winget.half")) 'add: an install that exits with an error leaves no record, even when the package is there'
+$held = Enter-PruneLock $env:MQ_JOBS_DIR 'builder'
+try { $r = Invoke-Tool1 @('add', 'builder', 'cargo', 'later') } finally { $held.Dispose() }
+Assert-True ($r.Code -eq 3 -and $r.Text -match 'being cleaned or pruned' -and -not (Test-Path "$stubs\state\cargo.later")) 'add: not while the machine is cleaned or pruned, and says so'
 Set-LastUse 'npm.@app~alice' 5
 Assert-Match (Invoke-Tool1 @('add', 'builder', 'npm', '@app/alice')).Text 'renewed' 'add again: renews'
 Assert-True (((Get-Date).ToUniversalTime() - (Get-Item "$root\tools\npm.@app~alice").LastWriteTimeUtc).TotalMinutes -lt 5) 'add again: the last use is now'
@@ -79,7 +102,12 @@ Write-TestFile "$root\lock\app-1\pid" "$PID $((Get-Process -Id $PID).StartTime.T
 $r = Invoke-Tool1 @('remove', 'builder', 'cargo', 'mini')
 Assert-True ($r.Code -eq 3 -and $r.Text -match 'a job runs') 'remove: not while a job runs'
 Remove-Item -Recurse "$root\lock\app-1"
+Set-Content "$stubs\fail-cargo" 'x'
+$r = Invoke-Tool1 @('remove', 'builder', 'cargo', 'mini')
+Assert-True ($r.Code -eq 3 -and $r.Text -match 'not removed: failed' -and (Test-Path "$root\tools\cargo.mini") -and (Test-Path "$stubs\state\cargo.mini")) 'remove: a manager that cannot say: failed, the record is kept'
+Remove-Item "$stubs\fail-cargo"
 Assert-Equal (Invoke-Tool1 @('remove', 'builder', 'cargo', 'mini')).Code 0 'remove: removes'
+Assert-Equal (Get-Content "$stubs\slots.txt" -Raw) '64' 'remove: all 64 slots are held meanwhile, whatever MaxJobs says (1 here)'
 Assert-True (-not (Test-Path "$stubs\state\cargo.mini") -and -not (Test-Path "$root\tools\cargo.mini")) 'remove: the package and its record'
 
 # expiry: `mq clean` removes what was not used for 7 days, with the manager that installed it
@@ -150,6 +178,34 @@ Assert-Match (Invoke-Get @('C:\Windows\win.ini', $dest)).Text 'absolute path' 'g
 Assert-Match (Invoke-Get @('no such file', $dest)).Text 'is not in the build folder' 'get: a missing file'
 Assert-Match (Invoke-Get @('out dir', $dest, '-Run', '20000101-000000-0000')).Text 'is not on builder' 'get: a run that is not there'
 
+# another controller's build folder (the same worktree path there) is not copied from; a marker with only this computer's name is ours
+$mark = "$root\wt\$(Get-WorktreeKey $repo)\.mq-owner"
+$mine = Get-Content -LiteralPath $mark -Raw
+Write-TestFile $mark ($mine -replace '(?m)^controller=[^\r\n]*', 'controller=OTHERPC/someone')
+$r = Invoke-Get @('out dir/sub/b c.txt', (Join-Path $work 'theirs'), '-Run', $run1)
+Assert-True ($r.Code -ne 0 -and $r.Text -match 'another controller \(OTHERPC/someone\).*-Machine' -and -not (Test-Path (Join-Path $work 'theirs'))) "get: another controller's build folder is refused"
+Write-TestFile $mark ($mine -replace '(?m)^controller=[^\r\n]*', "controller=$([Environment]::MachineName.ToLowerInvariant())")
+Assert-Equal (Invoke-Get @('out dir/sub/b c.txt', $dest, '-Run', $run1)).Code 0 "get: a marker with only this computer's name is ours"
+Write-TestFile $mark $mine
+
+# a git warning is not "not inside a git worktree"
+$env:GIT_TRACE = '1'
+try { Assert-Equal (Invoke-Get @('out dir/sub/b c.txt', $dest, '-Run', $run1)).Code 0 'get: git writing to stderr does not stop it' } finally { Remove-Item Env:GIT_TRACE }
+
+# a machine that cannot be asked: nothing is copied unless the machine or the run is named
+$realCall = ${function:Invoke-GetCall}
+Write-TestFile (Join-Path $mhome 'machines\silent.psd1') "@{ Alias = 'silent'; Transport = 'local'; Os = 'windows'; Root = '$work\silent'; MaxJobs = 1 }"
+function Invoke-GetCall($m, [string]$action, [System.Collections.IDictionary]$vars, [int]$timeoutSec = 300) {
+    if ($m.Name -eq 'silent') { return [pscustomobject]@{ Code = 255; Out = ''; Err = 'no answer' } }
+    & $realCall $m $action $vars $timeoutSec
+}
+try {
+    $r = Invoke-Get @('out dir/sub/b c.txt', (Join-Path $work 'half'))
+    Assert-True ($r.Code -eq 3 -and $r.Text -match 'silent:' -and $r.Text -match '-Machine or the run with -Run' -and -not (Test-Path (Join-Path $work 'half'))) "get: a machine that could not be asked: exit 3, both switches named ($($r.Code): $($r.Text))"
+    Assert-Equal (Invoke-Get @('out dir/sub/b c.txt', $dest, '-Run', $run1)).Code 0 'get: with -Run the run that was found is copied'
+    Assert-Equal (Invoke-Get @('out dir/sub/b c.txt', $dest, '-Machine', 'builder', '-Run', $run1)).Code 0 'get: with -Machine only that one is asked'
+} finally { ${function:Invoke-GetCall} = $realCall; Remove-Item (Join-Path $mhome 'machines\silent.psd1') }
+
 # links: one that leaves the build folder is refused, whatever the way in; one inside it is not followed
 $wt = "$root\wt\$(Get-WorktreeKey $repo)"
 $outside = Join-Path $work 'outside'
@@ -164,7 +220,7 @@ Assert-Match $r.Text 'not followed: inner' 'get: a link inside the folder is nam
 [IO.Directory]::Delete("$wt\out dir\inner")
 
 $m = Resolve-Machine (Get-MqSetup -Dir $repo -ProjectDefaults).Machines 'builder'
-$vars = @{ Worktree = (Get-WorktreeKey $repo); Folder = (Get-WorktreeKey $repo); PathB64 = (ConvertTo-CleanB64 'out dir/sub/b c.txt') }
+$vars = @{ Worktree = (Get-WorktreeKey $repo); Folder = (Get-WorktreeKey $repo); PathB64 = (ConvertTo-CleanB64 'out dir/sub/b c.txt'); Controller = (Get-ControllerName) }
 Assert-Throws { Receive-GetFiles $m $vars $false @([pscustomobject]@{ Rel = ''; Size = [long]10; Sha = ('0' * 64) }) (Join-Path $work 'bad.tmp') } 'arrived different' 'get: a file that does not match its SHA-256 is an error'
 
 Remove-Item -Recurse -Force $wt

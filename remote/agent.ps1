@@ -738,9 +738,10 @@ switch ($Action) {
     }
     'prune' {
         # Vars: KeepB64 (base64 of the controller's worktree paths, one per line, normalised), Repo (the repository's first commit), Clone (the
-        # controller's common git dir, normalised), Leased (folder names a queue lease holds), BudgetGb, Apply (0/1), Controller (its computer
-        # name; an older controller sends none and no name is judged). As `mq clean` (docs/clean.md): a folder whose marker names another
-        # controller is `foreign`, and so is one that names none when a marker in this build root names another. One line per worktree
+        # controller's common git dir, normalised), Leased (folder names a queue lease holds), BudgetGb, Apply (0/1), Controller
+        # (<computer>/<user>; none sent = no name is judged), KeepSec and CtlNow (the controller's clock). As `mq clean` (docs/clean.md): a
+        # folder whose marker names another controller is `foreign`; one that names none may be another PC's and goes by age only (`old`: not
+        # used for KeepSec), is never `stale` or `lru` and does not count towards the budget. One line per worktree
         # folder: WT|name|MB|last-use unix time|status|deleted. A folder is ours only with a `.<prefix>-owner` marker of this repository AND this
         # clone AND its own folder name (the runner writes all three at checkout; a hand copy keeps another name, a second clone another
         # common dir); anything else is `foreign` and never touched nor counted. stale = ours, its controller worktree is gone; lru = over the
@@ -760,8 +761,8 @@ switch ($Action) {
         }
         $oldRefs = Remove-OldRunRefs ([int]$Apply -eq 1)
         if ([int]$Apply -eq 1) { foreach ($d in Get-ChildItem "$Root\wt" -Directory -Force -Filter '.trash-*' -ErrorAction SilentlyContinue) { & cmd.exe /c rd /s /q "`"$($d.FullName)`"" | Out-Null } }
-        $shared = $false
-        if ($Controller) { foreach ($l in Get-Content "$Root\wt\*\.*-owner" -Encoding UTF8 -ErrorAction SilentlyContinue) { if ($l -like 'controller=?*' -and $l.Substring(11).Trim() -ne $Controller) { $shared = $true } } }
+        $names = $Controller, ("$Controller" -replace '/.*$', '')
+        $aged = [long]$KeepSec -gt 0 -and [Math]::Abs([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$CtlNow) -le 86400      # clocks a day apart: nothing goes by age
         $rows = @(foreach ($d in Get-ChildItem "$Root\wt" -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.trash-*' }) {
             $mb = [long]((Get-TreeBytes $d.FullName) / 1MB)
             $idx = "$($d.FullName)\.git\index"
@@ -774,13 +775,15 @@ switch ($Action) {
                     elseif ($l -like 'controller=*') { $mBy = $l.Substring(11).Trim() }
                 }
             } catch { }
-            $theirs = $Controller -and $(if ($mBy) { $mBy -ne $Controller } else { $shared })
-            $st = if (-not $mRepo -or -not $mPath -or $mRepo -ne $Repo -or $mClone -ne $cloneNorm -or $mName -ne $d.Name -or $theirs) { 'foreign' } elseif ($locked -contains $d.Name -or $locked -contains ($d.Name -replace '@\d+$', '')) { 'locked' } elseif ($keep -notcontains $mPath) { 'stale' } else { 'keep' }
-            [pscustomobject]@{ Name = $d.Name; Mb = $mb; Time = [DateTimeOffset]::new($t).ToUnixTimeSeconds(); Status = $st; Path = $d.FullName; Deleted = 0 }
+            $theirs = $Controller -and $mBy -and $names -notcontains $mBy
+            $unnamed = $Controller -and -not $mBy
+            $st = if (-not $mRepo -or -not $mPath -or $mRepo -ne $Repo -or $mClone -ne $cloneNorm -or $mName -ne $d.Name -or $theirs) { 'foreign' } elseif ($locked -contains $d.Name -or $locked -contains ($d.Name -replace '@\d+$', '')) { 'locked' }
+                  elseif ($unnamed) { if ($aged -and ([DateTime]::UtcNow - $t).TotalSeconds -gt [long]$KeepSec) { 'old' } else { 'keep' } } elseif ($keep -notcontains $mPath) { 'stale' } else { 'keep' }
+            [pscustomobject]@{ Name = $d.Name; Mb = $mb; Time = [DateTimeOffset]::new($t).ToUnixTimeSeconds(); Status = $st; Unnamed = $unnamed; Deleted = 0 }
         })
-        $total = ($rows | Where-Object { $_.Status -ne 'foreign' } | Measure-Object Mb -Sum).Sum
+        $total = ($rows | Where-Object { $_.Status -ne 'foreign' -and -not $_.Unnamed } | Measure-Object Mb -Sum).Sum
         if ([int]$BudgetGb -gt 0) {
-            foreach ($r in ($rows | Where-Object { $_.Status -eq 'keep' } | Sort-Object Time)) {
+            foreach ($r in ($rows | Where-Object { $_.Status -eq 'keep' -and -not $_.Unnamed } | Sort-Object Time)) {
                 if ($total -le [int]$BudgetGb * 1024) { break }
                 $r.Status = 'lru'; $total -= $r.Mb
             }
@@ -791,7 +794,7 @@ switch ($Action) {
             for ($i = 0; $i -lt 600 -and -not (Test-Path $TestPruneWaitFile); $i++) { Start-Sleep -Milliseconds 100 }
         }
         foreach ($r in $rows) {
-            if ([int]$Apply -eq 1 -and $r.Status -in 'stale', 'lru') {
+            if ([int]$Apply -eq 1 -and $r.Status -in 'stale', 'lru', 'old') {
                 $res = Remove-Worktree $r.Name
                 if ($res -eq 'deleted') { $r.Deleted = 1 } elseif ($res -eq 'locked') { $r.Status = 'locked' }
             }

@@ -74,7 +74,11 @@ $q = Join-Path $work 'q3'
 $a = New-Queued $q $app 'native' 'app-1'
 $t = @(Get-Tickets $q)[0]
 $seen = Get-TicketRanking $t $tool
-Assert-Equal $seen.Classes['native']['builder'].Env.A 'x' 'the definition keeps its nested tables'
+Assert-True ($seen.Classes['native']['builder'].Run -eq 60 -and -not $seen.Classes['native']['builder'].ContainsKey('Env')) 'the definition holds each entry without its Env'
+$otherEnv = Import-Ranking $appFile; $otherEnv.Classes['native']['builder'].Env = @{ A = 'y' }
+Assert-True ([object]::ReferenceEquals((Get-TicketRanking $t $otherEnv), $otherEnv)) 'a reader that differs only in an Env reads its own ranking'
+$old = $t.PSObject.Copy(); $old.Def = [pscustomobject]@{ Class = ($app.Classes['native'] | ConvertTo-Json -Depth 5 | ConvertFrom-Json); Needs = $t.Def.Needs }
+Assert-True ([object]::ReferenceEquals((Get-TicketRanking $old $otherEnv), $otherEnv)) 'and so does the reader of a ticket whose definition still has the Env'
 Assert-True (-not $tool.Classes.ContainsKey('native')) 'the reader''s own ranking is not changed'
 Assert-True ([object]::ReferenceEquals((Get-TicketRanking $t $app), $app)) 'the owner reads its own ranking'
 Save-Ticket $q $t

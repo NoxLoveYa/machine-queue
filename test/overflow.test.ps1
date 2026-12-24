@@ -69,5 +69,12 @@ Assert-True ($l.CpuPct -eq 42 -and $l.MemFreeGb -eq 7.5) 'MQ_CONTROLLER_LOAD rep
 Remove-Item Env:MQ_CONTROLLER_LOAD
 $l = Get-ControllerLoad
 Assert-True ($l.CpuPct -ge 0 -and $l.CpuPct -le 100 -and $l.MemFreeGb -gt 0) "the real reading has a CPU share and free memory ($($l.CpuPct) %, $($l.MemFreeGb) GB)"
+$jobs = New-TestRoot; $file = Join-Path $jobs 'load.json'
+Write-TestFile $file '{"CpuPct":7,"MemFreeGb":1234.5}'
+$l = Get-ControllerLoad $jobs
+Assert-True ($l.CpuPct -eq 7 -and $l.MemFreeGb -eq 1234.5) 'a fresh reading of another process on the jobs folder is used, so the waiting jobs see one and the same'
+[IO.File]::SetLastWriteTimeUtc($file, [DateTime]::UtcNow.AddMinutes(-1))
+$l = Get-ControllerLoad $jobs
+Assert-True ($l.MemFreeGb -ne 1234.5 -and (Get-ControllerLoad $jobs).MemFreeGb -eq $l.MemFreeGb -and [IO.File]::ReadAllText($file) -notmatch '1234') "an old one is taken again and written for the others ($($l.MemFreeGb) GB)"
 
 Complete-Tests

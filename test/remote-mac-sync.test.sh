@@ -191,11 +191,25 @@ for i in $(seq 1 250); do case "$(ps -o comm= -p "$LATE")" in *git) break ;; esa
 q_push $J20 "$SHA_A"; q_job $J20 "$SHA_A" shared "$Q/mark20" "$Q/go-open"; q_start $J20 9>&-
 wait_for "$D20/exit" '^[0-9]+$' 300
 check "index.lock: a lock older than every live git is removed and the run goes through, exit 0" bash -c "grep -qx 0 '$D20/exit' && [ ! -e '$LK' ] && grep -q 'removed a stale .*index.lock' '$D20/log' && kill -0 $LATE"
+# (an older git with no -C: its working folder may be this one. One with -C of another folder is not this one's: the function's cases below)
+exec 9>&-; wait "$LATE" 2>/dev/null
+mkfifo "$Q/git-in2"; (cd "$Q/src" && exec git cat-file --batch) < "$Q/git-in2" > /dev/null 2>&1 & LATE=$!; exec 9> "$Q/git-in2"; track "$LATE"
+for i in $(seq 1 250); do case "$(ps -o comm= -p "$LATE")" in *git) break ;; esac; sleep 0.2; done
 echo held > "$LK"
 q_push $J21 "$SHA_A"; q_job $J21 "$SHA_A" shared "$Q/mark21" "$Q/go-open"; q_start $J21 9>&-
 wait_for "$D21/exit" '^[0-9]+$' 300
 check "index.lock: a lock written while a live git already ran stays, the run ends as infrastructure" bash -c "grep -qx 3 '$D21/exit' && [ -e '$LK' ] && grep -q 'index.lock stays: a live git may hold it' '$D21/log' && [ ! -e '$Q/mark21' ]"
 rm -f "$LK"; exec 9>&-; wait "$LATE" 2>/dev/null
+# the rule on one command line (the runner's own function, taken from its text)
+eval "$(sed -n '/^git_args_hold() {/,/^}/p' "$SELF_DIR/../remote/runner.sh" | tr -d '\r')"
+W=/Volumes/x/root/wt/t
+for c in "git commit -a" "git -C ../wt status" "git -C $W status" "git -C $W/sub status" "git -C /Volumes/x/Root/wt/T log" "/usr/bin/git add ."; do
+  check "index.lock rule: holds: $c" git_args_hold "$W" "$c"
+done
+for c in "git -C /Volumes/x/other status" "git -C $W@1 status" "git fsmonitor--daemon run --detach" "/usr/bin/git -c core.x=y fsmonitor--daemon run" "git credential-cache--daemon /tmp/s"; do
+  not_held() { ! git_args_hold "$@"; }
+  check "index.lock rule: does not hold: $c" not_held "$W" "$c"
+done
 git --git-dir "$Q/root/repo.git" update-ref -d "refs/heads/wip-run/$J21" 2>/dev/null
 
 # prune: the refs of dead runs and of the older layout go once their commit is a day old (APPLY only); a young one stays; a per-run folder is locked when its lock or its worktree is

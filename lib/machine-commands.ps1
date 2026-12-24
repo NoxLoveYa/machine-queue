@@ -79,10 +79,10 @@ function ConvertTo-MachineListJson($cfg, [string]$JobsDir = '', [datetime]$Now =
 }
 
 # ---- the agent probe ----
-# Test hook: a scriptblock (machine name -> @{ Code; Out; Err; GitCode; GitOut }) that replaces the call to the machine.
+# Test hook: a scriptblock (machine name -> @{ Code; Out; Err; GitCode; GitOut; GitErr }) that replaces the call to the machine.
 $script:MachineAgentHook = $null
 
-# One call of the agent's probe and a `git --version`, as @{ Code; Out; Err; GitCode; GitOut }; $null when the transport is not part of this process (no lib/remote-lib.ps1)
+# One call of the agent's probe and a `git --version`, as @{ Code; Out; Err; GitCode; GitOut; GitErr }; $null when the transport is not part of this process (no lib/remote-lib.ps1)
 # or the machine has no agent (a fake or local one). $cfg is Get-MachinesConfig's result.
 function Invoke-MachineAgent($cfg, [string]$Name, [string]$Toolchain = '') {
     if ($script:MachineAgentHook) { return (& $script:MachineAgentHook $Name) }
@@ -90,9 +90,9 @@ function Invoke-MachineAgent($cfg, [string]$Name, [string]$Toolchain = '') {
     if (-not $m -or $m.Transport -ne 'ssh' -or -not (Get-Command Invoke-AgentRetry -ErrorAction SilentlyContinue)) { return $null }
     try { $rm = Resolve-Machine $cfg $Name } catch { return @{ Code = 1; Out = ''; Err = $_.Exception.Message; GitCode = 1; GitOut = ''; Config = $true } }
     $r = Invoke-Agent $rm 'probe' (Get-ProbeVars $rm $Toolchain) 90
-    $g = @{ Code = 1; Out = '' }
-    if ($r.Code -eq 0) { try { $g = Invoke-RemoteText $rm 'git --version' 30 } catch { $g = @{ Code = 1; Out = '' } } }
-    @{ Code = $r.Code; Out = "$($r.Out)"; Err = "$($r.Err)"; GitCode = $g.Code; GitOut = "$($g.Out)" }
+    $g = @{ Code = 1; Out = ''; Err = '' }
+    if ($r.Code -eq 0) { try { $g = Invoke-RemoteText $rm 'git --version' 30 } catch { $g = @{ Code = 1; Out = ''; Err = $_.Exception.Message } } }
+    @{ Code = $r.Code; Out = "$($r.Out)"; Err = "$($r.Err)"; GitCode = $g.Code; GitOut = "$($g.Out)"; GitErr = "$($g.Err)" }
 }
 
 # What an agent probe says, as checks: a list of @{ Name; Ok; Text; Fix }. Pure: $r is Invoke-MachineAgent's answer. $ToolchainRefusal is the text of a toolchain
@@ -124,7 +124,11 @@ function Get-MachineProbeChecks($m, $r, [string]$ToolchainRefusal = '') {
         $checks += @{ Name = 'agent shell'; Ok = $false; Text = 'the probe script ran but answered no host= line'; Fix = 'the machine''s ssh shell must be PowerShell 5.1 or later (Windows) or bash (macOS): set the default shell (examples/sshd-windows.md)' }
     } else { $checks += @{ Name = 'agent shell'; Ok = $true; Text = "host $($kv['host'])"; Fix = '' } }
     if ($r.GitCode -ne 0 -or "$($r.GitOut)" -notmatch 'git version') {
-        $checks += @{ Name = 'git'; Ok = $false; Text = 'git is not on the PATH of an ssh login'; Fix = 'install git on the machine (Windows: winget install Git.Git; macOS: xcode-select --install) and make sure the ssh shell finds it' }
+        $said = "$($r.GitErr) $($r.GitOut)".Trim()
+        # only the shell's own "no such command" says git is missing; a dropped or timed-out call says nothing about it
+        if ($said -match '(?i)CommandNotFoundException|command not found|git: not found|''git'' is not recognized') {
+            $checks += @{ Name = 'git'; Ok = $false; Text = 'git is not on the PATH of an ssh login'; Fix = 'install git on the machine (Windows: winget install Git.Git; macOS: xcode-select --install) and make sure the ssh shell finds it' }
+        } else { $checks += @{ Name = 'git'; Ok = $false; Text = "could not check git (exit $($r.GitCode): $(Format-MqOneLine $said))"; Fix = "run ssh $alias git --version to see why" } }
     } else { $checks += @{ Name = 'git'; Ok = $true; Text = "$("$($r.GitOut)".Trim())"; Fix = '' } }
     if ($ToolchainRefusal) { $checks += @{ Name = 'toolchain'; Ok = $false; Text = $ToolchainRefusal; Fix = 'install the toolchain the project names on the machine (rustup toolchain install <name>)' } }
     elseif ($kv.ContainsKey('rustc')) { $checks += @{ Name = 'toolchain'; Ok = $true; Text = "rustc $($kv['rustc'])"; Fix = '' } }

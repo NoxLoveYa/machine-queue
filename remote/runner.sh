@@ -619,13 +619,36 @@ set_base_refs() {
 # A per-run folder is reused by the next run that takes its number: what the last run left untracked (or ignored) is not in the commit this run was given. The owner marker stays.
 clear_leftovers() { git -C "$1" clean -q -ffdx -e ".$PFX-owner" 2>/dev/null; }
 # An `index.lock` a killed git left behind (the folder's lock is ours: no other run is in it) fails every later checkout there. It goes only when no git that may hold it lives: one that
-# started after the lock's last write did not create it (2 s margin: etime and the clocks are whole seconds). A time or a process list that cannot be read keeps it.
+# started after the lock's last write did not create it (2 s margin: etime and the clocks are whole seconds); of the others, as in the Windows runner, one holds it when it names this
+# folder, has no -C or a relative one, and git's daemons never do. A time or a process list that cannot be read keeps it.
+# shortcut: wall clock times. A clock set back is seen only when the lock is dated in the future (it then stays), not when it was set back between a git's start and the lock's write.
+git_args_hold() {      # $1 = the folder, $2 = a git's command line (ps args=: no quotes are left in it)
+  local daemon='(^|/)git( +(-C +[^ ]+|-c +[^ ]+|--[^ ]+))* +(fsmonitor--daemon|credential-cache--daemon)( |$)' d a words i other=
+  [[ $2 =~ $daemon ]] && return 1
+  d="$(printf %s "$1" | tr '[:upper:]' '[:lower:]')"; a="$(printf %s "$2" | tr '[:upper:]' '[:lower:]')"      # (the Mac's file system ignores case)
+  case "$a " in *"$d"[/\ \"\']*) return 0 ;; esac
+  read -ra words <<< "$2"
+  for ((i = 1; i < ${#words[@]}; i++)); do
+    [ "${words[i-1]}" = -C ] || continue
+    case "${words[i]}" in /*) other=1 ;; *) return 0 ;; esac
+  done
+  [ -z "$other" ]
+}
+# $1 = the folder, $2 = the lock's age in seconds, $3 = the process list (pid, etime, comm). True when a live git may hold the lock.
+git_holds() {
+  local pid args
+  for pid in $(printf '%s\n' "$3" | awk -v age="$2" '$0 ~ /[ \/]git$/ { n = split($2, t, /[-:]/); if (t[n] + 60 * t[n-1] + 3600 * t[n-2] + 86400 * t[n-3] >= age - 2) print $1 }'); do
+    args="$(lps -ww -o args= -p "$pid" 2>/dev/null)"      # (nothing: it ended since the list)
+    [ -n "$args" ] && git_args_hold "$1" "$args" && return 0
+  done
+  return 1
+}
 drop_index_lock() {
   local l="$1/.git/index.lock" w m now procs
   [ -f "$l" ] || return 0
   w="$(stat -f %Fm "$l" 2>/dev/null)"; m="$(stat -f %m "$l" 2>/dev/null)"
-  now="$(date +%s)"; procs="$(lps -axww -o etime=,comm= 2>/dev/null)"      # (the time before the list: an age is never too large; -ww: no column limit, whatever the ps)
-  if [ -n "$m" ] && [ -n "$procs" ] && printf '%s\n' "$procs" | awk -v age=$((now - m)) '$0 ~ /[ \/]git$/ { n = split($1, t, /[-:]/); if (t[n] + 60 * t[n-1] + 3600 * t[n-2] + 86400 * t[n-3] >= age - 2) held = 1 } END { exit held }' && [ "$(stat -f %Fm "$l" 2>/dev/null)" = "$w" ]; then
+  now="$(date +%s)"; procs="$(lps -axww -o pid=,etime=,comm= 2>/dev/null)"      # (the time before the list: an age is never too large; -ww: no column limit, whatever the ps)
+  if [ -n "$m" ] && [ -n "$procs" ] && [ $((m - now)) -le 2 ] && ! git_holds "$1" $((now - m)) "$procs" && [ "$(stat -f %Fm "$l" 2>/dev/null)" = "$w" ]; then
     rm -f "$l" && log "removed a stale $l (no git that could hold it is alive)"
   else log "$l stays: a live git may hold it"; fi
 }
@@ -707,13 +730,16 @@ if [ -n "$JOB_TEST_HOLD_SYNC" ]; then i=0; while [ ! -f "$RUNDIR/sync-go" ] && [
 check_poller
 stop_leftovers
 if [ ! -d "$WT/.git" ]; then mkdir -p "$WT"; git init -q "$WT" && git -C "$WT" remote add origin "$JOB_ROOT/repo.git" || fail "git init failed"; fi
-# The owner marker: prune deletes a folder only when it carries this repository's marker and the controller's worktree is gone.
-printf 'repo=%s\npath=%s\nclone=%s\nname=%s\ncontroller=%s\n' "$JOB_REPO_ID" "$JOB_OWNER_PATH" "$JOB_CLONE_PATH" "$(basename "$WT")" "${JOB_CONTROLLER:-}" > "$WT/.$PFX-owner"
+# The owner marker: prune deletes a folder only when it carries this repository's marker and the controller's worktree is gone. Written before the fetch (a sync that fails leaves a
+# folder prune knows) and again after the checkout (a tracked copy of a marker must not stay over it).
+write_owner() { printf 'repo=%s\npath=%s\nclone=%s\nname=%s\ncontroller=%s\n' "$JOB_REPO_ID" "$JOB_OWNER_PATH" "$JOB_CLONE_PATH" "$(basename "$WT")" "${JOB_CONTROLLER:-}" > "$WT/.$PFX-owner"; }
+write_owner
 drop_index_lock "$WT"
 git -C "$WT" config core.autocrlf "$JOB_AUTOCRLF"
 check_poller
 run_sync git -C "$WT" fetch -q --no-recurse-submodules origin "+refs/heads/$JOB_REF:refs/remotes/origin/$JOB_REF" || sync_fail "git fetch failed"
 run_sync git -C "$WT" checkout -q -f --detach "refs/remotes/origin/$JOB_REF" || sync_fail "git checkout failed"
+write_owner
 # The run tests exactly the commit it was given: what the ref held at the fetch must be it (a ref is only a name; the controller's push may have been overwritten or the
 # ref is not this run's). Infrastructure, with the two shas: the job moves on.
 head_sha="$(git -C "$WT" rev-parse HEAD 2>/dev/null)"

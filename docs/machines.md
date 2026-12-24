@@ -82,7 +82,7 @@ three lines stay in the file until `enable` or the next `disable`.
 | `ssh` | the call sent no script (`no script on stdin`) | set `SshPath` or `MQ_SSH` ([config.md](config.md#a-call-that-sends-no-script)) |
 | `ssh` | any other failure of the call | `ssh -v <alias>`; the default shell must be PowerShell (Windows) or a POSIX shell with bash (macOS) |
 | `agent shell` | the probe answered no `host=` line | set the machine's default ssh shell |
-| `git` | `git --version` fails over ssh | install git where an ssh login finds it |
+| `git` | `git --version` fails over ssh: `not on the PATH` when the shell does not find it, else `could not check git (exit N: ...)` | install git where an ssh login finds it, or run the command by hand over ssh to see why |
 | `toolchain` | the project names a `Toolchain` the machine lacks or differs in | install it |
 
 ## The snapshot

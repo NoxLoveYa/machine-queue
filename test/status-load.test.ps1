@@ -15,6 +15,8 @@ Write-TestFile $smi "@echo 12`r`n@echo 37"
 Assert-Equal "$(& $gpu)" 'gpu=37' 'gpu.ps1: the busiest NVIDIA GPU'
 Write-TestFile $smi "@echo [N/A]"
 Assert-Equal "$(& $gpu)" '' 'gpu.ps1: nothing when nvidia-smi gives no number'
+Write-TestFile $smi "@`"$env:SystemRoot\System32\PING.EXE`" -n 20 127.0.0.1 >nul`r`n@echo 99"
+Assert-Equal "$(& $gpu)" '' 'gpu.ps1: an nvidia-smi that does not answer is given up'
 $env:PATH = $bin; Remove-Item $smi
 Assert-Equal "$(& $gpu)" '' 'gpu.ps1: nothing without nvidia-smi'
 $env:PATH = "$bin;$path"

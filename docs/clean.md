@@ -16,24 +16,26 @@ clone that ran a job, and counts the disk budget per clone; `mq clean` judges al
 
 | Under `Root` | Goes when |
 |---|---|
-| `wt/<folder>` with an owner marker | this controller's only ([below](#one-build-root-several-controllers)): the worktree named in the marker is gone; or it was not used for `KeepDays`; or the marked folders together are over `BudgetGb` (least recently used first) |
+| `wt/<folder>` whose marker names this controller ([below](#one-build-root-several-controllers)) | the worktree named in the marker is gone; or it was not used for `KeepDays`; or these folders together are over `BudgetGb` (least recently used first) |
+| `wt/<folder>` whose marker names no controller | not used for `KeepDays`, never otherwise |
 | `wt/.trash-*` | always: what an interrupted delete left |
-| `tmp/*` | older than 1 day |
-| `run/*` | older than 14 days |
+| `tmp/*` | older than 1 day, and on macOS no process has a file open in it |
+| `run/<run id>` | older than 14 days; a folder whose name is no run id stays |
 | `cache/{npm,pip,go-build,go-mod,uv,bun}` | the six together are over `CacheGb`: whole cache folders, least recently used first |
 | a tool `mq tool add` installed | not used for 7 days |
 
-`KeepDays` (7), `CacheGb` (10) and `BudgetGb` (120) are [machine keys](config.md#machine-files). Last use of a worktree folder is the
-write time of its git index, as for the prune. Ages are by the worker's own clock; when it is more than a day off the controller's, nothing goes because of its
-age.
+`KeepDays` (7), `CacheGb` (10) and `BudgetGb` (120) are [machine keys](config.md#machine-files). `mq clean` reads them from the machine files only: the
+`MachineDefaults` of the project you stand in do not change what it deletes. Last use of a worktree folder is the write time of its git index, as for the prune.
+Ages are by the worker's own clock; when it is more than a day off the controller's, nothing goes because of its age.
 
 **"Gone" is strict.** Only a path that the file system says is not there counts. A drive that is not plugged in, a share that does not answer, a junction
 whose target is missing, or no access is `unknown`: such a folder goes only by age or budget.
 
 **Never touched:** a folder without a valid owner marker (listed as `foreign`: no marker, a relative path, or a marker naming another folder), a folder a run
 or a lease holds, a junction or symlink and what is behind it, anything outside `Root`, and any machine that is disabled or unreachable (it is named with the
-reason). A cache or a tool is removed only while no job runs on the machine. A `Root` that is empty, a drive or share root, a home folder or above one, or a
-system folder is refused. Every rule that protects a folder is checked again on the worker at the moment of the delete: a run that started since the scan
+reason). A cache or a tool is removed only while no job runs on the machine. A `Root` that is empty or relative, a drive or share root, a home folder or above
+one, a folder directly under the users folder, or a system folder is refused. `tmp` and `cache` are touched only in a `Root` that has a `repo.git` (a run made it
+a build root). Every rule that protects a folder is checked again on the worker at the moment of the delete: a run that started since the scan
 keeps its folder (`[locked]`, `[changed]`, `[busy]`).
 
 The worker runs it at low priority (Windows: below normal; macOS: `nice` and background I/O). No new delete starts after 25 minutes: the next run takes the
@@ -41,16 +43,19 @@ rest (`[later]`). A folder is renamed to `.trash-*` before it is deleted, so it 
 
 ### One build root, several controllers
 
-A marker names the controller that ran the folder's last job (its computer name). `mq clean` deletes a worktree folder only when the marker
-names this controller. Another controller's folder is kept and listed as `belongs to controller <name>`; it still counts towards `BudgetGb`, so
-this controller's folders make room for it. A marker without a name (written by an older `mq`) is judged as this controller's, unless another
-controller's marker is in the same build root: then it is kept until a job runs in that folder again. The dry run says how many there are.
-A second controller that has only unnamed markers cannot be seen: update both before you rely on this. After a controller is renamed, its old
-folders count as another controller's; delete them by hand.
+A marker names the controller that ran the folder's last job, as `<computer>/<user>` (a marker with this computer's name alone counts too). `mq clean` judges a
+worktree folder by that name:
 
-The [automatic prune](config.md#the-automatic-prune) (and `mq job -Prune`) reads the name the same way: another controller's folder, and an unnamed one while another
-controller's marker is in the build root, is `foreign` to it and is never deleted. It does not count such a folder towards `BudgetGb`, which `mq clean` does. The
-prune of a controller on an older `mq` sends no name and judges none: update both.
+- **This controller's:** all the rules of the table.
+- **Another controller's:** kept, listed as `belongs to controller <name>`.
+- **No name** (written by 0.1.0): it may be anyone's, so it goes only when not used for `KeepDays`, never because its worktree is missing here and never for the
+  budget.
+
+`BudgetGb` counts this controller's own folders only; the size of the others is printed on a line of its own, so the disk can hold more than the budget. After a
+computer or a user is renamed, the old folders count as another controller's: delete them by hand.
+
+The [automatic prune](config.md#the-automatic-prune) (and `mq job -Prune`) follows the same three rules, with the machine's `KeepDays`; another controller's folder
+is `foreign` to it. A controller on 0.1.0 takes no notice of the name: update every controller that shares a worker.
 
 Scratch, run folders, caches and tools have no marker and go by their own rules whoever made them.
 
@@ -58,9 +63,10 @@ Scratch, run folders, caches and tools have no marker and go by their own rules 
 
 `mq clean schedule` makes a per-user Windows scheduled task (`machine-queue clean`) from the folder `mq` runs from, without a console window
 (`conhost --headless`). It runs when you are logged on, catches up after a missed run, also runs on battery, never twice at once, and takes
-`MQ_MACHINES` and `MQ_JOBS_DIR` of the shell that made it. Run `schedule` again after you move the checkout.
+`MQ_MACHINES`, `MQ_JOBS_DIR` and `MQ_SSH` of the shell that made it. Run `schedule` again after you move the checkout.
 
-Each `-Apply` writes one line per machine to `clean.log` in the jobs folder (cut like `prune.log`) and a stamp `clean-<machine>.json`. `-Status` warns when a
+Each `-Apply` writes one line per machine to `clean.log` in the jobs folder (cut like `prune.log`) and, when the machine's deletes ran to their end, a stamp
+`clean-<machine>.json`; a delete call that did not end is exit 3. `-Status` warns when a
 machine was not cleaned for 3 days or has less free disk than its `MinFreeGb`; once a machine has a stamp, `mq job` ends with the same warning in one line.
 
 ## Tools
@@ -76,6 +82,9 @@ never removed. A recorded tool expires 7 days after its last use: `add` again re
 brought. `mq clean -Apply` removes expired tools with the same package manager. Of what Homebrew installed with a tool, only what mq recorded and
 `brew autoremove --dry-run` now calls unneeded is removed. `winget`, `cargo` and `npm` handle their own dependencies.
 
+When the package manager cannot say whether a tool is installed, `add` stops and records nothing, and a removal is `failed` and keeps the record. `add`,
+`remove`, `mq clean` and a prune do not work on one machine at the same time: the second says the machine is busy.
+
 The name is checked (letters, digits and `. _ + @ -`, or `@scope/name` for npm; never a leading `-`) and passed as one argument.
 
 ## Getting built files back
@@ -88,7 +97,8 @@ mq get dist C:\out -Machine builder -Run <run id>
 The path is relative to the project's top: no absolute path, no `..`, and no link that leaves the build folder. The file or folder arrives under a temporary
 name in the local folder and is renamed when size and SHA-256 of every file match. A folder that is there already is not overwritten; a file is replaced.
 Links to folders inside the build folder are named and not followed. A later run in the same build folder can have changed the files (you are warned); a
-folder that was cleaned is an error. It travels in the same calls as everything else, 8 MB at a time: it is meant for build results, not for gigabytes.
+folder that was cleaned is an error, and so is one that another controller used last. When a machine cannot be asked and you gave neither `-Machine` nor
+`-Run`, nothing is copied (exit 3): it may hold the newest run. It travels in the same calls as everything else, 8 MB at a time: it is meant for build results, not for gigabytes.
 
 ## The automatic prune
 

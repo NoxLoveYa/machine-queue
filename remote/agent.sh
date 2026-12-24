@@ -592,8 +592,9 @@ stop)
 prune)
   # Vars: KEEP_B64 (base64 of the controller's worktree paths, one per line, normalised), REPO (the repository's first commit),
   # LEASED (folder names a controller lease holds), BUDGET_GB, APPLY (0/1). One line per worktree folder:
-  # CONTROLLER (its computer name; an older controller sends none and no name is judged): as `mq clean` (docs/clean.md), a folder whose
-  # marker names another controller is `foreign`, and so is one that names none when a marker in this build root names another.
+  # CONTROLLER (<computer>/<user>; none sent = no name is judged), KEEP_SEC, CTL_NOW (the controller's clock): as `mq clean` (docs/clean.md), a
+  # folder whose marker names another controller is `foreign`; one that names none may be another PC's and goes by age only (`old`: not used
+  # for KEEP_SEC), is never `stale` or `lru` and does not count towards the budget.
   # WT|name|MB|last-use unix time|status|deleted. A folder is ours only with a `.<prefix>-owner` marker of this repository AND this clone
   # (CLONE = the controller's common git dir) AND its own folder name (the runner writes all at checkout; a hand copy keeps another name,
   # a second clone another common dir); anything else is `foreign` and never touched nor counted. stale = ours, its controller worktree
@@ -634,8 +635,8 @@ EOF
     case "$l" in *.stale.*) continue ;; esac
     owner_alive "$(small "$l/pid")" && LOCKED="$LOCKED$(basename "$l"),"
   done
-  SHARED=
-  [ -n "$CONTROLLER" ] && cat "$ROOT"/wt/*/.*-owner 2>/dev/null | tr -d '\r' | sed -n 's/^controller=//p' | grep -v '^$' | grep -qvixF -- "$CONTROLLER" && SHARED=1
+  NOW_S="$(date +%s)"; AGED=; SKEW=$(( NOW_S - ${CTL_NOW:-0} ))
+  [ "${KEEP_SEC:-0}" -gt 0 ] && [ "${SKEW#-}" -le 86400 ] && AGED=1      # clocks a day apart: nothing goes by age
   TMP="$(mktemp)"
   for d in "$ROOT"/wt/*; do
     [ -d "$d" ] || continue
@@ -651,26 +652,29 @@ EOF
       mname="$(sed -n 's/^name=//p' "$mk" | tr -d '\r' | head -1)"
       mby="$(sed -n 's/^controller=//p' "$mk" | tr -d '\r' | head -1)"
     fi
-    theirs="$SHARED"; [ -n "$mby" ] && { theirs=1; printf %s "$mby" | grep -qixF -- "$CONTROLLER" && theirs=; }
-    [ -n "$CONTROLLER" ] || theirs=
+    theirs=; unnamed=0
+    if [ -n "$CONTROLLER" ]; then
+      if [ -z "$mby" ]; then unnamed=1; elif ! printf %s "$mby" | grep -qixF -e "$CONTROLLER" -e "${CONTROLLER%%/*}"; then theirs=1; fi
+    fi
     if [ -z "$mrepo" ] || [ -z "$mpath" ] || [ "$mrepo" != "$REPO" ] || [ -z "$CLONE" ] || [ "$mclone" != "$(printf %s "$CLONE" | tr 'A-Z' 'a-z')" ] || [ "$mname" != "$n" ] || [ -n "$theirs" ]; then st=foreign
     else
       case "$LOCKED" in
       *",$n,"*|*",${n%@*},"*) st=locked ;;
-      *) if grep -qxF -- "$mpath" "$KEEPFILE"; then st=keep; else st=stale; fi ;;
+      *) if [ "$unnamed" = 1 ]; then st=keep; [ -n "$AGED" ] && [ $((NOW_S - t)) -gt "$KEEP_SEC" ] && st=old
+         elif grep -qxF -- "$mpath" "$KEEPFILE"; then st=keep; else st=stale; fi ;;
       esac
     fi
-    echo "$t|$n|$mb|$st" >> "$TMP"
+    echo "$t|$n|$mb|$st|$unnamed" >> "$TMP"
   done
-  total=$(awk -F'|' '$4 != "foreign" {s += $3} END {print s + 0}' "$TMP")
+  total=$(awk -F'|' '$4 != "foreign" && $5 == 0 {s += $3} END {print s + 0}' "$TMP")
   [ "${APPLY:-0}" = 1 ] && rm -rf "$ROOT"/wt/.trash-*
   # test hook: the scan is done, wait for a file before the first delete (a run may start meanwhile)
   if [ -n "$TEST_PRUNE_WAIT_FILE" ]; then : > "$TEST_PRUNE_WAIT_FILE.waiting"; w=0; while [ ! -f "$TEST_PRUNE_WAIT_FILE" ] && [ "$w" -lt 600 ]; do sleep 0.1; w=$((w + 1)); done; fi
   PME_START="$(pstart $$)"; PME="$$ $PME_START"
-  sort -n "$TMP" | while IFS='|' read -r t n mb st; do
-    if [ "$st" = keep ] && [ "${BUDGET_GB:-0}" -gt 0 ] && [ "$total" -gt $((BUDGET_GB * 1024)) ]; then st=lru; total=$((total - mb)); fi
+  sort -n "$TMP" | while IFS='|' read -r t n mb st unnamed; do
+    if [ "$st" = keep ] && [ "$unnamed" = 0 ] && [ "${BUDGET_GB:-0}" -gt 0 ] && [ "$total" -gt $((BUDGET_GB * 1024)) ]; then st=lru; total=$((total - mb)); fi
     del=0
-    if [ "${APPLY:-0}" = 1 ] && { [ "$st" = stale ] || [ "$st" = lru ]; }; then
+    if [ "${APPLY:-0}" = 1 ] && { [ "$st" = stale ] || [ "$st" = lru ] || [ "$st" = old ]; }; then
       delete_worktree "$n"; rc=$?
       if [ "$rc" -eq 0 ]; then del=1; elif [ "$rc" -eq 3 ]; then st=locked; fi
     fi
