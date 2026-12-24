@@ -790,8 +790,8 @@ try {
         $shPid = [int](Start-AutoPrune $SH $SH.Machines[0])
         try { $shProc = [Diagnostics.Process]::GetProcessById($shPid); [void]$shProc.Handle } catch { }
         $until = [DateTime]::UtcNow.AddSeconds(180)
-        while ([DateTime]::UtcNow -lt $until -and (Get-PruneStampResult $SH.Dir) -eq '(no stamp)') { Start-Sleep -Milliseconds 250 }
-        $shResult = Get-PruneStampResult $SH.Dir
+        # (until there is a result: a read that meets the writer's swap of the file gives an empty one)
+        while ([DateTime]::UtcNow -lt $until -and ($shResult = Get-PruneStampResult $SH.Dir) -in '(no stamp)', '') { Start-Sleep -Milliseconds 250 }
     }
 } finally {
     foreach ($k in $envSave.Keys) { [Environment]::SetEnvironmentVariable($k, $envSave[$k]) }
