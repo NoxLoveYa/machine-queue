@@ -62,6 +62,7 @@ With no worker the jobs run on the controller, under the dispatcher's rules
 | `mq job [switches] -- <command>` | run a command on a free machine of the queue; `-Plan`, `-Status`, `-Prune`, `-History`, `-SelfTest` ([docs/scheduler/cli.md](docs/scheduler/cli.md#the-cli-mq-job)) |
 | `mq remote [switches] -- <command>` | run or follow one command on one named machine; `-Probe`, `-Attach`, `-Stop`, `-DryRun` ([docs/transport/mq-remote.md](docs/transport/mq-remote.md#mq-remote)) |
 | `mq machine list\|probe` and `add\|remove\|disable\|enable\|import` | the workers ([docs/machines.md](docs/machines.md)) |
+| `mq clean`, `mq tool`, `mq get` | free the workers' disks, install a tool there for a while, copy built files back ([docs/clean.md](docs/clean.md)) |
 
 Exit codes: 0 done; the command's own code when it fails; 1 bad use or a refusal; 3 infrastructure (no machine can take
 the job, a worker stayed unreachable, a run gave no result); 124 the time limit ran out or the command hung; 130 stopped by

@@ -14,6 +14,10 @@
     # win over what the probe reports; without both the machine runs one job at a time.
     MaxJobs = 4; MemGb = 32; Threads = 16; KeepFreeGb = 6
 
+    # Disk (docs/clean.md; the values shown are the defaults): the total of the worktree folders, the days an unused one is
+    # kept, and the size of the package caches.
+    BudgetGb = 120; KeepDays = 7; CacheGb = 10
+
     # Optional allow-list of class names, any project. Empty = every class the project's ranking gives this machine.
     Classes = @()
     # Variables the runner sets for every command, and folders it adds to PATH.
