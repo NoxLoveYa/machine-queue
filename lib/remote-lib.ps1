@@ -259,7 +259,7 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
         $o = [ordered]@{
             runId = $j.RunId; root = $m.Root; worktree = $j.Worktree; ref = $j.Ref; commit = $commit; checkout = $checkout; slots = $maxJobs
             interactive = [bool]$j.Interactive; autocrlf = $autocrlf; repoId = "$($j.RepoId)"; ownerPath = "$($j.OwnerPath)"
-            clonePath = "$($j.Clone)"; pollLimit = $pollLimit; slotLimit = $slotLimit; limit = $limit; idleSeconds = $idleSec; idleCpuSeconds = $idleCpu
+            clonePath = "$($j.Clone)"; controller = (Get-ControllerName); pollLimit = $pollLimit; slotLimit = $slotLimit; limit = $limit; idleSeconds = $idleSec; idleCpuSeconds = $idleCpu
             command = @($j.Command | ForEach-Object { "$_" })
         }
         # the command's own environment: the runner sets each variable before it starts the command
@@ -274,7 +274,7 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     $lines = @(
         "JOB_RUN_ID=$(QSh $j.RunId)", "JOB_ROOT=$root", "JOB_WORKTREE=$(QSh $j.Worktree)", "JOB_REF=$(QSh $j.Ref)", "JOB_COMMIT=$(QSh $commit)", "JOB_CHECKOUT=$(QSh $checkout)",
         "JOB_SLOTS=$maxJobs", "JOB_AUTOCRLF=$(QSh $autocrlf)",
-        "JOB_REPO_ID=$(QSh "$($j.RepoId)")", "JOB_OWNER_PATH=$(QSh "$($j.OwnerPath)")", "JOB_CLONE_PATH=$(QSh "$($j.Clone)")",
+        "JOB_REPO_ID=$(QSh "$($j.RepoId)")", "JOB_OWNER_PATH=$(QSh "$($j.OwnerPath)")", "JOB_CLONE_PATH=$(QSh "$($j.Clone)")", "JOB_CONTROLLER=$(QSh (Get-ControllerName))",
         "JOB_POLL_LIMIT=$pollLimit", "JOB_SLOT_LIMIT=$slotLimit", "JOB_LIMIT=$limit", "JOB_IDLE_SECONDS=$idleSec", "JOB_IDLE_CPU=$idleCpuText", "JOB_PREFIX=$(QSh (Get-RemotePrefix))"
     )
     if ($pathAppend.Count) { $lines += "JOB_PATH_APPEND=$(QSh ($pathAppend -join ':'))" }
@@ -291,6 +291,9 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     $lines += "JOB_CMD=($(($j.Command | ForEach-Object { QSh "$_" }) -join ' '))"
     ($lines -join "`n") + "`n"
 }
+
+# The controller's name, written into the owner marker of a worktree folder: `mq clean` judges only its own controller's folders.
+function Get-ControllerName { [Environment]::MachineName }
 
 # ---- ssh ----
 # Every call ends itself on the machine (measured 2026-12-13, on a Windows worker: a call whose client died, killed by our own timeout or by the keep-alive,

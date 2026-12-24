@@ -53,6 +53,25 @@ Assert-Equal (Get-Plan @((New-Item1 tmp t1 0.5), (New-Item1 tmp t2 1.1), (New-It
 Assert-Equal (Get-Plan @((New-Item1 wt future -5), (New-Item1 tmp ft -5))) '' 'rules: a write time in the future counts as just used'
 Assert-Equal (Get-Plan @((New-Item1 wt old 30), (New-Item1 wt g 30 -path 'C:\gone'), (New-Item1 tmp t 30)) -workerNow ($now + 3 * 86400)) 'g' 'rules: clocks days apart: nothing goes because of its age'
 
+# ---- the controller a marker names ----
+function New-Item2([string]$name, [string]$controller, [double]$ageDays = 0, [long]$bytes = 100, [string]$path = 'C:\gone') {
+    $i = New-Item1 wt $name $ageDays $bytes -path $path
+    if ($controller) { $i.Extra += "`ncontroller=$controller" }
+    $i
+}
+$me = Get-ControllerName
+$theirs = New-Item2 theirs 'other-box' 30
+Assert-Equal (Get-Plan @((New-Item2 mine $me.ToLowerInvariant()), $theirs, (New-Item2 theirs-old 'other-box' 30 -path 'C:\src\there'))) 'mine' 'controller: another one''s folder is not gone here and does not age out'
+Assert-Equal $theirs.Note 'belongs to controller other-box' 'controller: and is named as that one''s'
+Assert-Equal (Get-Plan @((New-Item2 theirs 'other-box' 3 $gb), (New-Item2 mine $me 1 $gb -path 'C:\src\there')) @{ KeepDays = 7; CacheGb = 10; BudgetGb = 1.5 }) 'mine' 'controller: another one''s folder counts in the budget and stays'
+Assert-Equal (Get-Plan @((New-Item2 unnamed ''), (New-Item2 mine $me))) 'unnamed mine' 'controller: a marker without a name is ours while the build root shows no other controller'
+$u = New-Item2 unnamed '' 30
+Assert-Equal (Get-Plan @($u, (New-Item2 unnamed-old '' 30 -path 'C:\src\there'), (New-Item2 theirs 'other-box'))) '' 'controller: with another controller there a marker without a name is kept, gone or old'
+Assert-Match $u.Note 'no controller name' 'controller: and says why'
+$off = @{ Now = $now; Free = 0; Items = @((New-Item2 named $me -path "${free}:\src\app"), (New-Item2 unnamed '' -path "${free}:\src\app")) }
+Set-CleanPlan $off @{ KeepDays = 7; CacheGb = 10; BudgetGb = 120 } $now
+Assert-Equal (@($off.Items | ForEach-Object { "$($_.Why)|$($_.Note)" }) -join ';') '|unknown path;|unknown path' 'controller: nothing is gone while the drive of its path is not mounted'
+
 # ---- real folders ----
 $tag = [Guid]::NewGuid().ToString('N').Substring(0, 6)
 $root = Join-Path $work "build root $tag"
@@ -118,6 +137,7 @@ Assert-Match $r.Text 'gone one-11111111.*worktree gone' 'dry run: says why the g
 Assert-Match $r.Text 'old-33333333.*not used for 8 days' 'dry run: says why the old folder goes'
 Assert-Match $r.Text 'foreign-44444444.*foreign' 'dry run: lists the foreign folder'
 Assert-Match $r.Text 'linked-88888888.*junction' 'dry run: lists the junction'
+Assert-Match $r.Text '\d+ folder\(s\) with no controller name .*: judged as this controller''s' 'dry run: says that markers have no name'
 Assert-True ((Test-Path $gone) -and (Test-Path $old) -and (Test-Path "$root\wt\.trash-0000") -and (Test-Path "$root\cache\pip")) 'dry run: deletes nothing'
 Assert-True (-not (Test-Path "$env:MQ_JOBS_DIR\clean.log")) 'dry run: writes no log line'
 
@@ -177,6 +197,19 @@ Assert-Match $text 'used-22222222.*\[changed\]' 'race: a folder used since the s
 Assert-Match $text 'cache/uv.*\[busy\]' 'race: a cache is not removed while a job runs'
 Assert-True ((Test-Path $starts) -and (Test-Path $used) -and (Test-Path "$root\cache\uv\f")) 'race: all three are still there'
 Remove-Item -Recurse -Force "$root\lock\starts-11111111", "$root\slot\1"
+
+# ---- a second controller on the same build root ----
+$other = New-Wt 'other-11111111' (Join-Path $ctl 'was removed') 30
+Add-Content -LiteralPath "$other\.mq-owner" "controller=other-box"
+$named = New-Wt 'named-22222222' (Join-Path $ctl 'was removed')
+Add-Content -LiteralPath "$named\.mq-owner" "controller=$(Get-ControllerName)"
+$unnamed = New-Wt 'unnamed-33333333' (Join-Path $ctl 'was removed') 30
+$r = Invoke-Clean @('-Apply', '-Machine', 'builder')
+Assert-Match $r.Text 'other-11111111.*kept: belongs to controller other-box' 'second controller: its folder is listed as its own'
+Assert-Match $r.Text 'unnamed-33333333.*kept: no controller name' 'second controller: an unnamed marker is kept and listed'
+Assert-Match $r.Text 'no controller name .*: kept, another controller uses this build root' 'second controller: says so'
+Assert-True ((Test-Path $other) -and (Test-Path $unnamed) -and -not (Test-Path $named)) 'second controller: only the folder that names this one is deleted'
+Remove-Item -Recurse -Force $other, $unnamed
 
 # ---- machines that are skipped ----
 $r = Invoke-Clean @('-Apply', '-Machine', 'resting,away')

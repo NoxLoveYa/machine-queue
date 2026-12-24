@@ -80,6 +80,7 @@ function Format-MqText([string]$t) {
     $t = $t -replace "`r`n", "`n" -replace "`r", "`n"
     foreach ($p in $pathRes) { $t = [regex]::Replace($t, $p.Re, $p.To) }
     $t = [regex]::Replace($t, '\bapp-[0-9a-f]{8}\b', 'app-<key>')
+    $t = [regex]::Replace($t, '("controller":  "|JOB_CONTROLLER='')[^"''\r\n]*', '$1<controller>')
     $t = [regex]::Replace($t, '\b[0-9a-f]{40}\b', '<sha40>')
     $t = [regex]::Replace($t, 'sync commit [0-9a-f]{10}', 'sync commit <sync10>')
     $t = [regex]::Replace($t, 'push      : [0-9a-f]{10}', 'push      : <sync10>')
