@@ -61,6 +61,8 @@ try {
     Remove-Item "$root\busy"
     $r = Wait-Remote (Start-Remote @('--', 'no-such-program-rc'))
     Check 'a command that cannot start: exit 127 (not 3: not infrastructure)' ($r.Code -eq 127)
+    $r = Wait-Remote (Start-Remote @('--', '"no|such"'))
+    Check "a first word that is no file name: exit 127, not a runner error (exit $($r.Code))" ($r.Code -eq 127 -and $r.Out -match 'cannot run no\|such')
 
     # 3. leftover cleanup: an image under the worktree folder goes, one outside stays
     # The decoy sits under target\<run id>\ (the id of the run this test is in, set by both runners; `no-run` when run without a runner): the owner's machine

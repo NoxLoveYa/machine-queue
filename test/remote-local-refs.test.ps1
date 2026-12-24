@@ -31,9 +31,12 @@ try {
     $rt = Start-Held 'tamper' $goOpen @() $hold
     Check 'sha: a run is held before its fetch' (Wait-Until { (Get-RunState $rt) -eq 'syncing' } 60)
     & { $ErrorActionPreference = 'Continue'; git -C $w28 push -q --force "$root\repo.git" "HEAD:refs/heads/$($rt.Job.ref)" *> $null }
+    $marker = "$root\wt\$($rt.Job.worktree)\.mq-owner"
+    Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
     Set-Content "$($rt.Dir)\sync-go" 'go'
     $ot = Wait-Remote $rt.P 120
     Check "sha: the ref holds another commit at the fetch: exit 3, infrastructure, 'not at the commit this run was given' with both shas, the command never ran (exit $($ot.Code))" ($ot.Code -eq 3 -and $ot.Out -match 'infrastructure: runner error: the checkout is at ''[0-9a-f]{40}'', not at the commit this run was given \(''[0-9a-f]{40}''' -and $ot.Out -notmatch 'TREE=' -and -not (Test-Path (Join-Path $work 'tamper.mark')))
+    Check 'sha: a run that fails right after its checkout still leaves the owner marker' ($rt.Job.worktree -and (Read-File $marker) -match '(?m)^controller=.')
     Check 'sha: and the run''s ref is gone' ($rt.Job.ref -and @(Get-RunRefs) -notcontains "refs/heads/$($rt.Job.ref)")
 
     # leftovers: the prune deletes the refs of a dead run and of the older layout once their commit is a day old (-Apply only), and leaves a young one

@@ -21,7 +21,8 @@ function Log([string]$m) { [void]$script:logged.Add($m) }
 # ---- the rule, against a process list the test controls ----
 $wt = Join-Path $scratch 'wt'
 New-Item -ItemType Directory -Force "$wt\.git" | Out-Null
-function New-Lock { Set-Content "$wt\.git\index.lock" 'left'; $script:logged.Clear() }
+# (written an hour back: a git that "started after it" below started in the past, as a real one)
+function New-Lock { Set-Content "$wt\.git\index.lock" 'left'; [IO.File]::SetLastWriteTimeUtc("$wt\.git\index.lock", [DateTime]::UtcNow.AddHours(-1)); $script:logged.Clear() }
 # $age: seconds from the lock's write to the git's start (negative: it started before); $null: a start time that cannot be read
 function Set-Processes([string[]]$lines, $age = -60) {
     $born = if ($null -ne $age) { [IO.File]::GetLastWriteTime("$wt\.git\index.lock").AddSeconds($age) }
@@ -42,6 +43,10 @@ $cases = @(
     @{ N = 'a git with a relative -C: the lock stays'; P = @("$git -C ..\wt status"); Keep = $true }
     @{ N = 'a git whose command line cannot be read: the lock stays'; P = @(''); Keep = $true }
     @{ N = 'one harmless git and one with no -C: the lock stays'; P = @("$git -C `"C:\other\repo`" status", "$git log"); Keep = $true }
+    @{ N = 'the fsmonitor daemon (no -C): the lock goes'; P = @("$git fsmonitor--daemon run --detach --ipc-threads=8"); Keep = $false }
+    @{ N = 'the fsmonitor daemon after global options: the lock goes'; P = @("$git -c core.x=y --git-dir=`"C:\a b\.git`" fsmonitor--daemon run"); Keep = $false }
+    @{ N = 'the credential cache daemon: the lock goes'; P = @("$git credential-cache--daemon C:\s\sock"); Keep = $false }
+    @{ N = 'a git whose argument only names a daemon: the lock stays'; P = @("$git commit -m fsmonitor--daemon"); Keep = $true }
 )
 foreach ($c in $cases) {
     New-Lock; Set-Processes $c.P
@@ -64,6 +69,11 @@ foreach ($c in $times) {
     Remove-StaleIndexLock $wt
     Assert-Equal ([IO.File]::Exists("$wt\.git\index.lock")) $c.Keep $c.N
 }
+# a clock that was set back: a lock or a start dated in the future keeps the lock
+New-Lock; [IO.File]::SetLastWriteTimeUtc("$wt\.git\index.lock", [DateTime]::UtcNow.AddHours(1)); Set-Processes @(); Remove-StaleIndexLock $wt
+Assert-True ([IO.File]::Exists("$wt\.git\index.lock") -and ($script:logged -join ' ') -match 'dated in the future') 'a lock dated in the future stays'
+New-Lock; Set-Processes @("$git -C `"C:\other\repo`" status") 7200; Remove-StaleIndexLock $wt
+Assert-True ([IO.File]::Exists("$wt\.git\index.lock") -and ($script:logged -join ' ') -match 'dated in the future') 'a git that started in the future: the lock stays'
 New-Lock; Set-Processes @(); $script:rewrite = $true; Remove-StaleIndexLock $wt; $script:rewrite = $false
 Assert-True ([IO.File]::Exists("$wt\.git\index.lock") -and ($script:logged -join ' ') -match 'stays: it changed') 'a lock written again while the processes were listed stays'
 # the repeated hour at the end of summer time (only in a time zone that has one): such a start time does not count

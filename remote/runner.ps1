@@ -739,17 +739,37 @@ function Get-CimBounded([string]$class, [string]$filter = '') {
     } catch { Log "the process list (CIM, $class) failed: $($_.Exception.Message -replace '\s+', ' ')"; return $null }
 }
 function Stop-Leftovers {
-    # Processes whose image lies under this worktree (test binaries of an earlier run), never this runner.
+    # Processes whose image lies under this worktree (test binaries of an earlier run), never this runner. One is ended only when its pid still is the process that was listed (the same
+    # start time); they are waited for 5 s in all, and what stays is logged.
     $prefix = $wt.TrimEnd('\') + '\'
     $all = Get-CimBounded 'Win32_Process'
+    if ($null -eq $all) { $all = Get-CimBounded 'Win32_Process' }      # a query that failed is asked once more (one that hung is not: Get-CimBounded)
     if ($null -eq $all) { Log 'leftover processes under the worktree were not looked for (no process list)'; return }
+    $live = @{}
+    foreach ($g in @(Get-Process)) { $live[[int]$g.Id] = $g }
+    $ended = @()
     foreach ($p in $all) {
-        if ($p.ProcessId -ne $PID -and $p.ExecutablePath -and $p.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
-            Log "stopping leftover pid $($p.ProcessId) $($p.ExecutablePath)"
-            Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
-        }
+        $proc = $live[[int]$p.ProcessId]
+        if ($p.ProcessId -eq $PID -or -not $proc) { continue }
+        $path = "$($p.ExecutablePath)"
+        if (-not $path) { $path = "$($proc.Path)" }      # (the list gives no path for some processes)
+        if (-not $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        try {
+            [void]$proc.Handle      # (holds this very process: its pid cannot become another one's while the handle is open)
+            $born = $proc.StartTime
+            if (-not $born -or -not $p.CreationDate) { Log "leftover pid $($p.ProcessId) $path was not stopped: its start time cannot be read"; continue }
+            if ([Math]::Abs(($born - $p.CreationDate).TotalSeconds) -gt 1) { continue }      # another process has the pid now
+            Log "stopping leftover pid $($p.ProcessId) $path"
+            $proc.Kill()
+            $ended += @{ Proc = $proc; Path = $path }
+        } catch { Log "leftover pid $($p.ProcessId) $path was not stopped: $($_.Exception.Message -replace '\s+', ' ')" }
     }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    foreach ($e in $ended) { if (-not $e.Proc.WaitForExit([Math]::Max(0, 5000 - [int]$sw.ElapsedMilliseconds))) { Log "leftover pid $($e.Proc.Id) $($e.Path) was not stopped: still there after 5 s" } }
 }
+# The owner marker: prune deletes a folder only when it carries this repository's marker, this clone of it (the controller's common git dir) and this very folder name (a hand copy
+# keeps another one), and the controller's worktree is gone.
+function Write-Owner { [IO.File]::WriteAllText("$wt\.$prefix-owner", "repo=$($job.repoId)`npath=$($job.ownerPath)`nclone=$($job.clonePath)`nname=$(Split-Path $wt -Leaf)`ncontroller=$($job.controller)`n") }
 # One of the sync's calls (git, and the test hook's child), run inside the runner's sync job object (MqJob.RunSync): a call that hangs, and every child of it, ends when
 # this runner is ended by pid (the poller's sync bound, `stop`); none is left holding `index.lock`. Output goes to the log; returns the exit code.
 function Invoke-Logged([string]$exe, [string[]]$a) {
@@ -776,9 +796,10 @@ function Invoke-Captured([string]$exe, [string[]]$a) {
 # says a live git may hold it. A git that started after the lock was last written cannot (it did not create it), so it does not count. Of the others, the runner's own git calls always pass
 # `-C <absolute path>`, so a live git.exe that (1) names the folder, (2) has no `-C` at all (its working folder is then unknown: `git commit` waiting in its editor holds the lock and
 # names nothing), (3) has a relative `-C`, or (4) has a command line that cannot be read keeps the lock (logged with its pid): the sync then fails as infrastructure and the job is
-# retried. The same when the process list cannot be read. $dir is absolute.
+# retried. The same when the process list cannot be read. git's daemons (fsmonitor, credential cache) never hold it. $dir is absolute.
 function Test-GitMayHoldLock([string]$dir, [string]$commandLine) {
     if (-not "$commandLine".Trim()) { return 'its command line cannot be read' }
+    if ($commandLine -match '^\s*("[^"]*"|[^\s"]+)(\s+(-[Cc]\s+([^\s"]|"[^"]*")+|--([^\s"]|"[^"]*")+))*\s+(fsmonitor--daemon|credential-cache--daemon)(\s|$)') { return '' }
     # (the folder's name ends there: `...\wt\k` is not named by a git working in the per-run folder `...\wt\k@1`)
     if ([regex]::IsMatch($commandLine, [regex]::Escape($dir) + '(?=[\\/"''\s]|$)', [Text.RegularExpressions.RegexOptions]::IgnoreCase)) { return 'it names this folder' }
     $cs = @([regex]::Matches($commandLine, '(?:^|\s)-C\s+(?:"([^"]*)"|(\S+))'))
@@ -792,13 +813,18 @@ function Remove-StaleIndexLock([string]$dir) {
     try {
         # the write time, not the creation time (NTFS name tunnelling gives a new file an old one), and read before the process list
         $written = [IO.File]::GetLastWriteTimeUtc($lock)
-        # shortcut: wall clock times, a clock stepped back over 2 s between a git's start and its write would discount it; a share is stamped by the server's clock, so there no time counts
+        # shortcut: wall clock times. A clock set back is seen only when the lock or a git's start is dated in the future (the lock then stays), not when it was set back by less than the
+        # time gone since; a share is stamped by the server's clock, so there no time counts
         $byTime = -not $dir.StartsWith('\\')
+        if ($byTime -and $written -gt [DateTime]::UtcNow.AddSeconds(2)) { Log "index.lock in $dir stays: it is dated in the future (the clock was set back)"; return }
         $gits = Get-CimBounded 'Win32_Process' "Name='git.exe'"
         if ($null -eq $gits) { Log "index.lock in $dir stays: the process list cannot be read (no way to tell whether a live git holds it)"; return }
         foreach ($g in $gits) {
             $born = $g.CreationDate      # local time; in the repeated hour at the end of summer time it names two instants, and does not count
-            if ($byTime -and $born -is [datetime] -and -not [TimeZoneInfo]::Local.IsAmbiguousTime($born) -and $born.ToUniversalTime() -gt $written.AddSeconds(2)) { continue }
+            if ($byTime -and $born -is [datetime] -and -not [TimeZoneInfo]::Local.IsAmbiguousTime($born)) {
+                if ($born.ToUniversalTime() -gt [DateTime]::UtcNow.AddSeconds(2)) { Log "index.lock in $dir stays: git pid $($g.ProcessId) is dated in the future (the clock was set back)"; return }
+                if ($born.ToUniversalTime() -gt $written.AddSeconds(2)) { continue }
+            }
             $why = Test-GitMayHoldLock $dir "$($g.CommandLine)"
             if ($why) { Log "index.lock in $dir stays: git pid $($g.ProcessId): $why"; return }
         }
@@ -951,12 +977,12 @@ try {
     Stop-Leftovers
     $repo = "$root\repo.git"; $ref = $job.ref
     if (-not (Test-Path "$wt\.git")) { New-Item -ItemType Directory -Force $wt | Out-Null; [void](Invoke-Logged git @('-C', $wt, 'init', '-q')); [void](Invoke-Logged git @('-C', $wt, 'remote', 'add', 'origin', $repo)) }
-    # The owner marker: prune deletes a folder only when it carries this repository's marker, this clone of it (the controller's
-    # common git dir) and this very folder name (a hand copy keeps another one), and the controller's worktree is gone.
+    Write-Owner      # before the fetch: a sync that fails leaves a folder prune knows
     Remove-StaleIndexLock $wt
     [void](Invoke-Logged git @('-C', $wt, 'config', 'core.autocrlf', $job.autocrlf))
     if ((Invoke-Logged git @('-C', $wt, 'fetch', '-q', '--no-recurse-submodules', 'origin', "+refs/heads/${ref}:refs/remotes/origin/$ref")) -ne 0) { throw 'git fetch failed' }
     if ((Invoke-Logged git @('-C', $wt, 'checkout', '-q', '-f', '--detach', "refs/remotes/origin/$ref")) -ne 0) { throw 'git checkout failed' }
+    Write-Owner      # again: a tracked copy of a marker (from a run inside a remote worktree) must not stay over it
     # The run tests exactly the commit it was given: what the ref held at the fetch must be it (a ref is only a name; the controller's push may have been overwritten or the
     # ref is not this run's). Infrastructure, with the two shas: the job moves on.
     $head = (Invoke-Captured git @('-C', $wt, 'rev-parse', 'HEAD')).Trim().ToLowerInvariant()
@@ -968,8 +994,6 @@ try {
     Sync-Submodules $wt ''
     Remove-RunRefs
     [MqJob]::EndSync()      # the sync is over: nothing of it stays in its job (a detached git gc, a child that left its parent)
-    # (written after the checkout: a tracked or synced copy of an owner marker, e.g. from a run inside a remote worktree, must not overwrite it)
-    [IO.File]::WriteAllText("$wt\.$prefix-owner", "repo=$($job.repoId)`npath=$($job.ownerPath)`nclone=$($job.clonePath)`nname=$(Split-Path $wt -Leaf)`ncontroller=$($job.controller)`n")
     Test-Abort
     # A watchdog that is gone bounds nothing (no limit, no hang rule, no busy flag, no stop): the command does not start. Infrastructure (exit 3): the job moves to another machine.
     $gone = Get-WatchdogDeath
@@ -982,9 +1006,6 @@ try {
     # The command knows it runs under a remote runner (the self test refuses to run anywhere else without -Local). Set AFTER the Env: the runner's own name never loses to a job file's.
     $env:MQ_REMOTE_RUN = "$($job.runId)"
     $cmd = @($job.command)
-    # a command that starts a tool `mq tool` installed renews it (its record's write time is its last use: docs/clean.md)
-    $prog = "bin=$([IO.Path]::GetFileNameWithoutExtension("$($cmd[0])"))"
-    foreach ($f in @(Get-ChildItem -LiteralPath "$root\tools" -File -ErrorAction SilentlyContinue)) { try { if (@(Get-Content -LiteralPath $f.FullName) -contains $prog) { $f.LastWriteTimeUtc = [DateTime]::UtcNow } } catch { } }
     $cpu0 = [Math]::Max(0, [MqJob]::CpuMs())      # the job object is made by Run: before it there is none (-1), and the count starts at 0
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $threw = $false
@@ -993,6 +1014,9 @@ try {
         if ($job.testDelayAfterStartMs) { [MqJob]::TestDelayAfterStartMs = [int]$job.testDelayAfterStartMs }
         if ($job.testJobCreateFail) { [MqJob]::TestFailCreate = $true }
         if ($job.testForceSuspended) { [MqJob]::TestForceSuspended = $true }
+        # a command that starts a tool `mq tool` installed renews it (its record's write time is its last use: docs/clean.md); a first word that is no file name throws here: exit 127
+        $prog = "bin=$([IO.Path]::GetFileNameWithoutExtension("$($cmd[0])"))"
+        foreach ($f in @(Get-ChildItem -LiteralPath "$root\tools" -File -ErrorAction SilentlyContinue)) { try { if (@(Get-Content -LiteralPath $f.FullName) -contains $prog) { $f.LastWriteTimeUtc = [DateTime]::UtcNow } } catch { } }
         $app = Get-Command $cmd[0] -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $app) { throw [ComponentModel.Win32Exception]::new(2) }
         $code = [MqJob]::Run($app.Source, [string[]]@($cmd | Select-Object -Skip 1), $wt, $log.BaseStream, 5000)
