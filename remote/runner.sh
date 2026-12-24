@@ -624,7 +624,7 @@ drop_index_lock() {
   local l="$1/.git/index.lock" w m now procs
   [ -f "$l" ] || return 0
   w="$(stat -f %Fm "$l" 2>/dev/null)"; m="$(stat -f %m "$l" 2>/dev/null)"
-  now="$(date +%s)"; procs="$(lps -axww -o etime=,comm= 2>/dev/null)"      # (the time before the list: an age is never too large; -ww: a long path is cut at 79 columns without a terminal)
+  now="$(date +%s)"; procs="$(lps -axww -o etime=,comm= 2>/dev/null)"      # (the time before the list: an age is never too large; -ww: no column limit, whatever the ps)
   if [ -n "$m" ] && [ -n "$procs" ] && printf '%s\n' "$procs" | awk -v age=$((now - m)) '$0 ~ /[ \/]git$/ { n = split($1, t, /[-:]/); if (t[n] + 60 * t[n-1] + 3600 * t[n-2] + 86400 * t[n-3] >= age - 2) held = 1 } END { exit held }' && [ "$(stat -f %Fm "$l" 2>/dev/null)" = "$w" ]; then
     rm -f "$l" && log "removed a stale $l (no git that could hold it is alive)"
   else log "$l stays: a live git may hold it"; fi

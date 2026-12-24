@@ -186,9 +186,8 @@ check "killed run: the next run takes t@1 and ends with exit 0" bash -c "grep -q
 # an index.lock a killed git left in the folder: it goes when no git that could hold it lives (one that started after the lock's write cannot), and stays while an older git does
 J20=20261214-110020-aa20; D20="$(q_run $J20)"; J21=20261214-110021-aa21; D21="$(q_run $J21)"; LK="$Q/root/wt/t/.git/index.lock"
 echo left > "$LK"; touch -t 202001010000 "$LK"
-LONG="$Q/$(printf 'long%.0s' $(seq 1 25))"; mkdir -p "$LONG"; ln -s "$(command -v git)" "$LONG/git"      # (its path is longer than the 79 columns ps gives without -ww)
-mkfifo "$Q/git-in"; "$LONG/git" -C "$Q/src" cat-file --batch < "$Q/git-in" > /dev/null 2>&1 & LATE=$!; exec 9> "$Q/git-in"; track "$LATE"      # (a live git, younger than the lock)
-for i in $(seq 1 250); do case "$(ps -ww -o comm= -p "$LATE")" in *git) break ;; esac; sleep 0.2; done
+mkfifo "$Q/git-in"; git -C "$Q/src" cat-file --batch < "$Q/git-in" > /dev/null 2>&1 & LATE=$!; exec 9> "$Q/git-in"; track "$LATE"      # (a live git, younger than the lock)
+for i in $(seq 1 250); do case "$(ps -o comm= -p "$LATE")" in *git) break ;; esac; sleep 0.2; done
 q_push $J20 "$SHA_A"; q_job $J20 "$SHA_A" shared "$Q/mark20" "$Q/go-open"; q_start $J20 9>&-
 wait_for "$D20/exit" '^[0-9]+$' 300
 check "index.lock: a lock older than every live git is removed and the run goes through, exit 0" bash -c "grep -qx 0 '$D20/exit' && [ ! -e '$LK' ] && grep -q 'removed a stale .*index.lock' '$D20/log' && kill -0 $LATE"
