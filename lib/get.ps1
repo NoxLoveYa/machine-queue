@@ -128,7 +128,7 @@ function Invoke-GetMain([string[]]$a = @()) {
     if ($run -and $run -notmatch '^[A-Za-z0-9-]{1,64}$') { Write-Host "mq get: '$run' is not a run id"; return 1 }
     # (the local folder is the caller's: relative to where the command was started, not to the worktree's top)
     $dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($words[1])
-    $top = "$(git rev-parse --show-toplevel 2>$null)"
+    try { $top = "$(git rev-parse --show-toplevel 2>$null)" } catch { $top = '' }      # (under 'Stop' git's "fatal: not a git repository" throws)
     if (-not $top) { Write-Host 'mq get: not inside a git worktree'; return 1 }
     $worktree = Get-WorktreeKey $top
     $setup = Get-MqSetup -Dir $top -ProjectDefaults

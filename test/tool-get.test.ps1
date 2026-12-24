@@ -143,6 +143,9 @@ Assert-Equal (Invoke-Get @('out dir/sub/b c.txt', $dest, '-Run', $run1)).Code 0 
 Assert-Equal (Invoke-Get @('out dir/sub/b c.txt', $dest, '-Run', $run1)).Code 0 'get: a file is replaced'
 Assert-True (-not (Get-ChildItem $dest -Force -Filter '.mq-get-*')) 'get: no temporary file is left'
 Assert-Match (Invoke-Get @('..\secret', $dest)).Text 'not a path inside' 'get: .. is refused'
+Set-Location $work
+Assert-Match (Invoke-Get @('out dir', $dest)).Text 'not inside a git worktree' 'get: outside a git worktree says so, not git''s own fatal line'
+Set-Location $repo
 Assert-Match (Invoke-Get @('C:\Windows\win.ini', $dest)).Text 'absolute path' 'get: an absolute path is refused'
 Assert-Match (Invoke-Get @('no such file', $dest)).Text 'is not in the build folder' 'get: a missing file'
 Assert-Match (Invoke-Get @('out dir', $dest, '-Run', '20000101-000000-0000')).Text 'is not on builder' 'get: a run that is not there'

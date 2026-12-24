@@ -167,6 +167,15 @@ try {
     # (the 3000 blobs above are unreachable: packed away and pruned now, so that no later push finds repo.git over git's own auto-gc threshold)
     & { $ErrorActionPreference = 'Continue'; git --git-dir $gcGit config --unset gc.auto *> $null; git --git-dir $gcGit gc --prune=now --quiet *> $null }
 
+    # 13c. A taskkill that writes to stderr (the process is gone, a child cannot be ended) under the agent's 'Stop' must not skip the Kill after it. The function stands for taskkill.exe; the
+    # git call hangs in a ping of this suite's own size (30 echoes: it ends by itself too).
+    $tkFn = $agentAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-GitBounded' }, $true) | ForEach-Object { $_.Extent.Text }
+    . ([scriptblock]::Create($tkFn))
+    function taskkill.exe { cmd.exe /c 'echo ERROR: test 1>&2' }
+    try { $tkCode = try { Invoke-GitBounded @('-c', "alias.hang=!ping -n 30 -l $mk10 127.0.0.1", 'hang') '' 2000 } catch { "threw: $($_.Exception.Message)" } }
+    finally { Remove-Item Function:\taskkill.exe; Get-Pings "$mk10" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }
+    Check "git timeout (13c): a taskkill that writes to stderr does not throw: the git is ended and -1 comes back (got '$tkCode')" ($tkCode -eq -1)
+
     # 13b. A UTF-8 console input encoding (chcp 65001, a hosted CI runner's console) gives a redirected stdin a BOM unless the start is plain (Start-ProcessPlainStdin; the agent's Invoke-GitBounded
     # does the same inline). The encoding of THIS process's console is forced to UTF-8 here, so a regression shows on a normal console (437, 850, 1252) and not on CI only; it is put back in the finally.
     Add-Type -Namespace MqTest -Name Cp -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint GetConsoleCP();'

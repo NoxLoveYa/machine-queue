@@ -10,6 +10,7 @@
 #   $HeavyMatch, $HeavyIgnore       the machine's `Heavy` keys: regular expressions (case-insensitive) on a process's command line.
 #   $HeavyStateGlob, $HeavyName     a process that matches $HeavyMatch and not $HeavyIgnore is a heavy job; the probe says `heavy=<$HeavyName, default yes>`.
 #   $RunId, $Offset, $Why, $RunnerB64, $JobB64, ...: the action's own arguments. $Test*: test hooks, never set in production.
+# No native call here redirects stderr (2>&1, 2>$null): under 'Stop' PowerShell 5.1 then throws at the first stderr line, past the kill or cleanup that follows.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 # The time this call has run: a Stopwatch (monotonic), not the wall clock minus the process's start time (a step of the machine's clock would lengthen or shorten every bound of this call).
@@ -249,7 +250,7 @@ function Invoke-GitBounded([string[]]$a, [string]$text, [int]$ms) {
     if ($text) { $bytes = $u.GetBytes($text); $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length) }
     $p.StandardInput.Close()
     if ($p.WaitForExit($ms)) { return $p.ExitCode }
-    & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null      # the git and what it started (a hook)
+    & taskkill.exe /T /F /PID $p.Id | Out-Null      # the git and what it started (a hook)
     try { $p.Kill() } catch { }
     -1
 }
@@ -292,7 +293,7 @@ function Remove-Refs([string[]]$names) {
                 if ((Invoke-GitBounded @('--git-dir', $gd, 'update-ref', '-d', $n) '' $ms) -eq -1) { $script:RefHung = $true; break }
             }
         }
-        $left = @(& git --git-dir $gd for-each-ref '--format=%(refname)' $under 2>$null)
+        $left = @(& git --git-dir $gd for-each-ref '--format=%(refname)' $under)
         return @($names | Where-Object { $left -notcontains $_ }).Count
     } catch { 0 }
 }
@@ -300,7 +301,7 @@ function Remove-Refs([string[]]$names) {
 function Remove-RunRefsOf([string]$id) {
     try {
         if (-not (Test-Path "$Root\repo.git\HEAD")) { return }
-        [void](Remove-Refs @(& git --git-dir "$Root\repo.git" for-each-ref '--format=%(refname)' "refs/heads/wip-run/$id" "refs/heads/wipsub-run/$id" 2>$null | Where-Object { $_ }))
+        [void](Remove-Refs @(& git --git-dir "$Root\repo.git" for-each-ref '--format=%(refname)' "refs/heads/wip-run/$id" "refs/heads/wipsub-run/$id" | Where-Object { $_ }))
     } catch { }
 }
 # The refs a run pushed to repo.git (wip-run/<run id>, wipsub-run/<run id>/<key>) are deleted by its runner once it has checked out. The ones that stay are those of a run that died or
@@ -312,7 +313,7 @@ function Remove-OldRunRefs([bool]$apply, [int]$maxAgeHours = 24) {
     try {
         if (-not (Test-Path "$gd\HEAD")) { return 0 }
         $cut = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $maxAgeHours * 3600
-        foreach ($l in @(& git --git-dir $gd for-each-ref '--format=%(refname) %(committerdate:unix)' refs/heads/wip-run refs/heads/wipsub-run refs/heads/wip refs/heads/wipsub 2>$null)) {
+        foreach ($l in @(& git --git-dir $gd for-each-ref '--format=%(refname) %(committerdate:unix)' refs/heads/wip-run refs/heads/wipsub-run refs/heads/wip refs/heads/wipsub)) {
             if ("$l" -notmatch '^(refs/heads/\S+) (\d+)$' -or [long]$Matches[2] -gt $cut) { continue }
             $old += $Matches[1]
         }
@@ -330,7 +331,7 @@ function Remove-OrphanBaseRefs([bool]$apply, [string[]]$keepNames = @()) {
         $have = @{}
         foreach ($n in @($keepNames | Where-Object { $_ })) { $have[(Get-SubKey $n)] = 1; $have[(Get-SubKey ($n -replace '@\d+$', ''))] = 1 }
         foreach ($d in Get-ChildItem "$Root\wt" -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.trash-*' }) { $have[(Get-SubKey $d.Name)] = 1; $have[(Get-SubKey ($d.Name -replace '@\d+$', ''))] = 1 }
-        foreach ($l in @(& git --git-dir $gd for-each-ref '--format=%(refname)' refs/mq-base 2>$null)) {
+        foreach ($l in @(& git --git-dir $gd for-each-ref '--format=%(refname)' refs/mq-base)) {
             if ("$l" -notmatch '^refs/mq-base/([0-9a-f]{16})') { continue }
             if (-not $have.ContainsKey($Matches[1])) { $orphans += "$l" }
         }
@@ -363,7 +364,7 @@ function Remove-Worktree([string]$name) {
     try { [IO.Directory]::Move("$Root\wt\$name", $trash); $moved = $true } catch { }
     if ((Read-Small "$lock\pid") -eq $me) { Remove-Item -Recurse -Force $lock -ErrorAction SilentlyContinue }
     if (-not $moved) { return 'failed' }
-    & cmd.exe /c rd /s /q "`"$trash`"" 2>&1 | Out-Null
+    & cmd.exe /c rd /s /q "`"$trash`"" | Out-Null
     'deleted'
 }
 
@@ -422,7 +423,7 @@ switch ($Action) {
         if (-not (Test-Path "$Root\repo.git\HEAD")) { git init --bare -q "$Root\repo.git" }
         # A push never runs its own `gc --auto` (unbounded, normal priority, inside the controller's push): the prune's gc is the one, bounded and at BelowNormal (idempotent).
         # (set only when it is not yet: a rewrite of `config` on every prepare is load for nothing)
-        try { if ("$(git --git-dir "$Root\repo.git" config --get receive.autogc 2>$null)".Trim() -ne 'false') { git --git-dir "$Root\repo.git" config receive.autogc false 2>$null } } catch { }
+        try { if ("$(git --git-dir "$Root\repo.git" config --get receive.autogc)".Trim() -ne 'false') { git --git-dir "$Root\repo.git" config receive.autogc false } } catch { }
         # A run folder with no `exit` whose runner is gone (the machine restarted, the runner was killed) and whose heartbeat is older than twice its poll limit is closed here:
         # exit 3, infrastructure. Otherwise it stays for ever, is counted by every probe and is never pruned. A runner that lives, or that cannot be told apart (`unknown`), is left alone.
         foreach ($dd in @(Get-ChildItem "$Root\run" -Directory -ErrorAction SilentlyContinue)) {
@@ -756,7 +757,7 @@ switch ($Action) {
             if ($d.Name -notlike '*.stale.*' -and (Test-Alive (Read-Small "$($d.FullName)\pid"))) { $locked += $d.Name }
         }
         $oldRefs = Remove-OldRunRefs ([int]$Apply -eq 1)
-        if ([int]$Apply -eq 1) { foreach ($d in Get-ChildItem "$Root\wt" -Directory -Force -Filter '.trash-*' -ErrorAction SilentlyContinue) { & cmd.exe /c rd /s /q "`"$($d.FullName)`"" 2>&1 | Out-Null } }
+        if ([int]$Apply -eq 1) { foreach ($d in Get-ChildItem "$Root\wt" -Directory -Force -Filter '.trash-*' -ErrorAction SilentlyContinue) { & cmd.exe /c rd /s /q "`"$($d.FullName)`"" | Out-Null } }
         $rows = @(foreach ($d in Get-ChildItem "$Root\wt" -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.trash-*' }) {
             $mb = [long]((Get-TreeBytes $d.FullName) / 1MB)
             $idx = "$($d.FullName)\.git\index"
@@ -830,7 +831,7 @@ switch ($Action) {
         # The toolchain, only when the project names one ($Channel): `rustc=` is the commit hash of `rustc +<toolchain> -Vv`, empty when it does not
         # resolve here. No toolchain named = no line, and nothing for the controller to compare.
         if ($Channel) {
-            $rc = ''; try { $rc = (& rustc "+$Channel" -Vv 2>$null | Where-Object { $_ -like 'commit-hash:*' }) -replace 'commit-hash:\s*', '' } catch { }
+            $rc = ''; try { $rc = (& rustc "+$Channel" -Vv | Where-Object { $_ -like 'commit-hash:*' }) -replace 'commit-hash:\s*', '' } catch { }
             Out-Line "rustc=$rc"
         }
         # `msvc=`: the Visual C++ build tools are installed; only when the controller asks ($ProbeMsvc).

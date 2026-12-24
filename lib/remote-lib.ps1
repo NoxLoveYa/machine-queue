@@ -391,7 +391,7 @@ function Get-WatchdogText($m, [int]$sec) {
 # One call to a machine: the agent script on stdin, the answer on stdout. Code 255 = SSH failed or timed out. Lines the agent starts with
 # `<prefix>-cleanup:` (the leftovers it stopped) are shown.
 function Invoke-Agent($m, [string]$action, [System.Collections.IDictionary]$vars = @{}, [int]$timeoutSec = 60) {
-    # test hook (test/remote-local.test.ps1): MQ_TEST_NET_DOWN_ACTIONS = actions (`start`, or `start@<machine>`, comma apart) that answer 255 without reaching the worker, what a dead link does to one call
+    # test hook (test/remote-local-lease.test.ps1): MQ_TEST_NET_DOWN_ACTIONS = actions (`start`, or `start@<machine>`, comma apart) that answer 255 without reaching the worker, what a dead link does to one call
     if ($env:MQ_TEST_NET_DOWN_ACTIONS -and @($env:MQ_TEST_NET_DOWN_ACTIONS -split ',' | Where-Object { $_ -eq $action -or $_ -eq "$action@$($m.Name)" }).Count) { return [pscustomobject]@{ Code = 255; Out = ''; Err = 'test hook: the network is down for this action'; Secs = 0; Bytes = 0 } }
     $r = Invoke-RemoteText $m (Get-AgentScript $m $action $vars) $timeoutSec $true
     foreach ($l in ($r.Out -split "`r?`n" | Where-Object { $_ -like "$(Get-RemotePrefix)-cleanup:*" })) { Write-Host "remote: $($m.Name): $l" }
@@ -488,7 +488,7 @@ function Invoke-BoundedProcess([string]$file, [string[]]$arguments, [int]$timeou
     $timedOut = $false
     if (-not $p.WaitForExit($timeoutSec * 1000)) {
         $timedOut = $true
-        try { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null } catch { }
+        try { & taskkill.exe /PID $p.Id /T /F | Out-Null } catch { }      # (no 2>&1: for a caller under 'Stop' the first stderr line would throw out of taskkill's pipeline)
         try { $p.Kill() } catch { }
         [void]$p.WaitForExit(15000)
     } else { $p.WaitForExit() }
@@ -697,6 +697,7 @@ function Get-ProbeVars($m, [string]$toolchain = '', [string]$items = '') {
 # `rustc +<toolchain> -Vv`: the probe's `rustc=` line on a worker, this function on the controller. '' = none named, or it does not resolve here.
 function Get-ControllerToolchainId([string]$Toolchain) {
     if (-not $Toolchain) { return '' }
+    $ErrorActionPreference = 'Continue'      # (a rustup warning on stderr is not a failure: `mq machine` calls this under 'Stop')
     try { "$((& rustc "+$Toolchain" -Vv 2>$null | Where-Object { $_ -like 'commit-hash:*' }) -replace 'commit-hash:\s*', '')".Trim() } catch { '' }
 }
 # Why a probed machine may not take a job of this project, or $null when it may. $Toolchain is the project's `Toolchain` ('' = none named: $null

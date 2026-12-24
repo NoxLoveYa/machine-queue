@@ -58,10 +58,14 @@ try {
     Set-Content "$root\wt\half\a.txt" 'a'; Set-Content "$root\wt\half\b.txt" 'b'; Set-Content "$root\wt\.trash-left\c.txt" 'c'
     [IO.File]::WriteAllText("$root\wt\half\.mq-owner", "repo=$repoId`npath=c:\no\such\worktree`nclone=$cloneDir`nname=half`n")
     $openFile = [IO.File]::Open("$root\wt\half\a.txt", 'Open', 'Read', 'Read')
+    # (rd writes to stderr for a file that is open: under the agent's 'Stop' that ended the whole prune)
+    New-Item -ItemType Directory -Force "$root\wt\.trash-held" | Out-Null; Set-Content "$root\wt\.trash-held\h.txt" 'h'
+    $openTrash = [IO.File]::Open("$root\wt\.trash-held\h.txt", 'Open', 'Read', 'Read')
     $pr1 = (Invoke-Agent $m 'prune' (Get-PruneVars 1) 120).Out
+    Check 'prune trash: a leftover .trash-* that cannot be deleted does not end the prune (it stays, the prune ends RC-OK)' ((Test-Path "$root\wt\.trash-held\h.txt") -and $pr1 -match 'RC-OK pruned')
     Check 'prune rename: a folder with an open file inside is skipped whole (no half-deleted folder: both files stay)' ((Test-Path "$root\wt\half\a.txt") -and (Test-Path "$root\wt\half\b.txt") -and (Get-WtLine $pr1 'half') -match '\|stale\|0$')
     Check 'prune trash: a leftover .trash-* folder is removed and never listed as a worktree' (-not (Test-Path "$root\wt\.trash-left") -and $pr1 -notmatch 'trash')
-    $openFile.Dispose()
+    $openFile.Dispose(); $openTrash.Dispose()
     $pr2 = (Invoke-Agent $m 'prune' (Get-PruneVars 1) 120).Out
     Check 'prune rename: once nothing is open the folder goes, and no trash is left' (-not (Test-Path "$root\wt\half") -and (Get-WtLine $pr2 'half') -match '\|stale\|1$' -and @(Get-ChildItem "$root\wt" -Force -Filter '.trash-*' -ErrorAction SilentlyContinue).Count -eq 0)
 
