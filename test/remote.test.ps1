@@ -505,7 +505,8 @@ foreach ($m in $a, $b) {
 }
 $big = Get-AgentScript $a 'start' ([ordered]@{ RunId = 'r1'; JobB64 = ([Convert]::ToBase64String((New-Object byte[] 3000))); RunnerB64 = ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-RunnerText $a)))) })
 Check 'the start script (runner included) is far over cmd.exe 8191, so stdin, not the command line, carries it' ($big.Length -gt 8191 -and $rc.Length -lt 3000)
-foreach ($f in 'lib\remote-main.ps1', 'lib\remote-lib.ps1', 'lib\job-limits.ps1', 'test\remote.test.ps1', 'test\remote-local.test.ps1', 'test\compat.test.ps1') {
+$localSuites = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'remote-local*.ps1' | ForEach-Object { "test\$($_.Name)" })
+foreach ($f in @('lib\remote-main.ps1', 'lib\remote-lib.ps1', 'lib\job-limits.ps1', 'test\remote.test.ps1', 'test\compat.test.ps1') + $localSuites) {
     Check "parses: $f" (Test-PsSyntax ([IO.File]::ReadAllText((Join-Path $repo $f))))
 }
 if ($bash) { foreach ($f in 'remote\agent.sh', 'remote\runner.sh', 'remote\watchdog.sh') { Check "parses (bash -n): $f" ((Invoke-Bash @('-n', ((Join-Path $repo $f).Replace('\', '/')))).Code -eq 0) } }
