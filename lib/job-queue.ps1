@@ -315,6 +315,25 @@ function Request-MachineStopNow([string]$dir, [string]$machine, [string]$reason,
     $out
 }
 
+# A ticket carries its class as its own project's ranking defines it (`Def`): another project on the same jobs folder may give the name another meaning, or none.
+function Get-TicketDefinition([string]$class, $Ranking) { @{ Class = $Ranking.Classes[$class]; Needs = $(if ($Ranking.Needs) { $Ranking.Needs[$class] }) } }
+function ConvertTo-Table($v) {
+    if ($v -is [Management.Automation.PSCustomObject]) { $h = @{}; foreach ($p in $v.PSObject.Properties) { $h[$p.Name] = ConvertTo-Table $p.Value }; return $h }
+    if ($v -is [array]) { return , @($v | ForEach-Object { ConvertTo-Table $_ }) }
+    $v
+}
+# The ranking a ticket is judged by: $Ranking, with the ticket's own class table and need where they differ (a reader with its own definition would keep a slot for a job
+# its owner never places there, or never honour the hold of an old one). Get-Assignments and the wait loop use it.
+function Get-TicketRanking($t, $Ranking) {
+    $def = Get-Field $t 'Def'
+    if (-not $def) { return $Ranking }
+    $class = "$($t.Class)"
+    if ((Format-SignatureValue (Get-TicketDefinition $class $Ranking)) -ceq (Format-SignatureValue $def)) { return $Ranking }
+    $r = $Ranking.Clone(); $r.Classes = @{} + $Ranking.Classes; $r.Needs = @{} + $Ranking.Needs
+    $r.Classes[$class] = ConvertTo-Table $def.Class
+    if ($def.Needs) { $r.Needs[$class] = ConvertTo-Table $def.Needs } else { $r.Needs.Remove($class) }
+    $r
+}
 # ---- tickets ----
 function New-TicketId { (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmssfff') + '-' + $PID + '-' + (-join ((1..3) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })) }
 function New-Ticket([string]$dir, [hashtable]$f) {
@@ -325,6 +344,7 @@ function New-Ticket([string]$dir, [hashtable]$f) {
     }
     # the learning key (Get-TicketNeedKeys), worked out once here so every dispatcher that reads the ticket looks the same history up; none (no key, an older caller): a reader works it out
     if ($f.NeedKey) { $t['NeedKey'] = $f.NeedKey }
+    if ($f.Def) { $t['Def'] = $f.Def }      # (Get-TicketRanking: how a process of another project reads the ticket's class)
     # the toolchain the ticket's dispatcher compares (its controller's id), or the no-rule marker (Get-NoToolchainMarker): every dispatcher that reads the ticket skips a machine whose
     # toolchain differs (Get-TicketToolchainRefusal). A ticket without the field is an older queue version's: no toolchain check per ticket.
     if ($f.ContainsKey('Toolchain')) { $t['Toolchain'] = "$($f.Toolchain)" }
@@ -338,7 +358,7 @@ function New-Ticket([string]$dir, [hashtable]$f) {
         $t['Exclusive'] = $true; $t['FirstChoice'] = "$($f.FirstChoice)"
         if ($f.ContainsKey('HoldOrder') -and @($f.HoldOrder | Where-Object { $_ }).Count) { $t['HoldOrder'] = @($f.HoldOrder | Where-Object { $_ } | ForEach-Object { "$_" }) }
     }
-    Write-AtomicText (Join-Path $dir "queue\$($t.Id).json") ($t | ConvertTo-Json -Compress)
+    Write-AtomicText (Join-Path $dir "queue\$($t.Id).json") ($t | ConvertTo-Json -Compress -Depth 8)
     [pscustomobject]$t
 }
 # The needs store for this poll, where Get-TicketNeed reads it (Ranking.NeedStore; Read-NeedStore caches it by its write time, so a poll costs a stat): $null with
@@ -348,7 +368,7 @@ function Set-RankingNeedStore($Ranking, [string]$dir) {
     if ((Get-LearnConfig $Ranking).Enabled -and (Test-Path -LiteralPath 'function:Read-NeedStore')) { try { $s = Read-NeedStore $dir } catch { $s = $null } }
     $Ranking['NeedStore'] = $s
 }
-function Save-Ticket([string]$dir, $t) { Write-AtomicText (Join-Path $dir "queue\$($t.Id).json") ($t | ConvertTo-Json -Compress) }
+function Save-Ticket([string]$dir, $t) { Write-AtomicText (Join-Path $dir "queue\$($t.Id).json") ($t | ConvertTo-Json -Compress -Depth 8) }
 function Remove-Ticket([string]$dir, $t) { Remove-Item -Force (Join-Path $dir "queue\$($t.Id).json") -ErrorAction SilentlyContinue }
 # Live tickets; a ticket whose process is gone is deleted (the waiter was killed), and so is a file that is no ticket (torn or corrupt) once it is 10 minutes old (its
 # waiter, if it lives, wrote it again long before: Invoke-JobQueue checks its own ticket every round). A ticket whose process lives but whose start cannot be read is kept
@@ -1113,6 +1133,7 @@ function Invoke-JobQueue([hashtable]$c) {
         $never = @(); try { $never = @(Get-ClassRefusedMachines "$($c.Class)" $c.Ranking $(if (@($c.Machines).Count) { @($c.Machines) } elseif ($c.MachinesNow) { @(& $c.MachinesNow (& $c.Now) $false) } else { @() }) $dir "$($c.Toolchain)" "$($c.Channel)") } catch { $never = @() }
         $tf['Exclusive'] = $true; $tf['FirstChoice'] = Get-ClassFirstChoice "$($c.Class)" $c.Ranking @($c.Pinned) $never; $tf['HoldOrder'] = @(Get-ClassHoldOrder "$($c.Class)" $c.Ranking @($c.Pinned) $never)
     }
+    if ($c.Ranking.Classes["$($c.Class)"]) { $tf['Def'] = Get-TicketDefinition "$($c.Class)" $c.Ranking }
     $ticket = New-Ticket $dir $tf
     # every duration inside this process is a Stopwatch (monotonic: a step of the clock, an hour at the daylight-saving change, moves none of them); $c.Now is only the wall
     # clock the placement reads (maintenance windows, a busy flag's end)
@@ -1176,10 +1197,11 @@ function Invoke-JobQueue([hashtable]$c) {
             $tickets = @($tickets | Where-Object { -not $_.Running })    # a ticket that holds a lease is not waiting for a machine
             foreach ($t in $tickets) {
                 $pin = Get-TicketPinned $t
-                foreach ($n in (Get-CapableMachines $t.Class $usableNames $c.Ranking @($t.Exclude) "$($t.Only)" $pin)) { $want[$n] = $true }
+                $tr = Get-TicketRanking $t $c.Ranking
+                foreach ($n in (Get-CapableMachines $t.Class $usableNames $tr @($t.Exclude) "$($t.Only)" $pin)) { $want[$n] = $true }
                 # a machine that dropped the job is still probed: the class's Fallback (the dispatcher) may take it only when that machine is offline, and
                 # a machine with no state counts as alive for ever
-                if (-not "$($t.Only)") { foreach ($n in (Get-CapableMachines $t.Class $usableNames $c.Ranking @() '' $pin)) { if (-not (Test-FallbackEntry $t.Class $n $c.Ranking)) { $want[$n] = $true } } }
+                if (-not "$($t.Only)") { foreach ($n in (Get-CapableMachines $t.Class $usableNames $tr @() '' $pin)) { if (-not (Test-FallbackEntry $t.Class $n $tr)) { $want[$n] = $true } } }
             }
             # the measured run time per class and machine (the job journal's medians; the ranking's `Run` where there is none): the wait estimate of a split reads it, and so does the room
             # (a first-run job shrinks only after 0.8 x its class's median run)
@@ -1226,7 +1248,7 @@ function Invoke-JobQueue([hashtable]$c) {
                 $mstate = [pscustomobject]@{ Name = $m.Name; Free = $fs.Free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $reach; Worktrees = @(Get-SharedWorktrees $held $m.Name $c.Ranking); Machine = $m; Room = $room; DispatcherHold = ''; Leases = @($held); Jumps = (Read-Jumps $dir $m.Name) }
                 # what an Overflow entry reads: why a machine is not free, and this controller's load (measured only while some waiting job could overflow to it)
                 if (-not $fs.Free) { $mstate | Add-Member -NotePropertyName NotFree -NotePropertyValue "$($fs.Reason)" }
-                if ($m.Name -eq $dn -and @($tickets | Where-Object { Test-OverflowEntry "$($_.Class)" $dn $c.Ranking }).Count) { $mstate | Add-Member -NotePropertyName Load -NotePropertyValue (Get-ControllerLoad) }
+                if ($m.Name -eq $dn -and @($tickets | Where-Object { Test-OverflowEntry "$($_.Class)" $dn (Get-TicketRanking $_ $c.Ranking) }).Count) { $mstate | Add-Member -NotePropertyName Load -NotePropertyValue (Get-ControllerLoad) }
                 # (the dispatcher is this controller, whatever the probe says; an unreachable machine has no toolchain to compare)
                 if ($probe.Ok -and -not (Test-NoResourceModel $m)) {
                     $mstate | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($probe.Rustc)"

@@ -17,6 +17,8 @@ What a command is classed by, what the ranking file holds, and the smallest rank
   a second when each worked out the whole assignment each second, 40 about 4.7 cores with `-StopAfter` per process; the shared round costs one assignment per signature change.
 - The **dispatcher** is this controller as a machine (`Dispatcher` in the project config: `Name`, `Penalty`, `SplitWaitMinutes`, `Wrapper`, `Required`). It has no
   resource model: one job at a time, run through the `self` transport.
+- **Several projects** can share a jobs folder and its workers. A ticket carries its class as its own project's ranking defines it (`Def`: the class table and its `Needs` entry), and every process judges that ticket by
+  it (`Get-TicketRanking`): where it may run, what it reserves and when it holds a machine, even if the reader's ranking gives the name another meaning or none. The rest of a ranking (timing knobs, `Jobs`, `Free`) stays the reader's own.
 
 ## The class of a command
 

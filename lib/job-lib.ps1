@@ -1717,7 +1717,8 @@ function Test-JobBesideHolder($need, $room, $holder, $m, $Ranking) {
     if (-not $room -or -not $holder) { return $false }
     if ((Get-Field $holder 'Exclusive') -eq $true) { return $false }      # (a hold carried in its ticket is an exclusive class's, whatever this ranking says of the class)
     $ht = Get-Field $holder 'Ticket'
-    $hn = if ($ht) { Get-TicketNeed $ht $m $Ranking $room.Capacity } else { Get-JobNeed "$(Get-Field $holder 'Class')" $m $Ranking $room.Capacity }
+    $hr = Get-Field $holder 'Ranking'; if (-not $hr) { $hr = $Ranking }      # (the holder's own class table)
+    $hn = if ($ht) { Get-TicketNeed $ht $m $hr $room.Capacity } else { Get-JobNeed "$(Get-Field $holder 'Class')" $m $hr $room.Capacity }
     if (Test-NeedTakesWholeMachine $hn $room) { return $false }
     $left = @{} + $room
     $left.Jobs = [int]$room.Jobs + 1
@@ -2104,16 +2105,20 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
         $rest = @($old + @($rest | Where-Object { -not (& $isOld $_) }))
     }
     $out = @{}; $holds = @{}; $whys = @{}; $jumped = @{}
+    $rankOf = @{}      # (per ticket: Get-TicketRanking, another project's ticket is judged by its own class table)
     $waitingAhead = @()      # the tickets before this one that got no machine: the queue the wait estimate counts
     $stopNext = $false
     foreach ($o in ($first + $rest)) {
         if ($stopNext) { break }      # (the ticket the caller asked for was decided in the last turn)
         $t = $o.Ticket
+        $rank = if ($t.PSObject.Properties['Def']) { Get-TicketRanking $t $Ranking } else { $Ranking }
+        $rankOf["$($t.Id)"] = $rank
+        $own = [object]::ReferenceEquals($rank, $Ranking)      # (the memory refusals are cached per class and machine: only for the reader's own definition)
         if ($StopAfter -and "$($t.Id)" -eq $StopAfter) { $stopNext = $true }
         $w = @{}
         # the machines this ticket may not use for its toolchain are not free for it (a copy of their state: the round's own is shared by the other tickets)
         # ... nor a machine whose memory could never hold the ticket's class (an empty machine has less room than the class needs: Get-MemoryRefusal), for good like a toolchain that differs
-        $skip = @{}; foreach ($ss in $copy) { $why0 = Get-TicketToolchainRefusal $t $ss; if (-not $why0) { $why0 = Get-TicketMemoryRefusal $t $ss $Ranking $memRefused }; if ($why0) { $skip[$ss.Name] = $why0 } }
+        $skip = @{}; foreach ($ss in $copy) { $why0 = Get-TicketToolchainRefusal $t $ss; if (-not $why0) { $why0 = Get-TicketMemoryRefusal $t $ss $rank $(if ($own) { $memRefused }) }; if ($why0) { $skip[$ss.Name] = $why0 } }
         $view = $copy
         # A machine the ticket's toolchain refuses for good (missing, or differs: the id does not change by itself) is gone for this ticket as the placement names have it (Get-PlacementNames drops
         # a machine blocked for good by the probe), so the class's Fallback and Split dispatcher entries take over at once: not unreachable for the machine's other tickets, only for this one.
@@ -2129,10 +2134,10 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
                 if ($skip.ContainsKey("$mn")) { continue }
                 $ms = $copy | Where-Object { $_.Name -eq $mn } | Select-Object -First 1
                 if (-not $ms) { continue }
-                $ahead = @($waitingAhead | Where-Object { Test-TicketLeansOn $_ $mn $copy $Ranking $fcOf["$($_.Id)"] $nowT $memRefused })
-                $sec = Get-MachineWaitSeconds $t $ms $ahead $Ranking $Durations $now $round
+                $ahead = @($waitingAhead | Where-Object { $ar = $rankOf["$($_.Id)"]; Test-TicketLeansOn $_ $mn $copy $ar $fcOf["$($_.Id)"] $nowT $(if ([object]::ReferenceEquals($ar, $Ranking)) { $memRefused }) })
+                $sec = Get-MachineWaitSeconds $t $ms $ahead $rank $Durations $now $round
                 # the worktree's shared folder is taken there: the job also waits for that run (only an Overflow entry asks then; Test-SplitOpen waits without an estimate)
-                if (Test-WorktreeTaken "$($t.Class)" $mn "$($t.Worktree)" $ms.Worktrees $Ranking) {
+                if (Test-WorktreeTaken "$($t.Class)" $mn "$($t.Worktree)" $ms.Worktrees $rank) {
                     foreach ($l in @($ms.Leases | Where-Object { "$(Get-Field $_ 'worktree')" -eq "$($t.Worktree)" })) {
                         $adm = ConvertTo-OptionalTicks (Get-Field $l 'admitted'); $ll = ConvertTo-BoundedNumber (Get-Field $l 'limit') 0 1e9
                         $left = Get-RemainingSeconds (Get-RunStats "$(Get-Field $l 'class')" $mn $Ranking $Durations) $(if ($adm -gt 0) { [Math]::Max(0.0, ($nowT - $adm) / 1e7) } else { 0.0 }) $(if ($null -ne $ll) { [double]$ll } else { 0.0 })
@@ -2142,7 +2147,7 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
                 # a machine the job cannot fit even empty (a load that is not ours holds the memory) gives no estimate: that load passes, the job waits for it
                 # (except a machine a gate of its own load shuts and none of our jobs is on: nothing of ours can end that, so it is an unbounded wait, not "the load will pass")
                 if ([double]::IsInfinity($sec)) {
-                    if ($null -eq $bestW -and $ms.Room -and (Test-NeedHeldByForeignLoad (Get-TicketNeed $t $ms.Machine $Ranking $ms.Room.Capacity) $ms.Room @($ms.Leases).Count)) { $bestW = @{ Machine = $mn; Seconds = [double]::PositiveInfinity } }
+                    if ($null -eq $bestW -and $ms.Room -and (Test-NeedHeldByForeignLoad (Get-TicketNeed $t $ms.Machine $rank $ms.Room.Capacity) $ms.Room @($ms.Leases).Count)) { $bestW = @{ Machine = $mn; Seconds = [double]::PositiveInfinity } }
                     continue
                 }
                 if ($null -eq $bestW -or [double]::IsInfinity([double]$bestW.Seconds) -or $sec -lt $bestW.Seconds) { $bestW = @{ Machine = $mn; Seconds = $sec } }
@@ -2150,20 +2155,20 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
             if ($null -ne $EstCache) { $EstCache[$ck] = $bestW }
             $bestW
         }      # (no GetNewClosure: a closure cannot see the functions the script dot-sourced; it is called from Get-Placement, inside this function's dynamic scope)
-        $name = Get-Placement $t.Class $view $Ranking @($t.Exclude) "$($t.Worktree)" "$($t.Only)" $names $holds $w "$($t.Id)" (Get-TicketPinned $t) $est $Durations $t
+        $name = Get-Placement $t.Class $view $rank @($t.Exclude) "$($t.Worktree)" "$($t.Only)" $names $holds $w "$($t.Id)" (Get-TicketPinned $t) $est $Durations $t
         foreach ($sk in $skip.Keys) { if (-not "$($w[$sk])") { $w[$sk] = $skip[$sk] } }
         $whys["$($t.Id)"] = $w
-        if (-not $name) { $waitingAhead += $t; $fcOf["$($t.Id)"] = [string](Get-FirstChoice $t $view $Ranking $nowT) }
+        if (-not $name) { $waitingAhead += $t; $fcOf["$($t.Id)"] = [string](Get-FirstChoice $t $view $rank $nowT) }
         if ($name) {
             $s = $copy | Where-Object { $_.Name -eq $name }
             # a short job that went first on a machine held for a gate: the jump counts against the holder's budget (the next ticket of this round sees it)
             if ($w.ContainsKey('_jump')) { $jp = $w['_jump']; $jumped["$($t.Id)"] = $jp; if ($s.Jumps -isnot [Collections.IDictionary]) { $s.Jumps = @{} }; $s.Jumps["$($jp.Holder)"] = [double]$jp.Total }
             $s.FreeSlots--
             # the worktree's shared folder is taken by a shared class only: a per-run job has a folder of its own (Test-WorktreeTaken)
-            if ((Get-ClassCheckout "$($t.Class)" $s.Name $Ranking) -eq 'shared') { [void]$s.Worktrees.Add("$($t.Worktree)") }
+            if ((Get-ClassCheckout "$($t.Class)" $s.Name $rank) -eq 'shared') { [void]$s.Worktrees.Add("$($t.Worktree)") }
             [void]$s.Leases.Add([pscustomobject]@{ class = "$($t.Class)"; command = "$(Get-Field $t 'Command')"; admitted = $nowT; worktree = "$($t.Worktree)" })
             if ($s.Room) {
-                $need = Get-TicketNeed $t $s.Machine $Ranking $s.Room.Capacity
+                $need = Get-TicketNeed $t $s.Machine $rank $s.Room.Capacity
                 $s.Room.Jobs = [int]$s.Room.Jobs + 1
                 if ($s.Room.ContainsKey('Admitted') -and -not (Test-NeedKnown $need.From $need.Runs)) { $s.Room.Admitted = [int]$s.Room.Admitted + 1 }      # (one more lease of a size not yet known after the probe: AdmitPerProbe counts it in this round; a job of known size, history of 3 runs or more, does not)
                 if ($null -ne $s.Room.MemGb) { $s.Room.MemGb = [double]$s.Room.MemGb - [double]$need.MemGb }
@@ -2179,19 +2184,19 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
                 # a hold keeps the machine free for the ticket: only worth it when the ticket would fit with none of our jobs there; when what stops it is
                 # foreign use (a load on the machine that is not ours) a hold would only idle the machine
                 $could = $true
-                $carried = [bool](@(Get-TicketCarriedOrder $t $Ranking $nowT).Count)      # an exclusive ticket carries its hold (Get-TicketCarriedOrder): another project's ranking has no such class, and the hold must stand all the same
+                $carried = [bool](@(Get-TicketCarriedOrder $t $rank $nowT).Count)      # an exclusive ticket carries its hold (Get-TicketCarriedOrder): another project's ranking has no such class, and the hold must stand all the same
                 $fs = $copy | Where-Object { $_.Name -eq $fc } | Select-Object -First 1
                 if ($fs -and $fs.Room) {
                     # (a class or a machine this ranking has no entry for: the need is the ticket's own, the whole machine, whatever this ranking says of the class: a Default-sized need would let a hold stand against a heavy run)
-                    $tbl = $Ranking.Classes["$($t.Class)"]
-                    $need = $(if ($carried -and -not ($tbl -and $tbl.ContainsKey($fc))) { @{ MemGb = 0.0; Threads = 0; Grant = 0; Exclusive = $true; Whole = $true; From = 'class'; Runs = 0; Match = ''; Class = "$($t.Class)" } } else { Get-TicketNeed $t $fs.Machine $Ranking $fs.Room.Capacity })
+                    $tbl = $rank.Classes["$($t.Class)"]
+                    $need = $(if ($carried -and -not ($tbl -and $tbl.ContainsKey($fc))) { @{ MemGb = 0.0; Threads = 0; Grant = 0; Exclusive = $true; Whole = $true; From = 'class'; Runs = 0; Match = ''; Class = "$($t.Class)" } } else { Get-TicketNeed $t $fs.Machine $rank $fs.Room.Capacity })
                     $could = (Test-JobFits $need @{ Jobs = 0; Cap = $fs.Room.Cap; Exclusive = $false; Heavy = $fs.Room.Heavy; Orphans = $(if ($need.Exclusive) { 0 } else { $fs.Room.Orphans }); MemGb = $fs.Room.EmptyMemGb; EmptyMemGb = $fs.Room.EmptyMemGb; EmptyCommitGb = (Get-Field $fs.Room 'EmptyCommitGb'); LeasesNoLine = (Get-Field $fs.Room 'LeasesNoLine'); Capacity = $fs.Room.Capacity; Threads = $fs.Room.EmptyThreads }).Fits
                     # a gate of the machine's own load (CPU over CpuFullPct in two probes, memory pressure) with none of our leases there, or the back-off of an exclusive class's duty cycle: a hold would
                     # only idle the machine
                     if ($could -and (Test-NeedHeldByForeignLoad $need $fs.Room @($fs.Leases).Count)) { $could = $false }
                     if ($could -and $carried -and (Test-RoomMachineBackoff $fs.Room)) { $could = $false }
                 }
-                if ($could) { $holds[$fc] = @{ Id = "$($t.Id)"; Class = "$($t.Class)"; Ticket = $t; Exclusive = $carried } }
+                if ($could) { $holds[$fc] = @{ Id = "$($t.Id)"; Class = "$($t.Class)"; Ticket = $t; Exclusive = $carried; Ranking = $rank } }
             }
         }
     }
