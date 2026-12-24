@@ -33,6 +33,7 @@ machine's file or loses your comments.
 |---|---|
 | `Transport` | `ssh` (default), `local` (the controller runs it itself: tests and one-box use; warns) or `fake` (the self test) |
 | `Alias` | ssh only: a `Host` of `~/.ssh/config`, unique across machines. Address, user and key live there |
+| `SshPath` | ssh only: full path of the ssh program for every call and git push to this machine; `MQ_SSH` wins over it. Unset: `ssh` from `PATH`. A path that names no file is a configuration error ([a call that sends no script](#a-call-that-sends-no-script)) |
 | `Os` | `windows` or `macos` (required) |
 | `Root` | build root on the machine, absolute for its OS (`C:\mq`, `/opt/mq` or `~/mq`); required except for `fake`; no `..` |
 | `MaxJobs` | most jobs at once, 1 to 64. The memory and threads a job reserves decide below it |
@@ -51,6 +52,14 @@ machine's file or loses your comments.
 
 Numbers are numbers (`MemGb = 24`, not `'24'`). An unknown key is a warning, not an error (a guard against typos).
 `Get-MachineProjectKey $m 'app' 'Key'` returns `Project.app.Key`.
+
+### A call that sends no script
+
+`rc: no script on stdin within 30 s`, or a machine reported unreachable with it: the ssh built into Windows (OpenSSH_for_Windows 9.5p2)
+often stalls while it sends the script to a Windows worker. Set `SshPath` (or `MQ_SSH` for every machine) to Git for Windows' ssh,
+`C:\Program Files\Git\usr\bin\ssh.exe`. It stalls far less, not never. It reads the same `~/.ssh/config` and key files, but cannot use
+keys held only by the Windows `ssh-agent` service, which is why mq does not switch to it on its own. A scheduled task sees `MQ_SSH` only
+when it is a user or system variable; `SshPath` needs nothing of the sort.
 
 ### State
 
@@ -211,6 +220,7 @@ goes to a disabled machine at all (it is absent for placement, [scheduler.md](sc
 | Variable | Meaning |
 |---|---|
 | `MQ_MACHINES` | machines folder or legacy file |
+| `MQ_SSH` | full path of the ssh program for every machine; wins over a machine's `SshPath` |
 | `MQ_PROJECT_CONFIG` | project config file |
 | `MQ_JOBS_DIR` | jobs dir |
 | `MQ_CLI` | the command a project's wrapper offers in place of `mq job` (for example `scripts\job.ps1`); only the `-SelfTest` refusal text uses it |

@@ -404,7 +404,6 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
         # From here to the end the entry is closed on every way out (a Ctrl+C or a throw while it prepares, pushes or starts leaves "stopped", not "queued").
         try {
             # ---- 2. prepare, push, start: the first machine that takes the job ----
-            $env:GIT_SSH_COMMAND = 'ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8'
             $chosen = $null
             :machines foreach ($m in $machines) {
                 $r = Invoke-AgentRetry $m 'prepare' @{ Interactive = $(if ($Interactive -and $m.Os -eq 'windows') { 1 } else { 0 }) }
@@ -415,6 +414,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 # push and the start are made again, up to 4 times; a run id the caller gave (-RunId, the queue's lease) cannot be replaced.
                 for ($idTry = 1; $idTry -le 4; $idTry++) {
                 $pushed = $false
+                $env:GIT_SSH_COMMAND = Get-GitSshCommand $m
                 # SSH to a machine stalls now and then (a call in four or five): a push that stalls or fails is tried again (the same commit, the same ref: idempotent)
                 # before the machine counts as one that did not take the job.
                 for ($pushTry = 1; $pushTry -le 3 -and -not $pushed; $pushTry++) {

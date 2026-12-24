@@ -79,6 +79,7 @@ three lines stay in the file until `enable` or the next `disable`.
 | `ssh alias` | ssh cannot resolve the alias | add a `Host` entry to `~/.ssh/config` |
 | `ssh key` | `Permission denied (publickey)` | add the public key to `authorized_keys` of the account (Windows administrators: `administrators_authorized_keys`) |
 | `sshd` | refused, timed out, no route | start `sshd`, open the firewall |
+| `ssh` | the call sent no script (`no script on stdin`) | set `SshPath` or `MQ_SSH` ([config.md](config.md#a-call-that-sends-no-script)) |
 | `ssh` | any other failure of the call | `ssh -v <alias>`; the default shell must be PowerShell (Windows) or a POSIX shell with bash (macOS) |
 | `agent shell` | the probe answered no `host=` line | set the machine's default ssh shell |
 | `git` | `git --version` fails over ssh | install git where an ssh login finds it |

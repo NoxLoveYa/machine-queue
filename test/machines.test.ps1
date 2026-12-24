@@ -91,6 +91,9 @@ $rows = @(
     @{ S = @{ Env = 'x' }; Err = 'Env must be a hashtable' }
     @{ S = @{ Env = @{ A = 'x'; B = 2; C = $true } }; Ok = $true }
     @{ S = @{ PathAppend = @(1) }; Err = 'PathAppend must' }
+    @{ S = @{ SshPath = 'ssh' }; Err = 'SshPath must be the full path' }
+    @{ S = @{ SshPath = 1 }; Err = 'SshPath must be the full path' }
+    @{ S = @{ SshPath = 'C:\no\such\ssh.exe' }; Ok = $true }
     @{ S = @{ Heavy = @{ Match = '(' } }; Err = 'Heavy.Match must be a valid regular expression' }
     @{ S = @{ Heavy = @{ MemGb = 0 } }; Err = 'Heavy.MemGb must' }
     @{ S = @{ Heavy = @{ Threads = 0 } }; Err = 'Heavy.Threads must' }

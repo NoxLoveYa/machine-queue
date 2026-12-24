@@ -88,8 +88,18 @@ function Resolve-Machine($cfg, [string]$name) {
     $envMap = [ordered]@{}; $e = & $f 'Env'; if ($e -is [System.Collections.IDictionary]) { foreach ($k in ($e.Keys | Sort-Object)) { $envMap["$k"] = "$($e[$k])" } }
     $heavy = & $f 'Heavy'; if ($heavy -isnot [System.Collections.IDictionary]) { $heavy = @{} }
     $transport = "$(& $f 'Transport')"
+    # Ssh = the ssh program of this machine's calls: MQ_SSH, else the file's SshPath, else '' (`ssh` from PATH)
+    $ssh = ''
+    if ($transport -in '', 'ssh') {
+        $from = 'MQ_SSH'; $ssh = "$env:MQ_SSH"
+        if (-not $ssh) { $from = "machine '$name': SshPath"; $ssh = "$(& $f 'SshPath')" }
+        if ($ssh) {
+            if (-not (Test-Path -LiteralPath $ssh -PathType Leaf)) { throw "$from names no file: $ssh" }
+            $ssh = (Get-Item -LiteralPath $ssh -Force).FullName
+        }
+    }
     $r = [pscustomobject]@{
-        Name = $name; Alias = "$(& $f 'Alias')"; Os = $os; Root = "$(& $f 'Root')".TrimEnd('\', '/')
+        Name = $name; Alias = "$(& $f 'Alias')"; Ssh = $ssh; Os = $os; Root = "$(& $f 'Root')".TrimEnd('\', '/')
         MaxJobs = $maxJobs; Slots = $maxJobs; SlotsLegacy = $legacy
         KeepFreeGb = (& $num (& $f 'KeepFreeGb'))
         MemGb = (& $pos (& $f 'MemGb')); Threads = (& $pos (& $f 'Threads'))
@@ -367,13 +377,19 @@ function Get-RemoteCommand($m, [bool]$long = $false) {
     if ($m.Os -ne 'windows') { return $script:MacCallCommand }
     'powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ' + (Get-BootB64 $long)
 }
+$script:SshOptions = '-o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8'
+# GIT_SSH_COMMAND of a push to a machine: git hands it to a shell, so a path of our own is quoted for it.
+function Get-GitSshCommand($m) {
+    $ssh = if ($m.Ssh) { "'" + $m.Ssh.Replace('\', '/').Replace("'", "'\''") + "'" } else { 'ssh' }
+    "$ssh $script:SshOptions"
+}
 # Program and argument string of one call to a machine. Transport 'local' runs the Windows bootstrap on this machine (tests).
 function Get-CallArgs($m, [bool]$long = $false) {
     $rc = Get-RemoteCommand $m $long
     if ($m.Transport -eq 'local') { $i = $rc.IndexOf(' '); return @{ File = $rc.Substring(0, $i); Args = $rc.Substring($i + 1) } }
     # SSH to a machine on Wi-Fi stalls now and then (a call in four or five, measured 2026-12-13: no answer for 30 s or more): a stalled call
     # is found in 12 s (keep-alive every 4 s, three missed) instead of the config's 30 s, and the caller tries again.
-    @{ File = 'ssh'; Args = "-o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 $($m.Alias) `"$rc`"" }
+    @{ File = $(if ($m.Ssh) { $m.Ssh } else { 'ssh' }); Args = "$script:SshOptions $($m.Alias) `"$rc`"" }
 }
 # The watchdog that goes in front of every script: ends the call's OWN process tree $sec seconds after it started, however the script blocks
 # (a child it waits for, a read, a lock), and exits with 124 (Windows; nothing is written to stderr: see remote/watchdog.ps1). Only
@@ -451,6 +467,7 @@ function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60, [bool]$comm
     if ($open) { return [pscustomobject]@{ Code = 255; Out = ''; Err = 'the output of the call stayed open 5 s after it ended (a process it started holds the pipe)'; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length } }
     # the watchdog writes nothing (a stderr write could block its exit): its exit code says it
     if ($p.ExitCode -eq 124 -and -not $err.Trim()) { $err = 'rc: this call was ended by its watchdog (exit 124)' }
+    if ($err -match 'no script on stdin') { $err = "$($err.TrimEnd())`nrc: $script:SshStallHint" }
     [pscustomobject]@{ Code = $p.ExitCode; Out = $out; Err = $err; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length }
 }
 

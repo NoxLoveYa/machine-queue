@@ -361,6 +361,38 @@ Check 'ssh call: BatchMode, the alias, the command in quotes' ($ca.File -eq 'ssh
 $la = Get-CallArgs (Resolve-Machine @{ Machines = @{ l = @{ Alias = 'l'; Os = 'windows'; Root = (Join-Path $work 'mq-test'); Transport = 'local' } } } 'l')
 Check 'local transport: runs the bootstrap on this machine, no ssh' ($la.File -eq 'powershell' -and $la.Args -like '-NoProfile *-EncodedCommand *')
 
+# ---- the ssh program (docs/config.md `SshPath`): MQ_SSH, else the file's SshPath, else `ssh` from PATH; calls and git push alike ----
+$sshDir = Join-Path $work "my ssh's"
+$fileSsh = Join-Path $sshDir 'ssh'; $envSshFile = Join-Path $work 'env-ssh.exe'
+# the git stand-in: a shell script that records the arguments git gives its ssh
+Write-TestFile $fileSsh "#!/bin/sh`nprintf '%s ' `"`$@`" > `"`$0.args`"`nexit 1`n"
+Write-TestFile $envSshFile 'x'
+function Get-SshMachine([string]$path) { Resolve-Machine @{ Machines = @{ s = @{ Alias = 'bld-s'; Os = 'windows'; Root = 'C:\mq'; SshPath = $path } } } 's' }
+function Get-SshRefusal([string]$path) { try { [void](Get-SshMachine $path); '' } catch { "$_" } }
+$sshBefore = $env:MQ_SSH; $env:MQ_SSH = ''
+try {
+    $ms = Get-SshMachine $fileSsh
+    Check "ssh program: a machine's SshPath runs its calls, and git push gets it quoted for its shell (space, apostrophe)" ((Get-CallArgs $ms).File -eq $fileSsh -and (Get-CallArgs $ms).Args -ceq (Get-CallArgs (Get-SshMachine '')).Args -and (Get-GitSshCommand $ms) -like "'*/my ssh'\''s/ssh' -o BatchMode=yes *")
+    Check 'ssh program: unset is `ssh` from PATH, in calls and push' ((Get-CallArgs $a).File -eq 'ssh' -and (Get-GitSshCommand $a) -ceq 'ssh -o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8')
+    if ($gitCmd) {
+        $gitSshBefore = $env:GIT_SSH_COMMAND; $env:GIT_SSH_COMMAND = Get-GitSshCommand $ms
+        try { [void](Invoke-BoundedProcess 'git' @('ls-remote', 'bld-s:mq/repo.git') 60) } finally { $env:GIT_SSH_COMMAND = $gitSshBefore }
+        Check 'ssh program: git runs that very file for a remote' ((Test-Path -LiteralPath "$fileSsh.args") -and [IO.File]::ReadAllText("$fileSsh.args") -match '-o ConnectTimeout=8 .*bld-s')
+    }
+    Check 'ssh program: a SshPath that names no file is a config error that says so' ((Get-SshRefusal (Join-Path $work 'no-ssh.exe')) -match "machine 's': SshPath names no file: .*no-ssh\.exe")
+    $env:MQ_SSH = $envSshFile
+    Check 'ssh program: MQ_SSH wins over SshPath (a missing one too), and over the default' ((Get-CallArgs (Get-SshMachine $fileSsh)).File -eq $envSshFile -and -not (Get-SshRefusal (Join-Path $work 'no-ssh.exe')) -and (Get-CallArgs (Resolve-Machine $cfg 'b')).File -eq $envSshFile)
+    $env:MQ_SSH = Join-Path $work 'no-env-ssh.exe'
+    Check 'ssh program: an MQ_SSH that names no file is a config error that says so' ((Get-SshRefusal $fileSsh) -match 'MQ_SSH names no file: .*no-env-ssh\.exe')
+    Check 'ssh program: the local transport runs no ssh, so a bad MQ_SSH does not matter to it' ((Get-CallArgs (Resolve-Machine @{ Machines = @{ l = @{ Alias = 'l'; Os = 'windows'; Root = (Join-Path $work 'mq-test'); Transport = 'local' } } } 'l')).File -eq 'powershell')
+} finally { $env:MQ_SSH = $sshBefore }
+# a call whose script never arrived names the setting (the bootstrap's own words, from a stand-in)
+$realCallArgs = ${function:Get-CallArgs}
+function Get-CallArgs($m, [bool]$long = $false) { @{ File = 'cmd.exe'; Args = '/c echo rc: no script on stdin within 30 s 1>&2 & exit 255' } }
+$rns = Invoke-RemoteText $a 'x' 30
+Remove-Item Function:\Get-CallArgs; Set-Item Function:\Get-CallArgs $realCallArgs
+Check 'ssh program: a call that fails with `no script on stdin` names SshPath and MQ_SSH as the likely fix' ($rns.Code -eq 255 -and $rns.Err -match 'no script on stdin' -and $rns.Err -match 'likely fix: set SshPath .* MQ_SSH')
+
 # ---- poll line ----
 $pl = Read-PollLine ('RC|running||3|11|' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('hello world')))
 Check 'poll line: running, no exit yet, offset, bytes' ($pl.State -eq 'running' -and $null -eq $pl.Exit -and $pl.Age -eq 3 -and $pl.Offset -eq 11 -and [Text.Encoding]::UTF8.GetString($pl.Bytes) -eq 'hello world')

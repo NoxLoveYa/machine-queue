@@ -58,6 +58,10 @@ function Get-MachineMemoryNotes($mem, $m, $Ranking) {
     $notes
 }
 
+# ---- a call whose script never arrived ----
+# The bootstrap answers `no script on stdin` when ssh stalls: the failed call and the probe name the setting in this sentence.
+$script:SshStallHint = "likely fix: set SshPath in the machine's file, or MQ_SSH, to Git for Windows' ssh.exe (docs/config.md, ""A call that sends no script"")."
+
 # ---- validation ----
 # Checks the raw hashtable of one machine file. @{ Ok; Errors; Warnings }. $KnownClasses (the class names of the project's ranking) adds a
 # warning for a Classes entry the ranking lacks. Nothing is read from disk or the network.
@@ -82,6 +86,7 @@ function Test-MachineConfig([string]$Name, $Raw, [string]$DispatcherName = 'desk
         if (-not $Raw.ContainsKey('Alias') -or $Raw.Alias -isnot [string] -or -not $Raw.Alias) { $err.Add('Alias is required for ssh (a Host of ~/.ssh/config)') }
         elseif ($Raw.Alias -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._@-]*$') { $err.Add('Alias may hold letters, digits and . _ @ - only, and must not start with -') }
     } elseif ($Raw.ContainsKey('Alias')) { $warn.Add("Alias is ignored for Transport '$transport'") }
+    if ($Raw.ContainsKey('SshPath') -and ($Raw.SshPath -isnot [string] -or $Raw.SshPath -notmatch '^([A-Za-z]:[\\/]|\\\\)')) { $err.Add('SshPath must be the full path of an ssh program (C:\...\ssh.exe)') }
 
     $os = ''
     if (-not $Raw.ContainsKey('Os')) { $err.Add('Os is required (windows or macos)') }
@@ -188,7 +193,7 @@ function New-MachineObject([string]$Name, $Raw, $Check, [bool]$Legacy) {
     if ($Raw -is [hashtable]) { foreach ($k in $Raw.Keys) { if ($script:MachineKeys -notcontains $k) { $extra[$k] = $Raw[$k] } } }
     $enabled = if ($Raw -is [hashtable] -and $Raw.Enabled -is [bool]) { $Raw.Enabled } else { $true }
     [pscustomobject]@{
-        Name = $Name; Transport = $transport; Alias = (Get-RawString $Raw 'Alias'); Os = $os
+        Name = $Name; Transport = $transport; Alias = (Get-RawString $Raw 'Alias'); SshPath = (Get-RawString $Raw 'SshPath'); Os = $os
         Root = (Get-RawString $Raw 'Root').TrimEnd('\', '/')
         MaxJobs = (Get-RawNumber $Raw 'MaxJobs'); MemGb = (Get-RawNumber $Raw 'MemGb'); Threads = (Get-RawNumber $Raw 'Threads')
         KeepFreeGb = (Get-RawNumber $Raw 'KeepFreeGb'); MinFreeGb = (Get-RawNumber $Raw 'MinFreeGb'); BudgetGb = (Get-RawNumber $Raw 'BudgetGb')
