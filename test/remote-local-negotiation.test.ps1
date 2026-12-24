@@ -159,6 +159,7 @@ try {
     Check "collision (M1): each tests its own tree and commit (marks: $(Read-File $colA.Mark) | $(Read-File $colB.Mark))" ((Read-File $colA.Mark) -eq "ONE $($colA.Job.commit)" -and (Read-File $colB.Mark) -eq "TWO $($colB.Job.commit)" -and $colA.Job.commit -ne $colB.Job.commit)
     Set-Content $goCol 'go'
     $oColA = Wait-Remote $colA.P 120; $oColB = Wait-Remote $colB.P 120
+    if ($oColA.Code -ne 0 -or $oColB.Code -ne 0) { Write-Host "info - collision: A printed:`n$($oColA.Out)`nB printed:`n$($oColB.Out)" }
     Check "collision (M1): B's controller said the id was taken and tried again with a new one; A's result is its own (TREE=ONE, exit $($oColA.Code)), B's its own (TREE=TWO, exit $($oColB.Code))" ($oColB.Out -match 'run id taken by another job; trying again as \d{8}-\d{6}-[0-9a-f]{8}' -and $oColA.Code -eq 0 -and $oColA.Out -match 'TREE=ONE' -and $oColA.Out -notmatch 'TREE=TWO' -and $oColB.Code -eq 0 -and $oColB.Out -match 'TREE=TWO' -and $oColB.Out -notmatch 'TREE=ONE')
     Check "collision (M1): A's run folder still holds A's job (its commit), and A's log has no word of B" ((Read-File "$($colA.Dir)\job.json") -match $colA.Job.commit -and (Read-File "$($colA.Dir)\log") -notmatch [regex]::Escape($colB.Run))
 
