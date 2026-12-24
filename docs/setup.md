@@ -85,6 +85,9 @@ Every call is `ssh` with `BatchMode=yes`: it never asks for a password or a pass
    `PathAppend = @('/opt/tools/bin')`.
 6. **Sleep.** The runner starts under `caffeinate -i`. A Mac that sleeps between jobs still has to wake for an ssh
    connection (Settings, Energy: wake for network access).
+7. **Rust builds for Windows.** The default project config sends a `cargo build` to a macOS worker as a Windows build,
+   and nothing checks the worker for it first: `cargo install cargo-xwin` and
+   `rustup target add x86_64-pc-windows-msvc` (once per toolchain a project pins without listing the target).
 
 ## Register the workers
 
