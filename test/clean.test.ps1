@@ -142,8 +142,8 @@ Assert-Match $r.Text '2 folder\(s\) with no controller name .*: they go by age o
 Assert-Match $r.Text 'not counted in the budget \(other controllers'' and unnamed folders\): \d+ MB' 'dry run: the total of the folders that are not ours'
 # the limits come from the machine files, never the current project's MachineDefaults
 $proj = New-TestRoot; Write-TestFile "$proj\machine-queue.psd1" "@{ Name = 'p'; MachineDefaults = @{ KeepDays = 1000; BudgetGb = 999; CacheGb = 999 } }"
-Push-Location $proj
-try { $pr = Invoke-Clean @('-Machine', 'builder') } finally { Pop-Location }
+$was = $env:MQ_PROJECT_CONFIG; $env:MQ_PROJECT_CONFIG = "$proj\machine-queue.psd1"
+try { $pr = Invoke-Clean @('-Machine', 'builder') } finally { $env:MQ_PROJECT_CONFIG = $was }
 Assert-Match $pr.Text 'keep 7 d, budget 120 GB, caches 0 GB' 'limits: the current project''s MachineDefaults do not reach mq clean'
 Assert-True ((Test-Path $gone) -and (Test-Path $old) -and (Test-Path "$root\wt\.trash-0000") -and (Test-Path "$root\cache\pip")) 'dry run: deletes nothing'
 Assert-True (-not (Test-Path "$env:MQ_JOBS_DIR\clean.log")) 'dry run: writes no log line'
