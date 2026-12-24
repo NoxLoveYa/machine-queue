@@ -3,6 +3,7 @@
 # are `mq job -SelfTest`. No network, no waiting: the refusals happen before the queue starts.
 #   powershell -NoProfile -File test\job-main.test.ps1
 $ErrorActionPreference = 'Stop'
+Remove-Item Env:MQ_REMOTE_RUN -ErrorAction SilentlyContinue      # (set when the suite runs under `mq job`: the auto-prune trigger does nothing there)
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $PSScriptRoot 'assert.ps1')
 . (Join-Path $repo 'lib\job-main.ps1')
