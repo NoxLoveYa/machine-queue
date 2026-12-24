@@ -475,8 +475,9 @@ Remove-Item Function:\Get-CallArgs; Set-Item Function:\Get-CallArgs $realCallArg
 # M2: a bounded child process (git push has a 300 s cap): the tree goes at the cap, a normal run gives its code and its text
 $hx = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
 $sw2 = [Diagnostics.Stopwatch]::StartNew()
-$bp = Invoke-BoundedProcess $hx @('-NoProfile', '-Command', 'ping.exe -n 60 -l 31339 127.0.0.1 | Out-Null') 6
-$leftPing = @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object { $_.CommandLine -like '*-l 31339*' })
+$mkBound = Get-Random -Minimum 1000 -Maximum 58000      # (marks this run's own ping: a run beside this one is not seen)
+$bp = Invoke-BoundedProcess $hx @('-NoProfile', '-Command', "ping.exe -n 60 -l $mkBound 127.0.0.1 | Out-Null") 6
+$leftPing = @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object { $_.CommandLine -like "*-l $mkBound *" })
 Check "bounded process (M2): a program that outlives its cap (6 s) is ended with its whole tree: TimedOut, code 124, no child left ($([Math]::Round($sw2.Elapsed.TotalSeconds, 1)) s)" ($bp.TimedOut -and $bp.Code -eq 124 -and $leftPing.Count -eq 0 -and $sw2.Elapsed.TotalSeconds -lt 30)
 $bq = Invoke-BoundedProcess $hx @('-NoProfile', '-Command', 'Write-Output hi; [Console]::Error.WriteLine(''oops''); exit 5') 90
 Check 'bounded process (M2): one that ends in time gives its exit code and both outputs' (-not $bq.TimedOut -and $bq.Code -eq 5 -and $bq.Out -match 'hi' -and $bq.Err -match 'oops')
@@ -485,12 +486,13 @@ Check 'bounded process (M2): a program that cannot start is code 127 with the re
 # Q4T N3: the call's child ends at once, but a process it started (an ssh ProxyCommand or ProxyJump) inherited its pipes and holds them: the answer is not waited for for ever (5 s per stream),
 # the call counts as lost (255), and nothing here blocks. (cmd's `start /b` hands its own stdout and stderr on to a ping that lives 40 s.)
 $realCallArgs = ${function:Get-CallArgs}
-function Get-CallArgs($m, [bool]$long = $false) { @{ File = 'cmd.exe'; Args = '/c start "" /b ping.exe -n 40 -l 31341 127.0.0.1' } }
+$mkGrand = Get-Random -Minimum 1000 -Maximum 58000
+function Get-CallArgs($m, [bool]$long = $false) { @{ File = 'cmd.exe'; Args = "/c start `"`" /b ping.exe -n 40 -l $mkGrand 127.0.0.1" } }
 $sw3Start = Get-Date; $sw3 = [Diagnostics.Stopwatch]::StartNew()
 $r3 = Invoke-RemoteText $a 'x' 30
 Remove-Item Function:\Get-CallArgs; Set-Item Function:\Get-CallArgs $realCallArgs
 Check "Invoke-RemoteText (Q4T N3): a child that ended but whose pipe a grandchild holds: answered within 15 s ($([Math]::Round($sw3.Elapsed.TotalSeconds, 1)) s) as a lost call (255) that says why" ($r3.Code -eq 255 -and $r3.Err -match 'stayed open' -and $sw3.Elapsed.TotalSeconds -lt 15)
-foreach ($c in @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object { $_.CommandLine -like '*-l 31341*' -and $_.CreationDate -ge $sw3Start })) { Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue }
+foreach ($c in @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object { $_.CommandLine -like "*-l $mkGrand *" -and $_.CreationDate -ge $sw3Start })) { Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue }
 
 # ---- scripts that travel: ASCII and parse ----
 foreach ($m in $a, $b) {

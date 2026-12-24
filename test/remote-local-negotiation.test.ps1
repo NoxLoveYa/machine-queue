@@ -129,6 +129,7 @@ try {
     try { $h7 = & $negRun 'f7.txt' @() "Set-Content '$ranMark' ran; exit 0" "$work\neg7.trace" } finally { Remove-Item $hookFile -Force -ErrorAction SilentlyContinue }
     $hookLeft = @(Get-CimInstance Win32_Process -Filter "Name='sleep.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match "\b$hookSleep\b" })
     Check "bounded base refs (nice 2): the command ran and the run ends with exit $($h7.Code) although updating the base refs hangs; the log says it was ended after 20 s" ($h7.Code -eq 0 -and (Test-Path $ranMark) -and $h7.Out -match 'updating the base refs did not end in 20 s')
+    if ($h7.Code -ne 0) { Write-Host "  the run printed:`n$($h7.Out)" }
     Check "bounded base refs (nice 2): no hook process (sleep $hookSleep) is left ($($hookLeft.Count))" ($hookLeft.Count -eq 0)
     Remove-Item -Force $lockRepo, $lockFolder -ErrorAction SilentlyContinue
 

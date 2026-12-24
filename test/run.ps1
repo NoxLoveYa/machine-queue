@@ -17,9 +17,9 @@ $weight = @{ 'fault' = 600
     'remote-local-sync' = 220; 'remote-local-negotiation' = 210; 'remote-local-audit' = 205; 'parity' = 200; 'job-duty-recovery' = 190; 'remote-local-lease' = 180; 'remote-local-audit-stop' = 180
     'job' = 180; 'job-duty-classes' = 175; 'job-duty-shared' = 175; 'remote-local-submodule' = 170; 'remote-local-agent' = 165; 'remote-local-stop' = 165; 'job-duty-clock-repeat' = 160
     'job-duty-sim' = 150; 'job-duty-clock' = 135; 'job-main' = 130; 'job-duty-loop' = 120; 'job-state-files' = 120; 'remote-local-hang' = 120; 'job-duty-load' = 115; 'job-duty-tail' = 110
-    'remote-local-prune' = 110; 'remote-local-refs' = 110; 'remote-local-runner' = 110; 'remote-local-run' = 105; 'remote-local-watchdog' = 105; 'remote-local-disable' = 90; 'job-object' = 75; 'needs' = 70; 'machines' = 65 }
-# Suites that look at every process of the machine (not only their own): they run after the others, one at a time.
-$alone = @('remote-local-gc-bound', 'remote-local-stale-lock')
+    'remote-local-prune' = 110; 'remote-local-refs' = 110; 'remote-local-runner' = 110; 'remote-local-run' = 105; 'remote-local-watchdog' = 105; 'remote-local-disable' = 90; 'job-object' = 75; 'needs' = 70; 'needs-cost' = 40; 'machines' = 65 }
+# Suites that look at every process of the machine (not only their own) or check a time limit: they run after the others, one at a time.
+$alone = @('needs-cost', 'remote-local-gc-bound', 'remote-local-stale-lock')
 $cost = { param($f) $n = $f.Name.Replace('.test.ps1', ''); if ($weight.ContainsKey($n)) { $weight[$n] } else { 30 } }
 $files = @($files | Sort-Object @{ Expression = { & $cost $_ }; Descending = $true }, Name)
 if ($Shard) {
