@@ -6,7 +6,7 @@ $script:MqNamePattern = '^[a-z][a-z0-9-]{0,31}$'
 
 # The keys of a machine file (lib/machines.ps1 validates them). They live here because the project config's MachineDefaults is checked against them.
 $script:MachineKeys = @('Transport', 'Alias', 'Os', 'Root', 'MaxJobs', 'MemGb', 'Threads', 'KeepFreeGb', 'CargoBuildJobs', 'TestThreads', 'SyncLimit', 'Classes', 'Env',
-    'PathAppend', 'Heavy', 'BudgetGb', 'MinFreeGb', 'Maintenance', 'Enabled', 'DisabledUntil', 'DisabledReason', 'Project')
+    'PathAppend', 'Heavy', 'BudgetGb', 'MinFreeGb', 'KeepDays', 'CacheGb', 'Maintenance', 'Enabled', 'DisabledUntil', 'DisabledReason', 'Project')
 # Keys that say which machine this is: a project's MachineDefaults never set them.
 $script:MachineIdentityKeys = @('Transport', 'Alias', 'Os', 'Root', 'Enabled', 'DisabledUntil', 'DisabledReason', 'Project')
 

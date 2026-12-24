@@ -96,8 +96,8 @@ function Test-MachineConfig([string]$Name, $Raw, [string]$DispatcherName = 'desk
     }
 
     # Numbers: positive, as numbers (not strings). KeepFreeGb and MinFreeGb may be 0.
-    foreach ($k in 'MemGb', 'BudgetGb') { if ($Raw.ContainsKey($k) -and (-not (Test-MqNumber $Raw[$k]) -or $Raw[$k] -le 0)) { $err.Add("$k must be a number above 0") } }
-    foreach ($k in 'KeepFreeGb', 'MinFreeGb') { if ($Raw.ContainsKey($k) -and (-not (Test-MqNumber $Raw[$k]) -or $Raw[$k] -lt 0)) { $err.Add("$k must be a number, 0 or more") } }
+    foreach ($k in 'MemGb', 'BudgetGb', 'KeepDays') { if ($Raw.ContainsKey($k) -and (-not (Test-MqNumber $Raw[$k]) -or $Raw[$k] -le 0)) { $err.Add("$k must be a number above 0") } }
+    foreach ($k in 'KeepFreeGb', 'MinFreeGb', 'CacheGb') { if ($Raw.ContainsKey($k) -and (-not (Test-MqNumber $Raw[$k]) -or $Raw[$k] -lt 0)) { $err.Add("$k must be a number, 0 or more") } }
     foreach ($k in 'Threads', 'CargoBuildJobs', 'TestThreads', 'SyncLimit') { if ($Raw.ContainsKey($k) -and (-not (Test-MqInt $Raw[$k]) -or $Raw[$k] -lt 1)) { $err.Add("$k must be a whole number, 1 or more") } }
     if ($Raw.ContainsKey('MaxJobs') -and (-not (Test-MqInt $Raw.MaxJobs) -or $Raw.MaxJobs -lt 1 -or $Raw.MaxJobs -gt 64)) { $err.Add('MaxJobs must be a whole number from 1 to 64') }
     # (what a reserve leaves is judged against the project's ranking, which is not known here: `mq machine list` and `probe` print Get-MemoryReserveNote with it, Get-RankingWarnings names it for the queue)
@@ -192,6 +192,7 @@ function New-MachineObject([string]$Name, $Raw, $Check, [bool]$Legacy) {
         Root = (Get-RawString $Raw 'Root').TrimEnd('\', '/')
         MaxJobs = (Get-RawNumber $Raw 'MaxJobs'); MemGb = (Get-RawNumber $Raw 'MemGb'); Threads = (Get-RawNumber $Raw 'Threads')
         KeepFreeGb = (Get-RawNumber $Raw 'KeepFreeGb'); MinFreeGb = (Get-RawNumber $Raw 'MinFreeGb'); BudgetGb = (Get-RawNumber $Raw 'BudgetGb')
+        KeepDays = (Get-RawNumber $Raw 'KeepDays'); CacheGb = (Get-RawNumber $Raw 'CacheGb')
         CargoBuildJobs = (Get-RawNumber $Raw 'CargoBuildJobs'); TestThreads = (Get-RawNumber $Raw 'TestThreads'); SyncLimit = (Get-RawNumber $Raw 'SyncLimit')
         Classes = @(Get-RawList $Raw 'Classes'); Env = (Get-RawTable $Raw 'Env'); PathAppend = @(Get-RawList $Raw 'PathAppend')
         Heavy = (Get-RawTable $Raw 'Heavy'); Maintenance = @($maint); Project = (Get-RawTable $Raw 'Project')

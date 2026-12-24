@@ -37,6 +37,7 @@
 . (Join-Path $PSScriptRoot 'job-needs.ps1')
 . (Join-Path $PSScriptRoot 'job-object.ps1')
 . (Join-Path $PSScriptRoot 'job-prune.ps1')
+. (Join-Path $PSScriptRoot 'clean.ps1')
 
 $script:JobMainRoot = Split-Path -Parent $PSScriptRoot      # the repo folder: bin\mq.ps1 and lib\hidden-run.js are found from it
 $script:JobWorktreeName = ''                                  # the name Add-JobHistory writes
@@ -714,5 +715,6 @@ function Invoke-JobMainCore($o) {
     # the result is decided: a worker that ran the job may be due for its automatic prune (a detached child; it never changes the exit code, lib/job-prune.ps1)
     $code = [int]$res[-1]
     [void](Invoke-AutoPruneAfterJob $S)
+    if (-not $o.Fake) { Write-CleanWarning $S.Dir $S.Machines $S.Ranking }
     $code
 }

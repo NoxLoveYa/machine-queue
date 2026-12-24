@@ -85,9 +85,9 @@ function Test-PruneRunning([string]$dir, [string]$machine) { Test-LeaseFileHeld 
 # One line per automatic prune in prune.log (best effort: a log that cannot be written is no error). EVERY writer takes `prune.log.lock` (2 s, 25-ms steps) around the append and the cut: the cut
 # reads the lines under the lock, so a line appended meanwhile is never lost (a writer that does not get the lock in 2 s drops its line). Only past 400 lines the file is cut to the newest 200, written
 # whole (Write-AtomicText).
-function Add-PruneLogLine([string]$dir, [string]$text, [datetime]$nowUtc = [DateTime]::UtcNow) {
+function Add-PruneLogLine([string]$dir, [string]$text, [datetime]$nowUtc = [DateTime]::UtcNow, [string]$file = 'prune.log') {
     try {
-        $path = Join-Path $dir 'prune.log'
+        $path = Join-Path $dir $file
         $bytes = (New-Object Text.UTF8Encoding $false).GetBytes("$($nowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')) $(Format-MqOneLine $text)`n")
         $lock = $null; $sw = [Diagnostics.Stopwatch]::StartNew()
         while (-not $lock) {
