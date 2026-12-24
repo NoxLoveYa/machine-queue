@@ -23,7 +23,7 @@ clone that ran a job, and counts the disk budget per clone; `mq clean` judges al
 | `cache/{npm,pip,go-build,go-mod,uv,bun}` | the six together are over `CacheGb`: whole cache folders, least recently used first |
 | a tool `mq tool add` installed | not used for 7 days |
 
-`KeepDays` (7), `CacheGb` (10) and `BudgetGb` (120) are [machine keys](config.md#one-file-per-machine-machinesnamepsd1). Last use of a worktree folder is the
+`KeepDays` (7), `CacheGb` (10) and `BudgetGb` (120) are [machine keys](config.md#machine-files). Last use of a worktree folder is the
 write time of its git index, as for the prune. Ages are by the worker's own clock; when it is more than a day off the controller's, nothing goes because of its
 age.
 
@@ -89,3 +89,23 @@ The path is relative to the project's top: no absolute path, no `..`, and no lin
 name in the local folder and is renamed when size and SHA-256 of every file match. A folder that is there already is not overwritten; a file is replaced.
 Links to folders inside the build folder are named and not followed. A later run in the same build folder can have changed the files (you are warned); a
 folder that was cleaned is an error. It travels in the same calls as everything else, 8 MB at a time: it is meant for build results, not for gigabytes.
+
+## The automatic prune
+
+After an `mq job` that ran on a worker, the machine is pruned in the background when its last prune is older than `EveryHours`, or when its last probe shows free disk under `MinFreeGb` + 10 GB and its
+last prune is older than 10 minutes. `MinFreeGb` is the one the queue admits by: the machine's own key, else `Free.MinFreeGb` of the ranking (default 20). A worker the queue refuses for its disk
+(`disk: N GB free`) gets no job, so none ends there: a waiting `mq job` starts its prune on the same terms (the same lock and stamp; one start per 10 minutes per process and machine). The job is not delayed and its exit code is not changed: the prune is a separate process (a detached child with no window, started through
+`lib/hidden-run.js`; a failure to start is one warning line). Per machine, in the jobs folder:
+
+| File | Holds |
+|---|---|
+| `prune-<machine>-<key>.json` | the stamp **of one clone** on the machine, written whole when a prune ends: `Last` (UTC ticks of the last prune that ran to its end), `Tried` (UTC ticks of the last one that failed or was skipped, with no `Last` change), `At` (the same as text), `Ok`, `Result` (`3 folders, 1.2 GB freed`, or why it failed), `FreedMb` (what the last prune that ran to its end freed). `<key>` is the first 8 hex of the SHA-1 of the clone's normalised git dir (the worktree's path when git cannot say): the agent prunes one repository's and one clone's folders, and the jobs folder is shared by every project of this controller, so one project's prune never makes another's "not due". The stamp of a clone that was moved or deleted is removed by the next `mq job -Prune` once it is older than 30 days or twice `EveryHours`, whichever is longer (at most 10 years): a clone that is in use is pruned about every `EveryHours`, so its stamp is younger; a stamp that went early would make its next job prune at once |
+| `prune-<machine>.lock` | held open by the running prune of the machine (its pid and start inside); a second trigger while it runs does nothing (one that meets the instant a due-check looks at the file waits it out, 2 s), a dead owner's lock is taken over |
+| `prune-<machine>.out.log` | what the child printed (the listing of `-Prune`); restarted when it passes 2 MB |
+| `prune.log` | one line per automatic prune of any machine, appended (cut to the newest 200 only past 400 lines); every writer holds `prune.log.lock` (2 s) around the append and the cut, so no line is lost |
+
+A prune that fails, is cut by the cap or is skipped (the machine is not available) keeps the clone's `Last` and sets `Tried`: it is tried again after an hour, not after `EveryHours`, and the disk trigger waits 10 minutes
+after a try as after a prune; after a prune that freed under 1 GB (`FreedMb`) it waits an hour, so a disk that stays low does not repeat a useless prune every 10 minutes. A child that finds, once it holds the lock, a stamp newer than its own start (another child pruned the machine meanwhile) logs "pruned meanwhile" and does nothing. The child ends the real prune (`mq job -Prune -Apply -Machine <m>`) and its whole process tree after 30 minutes; the agent's `prune` call inside it has a timeout 60 s shorter (29 minutes), so the call ends before the cap does and the stamp never says "ended after the cap" while the agent runs on. The child starts in the jobs folder, not in the job's worktree (it and its children run for up to 30 minutes, and a worktree that is a process's working folder cannot be removed on Windows): the trigger names the clone to it in `MQ_PRUNE_TOP` (the clone's main worktree; the same keep list and the same stamp key as any worktree of the clone) and gives it the `Prefix` of the job that started it in `MQ_PRUNE_PREFIX` (the child reads the config of the main worktree, whose `Prefix` can differ on another branch: every folder would read as foreign and the disk trigger would repeat a useless prune). The child and the real prune it starts (which inherits the jobs folder as its process folder and the same two variables) both move to that clone for their git calls; the clone is never the process folder of either. `-Auto` is the child's own switch (`mq job -Prune -Apply -Auto -Machine <m>`): it runs
+only with `-Prune`, `-Apply` and `MQ_PRUNE_CHILD=1` in the environment, which the trigger sets for the child; otherwise it is refused (exit 2). The child starts with `CREATE_BREAKAWAY_FROM_JOB`: it does not end with the job
+of whatever started it; a job that forbids breakaway gets one warning line and the child then lives as long as that job. `mq job -Status` shows each worker's last prune and result for this clone, and whether one runs now.
+`-Apply` also runs `git gc --auto` in the worker's `repo.git` ([calls.md](transport/calls.md#the-agent)). The stamp is in the jobs folder, not in `queue\`: every `*.json` there is read as a ticket.
