@@ -773,9 +773,10 @@ function Invoke-Captured([string]$exe, [string[]]$a) {
     (New-Object Text.UTF8Encoding $false).GetString($ms.ToArray())
 }
 # An `index.lock` that a killed git left behind (the worktree is ours alone: its lock is held, so no other run of it exists) fails every later sync of it. It goes only when nothing
-# proves a live git may hold it. The runner's own git calls always pass `-C <absolute path>`, so a live git.exe that (1) names the folder, (2) has no `-C` at all (its working folder
-# is then unknown: `git commit` waiting in its editor holds the lock and names nothing), (3) has a relative `-C`, or (4) has a command line that cannot be read keeps the lock
-# (logged with its pid): the sync then fails as infrastructure and the job is retried. The same when the process list cannot be read. $dir is absolute.
+# says a live git may hold it. A git that started after the lock was last written cannot (it did not create it), so it does not count. Of the others, the runner's own git calls always pass
+# `-C <absolute path>`, so a live git.exe that (1) names the folder, (2) has no `-C` at all (its working folder is then unknown: `git commit` waiting in its editor holds the lock and
+# names nothing), (3) has a relative `-C`, or (4) has a command line that cannot be read keeps the lock (logged with its pid): the sync then fails as infrastructure and the job is
+# retried. The same when the process list cannot be read. $dir is absolute.
 function Test-GitMayHoldLock([string]$dir, [string]$commandLine) {
     if (-not "$commandLine".Trim()) { return 'its command line cannot be read' }
     # (the folder's name ends there: `...\wt\k` is not named by a git working in the per-run folder `...\wt\k@1`)
@@ -789,12 +790,19 @@ function Remove-StaleIndexLock([string]$dir) {
     $lock = Join-Path $dir '.git\index.lock'
     if (-not [IO.File]::Exists($lock)) { return }
     try {
+        # the write time, not the creation time (NTFS name tunnelling gives a new file an old one), and read before the process list
+        $written = [IO.File]::GetLastWriteTimeUtc($lock)
+        # shortcut: wall clock times, a clock stepped back over 2 s between a git's start and its write would discount it; a share is stamped by the server's clock, so there no time counts
+        $byTime = -not $dir.StartsWith('\\')
         $gits = Get-CimBounded 'Win32_Process' "Name='git.exe'"
         if ($null -eq $gits) { Log "index.lock in $dir stays: the process list cannot be read (no way to tell whether a live git holds it)"; return }
         foreach ($g in $gits) {
+            $born = $g.CreationDate      # local time; in the repeated hour at the end of summer time it names two instants, and does not count
+            if ($byTime -and $born -is [datetime] -and -not [TimeZoneInfo]::Local.IsAmbiguousTime($born) -and $born.ToUniversalTime() -gt $written.AddSeconds(2)) { continue }
             $why = Test-GitMayHoldLock $dir "$($g.CommandLine)"
             if ($why) { Log "index.lock in $dir stays: git pid $($g.ProcessId): $why"; return }
         }
+        if ([IO.File]::GetLastWriteTimeUtc($lock) -ne $written) { Log "index.lock in $dir stays: it changed while the processes were looked at"; return }
         [IO.File]::Delete($lock); Log "removed a stale $lock (no live git holds it)"
     } catch { Log "index.lock in $dir not removed: $($_.Exception.Message)" }
 }

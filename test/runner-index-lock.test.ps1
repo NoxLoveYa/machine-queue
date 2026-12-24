@@ -22,8 +22,13 @@ function Log([string]$m) { [void]$script:logged.Add($m) }
 $wt = Join-Path $scratch 'wt'
 New-Item -ItemType Directory -Force "$wt\.git" | Out-Null
 function New-Lock { Set-Content "$wt\.git\index.lock" 'left'; $script:logged.Clear() }
-function Set-Processes([string[]]$lines) { $script:fakeGits = @($lines | ForEach-Object { [pscustomobject]@{ ProcessId = 4242; CommandLine = $_ } }) }
-function Get-CimBounded([string]$class, [string]$filter = '') { , @($script:fakeGits) }      # (the runner's bounded process-list query, answered by the test)
+# $age: seconds from the lock's write to the git's start (negative: it started before); $null: a start time that cannot be read
+function Set-Processes([string[]]$lines, $age = -60) {
+    $born = if ($null -ne $age) { [IO.File]::GetLastWriteTime("$wt\.git\index.lock").AddSeconds($age) }
+    $script:fakeGits = @($lines | ForEach-Object { [pscustomobject]@{ ProcessId = 4242; CommandLine = $_; CreationDate = $born } })
+}
+function Get-CimBounded([string]$class, [string]$filter = '') { , @($script:fakeGits); if ($script:rewrite) { [IO.File]::SetLastWriteTimeUtc("$wt\.git\index.lock", [DateTime]::UtcNow.AddSeconds(30)) } }      # (the runner's bounded process-list query, answered by the test)
+$script:rewrite = $false
 $git = '"C:\Program Files\Git\cmd\git.exe"'
 $cases = @(
     @{ N = 'no git runs: the lock goes'; P = @(); Keep = $false }
@@ -45,6 +50,31 @@ foreach ($c in $cases) {
 }
 New-Lock; Set-Processes @("$git commit -a"); Remove-StaleIndexLock $wt
 Assert-True (($script:logged -join ' ') -match 'stays: git pid 4242: it has no -C') 'a kept lock is logged with the pid and the reason'
+# the start time: a git that started after the lock was written cannot hold it, whatever its command line says
+$times = @(
+    @{ N = 'a git with no -C that started after the lock was written: the lock goes'; C = "$git commit -a"; Age = 10; Keep = $false }
+    @{ N = 'a git that names this folder and started after the lock was written: the lock goes'; C = "$git -C $wt status"; Age = 10; Keep = $false }
+    @{ N = 'a git with no command line that started after the lock was written: the lock goes'; C = ''; Age = 10; Keep = $false }
+    @{ N = 'a git with no -C that started before the lock was written: the lock stays'; C = "$git commit -a"; Age = -10; Keep = $true }
+    @{ N = 'a git that started within the clock margin after the write: the lock stays'; C = "$git commit -a"; Age = 1; Keep = $true }
+    @{ N = 'a git whose start time cannot be read: the lock stays'; C = "$git commit -a"; Age = $null; Keep = $true }
+)
+foreach ($c in $times) {
+    New-Lock; Set-Processes @($c.C) $c.Age
+    Remove-StaleIndexLock $wt
+    Assert-Equal ([IO.File]::Exists("$wt\.git\index.lock")) $c.Keep $c.N
+}
+New-Lock; Set-Processes @(); $script:rewrite = $true; Remove-StaleIndexLock $wt; $script:rewrite = $false
+Assert-True ([IO.File]::Exists("$wt\.git\index.lock") -and ($script:logged -join ' ') -match 'stays: it changed') 'a lock written again while the processes were listed stays'
+# the repeated hour at the end of summer time (only in a time zone that has one): such a start time does not count
+$hour = (Get-Date).Date.AddDays(-366)
+for ($i = 0; $i -lt 8808 -and -not [TimeZoneInfo]::Local.IsAmbiguousTime($hour); $i++) { $hour = $hour.AddHours(1) }
+if ([TimeZoneInfo]::Local.IsAmbiguousTime($hour)) {
+    New-Lock; [IO.File]::SetLastWriteTime("$wt\.git\index.lock", $hour.AddDays(-1))
+    $script:fakeGits = @([pscustomobject]@{ ProcessId = 4242; CommandLine = "$git commit -a"; CreationDate = $hour })
+    Remove-StaleIndexLock $wt
+    Assert-True ([IO.File]::Exists("$wt\.git\index.lock")) 'a git that started in the repeated hour: its start time does not count, the lock stays'
+}
 Remove-Item Function:\Get-CimBounded
 if ($realCimBounded) { . ([scriptblock]::Create($realCimBounded)) }
 # the rule on its own: `wt\k` is not named by a git working in `wt\k@1` (L1 of the audit of M-B)
@@ -81,5 +111,27 @@ function Get-CimBounded([string]$class, [string]$filter = '') { , @() }
 Remove-StaleIndexLock $real
 Remove-Item Function:\Get-CimBounded
 Assert-True (-not [IO.File]::Exists("$real\.git\index.lock")) 'case A, after the git was killed: the lock it left goes'
+
+# ---- the start time as the real query gives it: a live git with no -C that started after the lock was written does not keep it ----
+[IO.File]::WriteAllText("$real\.git\index.lock", 'left by a killed git')
+[IO.File]::SetLastWriteTimeUtc("$real\.git\index.lock", [DateTime]::UtcNow.AddHours(-1))
+$psi = New-Object Diagnostics.ProcessStartInfo 'git.exe', 'cat-file --batch'      # (waits on its stdin: it lives until that is closed)
+$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.WorkingDirectory = $real
+$psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true
+$late = [Diagnostics.Process]::Start($psi)
+try {
+    # the real query, cut to this git: others of the machine are not this test's
+    $realQuery = [scriptblock]::Create((($realCimBounded -replace '^function Get-CimBounded', 'function Get-CimReal')))
+    . $realQuery
+    $script:seen = @()
+    function Get-CimBounded([string]$class, [string]$filter = '') { $script:seen = @((Get-CimReal $class $filter) | Where-Object { $_.ProcessId -eq $late.Id }); , $script:seen }
+    Remove-StaleIndexLock $real
+    Assert-True ($script:seen.Count -eq 1 -and $script:seen[0].CreationDate -is [datetime]) 'the runner''s process query gives the git''s start time'
+    Assert-True (-not $late.HasExited -and -not [IO.File]::Exists("$real\.git\index.lock")) "a live git with no -C that started after the lock's write does not keep it ($(($script:logged -join ' ')))"
+} finally {
+    $late.StandardInput.Close()
+    if (-not $late.WaitForExit(15000)) { & taskkill.exe /PID $late.Id /T /F | Out-Null }
+    Remove-Item Function:\Get-CimBounded -ErrorAction SilentlyContinue
+}
 
 Complete-Tests

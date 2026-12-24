@@ -183,6 +183,21 @@ J10=20261214-110010-aa10; D10="$(q_run $J10)"; : > "$Q/go-k"
 q_push $J10 "$SHA_A"; q_job $J10 "$SHA_A" per-run "$Q/mark10" "$Q/go-k"; q_start $J10
 wait_for "$D10/exit" '^[0-9]+$' 300
 check "killed run: the next run takes t@1 and ends with exit 0" bash -c "grep -qx 0 '$D10/exit' && grep -qx 'remote: per-run folder t@1' '$D10/log'"
+# an index.lock a killed git left in the folder: it goes when no git that could hold it lives (one that started after the lock's write cannot), and stays while an older git does
+J20=20261214-110020-aa20; D20="$(q_run $J20)"; J21=20261214-110021-aa21; D21="$(q_run $J21)"; LK="$Q/root/wt/t/.git/index.lock"
+echo left > "$LK"; touch -t 202001010000 "$LK"
+mkfifo "$Q/git-in"; git -C "$Q/src" cat-file --batch < "$Q/git-in" > /dev/null 2>&1 & LATE=$!; exec 9> "$Q/git-in"; track "$LATE"      # (a live git, younger than the lock)
+for i in $(seq 1 250); do case "$(ps -o comm= -p "$LATE")" in *git) break ;; esac; sleep 0.2; done
+q_push $J20 "$SHA_A"; q_job $J20 "$SHA_A" shared "$Q/mark20" "$Q/go-open"; q_start $J20 9>&-
+wait_for "$D20/exit" '^[0-9]+$' 300
+check "index.lock: a lock older than every live git is removed and the run goes through, exit 0" bash -c "grep -qx 0 '$D20/exit' && [ ! -e '$LK' ] && grep -q 'removed a stale .*index.lock' '$D20/log' && kill -0 $LATE"
+echo held > "$LK"
+q_push $J21 "$SHA_A"; q_job $J21 "$SHA_A" shared "$Q/mark21" "$Q/go-open"; q_start $J21 9>&-
+wait_for "$D21/exit" '^[0-9]+$' 300
+check "index.lock: a lock written while a live git already ran stays, the run ends as infrastructure" bash -c "grep -qx 3 '$D21/exit' && [ -e '$LK' ] && grep -q 'index.lock stays: a live git may hold it' '$D21/log' && [ ! -e '$Q/mark21' ]"
+rm -f "$LK"; exec 9>&-; wait "$LATE" 2>/dev/null
+git --git-dir "$Q/root/repo.git" update-ref -d "refs/heads/wip-run/$J21" 2>/dev/null
+
 # prune: the refs of dead runs and of the older layout go once their commit is a day old (APPLY only); a young one stays; a per-run folder is locked when its lock or its worktree is
 OLD_SHA="$(GIT_COMMITTER_DATE='2020-01-01T00:00:00' g -C "$Q/src" commit-tree -m old "$(git -C "$Q/src" rev-parse 'HEAD^{tree}')")"
 for rf in wip/old-layout-x wipsub/old-layout-x/0123456789abcdef wip-run/20200101-000000-dead wipsub-run/20200101-000000-dead/0123456789abcdef; do git -C "$Q/src" push -q -f "$Q/root/repo.git" "$OLD_SHA:refs/heads/$rf"; done
