@@ -658,7 +658,7 @@ Assert-True (-not $ranA -and (@($o | ForEach-Object { "$_" }) -join "`n") -match
 Write-PruneStamp $SM 'ssh1' 'failed (exit 3)' $false ([DateTime]::UtcNow.AddSeconds(-5))
 [void](@(& { Invoke-AutoPruneChild $SM } 6>&1)); $ranB = Test-Path -LiteralPath $marker
 Assert-True (-not $ranB) 'prune child (N2): a failed try (Tried) newer than the start counts as well'
-Write-PruneStamp $SM 'ssh1' 'x' $true ([DateTime]::UtcNow.AddSeconds(-90))
+Write-PruneStamp $SM 'ssh1' 'x' $true ($SM.ChildStartUtc.AddSeconds(-30))      # (from the start, not from now: a slow machine must not make it newer)
 [void](@(& { Invoke-AutoPruneChild $SM } 6>&1)); $ranC = Test-Path -LiteralPath $marker
 Assert-True $ranC 'prune child (N2): a stamp older than the child''s start (a prune that ended before it began) does not stop it'
 Remove-Item -LiteralPath $marker -Force
