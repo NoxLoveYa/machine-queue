@@ -3,7 +3,7 @@
 **PROTOCOL** marks a change to the agent or runner protocol (the run folder files, the poll line, the bootstrap text).
 Old and new controllers share workers during an update, so such a change is written to work both ways.
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-24)
 
 Changes from 0.1.0, as a user of 0.1.0 meets them.
 
