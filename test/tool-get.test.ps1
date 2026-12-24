@@ -99,12 +99,15 @@ Assert-Equal @($batches | ForEach-Object { @($_ | ForEach-Object { "$($_.Index):
 
 # two real runs, one in the shared folder and one in a per-run folder: each writes files of its own
 $remote = Join-Path $repo 'lib\remote-main.ps1'
+# (no class from the repository's own config: its `Checkout = 'per-run'` would give the first run, the shared folder's, the per-run folder of the second, which then removes its files)
+$plainConfig = Join-Path $work 'plain-project.psd1'; Write-TestFile $plainConfig "@{ Name = 'machine-queue' }"
 $ledger = "$root\tools\npm.shell"
 Write-TestFile $ledger "bin=powershell`n"; Set-LastUse 'npm.shell' 5
 function Invoke-Run([string]$script, [string]$extra = '') {
     $b64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ProgressPreference = 'SilentlyContinue'; $script"))
     $psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', "-NoProfile -ExecutionPolicy Bypass -File `"$remote`" -Poll 1 -Machine builder $extra -- powershell -NoProfile -EncodedCommand $b64"
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.WorkingDirectory = $repo
+    $psi.EnvironmentVariables['MQ_PROJECT_CONFIG'] = $plainConfig
     $p = [Diagnostics.Process]::Start($psi)
     $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'the run did not end' }
