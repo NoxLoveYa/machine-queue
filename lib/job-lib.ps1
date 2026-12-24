@@ -22,7 +22,7 @@ $script:RankingSubKeys = @{
     'Jobs.Default' = @('MemGb', 'Threads', 'Share')
     'Jobs.Heavy' = @('MemGb', 'Threads')
     'Needs' = @('MemGb', 'Share', 'Threads', 'Exclusive', 'MaxWaitSeconds')
-    'Classes' = @('Run', 'Sync', 'Cold', 'MemGb', 'Share', 'Threads', 'NoProgress', 'Lost', 'Interactive', 'Env', 'Checkout', 'Split', 'Fallback')
+    'Classes' = @('Run', 'Sync', 'Cold', 'MemGb', 'Share', 'Threads', 'NoProgress', 'Lost', 'Interactive', 'Env', 'Checkout', 'Split', 'Fallback', 'Overflow')
 }
 function Get-RankingDefaults {
     @{
@@ -273,7 +273,7 @@ function Get-RankingNumberWarnings($Ranking) {
                 if ($tbl[$mk] -isnot [hashtable]) { continue }
                 foreach ($k in @(@('Run', '300'), @('Sync', '0'), @('Cold', '0'), @('MemGb', 'the class need'), @('NoProgress', '0, the runner''s 300 s'), @('Lost', '0, the runner''s 60 s'))) { $w += @(& $bad "Classes.$cn.$mk.$($k[0])" $tbl[$mk][$k[0]] $k[1]) }
                 $w += @(& $badGb "Classes.$cn.$mk.MemGb" $tbl[$mk]['MemGb'] 'the class need')
-                foreach ($k in 'Interactive', 'Split', 'Fallback') { if ($tbl[$mk].ContainsKey($k)) { $fw = Get-RankingFlagWarning "Classes.$cn.$mk.$k" $tbl[$mk][$k]; if ($fw) { $w += $fw } } }
+                foreach ($k in 'Interactive', 'Split', 'Fallback', 'Overflow') { if ($tbl[$mk].ContainsKey($k)) { $fw = Get-RankingFlagWarning "Classes.$cn.$mk.$k" $tbl[$mk][$k]; if ($fw) { $w += $fw } } }
             }
         }
     }
@@ -1552,7 +1552,13 @@ function Get-SharedWorktrees([object[]]$leases, [string]$machine, $Ranking) {
 # could take the job is full or held (Test-SplitOpen), or, like a Fallback entry, while they are all unreachable.
 function Test-SplitEntry([string]$class, [string]$machine, $Ranking) {
     $table = $Ranking.Classes[$class]
+    if (Test-OverflowEntry $class $machine $Ranking) { return $true }      # (it differs only in when it opens)
     [bool]($table -and $table.ContainsKey($machine) -and $table[$machine].ContainsKey('Split') -and (ConvertTo-RankingFlag $table[$machine].Split))
+}
+# A class entry marked `Overflow`: the dispatcher takes the class when no other machine of it can take the job now or soon, and this controller has the room (Test-OverflowOpen).
+function Test-OverflowEntry([string]$class, [string]$machine, $Ranking) {
+    $table = $Ranking.Classes[$class]
+    [bool]($table -and $table.ContainsKey($machine) -and $table[$machine].ContainsKey('Overflow') -and (ConvertTo-RankingFlag $table[$machine].Overflow))
 }
 # A class entry marked `Fallback` (the dispatcher of a class that stays on the workers) or `Split`: never a first choice, never the answer to an abandoned attempt (the
 # retry rules below and the hold count it as "the dispatcher"); a plain Fallback entry runs the class only while every other machine of the class is unreachable or absent.
@@ -1637,9 +1643,14 @@ function Get-Placement([string]$class, [object[]]$states, $Ranking, [string[]]$e
             elseif (-not ($table -and $table.ContainsKey($s.Name))) { continue }
             if (Test-WorktreeTaken $class $s.Name $worktree $s.Worktrees $Ranking) { continue }
             if ($isSplit) {
-                $open = Test-SplitOpen $class $states $Ranking $exclude $worktree $names $pinned
+                if (Test-OverflowEntry $class $s.Name $Ranking) {
+                    $open = Test-OverflowOpen $class $s $states $Ranking $exclude $names $pinned $splitWait
+                    if (-not $open.Open) { if ($why -is [hashtable]) { $why[$s.Name] = "$($open.Why)" }; continue }
+                    $splitText = "$($open.Text)"
+                }
+                else { $open = Test-SplitOpen $class $states $Ranking $exclude $worktree $names $pinned }
                 if (-not $open.Open) { continue }
-                if ($open.Split) {
+                if ($open.Split -and -not $splitText) {
                     $w = $null; if ($splitWait) { $w = & $splitWait @($open.Machines) }
                     if ($null -eq $w) { continue }
                     $limit = Get-SplitWaitSeconds $Ranking
@@ -1777,6 +1788,39 @@ function Test-SplitOpen([string]$class, [object[]]$states, $Ranking, [string[]]$
         $full += $n
     }
     @{ Open = $true; Split = ($full.Count -gt 0); Machines = $full }
+}
+# May the Overflow entry (the dispatcher, state $d) of $class take a job now? @{ Open; Split; Text (the placement's reason) } or @{ Open = $false; Why }. Unlike a Split entry it does not
+# wait for a machine that is not free (busy flag, disk, battery, unreachable) or that dropped the job: only for one that is expected to take the job within OverflowWaitMinutes
+# ($splitWait's estimate). The controller itself must have the room: CPU under OverflowCpuPct and free memory for the class ($d.Load, Get-ControllerLoad's; no reading = no room).
+function Test-OverflowOpen([string]$class, $d, [object[]]$states, $Ranking, [string[]]$exclude = @(), $names = $null, [string[]]$pinned = @(), [scriptblock]$splitWait = $null) {
+    $table = $Ranking.Classes[$class]
+    $pinned = @($pinned | Where-Object { $_ })
+    $real = @($table.Keys | Where-Object { -not (Test-FallbackEntry $class $_ $Ranking) -and ($null -eq $names -or @($names) -contains $_) -and (-not $pinned.Count -or $pinned -contains $_) } | Sort-Object)
+    $ask = @(); $gone = @()
+    foreach ($n in $real) {
+        if ($exclude -contains $n) { $gone += "$n dropped the job"; continue }
+        $st = @($states | Where-Object { $_.Name -eq $n }) | Select-Object -First 1
+        if (-not $st) { return @{ Open = $false; Why = "waits for the probe of $n" } }
+        if ($st.Free) { $ask += $n }
+        else { $gone += "$n $(if ($st.PSObject.Properties['NotFree'] -and "$($st.NotFree)") { Get-ShortWhy "$($st.NotFree)" } else { 'not free' })" }
+    }
+    $info = Get-DispatcherInfo $Ranking
+    $text = if ($gone.Count) { $gone -join ', ' } else { 'no other machine of the class' }
+    if ($ask.Count) {
+        $limit = [Math]::Max(0.0, (ConvertTo-NumberOrDefault $info.OverflowWaitMinutes 2.0) * 60.0)
+        $w = $null; if ($splitWait) { $w = & $splitWait $ask }
+        if ($null -eq $w) { return @{ Open = $false; Why = 'no wait estimate' } }
+        if ([double]$w.Seconds -le $limit) { return @{ Open = $false; Why = "$($w.Machine) wait ~$(Format-WaitMinutes ([double]$w.Seconds)) min <= $(Format-WaitMinutes $limit)" } }
+        $text = "$($w.Machine) wait ~$(Format-WaitMinutes ([double]$w.Seconds) $true) min > $(Format-WaitMinutes $limit)"
+    }
+    $load = if ($d.PSObject.Properties['Load']) { $d.Load } else { $null }
+    if (-not $load -or $null -eq $load.CpuPct -or $null -eq $load.MemFreeGb) { return @{ Open = $false; Why = "the controller's load is unknown" } }
+    $maxCpu = ConvertTo-NumberOrDefault $info.OverflowCpuPct 60.0
+    if ([double]$load.CpuPct -ge $maxCpu) { return @{ Open = $false; Why = "controller busy: cpu $($load.CpuPct) % (limit $maxCpu)" } }
+    # (the dispatcher has no resource model: the class's need is read as for a worker of no known size)
+    $need = [double](Get-JobNeed $class ([pscustomobject]@{ Name = $d.Name }) $Ranking).MemGb
+    if ([double]$load.MemFreeGb -lt $need) { return @{ Open = $false; Why = "controller busy: $(Format-Gb $load.MemFreeGb) GB free, needs $(Format-Gb $need)" } }
+    @{ Open = $true; Split = $true; Text = $text }
 }
 # ---- the wait for the other machines (the dispatcher takes a job only when it would otherwise wait longer than SplitWaitMinutes) ----
 # The Dispatcher's SplitWaitMinutes (60), in seconds; MQ_SPLIT_WAIT_MINUTES overrides it (0 = any wait).
@@ -2040,6 +2084,8 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
             Leases = New-Object Collections.ArrayList(, @($(if ($_.PSObject.Properties['Leases'] -and $_.Leases) { @($_.Leases) } else { @() }))) }
         if ($_.PSObject.Properties['Rustc']) { $cs | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($_.Rustc)" }      # (the probe's toolchain: Get-TicketToolchainRefusal)
         if ($_.PSObject.Properties['Toolchains']) { $cs | Add-Member -NotePropertyName Toolchains -NotePropertyValue $_.Toolchains }
+        if ($_.PSObject.Properties['NotFree']) { $cs | Add-Member -NotePropertyName NotFree -NotePropertyValue $_.NotFree }      # (Test-OverflowOpen: why a machine is not free, and the controller's load)
+        if ($_.PSObject.Properties['Load']) { $cs | Add-Member -NotePropertyName Load -NotePropertyValue $_.Load }
         $cs })
     $ordered = @(Get-TicketOrder $tickets)
     $nowT = $now.ToUniversalTime().Ticks; $holdSec = Get-HoldSeconds $Ranking
@@ -2085,6 +2131,14 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
                 if (-not $ms) { continue }
                 $ahead = @($waitingAhead | Where-Object { Test-TicketLeansOn $_ $mn $copy $Ranking $fcOf["$($_.Id)"] $nowT $memRefused })
                 $sec = Get-MachineWaitSeconds $t $ms $ahead $Ranking $Durations $now $round
+                # the worktree's shared folder is taken there: the job also waits for that run (only an Overflow entry asks then; Test-SplitOpen waits without an estimate)
+                if (Test-WorktreeTaken "$($t.Class)" $mn "$($t.Worktree)" $ms.Worktrees $Ranking) {
+                    foreach ($l in @($ms.Leases | Where-Object { "$(Get-Field $_ 'worktree')" -eq "$($t.Worktree)" })) {
+                        $adm = ConvertTo-OptionalTicks (Get-Field $l 'admitted'); $ll = ConvertTo-BoundedNumber (Get-Field $l 'limit') 0 1e9
+                        $left = Get-RemainingSeconds (Get-RunStats "$(Get-Field $l 'class')" $mn $Ranking $Durations) $(if ($adm -gt 0) { [Math]::Max(0.0, ($nowT - $adm) / 1e7) } else { 0.0 }) $(if ($null -ne $ll) { [double]$ll } else { 0.0 })
+                        $sec = [Math]::Max($sec, $left)
+                    }
+                }
                 # a machine the job cannot fit even empty (a load that is not ours holds the memory) gives no estimate: that load passes, the job waits for it
                 # (except a machine a gate of its own load shuts and none of our jobs is on: nothing of ours can end that, so it is an unbounded wait, not "the load will pass")
                 if ([double]::IsInfinity($sec)) {
@@ -2107,7 +2161,7 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
             $s.FreeSlots--
             # the worktree's shared folder is taken by a shared class only: a per-run job has a folder of its own (Test-WorktreeTaken)
             if ((Get-ClassCheckout "$($t.Class)" $s.Name $Ranking) -eq 'shared') { [void]$s.Worktrees.Add("$($t.Worktree)") }
-            [void]$s.Leases.Add([pscustomobject]@{ class = "$($t.Class)"; command = "$(Get-Field $t 'Command')"; admitted = $nowT })
+            [void]$s.Leases.Add([pscustomobject]@{ class = "$($t.Class)"; command = "$(Get-Field $t 'Command')"; admitted = $nowT; worktree = "$($t.Worktree)" })
             if ($s.Room) {
                 $need = Get-TicketNeed $t $s.Machine $Ranking $s.Room.Capacity
                 $s.Room.Jobs = [int]$s.Room.Jobs + 1
@@ -2278,7 +2332,7 @@ function Get-PlacementReason([string]$class, [string]$chosen, [object[]]$states,
         # a Split entry (the dispatcher) that took the job while some capable machine was free but could not take it is a `split`: "builder full: 4 of 4 jobs"
         # (the machines that are gone, if any, are named too); with no such machine the others were unreachable: the old fallback
         $freeReal = @($real | Where-Object { $n = $_; $st = @($states | Where-Object { $_.Name -eq $n }) | Select-Object -First 1; $st -and $st.Free -and (@($exclude) -notcontains $n) })
-        $split = (Test-SplitEntry $class $chosen $Ranking) -and $freeReal.Count -gt 0
+        $split = (Test-SplitEntry $class $chosen $Ranking) -and ($freeReal.Count -gt 0 -or (Test-OverflowEntry $class $chosen $Ranking))
         foreach ($n in $real) {
             if ($split -and $freeReal -contains $n) {
                 $w = if ($why -and $why.ContainsKey($n) -and "$($why[$n])") { "$($why[$n])" -replace '^full: ', '' } else { 'no slot' }

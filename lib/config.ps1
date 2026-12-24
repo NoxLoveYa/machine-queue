@@ -119,8 +119,8 @@ function Get-FolderProjectName([string]$Path) {
 }
 
 # ---- the dispatcher (the controller as a machine) ----
-$script:DispatcherKeys = @('Name', 'Penalty', 'SplitWaitMinutes', 'Wrapper', 'Node', 'Env', 'Required')
-function Get-DispatcherDefaults { @{ Name = 'desktop'; Penalty = 60; SplitWaitMinutes = 60; Wrapper = @(); Node = ''; Env = @{}; Required = $false } }
+$script:DispatcherKeys = @('Name', 'Penalty', 'SplitWaitMinutes', 'OverflowWaitMinutes', 'OverflowCpuPct', 'Wrapper', 'Node', 'Env', 'Required')
+function Get-DispatcherDefaults { @{ Name = 'desktop'; Penalty = 60; SplitWaitMinutes = 60; OverflowWaitMinutes = 2; OverflowCpuPct = 60; Wrapper = @(); Node = ''; Env = @{}; Required = $false } }
 
 function Test-DispatcherConfig($d, [string]$Where = 'Dispatcher') {
     $err = New-Object System.Collections.Generic.List[string]
@@ -128,7 +128,7 @@ function Test-DispatcherConfig($d, [string]$Where = 'Dispatcher') {
     if ($d -isnot [hashtable]) { $err.Add("$Where must be a hashtable"); return @{ Errors = @($err); Warnings = @($warn) } }
     foreach ($k in (Get-MqUnknownKeys $d $script:DispatcherKeys)) { $warn.Add("$Where.$k is not a known key") }
     if ($d.ContainsKey('Name') -and ($d.Name -isnot [string] -or $d.Name -cnotmatch $script:MqNamePattern)) { $err.Add("$Where.Name must match $($script:MqNamePattern)") }
-    foreach ($k in 'Penalty', 'SplitWaitMinutes') {
+    foreach ($k in 'Penalty', 'SplitWaitMinutes', 'OverflowWaitMinutes', 'OverflowCpuPct') {
         if ($d.ContainsKey($k) -and (-not (Test-MqNumber $d[$k]) -or $d[$k] -lt 0)) { $err.Add("$Where.$k must be a number, 0 or more") }
     }
     if ($d.ContainsKey('Wrapper') -and -not (Test-MqStringList $d.Wrapper)) { $err.Add("$Where.Wrapper must be a list of non-empty strings") }

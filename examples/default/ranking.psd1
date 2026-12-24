@@ -4,6 +4,7 @@
 #   test    runs a Windows program: a Windows worker, then the controller
 #   script  lint, type check, script and unit tests, builds nothing: a Windows worker, then macOS, then the controller
 #   mac     macOS and iOS only: macOS
+# The controller takes a job when no worker above can take it now or within 2 minutes and it has CPU and memory to spare (Overflow).
 @{
     DefaultClass = 'test'
     # the package caches of a job stay inside the worker's build root
@@ -27,20 +28,20 @@
         build  = @{
             'os:macos'   = @{ Run = 60; Sync = 3; Cold = 600; Env = @{ GOOS = 'windows'; GOARCH = 'amd64'; CGO_ENABLED = '0' } }
             'os:windows' = @{ Run = 120; Sync = 3; Cold = 900 }
-            desktop      = @{ Run = 120; Sync = 0; Cold = 900; Split = $true }
+            desktop      = @{ Run = 120; Sync = 0; Cold = 900; Overflow = $true }
         }
         native = @{
             'os:windows' = @{ Run = 120; Sync = 3; Cold = 900 }
-            desktop      = @{ Run = 120; Sync = 0; Cold = 900; Split = $true }
+            desktop      = @{ Run = 120; Sync = 0; Cold = 900; Overflow = $true }
         }
         test   = @{
             'os:windows' = @{ Run = 120; Sync = 3; Cold = 900 }
-            desktop      = @{ Run = 120; Sync = 0; Cold = 900; Split = $true }
+            desktop      = @{ Run = 120; Sync = 0; Cold = 900; Overflow = $true }
         }
         script = @{
             'os:windows' = @{ Run = 30; Sync = 3; Cold = 600; Checkout = 'per-run' }
             'os:macos'   = @{ Run = 40; Sync = 3; Cold = 600; Checkout = 'per-run' }
-            desktop      = @{ Run = 30; Sync = 0; Cold = 600; Split = $true }
+            desktop      = @{ Run = 30; Sync = 0; Cold = 600; Overflow = $true }
         }
         mac    = @{
             'os:macos'   = @{ Run = 120; Sync = 3; Cold = 900 }

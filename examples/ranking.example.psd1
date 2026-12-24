@@ -73,6 +73,8 @@
     #   Split    = the dispatcher takes the class only while every machine that could run it is full or held AND the estimated wait for them is over SplitWaitMinutes,
     #              or while they are all unreachable (the offline fallback);
     #   Fallback = the dispatcher takes the class only while the other machines are unreachable (never because they are busy), for classes that must stay on the workers.
+    #   Overflow = the dispatcher takes the class when no other machine can take it now or within OverflowWaitMinutes (2), and its own CPU is under OverflowCpuPct (60)
+    #              with free memory for the class (docs/scheduler/placement.md).
     # An entry without either (the last class below) is the dispatcher's own class: it runs nowhere else.
     Classes = @{
         'build'       = @{ mini = @{ Run = 30; Sync = 2; Cold = 180; MemGb = 2 }; builder = @{ Run = 45; Sync = 2; Cold = 240 }; desktop = @{ Run = 40; Sync = 0; Split = $true } }

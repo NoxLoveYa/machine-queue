@@ -2,6 +2,7 @@
 # tickets (a waiting job is a file), the probe cache, the admission under a machine's lock, and Invoke-JobQueue (wait for a turn, take a lease, run the attempt,
 # retry an abandoned one elsewhere). No daemon: every waiting process reads the same files each second and computes the same assignment (Get-Assignments).
 # Dot-source it after lib/job-lib.ps1 (and lib/config.ps1 for Get-JobsDir, the jobs folder).
+. (Join-Path $PSScriptRoot 'controller-load.ps1')
 function Initialize-JobsDir([string]$dir) {
     foreach ($d in 'lease', 'queue') { New-Item -ItemType Directory -Force (Join-Path $dir $d) | Out-Null }
     Remove-StaleTemp $dir
@@ -886,6 +887,8 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
         $states2 = @($states | ForEach-Object { if ($_.Name -eq $m.Name) { $s2 = [pscustomobject]@{ Name = $_.Name; Free = $_.Free; FreeSlots = [Math]::Max(0, [int]$room2.Cap - [int]$room2.Jobs); Reachable = $_.Reachable; Worktrees = @(Get-SharedWorktrees $held2 $m.Name $c.Ranking); Machine = $m; Room = $room2; DispatcherHold = $(if ($null -ne $hb) { $hb } elseif ($_.PSObject.Properties['DispatcherHold']) { "$($_.DispatcherHold)" } else { '' }); Leases = @($held2); Jumps = (Read-Jumps $dir $m.Name) }
                 if ($_.PSObject.Properties['Rustc']) { $s2 | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($_.Rustc)" }
                 if ($_.PSObject.Properties['Toolchains']) { $s2 | Add-Member -NotePropertyName Toolchains -NotePropertyValue $_.Toolchains }
+                if ($_.PSObject.Properties['NotFree']) { $s2 | Add-Member -NotePropertyName NotFree -NotePropertyValue $_.NotFree }
+                if ($_.PSObject.Properties['Load']) { $s2 | Add-Member -NotePropertyName Load -NotePropertyValue $_.Load }
                 $s2 } else { $_ } })
         # (the estimates of this round, worked out outside the lock, are reused: only this ticket's is worked out again here)
         $res2 = Get-Assignments $tickets2 $states2 $c.Ranking $names $now $c.RunDurationsNow $c.EstCache "$($ticket.Id)" "$($ticket.Id)"
@@ -986,6 +989,7 @@ function Get-AssignmentSignature([object[]]$tickets, [object[]]$states, $names, 
     [void]$sb.Append('|')
     foreach ($s in @($states)) {
         [void]$sb.Append("$($s.Name);$($s.Free);$($s.FreeSlots);$($s.Reachable);$($s.DispatcherHold);$(if ($s.PSObject.Properties['Rustc']) { $s.Rustc });")
+        if ($s.PSObject.Properties['Load']) { [void]$sb.Append((Format-SignatureValue $s.Load)).Append(';') }
         if ($s.PSObject.Properties['Toolchains']) { [void]$sb.Append((Format-SignatureValue $s.Toolchains)) }
         [void]$sb.Append((Format-SignatureValue $s.Room)).Append(';').Append((@($s.Worktrees) -join ',')).Append(';').Append((Format-SignatureValue $s.Jumps)).Append(';')
         foreach ($l in @($s.Leases)) { [void]$sb.Append("$($l.run):$($l.class):$($l.admitted):$($l.memGb):$($l.threads):$($l.grant):$($l.exclusive):$($l.from):$($l.runs),") }
@@ -1220,6 +1224,9 @@ function Invoke-JobQueue([hashtable]$c) {
                 }
                 $reach = if ($inMaint) { $true } else { Test-MachineReachable $probe $nowT $fb ([long]$downAt[$m.Name]) }
                 $mstate = [pscustomobject]@{ Name = $m.Name; Free = $fs.Free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $reach; Worktrees = @(Get-SharedWorktrees $held $m.Name $c.Ranking); Machine = $m; Room = $room; DispatcherHold = ''; Leases = @($held); Jumps = (Read-Jumps $dir $m.Name) }
+                # what an Overflow entry reads: why a machine is not free, and this controller's load (measured only while some waiting job could overflow to it)
+                if (-not $fs.Free) { $mstate | Add-Member -NotePropertyName NotFree -NotePropertyValue "$($fs.Reason)" }
+                if ($m.Name -eq $dn -and @($tickets | Where-Object { Test-OverflowEntry "$($_.Class)" $dn $c.Ranking }).Count) { $mstate | Add-Member -NotePropertyName Load -NotePropertyValue (Get-ControllerLoad) }
                 # (the dispatcher is this controller, whatever the probe says; an unreachable machine has no toolchain to compare)
                 if ($probe.Ok -and -not (Test-NoResourceModel $m)) {
                     $mstate | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($probe.Rustc)"
@@ -1251,7 +1258,8 @@ function Invoke-JobQueue([hashtable]$c) {
             $perm = @($blk.Blockers | Where-Object { $_.Permanent } | ForEach-Object { $_.Machine })
             $core = @($core | Where-Object { $perm -notcontains $_ })
             $blockedNow = @($core | Where-Object { $why.ContainsKey($_) -and (Test-NonLoadReason "$($why[$_])") })
-            if ($core.Count -gt 0 -and $blockedNow.Count -eq $core.Count) {
+            # (nor while an Overflow entry could take the job: it waits for this controller's load, which ends)
+            if ($core.Count -gt 0 -and $blockedNow.Count -eq $core.Count -and -not @($capable | Where-Object { Test-OverflowEntry $ticket.Class $_ $c.Ranking }).Count) {
                 if (-not $downSw) { $downSw = [Diagnostics.Stopwatch]::StartNew() }
                 if ($downSw.Elapsed.TotalSeconds -ge $unreach) {
                     if (@($core | Where-Object { "$($why[$_])" -like 'unreachable*' }).Count -eq $core.Count) { $giveMsg = "$($core -join ', ') unreachable for $unreach s" }

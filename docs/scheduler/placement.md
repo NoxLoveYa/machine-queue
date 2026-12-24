@@ -9,13 +9,18 @@ them took the job. A machine that holds the same worktree is skipped (cargo's bu
 
 ### Fallback and Split (the dispatcher policy)
 
-A class entry of the dispatcher is plain, `Fallback` or `Split`. The dispatcher is never a first choice.
+A class entry of the dispatcher is plain, `Fallback`, `Split` or `Overflow`. The dispatcher is never a first choice.
 
 - **Plain**: the dispatcher's own class; nothing else runs it.
 - **`Fallback`**: the dispatcher takes the class only while every other machine of the class is unreachable for `FallbackSeconds` (180), or **absent** (below). Busy, full, held, excluded and
   "dropped a job" all still mean alive: the job waits.
 - **`Split`**: the same, and also when every machine that could take the job is *full or held* (room, cap, an exclusive job's hold) and the estimated wait for them is over `SplitWaitMinutes`
   (60; `MQ_SPLIT_WAIT_MINUTES` overrides it). A machine that is busy-flagged, too busy on CPU, not yet probed, or running this worktree is not "full": the job waits.
+- **`Overflow`** (the [default project config](../config.md#default-project-config)'s): the dispatcher takes the job when no other machine of the class can take it now or within
+  `OverflowWaitMinutes` (2), and this controller has the room: CPU under `OverflowCpuPct` (60) and free memory for the class's `MemGb`. A machine that is not free (busy flag, disk, battery,
+  unreachable) or that dropped the job is not waited for; a full one, or one running this worktree, is when its estimate is within the wait. A busy controller takes nothing: the job waits for
+  whichever is free first, and does not give up after `BlockedSeconds` while the workers are out. Everything said of a split below (estimate, admission, `kind = split`) holds for it too.
+  The controller's load is read by `Get-ControllerLoad` (`lib/controller-load.ps1`).
 - **The wait estimate** (`Get-MachineWaitSeconds`) simulates the machine: the running jobs end after the p90 of their kind less the time they have run (at least 60 s), the queued tickets
   ahead start in order when they fit and run for the median of their kind, an exclusive job keeps everything else out. The statistics come from the job journal (`Get-RunStats`: median, p90),
   else the entry's `Run`. The shortest wait of the full machines counts; a machine that can never fit the job gives none. A placement of this kind has `kind = split`, reason `builder wait ~75 min > 60: desktop`.
