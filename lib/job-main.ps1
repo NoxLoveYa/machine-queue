@@ -661,6 +661,7 @@ function Invoke-JobMainCore($o) {
     if ($o.Command.Count -eq 0) { Write-JobError 'nothing to run: mq job -- <command>, -Status, -Prune, -History or -SelfTest'; return 1 }
     if ($o.Class -and -not $ranking.Classes.ContainsKey($o.Class)) { Write-JobError "unknown class '$($o.Class)' (have: $(@($ranking.Classes.Keys | Sort-Object) -join ', '))"; return 1 }
     $info = Resolve-JobInfo $o.Command $ranking $o.Class
+    if (-not $info.Class -and -not $ranking.Classes.Count) { Write-JobError 'no class for this command: this repository has no project config with a ranking. `mq init` writes the default one, or give -Class <name> in a project that has classes'; return 1 }
     if (-not $info.Class) { Write-JobError "no class for this command: the project's rules and ranking name none (give -Class <name>; have: $(@($ranking.Classes.Keys | Sort-Object) -join ', '))"; return 1 }
     Write-JobLine "job: class $($info.Class) ($($info.Reason))"
     # The class's warning (a hook's: what goes wrong when the job runs off the dispatcher) is said when an attempt starts on a machine that is not the dispatcher

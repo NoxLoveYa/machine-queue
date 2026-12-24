@@ -93,7 +93,7 @@ Assert-True ($r.Code -eq 3 -and $r.Text -match 'job: cannot read the machines co
 $noClass = Join-Path $jobs 'project-noclass.psd1'
 Write-TestFile $noClass "@{ Name = 'app' }"
 $r = Invoke-Main @('--', 'make') @{ MQ_MACHINES = $mhome; MQ_PROJECT_CONFIG = $noClass; MQ_JOBS_DIR = (Join-Path $jobs 'state3'); MQ_REMOTE_RUN = '' }
-Assert-True ($r.Code -eq 1 -and $r.Text -match 'job: no class for this command: .*give -Class') 'job: a project with no ranking has no class for a command: exit 1 and says to give -Class'
+Assert-True ($r.Code -eq 1 -and $r.Text -match 'job: no class for this command: .*mq init.*give -Class') 'job: a project with no ranking has no class for a command: exit 1, names mq init and -Class'
 $req = Join-Path $jobs 'project-required.psd1'
 Write-TestFile $req "@{ Name = 'app'; Ranking = '$($rankingFile.Replace("'", "''"))'; Dispatcher = @{ Required = `$true } }"
 $r = Invoke-Main @('-Local', '-Class', 'build', '--', 'make') @{ MQ_MACHINES = $mhome; MQ_PROJECT_CONFIG = $req; MQ_JOBS_DIR = (Join-Path $jobs 'state4'); MQ_REMOTE_RUN = '' }
