@@ -618,6 +618,17 @@ set_base_refs() {
 }
 # A per-run folder is reused by the next run that takes its number: what the last run left untracked (or ignored) is not in the commit this run was given. The owner marker stays.
 clear_leftovers() { git -C "$1" clean -q -ffdx -e ".$PFX-owner" 2>/dev/null; }
+# An `index.lock` a killed git left behind (the folder's lock is ours: no other run is in it) fails every later checkout there. It goes only when no git that may hold it lives: one that
+# started after the lock's last write did not create it (2 s margin: etime and the clocks are whole seconds). A time or a process list that cannot be read keeps it.
+drop_index_lock() {
+  local l="$1/.git/index.lock" w m now procs
+  [ -f "$l" ] || return 0
+  w="$(stat -f %Fm "$l" 2>/dev/null)"; m="$(stat -f %m "$l" 2>/dev/null)"
+  now="$(date +%s)"; procs="$(lps -axww -o etime=,comm= 2>/dev/null)"      # (the time before the list: an age is never too large; -ww: no column limit, whatever the ps)
+  if [ -n "$m" ] && [ -n "$procs" ] && printf '%s\n' "$procs" | awk -v age=$((now - m)) '$0 ~ /[ \/]git$/ { n = split($1, t, /[-:]/); if (t[n] + 60 * t[n-1] + 3600 * t[n-2] + 86400 * t[n-3] >= age - 2) held = 1 } END { exit held }' && [ "$(stat -f %Fm "$l" 2>/dev/null)" = "$w" ]; then
+    rm -f "$l" && log "removed a stale $l (no git that could hold it is alive)"
+  else log "$l stays: a live git may hold it"; fi
+}
 sync_subs() {
   local dir="$1" pre="$2" listed line want path full ref have sd key sent sub_head
   listed="$(git -c core.quotepath=false -C "$dir" ls-files -s 2>/dev/null | grep '^160000 ')"
@@ -632,6 +643,7 @@ sync_subs() {
     elif [ "$have" != "$want" ]; then log "submodule $full not synced (the controller sent no commit for it); its folder stays empty"; continue; fi
     sd="$dir/$path"
     if [ ! -d "$sd/.git" ]; then mkdir -p "$sd"; git init -q "$sd" && git -C "$sd" remote add origin "$JOB_ROOT/repo.git" || fail "git init of submodule $full failed"; fi
+    drop_index_lock "$sd"
     git -C "$sd" config core.autocrlf "$JOB_AUTOCRLF"
     check_poller
     run_sync git -C "$sd" fetch -q --no-recurse-submodules origin "+refs/heads/$ref:refs/remotes/origin/$ref" || sync_fail "git fetch of submodule $full failed"
@@ -697,6 +709,7 @@ stop_leftovers
 if [ ! -d "$WT/.git" ]; then mkdir -p "$WT"; git init -q "$WT" && git -C "$WT" remote add origin "$JOB_ROOT/repo.git" || fail "git init failed"; fi
 # The owner marker: prune deletes a folder only when it carries this repository's marker and the controller's worktree is gone.
 printf 'repo=%s\npath=%s\nclone=%s\nname=%s\ncontroller=%s\n' "$JOB_REPO_ID" "$JOB_OWNER_PATH" "$JOB_CLONE_PATH" "$(basename "$WT")" "${JOB_CONTROLLER:-}" > "$WT/.$PFX-owner"
+drop_index_lock "$WT"
 git -C "$WT" config core.autocrlf "$JOB_AUTOCRLF"
 check_poller
 run_sync git -C "$WT" fetch -q --no-recurse-submodules origin "+refs/heads/$JOB_REF:refs/remotes/origin/$JOB_REF" || sync_fail "git fetch failed"

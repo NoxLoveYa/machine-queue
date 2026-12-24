@@ -592,6 +592,8 @@ stop)
 prune)
   # Vars: KEEP_B64 (base64 of the controller's worktree paths, one per line, normalised), REPO (the repository's first commit),
   # LEASED (folder names a controller lease holds), BUDGET_GB, APPLY (0/1). One line per worktree folder:
+  # CONTROLLER (its computer name; an older controller sends none and no name is judged): as `mq clean` (docs/clean.md), a folder whose
+  # marker names another controller is `foreign`, and so is one that names none when a marker in this build root names another.
   # WT|name|MB|last-use unix time|status|deleted. A folder is ours only with a `.<prefix>-owner` marker of this repository AND this clone
   # (CLONE = the controller's common git dir) AND its own folder name (the runner writes all at checkout; a hand copy keeps another name,
   # a second clone another common dir); anything else is `foreign` and never touched nor counted. stale = ours, its controller worktree
@@ -632,21 +634,26 @@ EOF
     case "$l" in *.stale.*) continue ;; esac
     owner_alive "$(small "$l/pid")" && LOCKED="$LOCKED$(basename "$l"),"
   done
+  SHARED=
+  [ -n "$CONTROLLER" ] && cat "$ROOT"/wt/*/.*-owner 2>/dev/null | tr -d '\r' | sed -n 's/^controller=//p' | grep -v '^$' | grep -qvixF -- "$CONTROLLER" && SHARED=1
   TMP="$(mktemp)"
   for d in "$ROOT"/wt/*; do
     [ -d "$d" ] || continue
     n="$(basename "$d")"
     mb=$(( $(du -sk "$d" 2>/dev/null | awk '{print $1}') / 1024 ))
     t="$(stat -f %m "$d/.git/index" 2>/dev/null || stat -f %m "$d")"
-    mrepo=; mpath=; mclone=; mname=
+    mrepo=; mpath=; mclone=; mname=; mby=
     mk="$d/.$PFX-owner"
     if [ -f "$mk" ]; then
       mrepo="$(sed -n 's/^repo=//p' "$mk" | tr -d '\r' | head -1)"
       mpath="$(sed -n 's/^path=//p' "$mk" | tr -d '\r' | head -1 | tr 'A-Z' 'a-z')"
       mclone="$(sed -n 's/^clone=//p' "$mk" | tr -d '\r' | head -1 | tr 'A-Z' 'a-z')"
       mname="$(sed -n 's/^name=//p' "$mk" | tr -d '\r' | head -1)"
+      mby="$(sed -n 's/^controller=//p' "$mk" | tr -d '\r' | head -1)"
     fi
-    if [ -z "$mrepo" ] || [ -z "$mpath" ] || [ "$mrepo" != "$REPO" ] || [ -z "$CLONE" ] || [ "$mclone" != "$(printf %s "$CLONE" | tr 'A-Z' 'a-z')" ] || [ "$mname" != "$n" ]; then st=foreign
+    theirs="$SHARED"; [ -n "$mby" ] && { theirs=1; printf %s "$mby" | grep -qixF -- "$CONTROLLER" && theirs=; }
+    [ -n "$CONTROLLER" ] || theirs=
+    if [ -z "$mrepo" ] || [ -z "$mpath" ] || [ "$mrepo" != "$REPO" ] || [ -z "$CLONE" ] || [ "$mclone" != "$(printf %s "$CLONE" | tr 'A-Z' 'a-z')" ] || [ "$mname" != "$n" ] || [ -n "$theirs" ]; then st=foreign
     else
       case "$LOCKED" in
       *",$n,"*|*",${n%@*},"*) st=locked ;;

@@ -738,7 +738,9 @@ switch ($Action) {
     }
     'prune' {
         # Vars: KeepB64 (base64 of the controller's worktree paths, one per line, normalised), Repo (the repository's first commit), Clone (the
-        # controller's common git dir, normalised), Leased (folder names a queue lease holds), BudgetGb, Apply (0/1). One line per worktree
+        # controller's common git dir, normalised), Leased (folder names a queue lease holds), BudgetGb, Apply (0/1), Controller (its computer
+        # name; an older controller sends none and no name is judged). As `mq clean` (docs/clean.md): a folder whose marker names another
+        # controller is `foreign`, and so is one that names none when a marker in this build root names another. One line per worktree
         # folder: WT|name|MB|last-use unix time|status|deleted. A folder is ours only with a `.<prefix>-owner` marker of this repository AND this
         # clone AND its own folder name (the runner writes all three at checkout; a hand copy keeps another name, a second clone another
         # common dir); anything else is `foreign` and never touched nor counted. stale = ours, its controller worktree is gone; lru = over the
@@ -758,18 +760,22 @@ switch ($Action) {
         }
         $oldRefs = Remove-OldRunRefs ([int]$Apply -eq 1)
         if ([int]$Apply -eq 1) { foreach ($d in Get-ChildItem "$Root\wt" -Directory -Force -Filter '.trash-*' -ErrorAction SilentlyContinue) { & cmd.exe /c rd /s /q "`"$($d.FullName)`"" | Out-Null } }
+        $shared = $false
+        if ($Controller) { foreach ($l in Get-Content "$Root\wt\*\.*-owner" -Encoding UTF8 -ErrorAction SilentlyContinue) { if ($l -like 'controller=?*' -and $l.Substring(11).Trim() -ne $Controller) { $shared = $true } } }
         $rows = @(foreach ($d in Get-ChildItem "$Root\wt" -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.trash-*' }) {
             $mb = [long]((Get-TreeBytes $d.FullName) / 1MB)
             $idx = "$($d.FullName)\.git\index"
             $t = if (Test-Path $idx) { (Get-Item $idx).LastWriteTimeUtc } else { $d.LastWriteTimeUtc }
-            $mRepo = ''; $mPath = ''; $mClone = ''; $mName = ''
+            $mRepo = ''; $mPath = ''; $mClone = ''; $mName = ''; $mBy = ''
             try {
                 foreach ($l in [IO.File]::ReadAllLines("$($d.FullName)\.$MQ_PREFIX-owner")) {
                     if ($l -like 'repo=*') { $mRepo = $l.Substring(5).Trim() } elseif ($l -like 'path=*') { $mPath = $l.Substring(5).Trim().ToLowerInvariant() }
                     elseif ($l -like 'clone=*') { $mClone = $l.Substring(6).Trim().ToLowerInvariant() } elseif ($l -like 'name=*') { $mName = $l.Substring(5).Trim() }
+                    elseif ($l -like 'controller=*') { $mBy = $l.Substring(11).Trim() }
                 }
             } catch { }
-            $st = if (-not $mRepo -or -not $mPath -or $mRepo -ne $Repo -or $mClone -ne $cloneNorm -or $mName -ne $d.Name) { 'foreign' } elseif ($locked -contains $d.Name -or $locked -contains ($d.Name -replace '@\d+$', '')) { 'locked' } elseif ($keep -notcontains $mPath) { 'stale' } else { 'keep' }
+            $theirs = $Controller -and $(if ($mBy) { $mBy -ne $Controller } else { $shared })
+            $st = if (-not $mRepo -or -not $mPath -or $mRepo -ne $Repo -or $mClone -ne $cloneNorm -or $mName -ne $d.Name -or $theirs) { 'foreign' } elseif ($locked -contains $d.Name -or $locked -contains ($d.Name -replace '@\d+$', '')) { 'locked' } elseif ($keep -notcontains $mPath) { 'stale' } else { 'keep' }
             [pscustomobject]@{ Name = $d.Name; Mb = $mb; Time = [DateTimeOffset]::new($t).ToUnixTimeSeconds(); Status = $st; Path = $d.FullName; Deleted = 0 }
         })
         $total = ($rows | Where-Object { $_.Status -ne 'foreign' } | Measure-Object Mb -Sum).Sum

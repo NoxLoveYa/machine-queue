@@ -19,7 +19,7 @@ $weight = @{ 'fault' = 600
     'job-duty-sim' = 150; 'job-duty-clock' = 135; 'job-main' = 130; 'job-duty-loop' = 120; 'job-state-files' = 120; 'remote-local-hang' = 120; 'job-duty-load' = 115; 'job-duty-tail' = 110
     'remote-local-prune' = 110; 'remote-local-refs' = 110; 'remote-local-runner' = 110; 'remote-local-run' = 105; 'remote-local-watchdog' = 105; 'remote-local-disable' = 90; 'job-object' = 75; 'needs' = 70; 'needs-cost' = 40; 'machines' = 65 }
 # Suites that look at every process of the machine (not only their own) or check a time limit: they run after the others, one at a time.
-$alone = @('needs-cost', 'remote-local-stale-lock')
+$alone = @('needs-cost')
 $cost = { param($f) $n = $f.Name.Replace('.test.ps1', ''); if ($weight.ContainsKey($n)) { $weight[$n] } else { 30 } }
 $files = @($files | Sort-Object @{ Expression = { & $cost $_ }; Descending = $true }, Name)
 if ($Shard) {

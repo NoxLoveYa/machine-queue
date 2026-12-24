@@ -90,10 +90,10 @@ Assert-True ($out -match '(?m)^\[a\] RESULT passed=1 failed=0\r?$' -and $out -ma
 
 # a suite of the `$alone list (it looks at every process of the machine) starts only when the others have ended
 $solo = New-TestRoot
-foreach ($n in 'a', 'remote-local-stale-lock', 'z') { Write-TestFile (Join-Path $solo "$n.test.ps1") "Write-Host 'RESULT passed=1 failed=0'" }
+foreach ($n in 'a', 'needs-cost', 'z') { Write-TestFile (Join-Path $solo "$n.test.ps1") "Write-Host 'RESULT passed=1 failed=0'" }
 $r = Invoke-Run @('-Dir', $solo, '-Jobs', '3')
 $order = @([regex]::Matches($r.Text, '(?m)^== (\S+)( ended)?') | ForEach-Object { $_.Groups[1].Value + $_.Groups[2].Value })
-Assert-True ($r.Code -eq 0 -and $order.Count -ge 5 -and $order[-1] -eq 'remote-local-stale-lock.test.ps1' -and @($order | Where-Object { $_ -like '* ended' }).Count -eq 2) 'an alone suite runs after the others have ended'
+Assert-True ($r.Code -eq 0 -and $order.Count -ge 5 -and $order[-1] -eq 'needs-cost.test.ps1' -and @($order | Where-Object { $_ -like '* ended' }).Count -eq 2) 'an alone suite runs after the others have ended'
 
 # `-Name a,z` through `powershell -File` (one string there) picks both
 $r = Invoke-Run @('-Dir', $solo, '-Name', 'a,z')
