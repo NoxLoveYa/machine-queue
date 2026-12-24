@@ -1,5 +1,4 @@
-# The prune's `git gc` against a hook that never ends: it is ended after what the call has left, and nothing of it stays. Run alone (test\run.ps1 `$alone): under the load of the
-# other suites the agent's `taskkill` of the gc's process tree can lose a race with a child that is ending, and the prune then reports the kill's error instead of the bound.
+# The prune's `git gc` against a hook that never ends: it is ended after what the call has left, and nothing of it stays.
 #   powershell -NoProfile -File test\remote-local-gc-bound.test.ps1     (the shared setup: test\remote-local-fixture.ps1)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'remote-local-fixture.ps1')
