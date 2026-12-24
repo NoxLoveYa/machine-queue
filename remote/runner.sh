@@ -714,6 +714,8 @@ remove_run_refs
 check_poller
 state running
 cd "$WT" || fail "no worktree folder"
+# a command that starts a tool `mq tool` installed renews it (its record's write time is its last use: docs/clean.md)
+[ -d "$JOB_ROOT/tools" ] && grep -lxF -- "bin=${JOB_CMD[0]##*/}" "$JOB_ROOT/tools"/* 2>/dev/null | while IFS= read -r f; do touch "$f"; done
 [ -n "$JOB_TEST_DELAY_BEFORE_RUN_MS" ] && sleep "$(awk -v ms="$JOB_TEST_DELAY_BEFORE_RUN_MS" 'BEGIN { print ms / 1000 }')"    # test hook
 # `set -m`: the command is the leader of its own process group, so a kill of -$CHILD reaches every process it forked, also late ones.
 # TERM/INT/HUP are held off from the fork until CHILD is known (the trap would find no child to kill); the command itself gets them back

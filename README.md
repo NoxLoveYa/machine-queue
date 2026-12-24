@@ -64,6 +64,7 @@ With no worker the jobs run on the controller, under the dispatcher's rules
 | `mq desktop on\|off\|status` | while on, `mq job` in this repository runs on the controller |
 | `mq init` | write the default project config, for repositories without one ([docs/config.md](docs/config.md#default-project-config)) |
 | `mq machine list\|probe` and `add\|remove\|disable\|enable\|import` | the workers ([docs/machines.md](docs/machines.md)) |
+| `mq clean`, `mq tool`, `mq get` | free the workers' disks, install a tool there for a while, copy built files back ([docs/clean.md](docs/clean.md)) |
 
 Exit codes: 0 done; the command's own code when it fails; 1 bad use or a refusal; 3 infrastructure (no machine can take
 the job, a worker stayed unreachable, a run gave no result); 124 the time limit ran out or the command hung; 130 stopped by

@@ -974,6 +974,9 @@ try {
     # The command knows it runs under a remote runner (the self test refuses to run anywhere else without -Local). Set AFTER the Env: the runner's own name never loses to a job file's.
     $env:MQ_REMOTE_RUN = "$($job.runId)"
     $cmd = @($job.command)
+    # a command that starts a tool `mq tool` installed renews it (its record's write time is its last use: docs/clean.md)
+    $prog = "bin=$([IO.Path]::GetFileNameWithoutExtension("$($cmd[0])"))"
+    foreach ($f in @(Get-ChildItem -LiteralPath "$root\tools" -File -ErrorAction SilentlyContinue)) { try { if (@(Get-Content -LiteralPath $f.FullName) -contains $prog) { $f.LastWriteTimeUtc = [DateTime]::UtcNow } } catch { } }
     $cpu0 = [Math]::Max(0, [MqJob]::CpuMs())      # the job object is made by Run: before it there is none (-1), and the count starts at 0
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $threw = $false

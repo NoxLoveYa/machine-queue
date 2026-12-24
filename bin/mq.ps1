@@ -63,6 +63,9 @@ usage: mq <command> [args]
   machine    list, probe, add, disable, enable, remove and import machines (mq machine help)
   init       write the default project config, for repositories without one (never overwrites)
   desktop    on|off|status: while on, mq job in this repository runs on this controller
+  clean      delete old folders, caches and tools on the workers (dry run; -Apply deletes; schedule, -Status)
+  tool       install a tool on a worker for a while, list and remove them (mq tool add <machine> <brew|winget|cargo|npm> <name>)
+  get        copy a built file or folder back from this worktree's last run (mq get <path> <local folder>)
 '@
 
 $sub = if ($args.Count) { "$($args[0])" } else { '' }
@@ -78,6 +81,11 @@ try {
         'desktop' { . (Join-Path $root 'lib\desktop.ps1'); $out = @(Invoke-MqDesktop $rest); $code = [int]$out[-1] }
         'job' { . (Join-Path $root 'lib\job-main.ps1'); $out = @(Invoke-JobMain $rest); $code = [int]$out[-1] }
         'remote' { . (Join-Path $root 'lib\remote-main.ps1'); $out = @(Invoke-RemoteMain $rest); $code = [int]$out[-1] }
+        { $_ -in 'clean', 'tool', 'get' } {
+            foreach ($lib in 'remote-lib', 'job-lib', 'job-queue', 'job-prune', 'clean', 'tools', 'get') { . (Join-Path $root "lib\$lib.ps1") }
+            $out = @(switch ($sub) { 'clean' { Invoke-CleanMain $rest } 'tool' { Invoke-ToolMain $rest } 'get' { Invoke-GetMain $rest } })
+            $code = [int]$out[-1]
+        }
         { $_ -in 'help', '--help', '-h' } { Write-Host $usage; $code = 0 }
         default { Write-Host $usage; $code = 1 }
     }
