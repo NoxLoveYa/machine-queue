@@ -621,9 +621,11 @@ function Invoke-JobMainCore($o) {
     # ---- -Machine: only these machines; the dispatcher's own name is -Local ----
     $only = @($o.Machines)
     if ($only.Count -eq 1 -and $only[0] -eq $dn) { $Local = $true }     # -Machine <dispatcher> is -Local: a Fallback entry never places on its own
-    # `mq desktop on`: this repository's jobs run here; naming another machine needs --force
+    # `mq desktop on`: this repository's jobs run here; naming another machine needs --force. A job whose class cannot run here (macOS only) still goes to a worker.
     if (-not $Local -and $gitTop -and -not $o.Status -and -not $o.Prune -and (Test-DesktopSwitch $top)) {
-        if (-not $only.Count) { $Local = $true; Write-JobLine "job: mq desktop is on for this repository: running on $dn (mq desktop off uses the workers)" }
+        $cls = if ($o.Command.Count) { "$((Resolve-JobInfo $o.Command $ranking $o.Class).Class)" } else { '' }
+        if ($cls -and $ranking.Classes.ContainsKey($cls) -and -not $ranking.Classes[$cls].ContainsKey($dn)) { Write-JobLine "job: mq desktop is on for this repository, but class $cls cannot run on ${dn}: using the workers" }
+        elseif (-not $only.Count) { $Local = $true; Write-JobLine "job: mq desktop is on for this repository: running on $dn (mq desktop off uses the workers)" }
         elseif (-not $o.Force) { Write-JobError "mq desktop is on for this repository: -Machine $($only -join ',') is refused (mq desktop off, or --force)"; return 1 }
     }
     if ($Local) { $only = @($dn) }

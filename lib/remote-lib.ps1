@@ -291,9 +291,15 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     # macOS: the variables are `JOB_ENV+=(NAME=value)` lines, which the runner hands to `env` for the command alone (an `export` line would also change the runner's own
     # `ps` start times, limits and folders: TZ, LC_ALL, JOB_LIMIT, RUNDIR ...). JOB_* and MQ_* (the runner's own names) were refused above, on both systems.
     foreach ($k in $envMap.Keys) {
-        # a leading `~/` is the worker's home, as in Root (`{root}` of a `~/mq` root: a tool like go refuses a path it cannot read as absolute)
+        # A value is passed as written, but for a job's own leading `{root}` (left by Get-AttemptEnv under a `~/` root): that is under the worker's home, as Root is (a tool like go
+        # refuses a path it cannot read as absolute)
         $v = "$($envMap[$k])"
-        if ("$k" -cmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $lines += "JOB_ENV+=($k=$(if ($v.StartsWith('~/')) { '"$HOME"' + (QSh $v.Substring(1)) } else { QSh $v }))" }
+        $q = QSh $v
+        if ($v.StartsWith('{root}') -and $j.Contains('Env') -and $j.Env -and $j.Env.Contains($k)) {
+            $at = "$($m.Root)".TrimEnd('/') + $v.Substring(6)
+            $q = if ($at.StartsWith('~/')) { '"$HOME"' + (QSh $at.Substring(1)) } else { QSh $at }
+        }
+        if ("$k" -cmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $lines += "JOB_ENV+=($k=$q)" }
     }
     # The runner starts the command through `env -- ...`: a first word with `=` would be read as a variable (`FOO=1 make` runs make with FOO), not run as a program. Refused with the way out.
     $firstWord = "$(@($j.Command)[0])"

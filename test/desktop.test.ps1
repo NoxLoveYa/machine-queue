@@ -47,6 +47,8 @@ $no = Mq $app job -Machine builder -- cargo build
 Assert-True ($no.Code -eq 1 -and $no.Text -match 'mq desktop is on for this repository: -Machine builder is refused') 'job: -Machine is refused with the reason'
 $yes = Mq $app job -Machine builder --force -Plan -- cargo build
 Assert-Match $yes.Text '(?m)^\s+builder\s+can' 'job: --force goes to the named machine'
+$mac = Mq $app job -Plan -- swift build
+Assert-True ($mac.Text -match 'mq desktop is on for this repository, but class mac cannot run on desktop: using the workers' -and $mac.Text -notmatch 'running on desktop' -and $mac.Text -match '(?m)^\s+builder\s') "job: a class that cannot run here goes to the workers ($($mac.Text))"
 $run = Mq $wt job -Class script -- cmd /c echo here
 Assert-True ($run.Code -eq 0 -and $run.Text -match 'running on desktop' -and $run.Text -match '(?m)^here') "job: runs on this controller ($($run.Code): $($run.Text))"
 

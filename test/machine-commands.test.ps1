@@ -195,6 +195,10 @@ $f = @(& $chk @{ Code = 0; Out = "free_gb=10`n"; Err = ''; GitCode = 0; GitOut =
 Assert-True (@($f | Where-Object { $_.Name -eq 'agent shell' -and -not $_.Ok }).Count -eq 1 -and @($f | Where-Object { $_.Name -eq 'ssh' -and $_.Ok }).Count -eq 1) 'checks: a probe with no host= line says the shell did not run the agent'
 $f = @(& $chk @{ Code = 0; Out = "host=h`n"; Err = ''; GitCode = 1; GitOut = 'git: command not found' })
 Assert-True (@($f | Where-Object { $_.Name -eq 'git' -and -not $_.Ok -and $_.Fix -match 'install git' }).Count -eq 1) 'checks: git missing'
+$f = @(& $chk @{ Code = 0; Out = "host=h`n"; Err = ''; GitCode = 1; GitOut = ''; GitErr = "git : The term 'git' is not recognized as the name of a cmdlet" })
+Assert-True (@($f | Where-Object { $_.Name -eq 'git' -and $_.Text -match 'not on the PATH' }).Count -eq 1) 'checks: git missing, as PowerShell says it'
+$f = @(& $chk @{ Code = 0; Out = "host=h`n"; Err = ''; GitCode = 255; GitOut = ''; GitErr = 'Connection reset by peer' })
+Assert-True (@($f | Where-Object { $_.Name -eq 'git' -and -not $_.Ok -and $_.Text -match '^could not check git \(exit 255: Connection reset by peer\)' }).Count -eq 1) 'checks: a git call that failed for another reason does not say git is missing'
 $f = @(& $chk @{ Code = 0; Out = "host=h`nrustc=zzz`n"; Err = ''; GitCode = 0; GitOut = 'git version 2' } 'the toolchain differs')
 Assert-True (@($f | Where-Object { $_.Name -eq 'toolchain' -and -not $_.Ok -and $_.Text -eq 'the toolchain differs' }).Count -eq 1) 'checks: a toolchain the project names and the machine lacks'
 $f = @(& $chk @{ Code = 1; Out = ''; Err = "machine 'bx' is invalid: x"; Config = $true })

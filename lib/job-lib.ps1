@@ -1518,9 +1518,15 @@ function Get-AttemptEnv([string]$class, [string]$machine, $m, $Ranking) {
     if (-not $table -or -not $table.ContainsKey($machine)) { return $out }
     $root = if ($m -and $m.PSObject.Properties['Root']) { "$($m.Root)".TrimEnd('\', '/') } else { '' }
     $all = if ($machine -ne (Get-DispatcherName $Ranking)) { $Ranking.Env } else { $null }
+    $inHome = $m -and $m.PSObject.Properties['Os'] -and $m.Os -eq 'macos' -and $root.StartsWith('~/')
     foreach ($e in @($all, $table[$machine].Env)) {
         if ($e -isnot [hashtable]) { continue }
-        foreach ($k in @($e.Keys | Sort-Object)) { $out[$k] = "$($e[$k])".Replace('{root}', $root) }
+        foreach ($k in @($e.Keys | Sort-Object)) {
+            $v = "$($e[$k])"
+            # under a `~/` root a leading `{root}` stays for the job file (New-JobFile): the worker's home is not known here
+            $keep = if ($inHome -and $v.StartsWith('{root}')) { 6 } else { 0 }
+            $out[$k] = $v.Substring(0, $keep) + $v.Substring($keep).Replace('{root}', $root)
+        }
     }
     $out
 }

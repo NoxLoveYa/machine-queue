@@ -80,10 +80,12 @@ $e = Get-AttemptEnv 'build' 'builder' $win $r
 Assert-Equal $e.npm_config_cache 'C:\mq/cache/npm' 'npm cache in the build root'
 Assert-Equal (@($e.Keys | Sort-Object) -join ',') 'BUN_INSTALL_CACHE_DIR,GOCACHE,GOMODCACHE,npm_config_cache,PIP_CACHE_DIR,UV_CACHE_DIR' 'the six caches, no cross variables on Windows'
 $e = Get-AttemptEnv 'build' 'mini' $mac $r
-Assert-Equal "$($e.GOCACHE) $($e.GOOS) $($e.CGO_ENABLED)" '~/mq/cache/go-build windows 0' 'macOS build: caches, and go builds for Windows'
+Assert-Equal "$($e.GOCACHE) $($e.GOOS) $($e.CGO_ENABLED)" '{root}/cache/go-build windows 0' 'macOS build: caches, and go builds for Windows'
 Assert-Equal (Get-AttemptEnv 'build' $desk.Name $desk $r).Count 0 'the controller keeps its own caches'
 $file = New-JobFile ([pscustomobject]@{ Os = 'macos'; Root = '~/mq'; Env = @{}; PathAppend = @(); MaxJobs = 1; CargoBuildJobs = ''; TestThreads = '' }) ([ordered]@{ RunId = 'r'; Worktree = 'app'; Command = @('go', 'build'); Env = $e })
-Assert-Match $file "JOB_ENV\+=\(GOCACHE=""\`$HOME""'/mq/cache/go-build'\)" 'a ~/ value is the home of the macOS worker, not the text'
+Assert-Match $file "JOB_ENV\+=\(GOCACHE=""\`$HOME""'/mq/cache/go-build'\)" 'a {root} value of a ~/ root is under the home of the macOS worker, not the text'
 Assert-Match $file "JOB_ENV\+=\(GOOS='windows'\)" 'other values stay as written'
+$file = New-JobFile ([pscustomobject]@{ Os = 'macos'; Root = '~/mq'; Env = @{ M = '{root}/m' }; PathAppend = @(); MaxJobs = 1; CargoBuildJobs = ''; TestThreads = '' }) ([ordered]@{ RunId = 'r'; Worktree = 'app'; Command = @('go'); Env = @{ X = '~/x' } })
+Assert-True ($file -match "(?m)^JOB_ENV\+=\(X='~/x'\)$" -and $file -match "(?m)^JOB_ENV\+=\(M='\{root\}/m'\)$") 'a value written with ~/ and a machine value are passed as written'
 
 Complete-Tests
