@@ -316,7 +316,20 @@ function Request-MachineStopNow([string]$dir, [string]$machine, [string]$reason,
 }
 
 # A ticket carries its class as its own project's ranking defines it (`Def`): another project on the same jobs folder may give the name another meaning, or none.
-function Get-TicketDefinition([string]$class, $Ranking) { @{ Class = $Ranking.Classes[$class]; Needs = $(if ($Ranking.Needs) { $Ranking.Needs[$class] }) } }
+function Get-TicketDefinition([string]$class, $Ranking) { @{ Class = (Remove-EntryEnv $Ranking.Classes[$class]); Needs = $(if ($Ranking.Needs) { $Ranking.Needs[$class] }) } }
+# A class's table without its entries' `Env`: a variable changes neither where nor when a job runs, the job's owner sets it from its own ranking, and projects that
+# differ only there mean the same class. Also applied to a ticket's Def (an older queue version wrote it with Env).
+function Remove-EntryEnv($classTable) {
+    if ($null -eq $classTable) { return $null }
+    $t = ConvertTo-Table $classTable
+    $out = @{}
+    foreach ($m in @($t.Keys)) {
+        $e = $t[$m]
+        if ($e -is [Collections.IDictionary]) { $e = @{} + $e; $e.Remove('Env') }
+        $out[$m] = $e
+    }
+    $out
+}
 function ConvertTo-Table($v) {
     if ($v -is [Management.Automation.PSCustomObject]) { $h = @{}; foreach ($p in $v.PSObject.Properties) { $h[$p.Name] = ConvertTo-Table $p.Value }; return $h }
     if ($v -is [array]) { return , @($v | ForEach-Object { ConvertTo-Table $_ }) }
@@ -328,7 +341,7 @@ function Get-TicketRanking($t, $Ranking) {
     $def = Get-Field $t 'Def'
     if (-not $def) { return $Ranking }
     $class = "$($t.Class)"
-    if ((Format-SignatureValue (Get-TicketDefinition $class $Ranking)) -ceq (Format-SignatureValue $def)) { return $Ranking }
+    if ((Format-SignatureValue (Get-TicketDefinition $class $Ranking)) -ceq (Format-SignatureValue @{ Class = (Remove-EntryEnv $def.Class); Needs = $def.Needs })) { return $Ranking }
     $r = $Ranking.Clone(); $r.Classes = @{} + $Ranking.Classes; $r.Needs = @{} + $Ranking.Needs
     $r.Classes[$class] = ConvertTo-Table $def.Class
     if ($def.Needs) { $r.Needs[$class] = ConvertTo-Table $def.Needs } else { $r.Needs.Remove($class) }
@@ -1248,7 +1261,7 @@ function Invoke-JobQueue([hashtable]$c) {
                 $mstate = [pscustomobject]@{ Name = $m.Name; Free = $fs.Free; FreeSlots = [Math]::Max(0, [int]$room.Cap - [int]$room.Jobs); Reachable = $reach; Worktrees = @(Get-SharedWorktrees $held $m.Name $c.Ranking); Machine = $m; Room = $room; DispatcherHold = ''; Leases = @($held); Jumps = (Read-Jumps $dir $m.Name) }
                 # what an Overflow entry reads: why a machine is not free, and this controller's load (measured only while some waiting job could overflow to it)
                 if (-not $fs.Free) { $mstate | Add-Member -NotePropertyName NotFree -NotePropertyValue "$($fs.Reason)" }
-                if ($m.Name -eq $dn -and @($tickets | Where-Object { Test-OverflowEntry "$($_.Class)" $dn (Get-TicketRanking $_ $c.Ranking) }).Count) { $mstate | Add-Member -NotePropertyName Load -NotePropertyValue (Get-ControllerLoad) }
+                if ($m.Name -eq $dn -and @($tickets | Where-Object { Test-OverflowEntry "$($_.Class)" $dn (Get-TicketRanking $_ $c.Ranking) }).Count) { $mstate | Add-Member -NotePropertyName Load -NotePropertyValue (Get-ControllerLoad $dir) }
                 # (the dispatcher is this controller, whatever the probe says; an unreachable machine has no toolchain to compare)
                 if ($probe.Ok -and -not (Test-NoResourceModel $m)) {
                     $mstate | Add-Member -NotePropertyName Rustc -NotePropertyValue "$($probe.Rustc)"
@@ -1280,8 +1293,8 @@ function Invoke-JobQueue([hashtable]$c) {
             $perm = @($blk.Blockers | Where-Object { $_.Permanent } | ForEach-Object { $_.Machine })
             $core = @($core | Where-Object { $perm -notcontains $_ })
             $blockedNow = @($core | Where-Object { $why.ContainsKey($_) -and (Test-NonLoadReason "$($why[$_])") })
-            # (nor while an Overflow entry could take the job: it waits for this controller's load, which ends)
-            if ($core.Count -gt 0 -and $blockedNow.Count -eq $core.Count -and -not @($capable | Where-Object { Test-OverflowEntry $ticket.Class $_ $c.Ranking }).Count) {
+            # (an Overflow entry does not stop the clock: the job can still overflow meanwhile, but a controller that stays busy must not hold it for MaxWaitSeconds)
+            if ($core.Count -gt 0 -and $blockedNow.Count -eq $core.Count) {
                 if (-not $downSw) { $downSw = [Diagnostics.Stopwatch]::StartNew() }
                 if ($downSw.Elapsed.TotalSeconds -ge $unreach) {
                     if (@($core | Where-Object { "$($why[$_])" -like 'unreachable*' }).Count -eq $core.Count) { $giveMsg = "$($core -join ', ') unreachable for $unreach s" }
