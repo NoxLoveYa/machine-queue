@@ -735,12 +735,16 @@ $k1 = Get-PruneCloneKey @{ Top = $s2Wt }; $k2 = Get-PruneCloneKey @{ Top = $l2.T
 Assert-True ($k1 -match '^[0-9a-f]{8}$' -and $k1 -eq $k2) 'prune child (S2): the stamp key the child computes (from the main worktree) is the key the starting process computes (from its linked worktree)'
 $s2Log = Join-Path $S2.Dir 'stub.log'; $ping = "$env:SystemRoot\System32\PING.EXE"
 $pidOk = Start-DetachedHidden $ping '-n 60 127.0.0.1' $l2.Cwd $s2Log          # the child's way: started in the jobs folder, runs on
-$pidCtl = Start-DetachedHidden $ping '-n 60 127.0.0.1' $s2Ctl $s2Log          # control: started in a worktree
+$s2CtlLog = Join-Path $S2.Dir 'stub-ctl.log'
+$pidCtl = Start-DetachedHidden $ping '-n 60 127.0.0.1' $s2Ctl $s2CtlLog       # control: started in a worktree
+# a process takes its working folder while it starts, not at once: both pings have printed before a folder is removed
+$s2Up = Wait-Until { (Get-Content -LiteralPath $s2Log -ErrorAction SilentlyContinue) -and (Get-Content -LiteralPath $s2CtlLog -ErrorAction SilentlyContinue) } 60
 try {
     $ctlFailed = $false; try { Remove-Item -LiteralPath $s2Ctl -Recurse -Force -ErrorAction Stop } catch { $ctlFailed = $true }
     # (tried until it works: on a loaded machine a scanner or a late git holds the folder for a moment; the child's ping would hold it for its whole 59 s)
-    $okFailed = -not (Wait-Until { try { if (Test-Path -LiteralPath $s2Wt) { Remove-Item -LiteralPath $s2Wt -Recurse -Force -ErrorAction Stop }; $true } catch { $false } } 20)
-    Assert-True ($ctlFailed -and -not $okFailed -and -not (Test-Path -LiteralPath $s2Wt)) 'prune child (S2): the worktree the job ran in is removed while the child runs on (a process started in a worktree holds it: the control fails to remove its own)'
+    $script:s2Why = ''; $okFailed = -not (Wait-Until { try { if (Test-Path -LiteralPath $s2Wt) { Remove-Item -LiteralPath $s2Wt -Recurse -Force -ErrorAction Stop }; $true } catch { $script:s2Why = "$_"; $false } } 20)
+    if (-not $ctlFailed -or $okFailed) { Write-Host "  control removal failed: $ctlFailed; worktree left: $(Test-Path -LiteralPath $s2Wt); last error: $script:s2Why; pings alive: $(@(Get-Process -Id $pidOk, $pidCtl -ErrorAction SilentlyContinue).Count)" }
+    Assert-True ($s2Up -and $ctlFailed -and -not $okFailed -and -not (Test-Path -LiteralPath $s2Wt)) 'prune child (S2): the worktree the job ran in is removed while the child runs on (a process started in a worktree holds it: the control fails to remove its own)'
 } finally {
     foreach ($p in @($pidOk, $pidCtl)) { try { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue } catch { } }
 }
