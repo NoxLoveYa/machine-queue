@@ -21,7 +21,8 @@ try {
     #     the process list unreadable proves nothing: it writes `stop`, answers RC-FAIL and leaves locks and exit alone
     $rf = Join-Path $work 'res-unreadable.json'
     $r = Wait-Remote (Start-Remote @('-ResultFile', "`"$rf`"", '--', 'powershell', '-NoProfile', '-Command', '"exit 0"') $repo @{ MQ_REMOTE_TEST_START_UNREADABLE = 1 })
-    $j = Get-Content $rf -Raw | ConvertFrom-Json
+    if (-not (Test-Path $rf)) { Write-Host "  no result file (exit $($r.Code)); the run printed:`n$($r.Out)" }
+    $j = if (Test-Path $rf) { Get-Content $rf -Raw | ConvertFrom-Json }
     Check 'start unreadable: exit 3, infrastructure, the reason names the start time' ($r.Code -eq 3 -and $j.infra -eq $true -and $j.reason -match 'start time')
     Check 'start unreadable: no lock was taken, nothing left behind' ((@(Get-ChildItem "$root\lock", "$root\slot" -ErrorAction SilentlyContinue)).Count -eq 0)
     $victim = Start-Ping 60 "-l $mk6"
