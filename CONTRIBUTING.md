@@ -20,8 +20,8 @@ two rules that keep private values out of the history: the author address and th
 | Command | Runs |
 |---|---|
 | `node --test` | the node tests, the leak check included (Node 22) |
-| `powershell -NoProfile -File test\run.ps1` | every `test\*.test.ps1`, each in its own process; `-Name config,machines` picks suites |
-| `bash test/run.sh` | the macOS worker's scripts (`remote/*.sh`); on another system it prints `SKIP` and exits 0 |
+| `powershell -NoProfile -File test\run.ps1` | every `test\*.test.ps1`, each in its own process, several at once; `-Name config,machines` picks suites, `-Jobs 1` runs one after another |
+| `bash test/run.sh` | every `test/*.test.sh` (the macOS worker's scripts, `remote/*.sh`), side by side (`JOBS=1`: one after another); on another system it prints `SKIP` and exits 0 |
 | `mq job -SelfTest -Local` | the queue against fake machines ([docs/scheduler/cli.md](docs/scheduler/cli.md#the-self-test-and-fake-machines)); a controller refuses `-SelfTest` without `-Local`; `-Name learned` runs one section |
 
 **The parity corpus** (`test/parity.test.ps1`, Windows PowerShell 5.1; PowerShell 7 skips it) records what the queue decides for an invented project (`test/fixtures/parity/`: workers `builder` and
@@ -34,6 +34,12 @@ No network and no admin rights are needed. A few suites start real processes (th
 under `.mq-test/` or `MQ_TEST_ROOT`; they never reach another machine. A test that waits waits on an event with a long
 timeout, never on a fixed sleep. Add a test with every change that has a branch, a loop, parsing or a limit, in the style
 of the suite next to it.
+
+**Suites run side by side**, so each has its own temp folder, jobs folder, names and process markers (a suite of
+`remote-local-*` starts from `test\remote-local-fixture.ps1`, a macOS one from `test/mac-fixture.sh`). The longest suites
+start first: give a slow new one its seconds in `$weight` of `test\run.ps1`, and split a suite that takes much longer
+than the others. A check that looks at every process of the machine, or that fails under load by design, goes in a
+suite named in `$alone` of `test\run.ps1`: it runs after the others.
 
 **How the maintainer's runs reach workers.** This repository has its own project config,
 [`machine-queue.psd1`](machine-queue.psd1), and class table, [`dev/ranking.psd1`](dev/ranking.psd1). With two

@@ -88,6 +88,6 @@ three lines stay in the file until `enable` or the next `disable`.
 
 `test/machine-commands.test.ps1` (the rewrite and its encoding, the end of a disable on a fake clock, the drain wait, each command in a temp folder with the
 transport and the stop of a run replaced by hooks), `test/job.test.ps1` and `test/job-loop.test.ps1` (the stop marker and a stopped attempt
-in the queue loop), `test/remote-local.test.ps1` (a real `mq job` on a `local` machine stopped by a real `mq machine disable --now`: the lease names the run, the stop is `mq remote -Stop -Internal`, the journal says `machine disabled: <reason>`), and the self test of `mq job -SelfTest` (a running job on a machine disabled meanwhile finishes; `--now` moves it to the
+in the queue loop), `test/remote-local-disable.test.ps1` (a real `mq job` on a `local` machine stopped by a real `mq machine disable --now`: the lease names the run, the stop is `mq remote -Stop -Internal`, the journal says `machine disabled: <reason>`), and the self test of `mq job -SelfTest` (a running job on a machine disabled meanwhile finishes; `--now` moves it to the
 other machine; a class whose only machine is disabled goes to the dispatcher; an invalid file reads as disabled and the rest works;
 `disable --wait`).

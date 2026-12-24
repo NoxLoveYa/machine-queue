@@ -13,9 +13,14 @@ permissions:
   contents: read
 
 jobs:
+  # the PowerShell suites in four parts (test\run.ps1 -Shard balances them by their usual time), each part several suites at once
   windows:
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -25,12 +30,34 @@ jobs:
         with:
           node-version: '22' # package.json engines: >=22
       - name: PowerShell suites
-        run: powershell -NoProfile -File test\run.ps1
+        run: powershell -NoProfile -File test\run.ps1 -Shard ${{ matrix.shard }}/4 -Jobs 4
+
+  node:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22' # package.json engines: >=22
       - name: Node tests
-        if: ${{ !cancelled() }}
         run: node --test
+
+  leakcheck:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22' # package.json engines: >=22
       - name: Leak check (full history, built-in patterns)
-        if: ${{ !cancelled() }}
         run: node dev/leakcheck.mjs --history
 
   macos:
