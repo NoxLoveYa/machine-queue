@@ -116,7 +116,9 @@ try {
 
     # 10b. (Q2T 3) the claim names its owner, the claiming call (`<pid> <start>`): the killed start's claim holds a pid that is gone, and a claim whose owner LIVES is not taken over however old it is
     # (a start slowed down by a stalled disk is not a dead one). The `stop` file ends the refused start's wait at once.
-    Check "claim owner (Q2T 3): the killed start's claim holds the call's pid and start ($((Read-File "$tornRd\claim")))" ((Read-File "$tornRd\claim") -match '^\d+ \d+$' -and -not (Alive ([int]((Read-File "$tornRd\claim") -split ' ')[0])))
+    $claim = Read-File "$tornRd\claim"; $claimPid, $claimStart = $claim -split ' '
+    # (the start too: Windows gives a free pid to another process)
+    Check "claim owner (Q2T 3): the killed start's claim holds the call's pid and start ($claim)" ($claim -match '^\d+ \d+$' -and -not ((Alive ([int]$claimPid)) -and "$(Get-StartTicks ([int]$claimPid))" -eq $claimStart))
     $ownHolder = Start-Ping 120 "-l $mk8"
     $liveId = New-RunId; $liveRd = "$root\run\$liveId"
     New-Item -ItemType Directory -Force $liveRd | Out-Null
