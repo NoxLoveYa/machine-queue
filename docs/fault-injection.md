@@ -1,7 +1,7 @@
 # The fault-injection suite
 
 The release gate's stall and crash list as tests: `test/fault.test.ps1` (the controller and a Windows worker, run on a Windows machine) and `test/fault-mac.test.sh`
-(a macOS worker). Every audit round runs both; both must pass before a release. One deterministic test per item, no fixed sleeps: each wait is on an event (a file, an
+(a macOS worker). Both must pass before a release. One deterministic test per item, no fixed sleeps: each wait is on an event (a file, an
 exit, a process) with a bound, and a fault is injected by a fake clock, a file that refuses new files, a killed pid or the one test hook below.
 
 ## KNOWN-FAIL list

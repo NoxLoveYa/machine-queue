@@ -95,7 +95,9 @@ monitor's tests pin too. Names in this page are invented: machines `builder` and
 
 `mq job -History [-Machine m] [-Class c]` prints where the last 100 finished jobs (and every live one) ran: per machine the jobs, the busy time, how many ran as a fallback or
 a split or with `-Local`, how many failed and how many ended in infrastructure; per class its preferred machine, how many ran there, where the others ran, the median wait. With
-`-FailFirst` runs in the window it adds a line about them. The rules, which the monitor repeats:
+`-FailFirst` runs in the window it adds a line about them. The monitor repeats the counting rules below.
+
+### The counting rules
 
 - The window is the newest 100 finished entries (by `times.ended`) plus the live ones. Only leaf entries (`kind` is not `group`) count; a group entry counts as a gate.
 - A finished job is on the machine of its last attempt; a live one on the machine of its running attempt. One on no machine is `nowhere` when finished (and counted, the infra

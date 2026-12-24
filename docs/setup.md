@@ -2,7 +2,7 @@
 
 What to install on the controller and on each worker, and how to check it. Names are invented: workers `builder`
 (Windows) and `mini` (macOS), user `alice`, build roots `C:\mq` and `~/mq`. The commands of the quick start are in the
-[README](../README.md#quick-start); what a call to a worker does is in [transport.md](transport.md) (the index of the transport docs).
+[README](../README.md#first-job); what a call to a worker does is in [transport.md](transport.md) (the index of the transport docs).
 
 ## The controller
 
