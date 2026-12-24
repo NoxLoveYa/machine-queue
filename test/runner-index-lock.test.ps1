@@ -101,7 +101,7 @@ try {
     Assert-True ([IO.File]::Exists($lock)) "case A: Remove-StaleIndexLock keeps the lock of a live git that has no -C ($(($script:logged -join ' ')))"
 } finally {
     # the editor's `sleep` is a child of git: the whole tree ends, by the pid this test started
-    & taskkill.exe /PID $g.Id /T /F 2>&1 | Out-Null
+    & { $ErrorActionPreference = 'Continue'; & taskkill.exe /PID $g.Id /T /F *> $null }      # (a child that is already ending is a line on stderr: it must not throw under Stop)
     [void]$g.WaitForExit(15000)
 }
 # the git is gone and left its lock (killed): now it is stale and goes
