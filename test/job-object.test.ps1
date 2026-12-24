@@ -204,15 +204,16 @@ function Invoke-JobbedStarter([string]$name, [uint32]$flags) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while (-not (Test-Path $pids) -and $sw.Elapsed.TotalSeconds -lt 90) { Start-Sleep -Milliseconds 100 }
     $cp = if (Test-Path $pids) { @((Get-Content $pids -Raw).Trim() -split ' ' | ForEach-Object { [int]$_ }) } else { @() }
+    $own = @(foreach ($c in $cp) { try { $o = [Diagnostics.Process]::GetProcessById($c); [void]$o.Handle; $o } catch { } })      # (taken while the job holds them alive: a held handle keeps the pid ours)
     [AuJob]::Close($job)      # the job closes: the starter, and a child that did not break away, end
     [void]$sp.WaitForExit(20000)
     # a child that broke away lives on: it is looked at for a few seconds (it ends early when it did not break away)
     $sw = [Diagnostics.Stopwatch]::StartNew(); $dead = $false
     while ($cp.Count -and $sw.Elapsed.TotalSeconds -lt 6 -and -not $dead) {
-        try { $dead = [Diagnostics.Process]::GetProcessById($cp[0]).HasExited } catch { $dead = $true }
+        $dead = -not $own.Count -or $own[0].HasExited
         if (-not $dead) { Start-Sleep -Milliseconds 100 }
     }
-    foreach ($c in $cp) { try { Stop-Process -Id $c -Force -ErrorAction SilentlyContinue } catch { } }      # (our own children, by pid)
+    foreach ($o in $own) { try { $o.Kill() } catch { } }      # (our own children)
     @{ Pids = $cp; ChildDied = $dead; Out = $(if (Test-Path $out) { Get-Content $out -Raw } else { '' }) }
 }
 $brk = Invoke-JobbedStarter 'breakaway' 0x2800          # KILL_ON_JOB_CLOSE | BREAKAWAY_OK

@@ -199,18 +199,17 @@ $rkSilent = @{ Dispatcher = @{ Name = 'desktop'; Wrapper = @($hostExe0, '-NoProf
 $rkW = @{ Dispatcher = @{ Name = 'desktop'; Wrapper = @($hostExe0, '-NoProfile', '-File', $stubSleep) } }
 $rkX = @{ Dispatcher = @{ Name = 'desktop'; Wrapper = @($hostExe0, '-NoProfile', '-File', $stubExit) } }
 $SD = { param($rk) @{ Top = $repo; Ranking = $rk; Project = @{ Name = 't' }; DispatcherName = 'desktop'; Local = $true } }
-$stubPids = New-Object Collections.ArrayList
 try {
     # H2: a run on the dispatcher ends at its limit, and at the hang rule's window
     $env:MQ_STUB_PID = Join-Path $scratch 'limit.pid'
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $r = Invoke-DispatcherRun (& $SD $rkW) @('x') 'lbl' 'why' '' 'FALLBACK' 5 @{ Seconds = 0; CpuSeconds = 2 }
-    $p1 = Read-Pid $env:MQ_STUB_PID; if ($p1) { [void]$stubPids.Add($p1) }
+    $p1 = Read-Pid $env:MQ_STUB_PID
     Assert-True ($r -is [hashtable] -and $r.Code -eq 124 -and $r.Reason -eq 'time limit 5 s' -and $sw.Elapsed.TotalSeconds -lt 40 -and $p1 -gt 0 -and -not (Alive0 $p1)) "dispatcher run: past its limit (5 s) the run's process is ended: exit 124, reason `time limit 5 s` ($([int]$sw.Elapsed.TotalSeconds) s)"
     $env:MQ_STUB_PID = Join-Path $scratch 'hang.pid'
     $sw.Restart()
     $r = Invoke-DispatcherRun (& $SD $rkW) @('x') 'lbl' 'why' '' 'FALLBACK' 120 @{ Seconds = 3; CpuSeconds = 2 }
-    $p2 = Read-Pid $env:MQ_STUB_PID; if ($p2) { [void]$stubPids.Add($p2) }
+    $p2 = Read-Pid $env:MQ_STUB_PID
     Assert-True ($r -is [hashtable] -and $r.Code -eq 124 -and $r.Reason -match '^hung: no CPU for \d+ s' -and $sw.Elapsed.TotalSeconds -lt 60 -and $p2 -gt 0 -and -not (Alive0 $p2)) "dispatcher run: the hang rule (no CPU in the job for 3 s) ends a run that only waits, long before its 120 s limit: exit 124, `hung: no CPU for N s` ($([int]$sw.Elapsed.TotalSeconds) s, $($r.Reason))"
     $r = Invoke-DispatcherRun (& $SD $rkX) @('x') 'lbl' 'why' '' 'FALLBACK' 30 @{ Seconds = 600; CpuSeconds = 2 }
     Assert-True ($r -eq 7) 'dispatcher run: a run that ends by itself gives its own exit code back'
@@ -228,13 +227,13 @@ try {
     $env:MQ_STUB_PID = Join-Path $scratch 'wait.pid'
     $sw.Restart()
     $r = Invoke-DispatcherRun (& $SD $rkWait) @('x') 'lbl' 'why' '' 'FALLBACK' 120 @{ Seconds = 5; CpuSeconds = 2 }
-    $p3 = Read-Pid $env:MQ_STUB_PID; if ($p3) { [void]$stubPids.Add($p3) }
+    $p3 = Read-Pid $env:MQ_STUB_PID
     Assert-True ($r -eq 0 -and $sw.Elapsed.TotalSeconds -ge 10 -and $sw.Elapsed.TotalSeconds -lt 60) "dispatcher run (Q7F1): a wrapper that waits 10 s with no CPU under a 5 s hang rule is not killed while it waits (exit $r after $([int]$sw.Elapsed.TotalSeconds) s)"
     # a wrapper that never signals the start has only the time limit: here 6 s, long before the 600 s hang window
     $env:MQ_STUB_PID = Join-Path $scratch 'silent.pid'
     $sw.Restart()
     $r = Invoke-DispatcherRun (& $SD $rkSilent) @('x') 'lbl' 'why' '' 'FALLBACK' 6 @{ Seconds = 2; CpuSeconds = 2 }
-    $p4 = Read-Pid $env:MQ_STUB_PID; if ($p4) { [void]$stubPids.Add($p4) }
+    $p4 = Read-Pid $env:MQ_STUB_PID
     Assert-True ($r -is [hashtable] -and $r.Code -eq 124 -and $r.Reason -eq 'time limit 6 s' -and $p4 -gt 0 -and -not (Alive0 $p4)) "dispatcher run (Q7F1): a wrapper that never signals its start is held by the time limit only ($($r.Reason))"
 
     # H2: every run on the dispatcher gets a limit, also a -Local one and a class of the dispatcher only (it used to get none)
@@ -281,7 +280,7 @@ try {
         $pidFile = Join-Path $h2 "stub-$($case.N).pid"
         $sw.Restart()
         $r = Invoke-Main @('-Local', '-Class', 'desktop-only', '--', 'x') @{ MQ_MACHINES = $h2; MQ_PROJECT_CONFIG = $pj; MQ_JOBS_DIR = (Join-Path $h2 "state-$($case.N)"); MQ_JOURNAL_DIR = (Join-Path $h2 "journal-$($case.N)"); MQ_REMOTE_RUN = ''; MQ_STUB_PID = $pidFile }
-        $px = Read-Pid $pidFile; if ($px) { [void]$stubPids.Add($px) }
+        $px = Read-Pid $pidFile
         Assert-True ($r.Code -eq 124 -and $r.Text -match $case.Want -and $sw.Elapsed.TotalSeconds -lt 90 -and $px -gt 0 -and -not (Alive0 $px)) "mq job -Local ($($case.N)): a command that waits for ever ends with exit 124 ($($r.Code) after $([int]$sw.Elapsed.TotalSeconds) s), and its process is gone"
     }
 
@@ -311,7 +310,7 @@ $S = @{ Top = '@@REPO@@'; Ranking = @{ Dispatcher = @{ Name = 'desktop'; Wrapper
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.EnvironmentVariables['MQ_STUB_PID'] = $holdPid
     $hp = [Diagnostics.Process]::Start($psi)
     $started = Wait-Until { (Read-Pid $holdPid) -gt 0 } 90
-    $kid = Read-Pid $holdPid; if ($kid) { [void]$stubPids.Add($kid) }
+    $kid = Read-Pid $holdPid
     $aliveBefore = $kid -gt 0 -and (Alive0 $kid)
     try { $hp.Kill() } catch { }; [void]$hp.WaitForExit(15000)
     $gone = Wait-Until { -not (Alive0 $kid) } 5
@@ -343,11 +342,12 @@ if (-not $gone -and $kid2) { Stop-Process -Id $kid2 -Force -ErrorAction Silently
     $cErr = $cp.StandardError.ReadToEndAsync(); $cOut = $cp.StandardOutput.ReadToEndAsync()
     if (-not $cp.WaitForExit(150000)) { try { $cp.Kill() } catch { } }
     $cText = "$($cOut.Result)"
-    foreach ($m in [regex]::Matches($cText, 'kid2?=(\d+)')) { [void]$stubPids.Add([int]$m.Groups[1].Value) }
     Assert-True ($cText -match "COLD1 kind=exited active=([2-9]|\d\d+) kid=\d+ reason=''") "cold start: the first process of a fresh mq job holds both cmd and its busy child in the job object, and a 3 s hang rule does not fire while the child works ($(($cText -split "`n" | Select-Object -First 1).Trim()))"
     Assert-True ($cText -match 'COLD2 kid=\d+ gone=True') "cold start: a stop ends the cold process's busy child too ($(($cText -split "`n" | Select-Object -Skip 1 -First 1).Trim()))"
 } finally {
-    foreach ($sp in $stubPids) { if ($sp -gt 0 -and (Alive0 $sp)) { Stop-Process -Id $sp -Force -ErrorAction SilentlyContinue } }
+    # A stub left over is found by this suite's scratch path, never by a pid noted earlier: a dead one's pid may be another suite's process by now (killing it ended that suite's `mq remote`
+    # with -1). The cold start's busy children are in a kill-on-close job of their own and need nothing.
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like "*$scratch*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Remove-Item Env:MQ_STUB_PID -ErrorAction SilentlyContinue
 }
 
@@ -547,9 +547,10 @@ $sp = [Diagnostics.Process]::Start($psi)
 $errT = $sp.StandardError.ReadToEndAsync(); $outText = $sp.StandardOutput.ReadToEnd(); [void]$sp.WaitForExit(60000)
 $readSec = $sw.Elapsed.TotalSeconds
 $childPid = if ($outText -match 'pid=(\d+)') { [int]$Matches[1] } else { 0 }
-$alive = $false; try { $alive = ($childPid -gt 0 -and -not [Diagnostics.Process]::GetProcessById($childPid).HasExited) } catch { }
+$child = $null; try { $child = [Diagnostics.Process]::GetProcessById($childPid); [void]$child.Handle } catch { }      # (a held handle keeps the pid ours)
+$alive = [bool]($childPid -gt 0 -and $child -and -not $child.HasExited)
 Assert-True ($childPid -gt 0 -and $alive -and $readSec -lt 30) "detached start: the child (ping, 40 s) lives on after its starter ended, and a reader of the starter's output got its end at once ($([int]$readSec) s): the child holds none of its pipes"
-if ($childPid -gt 0) { try { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue } catch { } }
+if ($alive) { try { $child.Kill() } catch { } }
 $winText = 'Add-Type -MemberDefinition ''[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);'' -Name K -Namespace W; $h = [W.K]::GetConsoleWindow(); Write-Output (''win='' + $h.ToInt64() + '' visible='' + [W.K]::IsWindowVisible($h)); Write-Output ''done'''
 $hLog = "$dtDir\hidden.log"
 $hPid = Start-DetachedHidden $pruneHost "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($winText)))" $dtDir $hLog
@@ -738,6 +739,7 @@ $s2Log = Join-Path $S2.Dir 'stub.log'; $ping = "$env:SystemRoot\System32\PING.EX
 $pidOk = Start-DetachedHidden $ping '-n 60 127.0.0.1' $l2.Cwd $s2Log          # the child's way: started in the jobs folder, runs on
 $s2CtlLog = Join-Path $S2.Dir 'stub-ctl.log'
 $pidCtl = Start-DetachedHidden $ping '-n 60 127.0.0.1' $s2Ctl $s2CtlLog       # control: started in a worktree
+$s2Own = @(foreach ($id in $pidOk, $pidCtl) { try { $o = [Diagnostics.Process]::GetProcessById($id); [void]$o.Handle; $o } catch { } })
 # a process takes its working folder while it starts, not at once: both pings have printed before a folder is removed
 $s2Up = Wait-Until { (Get-Content -LiteralPath $s2Log -ErrorAction SilentlyContinue) -and (Get-Content -LiteralPath $s2CtlLog -ErrorAction SilentlyContinue) } 60
 try {
@@ -747,7 +749,7 @@ try {
     if (-not $ctlFailed -or $okFailed) { Write-Host "  control removal failed: $ctlFailed; worktree left: $(Test-Path -LiteralPath $s2Wt); last error: $script:s2Why; pings alive: $(@(Get-Process -Id $pidOk, $pidCtl -ErrorAction SilentlyContinue).Count)" }
     Assert-True ($s2Up -and $ctlFailed -and -not $okFailed -and -not (Test-Path -LiteralPath $s2Wt)) 'prune child (S2): the worktree the job ran in is removed while the child runs on (a process started in a worktree holds it: the control fails to remove its own)'
 } finally {
-    foreach ($p in @($pidOk, $pidCtl)) { try { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue } catch { } }
+    foreach ($p in $s2Own) { try { $p.Kill() } catch { } }
 }
 # in the child, MQ_PRUNE_TOP is what makes the prune run from the clone: with it a jobs folder is no "not inside a git worktree"
 $s2Away = New-TestRoot
@@ -760,7 +762,6 @@ try {
     $stayed = ((Get-Location).Path -eq $s2Away)
 } finally { Set-Location $cwd0 }
 Assert-True ($rA.Code -eq 1 -and $rA.Text -match 'not inside a git worktree' -and $rB.Code -eq 1 -and $rB.Text -match "no machine 'nosuch'" -and $stayed) 'prune child (S2): started in a folder that is no worktree, -Auto with MQ_PRUNE_TOP works from the clone it names (and the working folder is put back)'
-try { Stop-Process -Id $pidOk -Force -ErrorAction SilentlyContinue } catch { }
 git -C $s2Main worktree prune 2>$null | Out-Null
 # ---- Q8e H1: the child, end to end with no stub. The child runs from the jobs folder (no git there) with MQ_PRUNE_TOP naming the clone; the real prune it starts (`-Prune -Apply`, no -Auto)
 # inherits the jobs folder as its process folder, so it too must move to the clone: before, every automatic prune ended "failed (exit 1)" with "job: not inside a git worktree". ----
@@ -782,18 +783,19 @@ Assert-True ($h1Result -match '^skipped: machine not available' -and $h1p.ExitCo
 $h1Node = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $SH = New-PruneState; $SH.Top = $s2Main; $SH.Machines = @($SH.Machines[0]); $SH.Ranking.Dispatcher.Node = 'node'
 $envSave = @{}; foreach ($k in 'MQ_MACHINES', 'MQ_PROJECT_CONFIG', 'MQ_JOBS_DIR', 'MQ_REMOTE_RUN') { $envSave[$k] = [Environment]::GetEnvironmentVariable($k) }
-$shPid = 0; $shResult = '(not started)'
+$shPid = 0; $shProc = $null; $shResult = '(not started)'
 try {
     $env:MQ_MACHINES = $h1Mh; $env:MQ_PROJECT_CONFIG = $proj; $env:MQ_JOBS_DIR = $SH.Dir; Remove-Item Env:MQ_REMOTE_RUN -ErrorAction SilentlyContinue
     if ($h1Node) {
         $shPid = [int](Start-AutoPrune $SH $SH.Machines[0])
+        try { $shProc = [Diagnostics.Process]::GetProcessById($shPid); [void]$shProc.Handle } catch { }
         $until = [DateTime]::UtcNow.AddSeconds(180)
         while ([DateTime]::UtcNow -lt $until -and (Get-PruneStampResult $SH.Dir) -eq '(no stamp)') { Start-Sleep -Milliseconds 250 }
         $shResult = Get-PruneStampResult $SH.Dir
     }
 } finally {
     foreach ($k in $envSave.Keys) { [Environment]::SetEnvironmentVariable($k, $envSave[$k]) }
-    if ($shPid -gt 0 -and (Get-Process -Id $shPid -ErrorAction SilentlyContinue)) { & taskkill.exe /PID $shPid /T /F | Out-Null }
+    if ($shProc -and -not $shProc.HasExited) { & taskkill.exe /PID $shPid /T /F | Out-Null }
 }
 Assert-True ($null -ne $h1Node -and $shResult -match '^skipped: machine not available') "prune child (H1): Start-AutoPrune itself (node, hidden-run.js, the detached child, the worker) ends in the stamp 'skipped: machine not available' (got '$shResult'; $((Read-PruneOutLog $SH.Dir) -replace '\s+', ' '))"
 

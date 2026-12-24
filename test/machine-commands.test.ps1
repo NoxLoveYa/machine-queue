@@ -730,7 +730,8 @@ if ($env:OS -eq 'Windows_NT') {
             if ($txt -match '^\d+$') { $cp = [int]$txt; break }
             Start-Sleep -Milliseconds 100
         }
-        @{ Handle = $h; Parent = $p.Id; Child = $cp }
+        $own = @(foreach ($id in $p.Id, $cp) { if ($id -gt 0) { try { $o = [Diagnostics.Process]::GetProcessById($id); [void]$o.Handle; $o } catch { } } })      # (held handles: the pids stay ours until the cleanup)
+        @{ Handle = $h; Parent = $p.Id; Child = $cp; Own = $own }
     }
     $waitGone = { param([int]$ProcId) $sw = [Diagnostics.Stopwatch]::StartNew(); while ((Get-Process -Id $ProcId -ErrorAction SilentlyContinue) -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }; -not (Get-Process -Id $ProcId -ErrorAction SilentlyContinue) }
     $script:MqRemoteStopCapSec = 1
@@ -739,14 +740,14 @@ if ($env:OS -eq 'Windows_NT') {
         $res6 = Wait-MqRemoteStop $t6.Handle
         Assert-True ($t6.Child -gt 0 -and -not $res6.Ok -and $res6.Text -match 'did not end in 1 s') 'L6: a stop that outlives the cap says so (Ok = $false)'
         Assert-True ((& $waitGone $t6.Parent) -and (& $waitGone $t6.Child)) 'L6: and the stop and the process it started are both ended (the whole tree, not the parent only)'
-    } finally { foreach ($x in $t6.Parent, $t6.Child) { if ($x -gt 0 -and (Get-Process -Id $x -ErrorAction SilentlyContinue)) { & taskkill.exe /PID $x /T /F 2>&1 | Out-Null } } }
+    } finally { foreach ($x in $t6.Own) { if (-not $x.HasExited) { & taskkill.exe /PID $x.Id /T /F 2>&1 | Out-Null } } }
     $script:MqRemoteStopCapSec = 180
     $t7 = & $startTree (Join-Path $tdir 'child2.pid') $false
     try {
         $sw7 = [Diagnostics.Stopwatch]::StartNew()
         $res7 = Wait-MqRemoteStop $t7.Handle
         Assert-True ($t7.Child -gt 0 -and $res7.Ok -and $sw7.Elapsed.TotalSeconds -lt 60) 'L6: a stop that exited 0 returns its result at once even while a process it started still holds its output pipe (the read is bounded)'
-    } finally { foreach ($x in $t7.Parent, $t7.Child) { if ($x -gt 0 -and (Get-Process -Id $x -ErrorAction SilentlyContinue)) { & taskkill.exe /PID $x /T /F 2>&1 | Out-Null } } }
+    } finally { foreach ($x in $t7.Own) { if (-not $x.HasExited) { & taskkill.exe /PID $x.Id /T /F 2>&1 | Out-Null } } }
 } else { Write-Host 'SKIP L6: the process tree test needs Windows' }
 
 # N3: a file with no `@{` cannot be rewritten: the error says what to do
