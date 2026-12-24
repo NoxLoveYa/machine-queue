@@ -72,36 +72,13 @@ clock times (epoch ms) kept for people and for readers; **the store decides noth
   `failed` and `limit` only when their peak is above every one the entry holds (a test that fails in 6 s must not drag the figures of the 2-minute run down);
   `infra` and `stopped` never. A peak above **2 x the machine's memory** (the machines file's `MemGb`, else the probe's `MemTotalGb`: the queue and `mq remote` pass `Get-MachineCapacity`'s) is a measuring error and is dropped with one warning
   line, so a junk 64 GB cannot make a command wait for an empty machine. A stored sample whose fields are not numbers (`"peakMemMb":"abc"`) or that has no time or no peak is dropped when its entry is written; it never stops a write.
-- **Limits.** An entry keeps at most `Window` (10; at most 100, `NeedKey.Window`) samples. The store keeps at most `MaxEntries` (1000)
-  entries, the least recently used first out (the lowest `usedN`: the entry whose last write is the oldest), and **at most `MaxBytes` (256 KB)**: a write that would pass it measures each
-  entry once and keeps the most recently used ones down to 80% of the limit (so the next writes do not measure again). About 150 entries of 10 samples fill it; a store of short jobs holds
-  the full 1000. **An entry is at most 16 KB:** that limit is for its text (the key, which is the command line, with the machine and class names): a key of about 16 KB or more cannot be learned
-  (the sample is dropped with one warning). An entry whose samples make it longer (a store written with a larger `Window` by an older version) keeps its newest samples that fit, never nothing;
-  `Window` 100 fits with a key up to about 3 KB, a longer key keeps fewer samples.
-  **The write counter, not a clock, decides what the store keeps.** The window of an entry keeps the `Window` samples with the highest `n`; the cut to `MaxEntries` or to the size keeps
-  the entries of the write first (a writer does not lose its own new key to a full store), then those with the highest `usedN`. A writer's clock can be wrong (a step forward or back, steady
-  or alternating, a machine with a bad date); it changes the `t` of its samples and nothing else, so it can neither push real samples out of the window (ten writes a year ahead are the ten
-  newest by `n`, and the ten after the correction push them out in turn) nor pin entries in the store (400 entries written a year ahead are older by `usedN` than any newer write). Nothing is
-  deleted because of its age or its date. **Readers use the clock, and only to skip:** a sample older than `MaxAgeDays` (30) by the reader's own clock, or dated more than a day ahead of it,
-  is not counted, so the estimate only ever counts samples of the last `MaxAgeDays` by the real age, whatever the file holds; such samples stay in the file until the counter pushes them out.
-  Importing past journal runs (`-Seed`) is planned for v0.2; `mq job -History -Needs -Seed` says so and exits 2.
-  **A counter at or above 9e15** (a hand edit: `usedN` 9223372036854775807, `n` 2^53+1) is not trusted: the write numbers the store again from 1 in the same order, so `seq` never overflows and readers keep ordering by `n`.
-  Only the samples a reader can use are numbered; an unusable one that is kept (see below) loses a `n` that is no counter, and the renumber never throws on it.
-  A sample that is not exactly the writer's shape (an unknown key in the place of a known one, a number at 9e15 or more, an outcome other than `ok`, `failed` or `limit`) is rebuilt when usable. An unusable one
-  (no number, no time, no known outcome) is dropped when it is oversized (a text over 64 characters, a nested value) and otherwise when its own entry is written (readers skip it meanwhile).
-  **The counter of an old file.** A file with no `seq` (an older version wrote it) is upgraded by the next write, once and with no loss: its samples get `n` in the order they are stored (oldest
-  first), its entries get `usedN` in the order of their `used`, above every counter the file holds, and `seq` is at least the largest counter present (a counter edited down never goes back).
-  A file an older version wrote may hold `swept` and `sweptAt` fields: they are ignored and the next write leaves them out.
-  A lock that cannot be opened (no access) and any other failure of a write are warned once too: the sample is lost, the queue goes on. So is a `needs.lock` that stays held for the whole wait
-  (`needs.lock busy for 2 s`: a process that hangs holds it): the sample is dropped, and learning waits until the lock is free. A `needs.json` another program holds open without sharing is warned too
-  (`held by another program: the sample is dropped`); the file is left as it is.
 - **Cost.** One write reads and writes at most 256 KB (JSON through `System.Web.Extensions`' serializer on Windows PowerShell 5.1, `ConvertFrom-Json` elsewhere) and trims
   only the entries of its sample; no other entry is looked at. **Measured in a fresh process per write, as a job's end runs it** (a Windows worker like `builder`, PS 5.1; `test/needs.test.ps1` prints them), 256 KB store: **87-108 ms
   under the lock** (200 KB: 87-90 ms; 256 KB, which also cuts the store to 80%: 98-108 ms), and 340-390 ms from the call to its return, because the first run of every
   step (loading the serializer's assembly, compiling the functions) is paid once per process, **before** the lock (`Initialize-NeedWriter`). Eight such processes released
   together on a 256 KB store all store their sample (the last one returns after 1.2 s, the lock wait 2 s is not reached). PowerShell 7 reads the file with `ConvertFrom-Json -AsHashtable`
   (the same shapes as the serializer's), so an entry and a sample of the writer's own shape are kept as they are there too; `test/needs.test.ps1` checks the time under the lock (330 ms or less for a
-  205 KB store, so six writers fit the 2 s wait) and six writers at once under each interpreter it finds (`pwsh` when it is on the PATH, else it says it skipped it). History: [history.md](history.md#the-needs-writers-fallback-before-round-4).
+  205 KB store, so six writers fit the 2 s wait) and six writers at once under each interpreter it finds (`pwsh` when it is on the PATH, else it says it skipped it). History: [history.md](history.md#the-needs-writers-fallback).
   In one process that writes again and again (the tests): 30-55 ms at the size limit, 90-150 ms for the one write that cuts a 1 MB store to the limit, about 200-240 ms
   for a write that checks nothing but its own entries. The store stays one file (not one append-only file per key): one read, one rename, and a cut that sees every entry.
 - **Writing.** Under `needs.lock` (an exclusive open, tried every 50 ms for 2 s), through a temp file and a rename (3 tries, 20 ms apart, when a holder that shares no Delete
@@ -121,3 +98,33 @@ clock times (epoch ms) kept for people and for readers; **the store decides noth
 - **Where the jobs folder is.** `Get-JobsDir`: `MQ_JOBS_DIR`, else `machine-queue` under the temp folder (`%TEMP%` on Windows). Disk cleaners and `Storage Sense` may clear
   it, and the store with it; the store is a cache of what was measured, so it starts again, but set `MQ_JOBS_DIR` to a folder that is kept (for example under
   `%LOCALAPPDATA%`) to keep the history across cleanups. The default is not moved here: the queue's tickets live in the same folder.
+
+## Limits
+
+- **Limits.** An entry keeps at most `Window` (10; at most 100, `NeedKey.Window`) samples. The store keeps at most `MaxEntries` (1000)
+  entries, the least recently used first out (the lowest `usedN`: the entry whose last write is the oldest), and **at most `MaxBytes` (256 KB)**: a write that would pass it measures each
+  entry once and keeps the most recently used ones down to 80% of the limit (so the next writes do not measure again). About 150 entries of 10 samples fill it; a store of short jobs holds
+  the full 1000. **An entry is at most 16 KB:** that limit is for its text (the key, which is the command line, with the machine and class names): a key of about 16 KB or more cannot be learned
+  (the sample is dropped with one warning). An entry whose samples make it longer (a store written with a larger `Window` by an older version) keeps its newest samples that fit, never nothing;
+  `Window` 100 fits with a key up to about 3 KB, a longer key keeps fewer samples.
+  **The write counter, not a clock, decides what the store keeps.** The window of an entry keeps the `Window` samples with the highest `n`; the cut to `MaxEntries` or to the size keeps
+  the entries of the write first (a writer does not lose its own new key to a full store), then those with the highest `usedN`. A writer's clock can be wrong (a step forward or back, steady
+  or alternating, a machine with a bad date); it changes the `t` of its samples and nothing else, so it can neither push real samples out of the window (ten writes a year ahead are the ten
+  newest by `n`, and the ten after the correction push them out in turn) nor pin entries in the store (400 entries written a year ahead are older by `usedN` than any newer write). Nothing is
+  deleted because of its age or its date. **Readers use the clock, and only to skip:** a sample older than `MaxAgeDays` (30) by the reader's own clock, or dated more than a day ahead of it,
+  is not counted, so the estimate only ever counts samples of the last `MaxAgeDays` by the real age, whatever the file holds; such samples stay in the file until the counter pushes them out.
+  `-Seed` (importing past journal runs) is not in this release: `mq job -History -Needs -Seed` says so and exits 2.
+  **A counter at or above 9e15** (a hand edit: `usedN` 9223372036854775807, `n` 2^53+1) is not trusted: the write numbers the store again from 1 in the same order, so `seq` never overflows and readers keep ordering by `n`.
+  Only the samples a reader can use are numbered; an unusable one that is kept (see below) loses a `n` that is no counter, and the renumber never throws on it.
+  A sample that is not exactly the writer's shape (an unknown key in the place of a known one, a number at 9e15 or more, an outcome other than `ok`, `failed` or `limit`) is rebuilt when usable. An unusable one
+  (no number, no time, no known outcome) is dropped when it is oversized (a text over 64 characters, a nested value) and otherwise when its own entry is written (readers skip it meanwhile).
+  **The counter of an old file.** A file with no `seq` (an older version wrote it) is upgraded by the next write, once and with no loss: its samples get `n` in the order they are stored (oldest
+  first), its entries get `usedN` in the order of their `used`, above every counter the file holds, and `seq` is at least the largest counter present (a counter edited down never goes back).
+  A file an older version wrote may hold `swept` and `sweptAt` fields: they are ignored and the next write leaves them out.
+  A lock that cannot be opened (no access) and any other failure of a write are warned once too: the sample is lost, the queue goes on. So is a `needs.lock` that stays held for the whole wait
+  (`needs.lock busy for 2 s`: a process that hangs holds it): the sample is dropped, and learning waits until the lock is free. A `needs.json` another program holds open without sharing is warned too
+  (`held by another program: the sample is dropped`); the file is left as it is.
+
+## Usage
+
+How a run's usage is measured (its time, memory and cores, and the hang rule) is in [transport/limits-and-usage.md](transport/limits-and-usage.md#usage).

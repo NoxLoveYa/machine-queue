@@ -13,7 +13,7 @@ Start with the [README](../README.md) (what it is, the quick start) and [setup.m
 | [journal.md](journal.md) | The job journal: the `job-journal/1` entry, who writes it, the sweep, `mq job -History` and its counting rules |
 | [fault-injection.md](fault-injection.md) | The fault-injection suite (the release gate): one test per stall or crash item, how to run it (`-Fault`, `-Release`), and the KNOWN-FAIL work list |
 | [needs.md](needs.md) | Measured job use: the learning key (exact and family), the `job-needs/1` store, its limits and writers |
-| [continuous-integration.md](continuous-integration.md) | The planned GitHub Actions workflow |
+| [continuous-integration.md](continuous-integration.md) | The GitHub Actions workflow: its jobs, rules and skips |
 | [history.md](history.md) | Superseded designs |
 
 Outside `docs/`: [CONTRIBUTING.md](../CONTRIBUTING.md) (tests, leak check, authorship), [CHANGELOG.md](../CHANGELOG.md),

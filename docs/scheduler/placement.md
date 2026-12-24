@@ -37,6 +37,8 @@ A class entry of the dispatcher is plain, `Fallback`, `Split` or `Overflow`. The
   ([Nothing waits for ever](#nothing-waits-for-ever)). A refusal before the run gives the attempt back (`Requeue`, journal `abandoned`) and the
   ticket waits again. It guards only the Split path: `-Local` and the offline fallback ignore it. No hook admits.
 
+### The hold
+
 ### Short jobs jump a held job
 
 A ticket that fits nowhere and has waited `Jobs.HoldSeconds` (120; `MQ_HOLD_SECONDS`) **holds** its first-choice machine: later tickets are not admitted there. A non-exclusive job whose median
@@ -160,4 +162,4 @@ to place the next job within these bounds, with the cause in the job journal and
 
 A duration inside one process is a Stopwatch and an age across processes is UTC against UTC (`Get-AgeSeconds`), so a step of the clock, the daylight-saving change included, moves neither.
 Queue state that cannot be written (the disk is full, a read-only ticket file: also at the admission, where the lease is given back first; only a sharing violation is a wait there) ends the job with `cannot write queue state: <why>`; a lease (or its `<machine>.admit` lock) that cannot be written ends it with `cannot write the lease: <why>`
-(exit 3): only a sharing or lock violation, another process holding the file, is a wait. A closed lease stamped more than 60 s in the future (the clock stepped back) is no recent close. The workers' side is in [transport.md](../transport.md#a-runner-that-dies).
+(exit 3): only a sharing or lock violation, another process holding the file, is a wait. A closed lease stamped more than 60 s in the future (the clock stepped back) is no recent close. The workers' side is in [runner.md](../transport/runner.md#a-runner-that-dies).

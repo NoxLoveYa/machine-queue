@@ -66,7 +66,7 @@ name. A machine whose `Classes` key does not name a class loses its entry for it
 ### The smallest useful ranking
 
 One class, every Windows worker, this controller as the overflow. Save it as the file the project config's `Ranking` key names
-(`.machine-queue/ranking.psd1` in the [README](../../README.md#quick-start)); every other key keeps its default. The numbers are
+(`.machine-queue/ranking.psd1` in the [README](../../README.md#first-job)); every other key keeps its default. The numbers are
 guesses: `mq job -History -Needs` and the journal replace them with measured ones ([journal.md](../journal.md)).
 
 ```powershell

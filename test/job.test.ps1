@@ -648,7 +648,7 @@ try {
     foreach ($l in $leases) { if ($l) { $l.Stream.Dispose() } }
     Remove-Item -Recurse -Force $td -ErrorAction SilentlyContinue
 }
-# ---- dynamic jobs (docs/dev/build-pipeline/dynamic-jobs.md, D1): needs, room, fits, placement, the hold, thread caps, crashed holders ----
+# ---- dynamic jobs (docs/needs.md, docs/scheduler/fit.md): needs, room, fits, placement, the hold, thread caps, crashed holders ----
 # Fake machines, fake probes, the `now` clock: no load of any kind.
 $dyn = { param($name, $mem, $thr, $keep, $max, $test = '', $cargo = '') [pscustomobject]@{ Name = $name; MaxJobs = $max; Slots = $max; KeepFreeGb = "$keep"; MemGb = "$mem"; Threads = "$thr"; CargoBuildJobs = "$cargo"; TestThreads = "$test"; Transport = 'ssh'; Os = $(if ($name -eq 'mini') { 'macos' } else { 'windows' }) } }
 $bldM = & $dyn 'builder' 32 16 6 4 8

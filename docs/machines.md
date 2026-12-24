@@ -85,6 +85,27 @@ three lines stay in the file until `enable` or the next `disable`.
 | `git` | `git --version` fails over ssh | install git where an ssh login finds it |
 | `toolchain` | the project names a `Toolchain` the machine lacks or differs in | install it |
 
+## The snapshot
+
+Every `mq` command that loads the machines writes `<jobs dir>/machines.json` when its content changed (a temp file, then a
+rename; a failure is a warning). The monitor reads it.
+
+```json
+{ "schema": "mq-machines/1", "at": 1797242400000,
+  "machines": [ { "name": "mini", "os": "macos", "transport": "ssh", "enabled": false,
+                  "disabledUntil": "2030-01-31T14:00:00+01:00", "reason": "moved to another desk",
+                  "maintenance": [ { "day": "Mon", "time": "05:00", "minutes": 90, "reason": "weekly restart" } ],
+                  "invalid": null } ] }
+```
+
+- No address, alias or root is in it.
+- `enabled` is false for a disabled or an invalid machine and true for one in maintenance. A disable that had expired when the
+  file was written reads as enabled; a `disabledUntil` still in the future is written as is, and the reader compares it with
+  its own clock.
+- `invalid` holds the validation errors (the `reason` then starts with `invalid config:`).
+- `at` is the time of the write in epoch milliseconds. A reload with the same content does not rewrite the file.
+
+
 ## Tests
 
 `test/machine-commands.test.ps1` (the rewrite and its encoding, the end of a disable on a fake clock, the drain wait, each command in a temp folder with the
