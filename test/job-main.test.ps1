@@ -532,7 +532,6 @@ $ctxL = @{ Dir = $qdL; Worktree = 'w-disk'; Class = 'shell-test'; Command = @('x
     PruneDisk = { param($m) [void]$pruned.Add("$($m.Name)") }.GetNewClosure() }
 $codeL = -99; try { $codeL = [int]@(Invoke-JobQueue $ctxL)[-1] } catch { }
 Assert-True ($codeL -eq 3 -and $pruned.Count -ge 1 -and @($pruned | Where-Object { $_ -ne 'builder' }).Count -eq 0) "wait loop: a worker refused for its disk (5 GB free, floor 20) is handed to ctx.PruneDisk (exit $codeL, $($pruned.Count) call(s))"
-if ($null -ne $savedRemoteRun) { $env:MQ_REMOTE_RUN = $savedRemoteRun }
 
 # the detached start: no window, and none of the caller's pipes (a caller that reads this process's output to the end does not wait for the child)
 . (Join-Path $repo 'lib\job-object.ps1')
@@ -706,6 +705,7 @@ $seenOuter = $script:prefixSeen; $prefixBack = $env:MQ_PRUNE_PREFIX; Remove-Item
 $script:prefixSeen = $null
 [void](@(& { Invoke-AutoPruneAfterJob $SE } 6>&1))
 Assert-True ($seenOuter -eq 'branchp' -and $prefixBack -eq 'outer' -and $script:prefixSeen -eq 'branchp' -and -not $env:MQ_PRUNE_PREFIX) 'prune child (Q8c-6): the trigger sets MQ_PRUNE_PREFIX to the job''s Prefix for the child it starts and puts the environment back (as it was, or unset)'
+if ($null -ne $savedRemoteRun) { $env:MQ_REMOTE_RUN = $savedRemoteRun }
 $projP = Join-Path $jobs 'project-prefix.psd1'; Write-TestFile $projP "@{ Name = 'app'; Prefix = 'mainp'; Ranking = '$($rankingFile.Replace("'", "''"))' }"
 $envP = @{ MQ_MACHINES = $mhome; MQ_PROJECT_CONFIG = $projP; MQ_JOBS_DIR = (Join-Path $jobs 'state-q8c6'); MQ_REMOTE_RUN = ''; MQ_PRUNE_CHILD = '1'; MQ_PRUNE_PREFIX = '' }
 $withPrefix = { param($p) $c = @{} + $envP; $c['MQ_PRUNE_PREFIX'] = $p; $c }
