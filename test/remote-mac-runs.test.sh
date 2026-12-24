@@ -127,7 +127,7 @@ check "prune: with the default prefix (mq) a .zz-owner marker is no marker: fore
 check "prune: the folder is still there (APPLY=0)" [ -d "$W/root/wt/pn" ]
 
 # ---- 9c. prune and other controllers (as `mq clean`): another controller's folder is never touched by either rule, nor counted; an unnamed one is ours only while no marker names another ----
-PC="$ROOT_TMP/prune-ctl"; mkdir -p "$PC/stub"
+PC="$ROOT_TMP/prune-ctl"; mkdir -p "$PC/stub" "$PC/root/lock"      # (a delete takes its lock there)
 printf '#!/bin/sh\ncase "$2" in *-big) echo "2000000 $2" ;; *) exec /usr/bin/du "$@" ;; esac\n' > "$PC/stub/du"; chmod +x "$PC/stub/du"      # (a `-big` folder is 2 GB to the prune)
 marked() { mkdir -p "$PC/root/wt/$1"; printf 'repo=R1\npath=%s\nclone=/c\nname=%s\ncontroller=%s\n' "$2" "$1" "$3" > "$PC/root/wt/$1/.mq-owner"; }      # name, worktree, controller
 marked theirs /p/gone OTHER-PC; marked unnamed /p/gone ''; marked mine /p/gone Me-PC; marked theirs-big /p/other OTHER-PC; marked mine-kept /p/other me-pc
