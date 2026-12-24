@@ -33,6 +33,7 @@
 . (Join-Path $PSScriptRoot 'job-limits.ps1')
 . (Join-Path $PSScriptRoot 'job-queue.ps1')
 . (Join-Path $PSScriptRoot 'desktop.ps1')
+. (Join-Path $PSScriptRoot 'gpu-load.ps1')
 . (Join-Path $PSScriptRoot 'job-journal.ps1')
 . (Join-Path $PSScriptRoot 'job-journal-history.ps1')
 . (Join-Path $PSScriptRoot 'job-needs.ps1')
@@ -440,8 +441,9 @@ function Show-JobStatus($S) {
         $m = $r.M
         if ($r.Absent) { Write-JobLine ("  {0,-8} {1,-7} ABSENT {2}  ({3})" -f $m.Name, $m.Os, $r.Absent.Reason, (Format-MachineState $m)); continue }
         $p = $r.P; $f = $r.F; $room = $r.Room
-        $line = if ($m.Transport -eq 'self') { 'free, this controller is the slot' }
+        $line = if ($m.Transport -eq 'self') { $l = Get-ControllerLoad; "free, this controller is the slot  cpu $(if ($null -ne $l.CpuPct) { "$($l.CpuPct) %" } else { 'n/a' })  mem $(if ($null -ne $l.MemFreeGb) { "$($l.MemFreeGb) GB" } else { 'n/a' }) free" }
         elseif ($f.Free) { "free   cpu $($p.CpuPct) %  mem $($p.MemFreeGb) GB  disk $($p.FreeGb) GB  ac $($p.Ac)  runs $($p.Runners)" } else { "NOT free: $($f.Reason)" }
+        if ($m.Transport -ne 'fake' -and $p.Ok) { $line += "  gpu $(Get-MachineGpuText $S $m)" }
         $res = ''
         if ($null -ne $room.MemGb) { $res += "  mem $(Format-Gb ([Math]::Max(0.0, [double]$room.MemGb))) GB room" }
         if ($null -ne $room.Threads) { $res += "  threads $([Math]::Max(0, [int]$room.Threads))/$($room.ThreadLimit)" }

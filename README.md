@@ -61,6 +61,8 @@ With no worker the jobs run on the controller, under the dispatcher's rules
 |---|---|
 | `mq job [switches] -- <command>` | run a command on a free machine of the queue; `-Plan`, `-Status`, `-Prune`, `-History`, `-SelfTest` ([docs/scheduler/cli.md](docs/scheduler/cli.md#the-cli-mq-job)) |
 | `mq remote [switches] -- <command>` | run or follow one command on one named machine; `-Probe`, `-Attach`, `-Stop`, `-DryRun` ([docs/transport/mq-remote.md](docs/transport/mq-remote.md#mq-remote)) |
+| `mq desktop on\|off\|status` | while on, `mq job` in this repository runs on the controller |
+| `mq init` | write the default project config, for repositories without one ([docs/config.md](docs/config.md#default-project-config)) |
 | `mq machine list\|probe` and `add\|remove\|disable\|enable\|import` | the workers ([docs/machines.md](docs/machines.md)) |
 
 Exit codes: 0 done; the command's own code when it fails; 1 bad use or a refusal; 3 infrastructure (no machine can take

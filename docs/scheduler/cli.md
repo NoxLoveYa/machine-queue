@@ -24,7 +24,8 @@ The limits, retries and state files, the `mq job` CLI and its self test, hooks, 
 ```
 mq job [-Class c] [-Local] [-Machine a,b] [--force] [-Limit s] [-Group g] [-Parent id] [-FailFirst] [-Poll ms] -- <command>
 mq job -Plan -- <command>       class, machines (can / cannot, absent and why) and the command each would get; nothing runs
-mq job -Status                  machines (state, probe, jobs and room, a hold), the leases held, the queue
+mq job -Status                  machines (state, probe, jobs and room, a hold), the leases held, the queue; the controller's CPU and free memory, and each
+                                machine's GPU load (NVIDIA: nvidia-smi; Apple: ioreg, no root; `n/a` when unreadable; a call of its own, remote/gpu.*)
 mq job -Prune [-Apply]          remote worktree folders whose worktree is gone, and the disk budget (a dry run unless -Apply); a worker is also pruned by itself after a job ([config.md](../config.md#the-automatic-prune))
 mq job -History [-Needs] ...    the job journal ([journal.md](../journal.md))
 mq job -SelfTest                a queue with fake machines (below)
