@@ -6,23 +6,27 @@ The limits, retries and state files, the `mq job` CLI and its self test, hooks, 
 
 - `Get-AttemptLimit` (`max(Factor x Run + PlusSeconds, ColdFactor x Cold)`, 0 = none), `Get-AttemptNoProgress`, `Get-AttemptLost`, `Get-AttemptInteractive`, `Get-AttemptEnv` read the class entry. The limit
   lookup is one function so a limits file can replace it later.
-- <a id="checkout"></a>**Checkout.** A class entry of a machine may say `Checkout = 'per-run'` (default `'shared'`; read by `Get-ClassCheckout` in `lib/job-lib.ps1`, anything but `per-run` is shared). A **shared** class
-  builds in the worktree's one folder `wt/<key>` on the machine, so two runs of one worktree there run one after the other (the second waits on the worktree's lock). A **per-run** class
-  builds nothing that has to survive (scripts, text tests): each run gets a folder of its own, `wt/<key>@<n>` (the lowest free `n`, reused), so two runs of one worktree run side by side on one machine
-  ([transport.md](../transport.md#folders-shared-and-per-run)). A direct `mq remote` run reads the key from its class entry; `mq remote -Checkout per-run|shared` says it by hand (the queue passes its
-  class's value that way). Admission: a machine that is running a job of the same worktree is skipped for a **shared** class only (the machine's one folder is taken); for a per-run class it is not.
-  The queue's own runs get the class's value too: `Get-ClassCheckout` (`lib/job-lib.ps1`) says it and `Get-RemoteAttemptArgs` passes `-Checkout per-run` (a shared class passes nothing).
-  **A per-run run and a shared run of one worktree never wait for each other**: the shared run takes `lock/<key>` and `wt/<key>`, the per-run one `lock/<key>@<n>` and `wt/<key>@<n>`, and each run pushes refs of its own,
-  so nothing is common to them. The machine state's `Worktrees` therefore lists only the worktrees of runs that hold their shared folder (`Get-SharedWorktrees`: a lease whose `checkout` is shared; the lease records the run's folder mode, so `mq remote -Checkout shared` on a per-run class counts and `-Checkout per-run` on a shared class does not; a lease without one is judged by its class), and a ticket
-  of a per-run class never looks at it (`Test-WorktreeTaken`). The machine's `MaxJobs`, memory and threads still bound how many run side by side.
 - An abandoned attempt: `Get-RetryAfterAbandon` says `same` (the machine again, up to 6 times when only a Fallback machine is left, else 2), `move` (the next capable machine) or `giveup` (exit 3).
 - Files in the jobs dir: `queue/<id>.json`, `lease/<machine>-<n>.lease`, `lease/<machine>.admit` (lock), `lease/<machine>.jumps`, `probe-<machine>.json` (+ `.lock`; shared by all sessions, 30 s), `exclusive-duty.json` (+ `.lock`), `queue/assign-<hash>.json` (+ `.lock`).
 - Environment: `MQ_BLOCKED_SECONDS` (`MQ_UNREACHABLE_SECONDS`, its older name), `MQ_MAX_WAIT_SECONDS`, `MQ_PUSH_LIMIT_SECONDS`, `MQ_FALLBACK_SECONDS`, `MQ_HOLD_SECONDS`, `MQ_SHORT_SECONDS`, `MQ_SPLIT_WAIT_MINUTES`, `MQ_ADMIT_DELAY_MS` (a test hook), `MQ_REMOTE_RUN` (set by the runners; the self test reads it), `MQ_JOB_START_DELAY_MS` (a test hook: holds a dispatcher run before its exit code is read), `MQ_SELFTEST_THROW` (a test hook: the self test throws, to show an error ends it as a failure).
 
+
+### Checkout
+
+A class entry of a machine may say `Checkout = 'per-run'` (default `'shared'`; read by `Get-ClassCheckout` in `lib/job-lib.ps1`, anything but `per-run` is shared). A **shared** class
+builds in the worktree's one folder `wt/<key>` on the machine, so two runs of one worktree there run one after the other (the second waits on the worktree's lock). A **per-run** class
+builds nothing that has to survive (scripts, text tests): each run gets a folder of its own, `wt/<key>@<n>` (the lowest free `n`, reused), so two runs of one worktree run side by side on one machine
+([sync.md](../transport/sync.md#folders-shared-and-per-run)). A direct `mq remote` run reads the key from its class entry; `mq remote -Checkout per-run|shared` says it by hand (the queue passes its
+class's value that way). Admission: a machine that is running a job of the same worktree is skipped for a **shared** class only (the machine's one folder is taken); for a per-run class it is not.
+The queue's own runs get the class's value too: `Get-ClassCheckout` (`lib/job-lib.ps1`) says it and `Get-RemoteAttemptArgs` passes `-Checkout per-run` (a shared class passes nothing).
+**A per-run run and a shared run of one worktree never wait for each other**: the shared run takes `lock/<key>` and `wt/<key>`, the per-run one `lock/<key>@<n>` and `wt/<key>@<n>`, and each run pushes refs of its own,
+so nothing is common to them. The machine state's `Worktrees` therefore lists only the worktrees of runs that hold their shared folder (`Get-SharedWorktrees`: a lease whose `checkout` is shared; the lease records the run's folder mode, so `mq remote -Checkout shared` on a per-run class counts and `-Checkout per-run` on a shared class does not; a lease without one is judged by its class), and a ticket
+of a per-run class never looks at it (`Test-WorktreeTaken`). The machine's `MaxJobs`, memory and threads still bound how many run side by side.
+
 ## The CLI: `mq job`
 
 ```
-mq job [-Class c] [-Local] [-Machine a,b] [--force] [-Limit s] [-Group g] [-Parent id] [-FailFirst] [-Poll ms] -- <command>
+mq job [-Class c] [-Local] [-Machine a,b] [--force] [-Limit s] [-Group g] [-Parent id] [-Worktree w] [-Name n] [-FailFirst] [-Poll ms] -- <command>
 mq job -Plan -- <command>       class, machines (can / cannot, absent and why) and the command each would get; nothing runs
 mq job -Status                  machines (state, probe, jobs and room, a hold), the leases held, the queue; the controller's CPU and free memory, and each
                                 machine's GPU load (NVIDIA: nvidia-smi; Apple: ioreg, no root; `n/a` when unreadable; a call of its own, remote/gpu.*)
@@ -33,13 +37,10 @@ mq job -SelfTest                a queue with fake machines (below)
 
 The switches come before `--` (or before the first word that is not a switch); the command's own `-p` stays the command's. **Exit code:** the command's; 124 (the time limit ran
 out or the command was hung: a failure, never retried); 130 (stopped by hand with `mq remote -Stop`, never retried); 3 (infrastructure: every capable machine dropped the job,
-no machine can ever take it, every machine it could use stayed blocked for 30 minutes (or it waited 6 hours in all), or an attempt returned no usable result); 1 (refused or bad use); 2 (`-SelfTest` refused). A
+no machine can ever take it, every machine it could use stayed blocked for 30 minutes (or it waited 6 hours in all), or an attempt returned no usable result); 1 (refused or bad use); 2 (a switch refused: `-SelfTest` on the dispatcher machine, `-Seed`, or `-Auto`, which only the automatic prune's own child may use). A
 command that exits 3 by itself is a result (its attempt ended with `infra = false`).
 
-- **A job pinned to a machine** (`-Machine`, or `-Local` for the dispatcher) goes only there. Pinned to a machine that is **disabled**, it is refused with exit 1 and a line that names the
-  reason and the end of the disable (`job: machine 'mini' is disabled: moved to another desk (until 2030-01-31 14:00 +01:00); --force runs it there anyway`); `--force` runs it
-  there with a warning line. A machine whose file is **invalid** is refused whatever `--force` says. `-Plan`, `-Status` and `-History` are never refused. The refusal applies to
-  `mq remote` the same way ([transport.md](../transport.md)); the attempts the queue starts itself carry `--force`, so a machine disabled after the queue admitted a job is draining it, not refusing it.
+- **A job pinned to a machine** (`-Machine`, or `-Local` for the dispatcher) goes only there. A pinned machine that is disabled is refused with exit 1 and its reason; `--force` runs it there with a warning line. An invalid one is refused whatever `--force` says. The table is in [config.md](../config.md#a-machine-a-command-is-pinned-to). `-Plan`, `-Status`, `-History` are never refused. The queue's own attempts carry `--force`, so a machine disabled after a job was placed drains it instead of refusing it ([transport.md](../transport.md)).
 - **The machines list is re-read** every 5 s while a job waits (`MachinesNow`), so `mq machine disable` is seen. The job sees the dispatcher as the last machine.
 - **Limits.** `-Limit`, else the class's row of the project's limits file (`Limits`), else `max(3 x the class median + 120 s, 2 x the cold build)` from the ranking; the hang rule
   (`Idle`) goes to every remote attempt as `-IdleLimit` / `-IdleCpu`, and `-NoProgress` only while that rule is off. A run on the dispatcher has one too (`-Limit`, a matching rule, the larger of the class's row and the formula for the dispatcher's

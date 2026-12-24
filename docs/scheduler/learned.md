@@ -83,10 +83,10 @@ drops the commit term and the memory pressure gate. `RampSeconds` and `ThreadOve
 
 **Rollback to the decisions before the learning briefs** (no code change):
 `Jobs = @{ ...; Learn = @{ Enabled = $false; Live = $false; ProbeTerms = $false; AdmitPerProbe = 0; CpuFullPct = 0 } }`: the class table only, no live correction, no commit term, no pressure gate, no
-per-probe limit, no CPU gate. The room then equals the old formulas whatever the probe carries (`test/job.test.ps1`, "rollback (M1)"). `Enabled = $false` alone keeps the live correction and the gates.
+per-probe limit, no CPU gate. The room then equals the old formulas whatever the probe carries (`test/job.test.ps1`, the rollback checks). `Enabled = $false` alone keeps the live correction and the gates.
 To get the default of a job of unknown size from before the 2-thread rule (half the machine) add `Default = @{ MemGb = 6; Share = 0.5 }` to `Jobs`: `Jobs = @{ Default = @{ MemGb = 6; Share = 0.5 }; Learn = @{ ... } }`.
 
-Importing past journal runs (`-Seed`) is planned for v0.2: learned sizes come from real runs.
+`-Seed` (importing past journal runs) is not in this release: learned sizes come from real runs.
 
 **A key with no `ok` run never lowers the table.** The estimate carries `OkRuns`, the usable samples whose outcome is `ok`. With none (a first run that failed in 3 s with 50 MB, or only
 `limit` runs), `Get-JobNeed` reserves the larger of the class table's memory and the estimate's, and keeps the table's threads: a failed run says what it used, not what the next (maybe
