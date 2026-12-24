@@ -73,14 +73,15 @@ try {
     $left = Start-CimProcess "`"$decoyDir\leftover.exe`" -n 300 127.0.0.1"
     $keep = Start-CimProcess "`"$root\other\keep.exe`" -n 300 127.0.0.1"
     Check 'leftover: both test processes run before the job' ((Alive $left) -and (Alive $keep))
+    $leftP = Get-Process -Id $left -ErrorAction SilentlyContinue; if ($leftP) { [void]$leftP.Handle }      # (a held handle: the pid cannot go to another process while the run lasts, and the exit code can be read)
     if ("$env:MQ_REMOTE_RUN") {
         $leftCmd = "$((Get-CimInstance Win32_Process -Filter "ProcessId = $left" -ErrorAction SilentlyContinue).CommandLine)"
         Check 'leftover: the decoy''s command line carries the run id as a whole token (the monitor links it to this job)' ($leftCmd -match "(?<![\w-])$([regex]::Escape($env:MQ_REMOTE_RUN))(?![\w-])")
     }
     $r = Wait-Remote (Start-Remote @('--', 'powershell', '-NoProfile', '-Command', '"exit 0"'))
     Check 'leftover: the job ran' ($r.Code -eq 0)
-    $leftStopped = -not (Alive $left) -and $r.Out -match "stopping leftover pid $left "
-    if (-not $leftStopped) { Write-Host "info - leftover: decoy pid $left alive: $(Alive $left); the run printed:`n$($r.Out)" }
+    $leftStopped = $leftP -and $leftP.HasExited -and $r.Out -match "stopping leftover pid $left "
+    if (-not $leftStopped) { Write-Host "info - leftover: decoy pid $left ended: $($leftP.HasExited), exit code $(if ($leftP.HasExited) { $leftP.ExitCode }); the run printed:`n$($r.Out)" }
     Check 'leftover: the image under the worktree was stopped, by pid, and logged' $leftStopped
     Check 'leftover: the image outside the worktree was left alone' (Alive $keep)
 
