@@ -230,6 +230,8 @@ remove_listed() {
       ls "$p"/.*-owner > /dev/null 2>&1 || { echo refused; return; }
       [ "$(last_use "$p")" = "$seen" ] || { echo changed; return; }
       delete_worktree "$name"; rc=$?
+      # (its own `rm -rf` cannot empty a read-only folder: finish what it left, under this process's trash names)
+      for res in "$ROOT"/wt/.trash-$$-*; do remove_trash "$res"; done
       case "$rc" in 0) echo deleted ;; 3) echo locked ;; *) echo failed ;; esac
       return ;;
     tool)
