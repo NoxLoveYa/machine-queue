@@ -68,7 +68,7 @@ $env1 = @{ MQ_MACHINES = $mhome; MQ_PROJECT_CONFIG = $proj; MQ_JOBS_DIR = (Join-
 $r = Invoke-Main @('-Machine', 'mini', '-Class', 'build', '--', 'make') $env1
 Assert-True ($r.Code -eq 1 -and $r.OneInt -and $r.Text -match "job: machine 'mini' is disabled: moved to another desk \(until 2099-01-.*\); --force runs it there anyway") 'job -Machine <disabled>: refused, exit 1, the reason and the end of the disable and --force are said'
 $r = Invoke-Main @('-History', '-Needs', '-Seed') $env1
-Assert-True ($r.Code -eq 2 -and $r.OneInt -and $r.Text -ceq 'job: -Seed is not in v0.1: learned sizes come from real runs') 'job -History -Needs -Seed: not in v0.1, exit 2 and one line, nothing thrown'
+Assert-True ($r.Code -eq 2 -and $r.OneInt -and $r.Text -ceq 'job: -Seed is not in this release: learned sizes come from real runs') 'job -History -Needs -Seed: not in this release, exit 2 and one line, nothing thrown'
 $r = Invoke-Main @('-Machine', 'broken', '--force', '-Class', 'build', '--', 'make') $env1
 Assert-True ($r.Code -eq 1 -and $r.Text -match "job: machine 'broken' is invalid: .*Os must be") 'job -Machine <invalid> --force: still refused, exit 1'
 $r = Invoke-Main @('-Machine', 'builder,ci-box', '-Class', 'build', '--', 'make') $env1
