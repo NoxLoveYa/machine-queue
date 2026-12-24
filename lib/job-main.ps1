@@ -32,6 +32,7 @@
 . (Join-Path $PSScriptRoot 'job-lib.ps1')
 . (Join-Path $PSScriptRoot 'job-limits.ps1')
 . (Join-Path $PSScriptRoot 'job-queue.ps1')
+. (Join-Path $PSScriptRoot 'desktop.ps1')
 . (Join-Path $PSScriptRoot 'job-journal.ps1')
 . (Join-Path $PSScriptRoot 'job-journal-history.ps1')
 . (Join-Path $PSScriptRoot 'job-needs.ps1')
@@ -616,6 +617,11 @@ function Invoke-JobMainCore($o) {
     # ---- -Machine: only these machines; the dispatcher's own name is -Local ----
     $only = @($o.Machines)
     if ($only.Count -eq 1 -and $only[0] -eq $dn) { $Local = $true }     # -Machine <dispatcher> is -Local: a Fallback entry never places on its own
+    # `mq desktop on`: this repository's jobs run here; naming another machine needs --force
+    if (-not $Local -and $gitTop -and -not $o.Status -and -not $o.Prune -and (Test-DesktopSwitch $top)) {
+        if (-not $only.Count) { $Local = $true; Write-JobLine "job: mq desktop is on for this repository: running on $dn (mq desktop off uses the workers)" }
+        elseif (-not $o.Force) { Write-JobError "mq desktop is on for this repository: -Machine $($only -join ',') is refused (mq desktop off, or --force)"; return 1 }
+    }
     if ($Local) { $only = @($dn) }
     foreach ($n in $only) {
         if (-not (@($all | ForEach-Object { $_.Name }) -contains $n)) { Write-JobError "no machine '$n' (have: $(@($all | ForEach-Object { $_.Name } | Sort-Object) -join ', '))"; return 1 }

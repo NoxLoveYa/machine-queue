@@ -5,7 +5,7 @@ Where a job runs and how the dispatcher falls back or splits, the short jobs tha
 ## Placement
 
 `Get-Placement` picks the free capable machine with the lowest `Run + Sync` (+ the dispatcher's `Penalty`), in two passes: the workers first, the Split entry of the dispatcher only if none of
-them took the job. A machine that holds the same worktree is skipped (cargo's build lock). Pinned jobs (`-Machine`, `-Local`) use only their machines.
+them took the job. A machine that holds the same worktree is skipped (cargo's build lock). Pinned jobs (`-Machine`, `-Local`, and every job while [`mq desktop`](../config.md#commands) is on) use only their machines.
 
 ### Fallback and Split (the dispatcher policy)
 

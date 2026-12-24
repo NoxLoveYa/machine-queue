@@ -204,6 +204,7 @@ rename; a failure is a warning). The monitor reads it.
 | `mq machine probe [<name>...] [--json] [--config-only]` | checks the config of each machine, then calls it (works on disabled machines); exit 1 when one is invalid, a check fails or a name is unknown |
 | `mq machine add`, `disable`, `enable`, `remove`, `import` | change the machines folder without a code change: [machines.md](machines.md). A legacy single file is read only: they refuse it and name `mq machine import` |
 | `mq init` | writes the [default project config](#default-project-config); files that exist are kept |
+| `mq desktop on\|off\|status` | while on, `mq job` in this repository runs on this controller: e.g. `mq desktop on`. Per user and clone (`mq.desktop` in its git config), so every worktree shares it and it is never committed; `-Machine <worker>` is refused unless `--force` |
 | `mq job [switches] -- <command>` | `Invoke-JobMain` in `lib/job-main.ps1`: run a command on a free machine; also `-Plan`, `-Status`, `-Prune`, `-History`, `-SelfTest` ([scheduler.md](scheduler.md)) |
 | `mq remote [switches] -- <command>` | `Invoke-RemoteMain` in `lib/remote-main.ps1`: run or follow a command on one machine ([transport/mq-remote.md](transport/mq-remote.md)) |
 
