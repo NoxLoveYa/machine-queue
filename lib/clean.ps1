@@ -221,7 +221,8 @@ function Get-CleanStampPath([string]$dir, [string]$machine) { Join-Path $dir "cl
 # At = the last clean that ran to its end (UTC ticks) and FreedMb; FreeGb and FreeAt = the free disk it saw; Result = the last try's.
 function Write-CleanStamp([string]$dir, [string]$machine, $run, [datetime]$nowUtc = [DateTime]::UtcNow) {
     $old = Read-JsonFile (Get-CleanStampPath $dir $machine)
-    $rec = [ordered]@{ At = $(if ($old) { $old.At }); FreedMb = $(if ($old) { $old.FreedMb }); FreeGb = $(if ($old) { $old.FreeGb }); FreeAt = $(if ($old) { $old.FreeAt }); Tried = $nowUtc.Ticks; Result = (Format-MqOneLine $run.Result) }
+    # ($old.X, not $(if ...): an empty $() would be written as {} by ConvertTo-Json)
+    $rec = [ordered]@{ At = $old.At; FreedMb = $old.FreedMb; FreeGb = $old.FreeGb; FreeAt = $old.FreeAt; Tried = $nowUtc.Ticks; Result = (Format-MqOneLine $run.Result) }
     if ($run.Ran) { $rec.At = $nowUtc.Ticks; $rec.FreedMb = [Math]::Round($run.Freed / 1MB, 1) }
     if ($null -ne $run.Free) { $rec.FreeGb = [Math]::Round($run.Free / 1GB, 1); $rec.FreeAt = $nowUtc.Ticks }
     Write-AtomicText (Get-CleanStampPath $dir $machine) ($rec | ConvertTo-Json -Compress)
