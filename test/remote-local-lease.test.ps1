@@ -68,7 +68,13 @@ try {
     Remove-Item "$root3\busy" -ErrorAction SilentlyContinue
     Check "direct lease: a machine that is busy (the prepare fails: exit $($r.Code)) opens no lease" ($r.Code -eq 3 -and (Get-LeaseView 0).Held.Count -eq 0 -and @(Get-LeaseFiles).Count -eq $filesBefore)
     # the queue's own run: one lease, the queue's (no `direct` field), not a second one from `mq remote` (it is given -Journal and --force)
-    $qj = Start-Ps $mqps "job -Machine local -Class leasetest -Poll 300 -- ping.exe -n 300 -l $mk4 127.0.0.1" $repo $lv
+    # (this is about which lease the queue job's run has, not about load: the queue reads the real machine's CPU, which the suites beside this one keep full, and would not
+    # place the job; so its ranking has more threads than the machine and no full-CPU gate)
+    $lrankingQ = Join-Path $work 'lease-ranking-queue.psd1'; $lpcQ = Join-Path $work 'lease-project-queue.psd1'
+    Write-TestFile $lrankingQ ([IO.File]::ReadAllText($lranking).Replace('Threads = 1 } };', 'Threads = 1 }; ThreadOvercommit = 3; Learn = @{ CpuFullPct = 0 } };'))
+    Write-TestFile $lpcQ "@{ Name = 'leasetest'; Ranking = '$($lrankingQ.Replace("'", "''"))'; Dispatcher = @{ Name = 'desk' } }"
+    $qv = $lv.Clone(); $qv.MQ_PROJECT_CONFIG = $lpcQ
+    $qj = Start-Ps $mqps "job -Machine local -Class leasetest -Poll 300 -- ping.exe -n 300 -l $mk4 127.0.0.1" $repo $qv
     # (the run id the wait saw: a second reading can find the lease file in the middle of being replaced)
     $script:qrun = ''
     $qgot = Wait-Until { $script:qrun = Get-RunOfLease; $script:qrun } 120

@@ -14,7 +14,8 @@ try {
     Write-TestFile (Join-Path $smh 'config.psd1') "@{ Default = 'local' }"
     Write-TestFile (Join-Path $smh 'machines\local.psd1') "@{ Alias = 'local'; Os = 'windows'; Root = '$root2'; MaxJobs = 1; Transport = 'local' }"
     $sranking = Join-Path $work 'stop-ranking.psd1'
-    Write-TestFile $sranking "@{ Free = @{ MinFreeGb = 1; MinFreeMemGb = 0.2; KeepFreeGb = @{ windows = 0.2; macos = 0.2 }; CpuIdle = 101; ProbeSeconds = 30 }; Jobs = @{ Default = @{ MemGb = 0.2; Share = 0.05 } }; Needs = @{ stoptest = @{ MemGb = 0.2; Share = 0.05 } }; DefaultClass = 'stoptest'; Classes = @{ stoptest = @{ local = @{ Run = 300; Sync = 3; Cold = 120 } } } }"
+    # (more threads than the machine and no full-CPU gate: the queue reads the real CPU, which the suites beside this one keep full)
+    Write-TestFile $sranking "@{ Free = @{ MinFreeGb = 1; MinFreeMemGb = 0.2; KeepFreeGb = @{ windows = 0.2; macos = 0.2 }; CpuIdle = 101; ProbeSeconds = 30 }; Jobs = @{ Default = @{ MemGb = 0.2; Share = 0.05 }; ThreadOvercommit = 3; Learn = @{ CpuFullPct = 0 } }; Needs = @{ stoptest = @{ MemGb = 0.2; Share = 0.05 } }; DefaultClass = 'stoptest'; Classes = @{ stoptest = @{ local = @{ Run = 300; Sync = 3; Cold = 120 } } } }"
     $spc = Join-Path $work 'stop-project.psd1'
     Write-TestFile $spc "@{ Name = 'stoptest'; Ranking = '$($sranking.Replace("'", "''"))'; Dispatcher = @{ Name = 'desk' } }"
     $sv = @{ MQ_MACHINES = $smh; MQ_JOBS_DIR = $sj; MQ_JOURNAL_DIR = $sjn; MQ_PROJECT_CONFIG = $spc }
