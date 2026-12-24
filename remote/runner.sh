@@ -696,7 +696,7 @@ check_poller
 stop_leftovers
 if [ ! -d "$WT/.git" ]; then mkdir -p "$WT"; git init -q "$WT" && git -C "$WT" remote add origin "$JOB_ROOT/repo.git" || fail "git init failed"; fi
 # The owner marker: prune deletes a folder only when it carries this repository's marker and the controller's worktree is gone.
-printf 'repo=%s\npath=%s\nclone=%s\nname=%s\n' "$JOB_REPO_ID" "$JOB_OWNER_PATH" "$JOB_CLONE_PATH" "$(basename "$WT")" > "$WT/.$PFX-owner"
+printf 'repo=%s\npath=%s\nclone=%s\nname=%s\ncontroller=%s\n' "$JOB_REPO_ID" "$JOB_OWNER_PATH" "$JOB_CLONE_PATH" "$(basename "$WT")" "${JOB_CONTROLLER:-}" > "$WT/.$PFX-owner"
 git -C "$WT" config core.autocrlf "$JOB_AUTOCRLF"
 check_poller
 run_sync git -C "$WT" fetch -q --no-recurse-submodules origin "+refs/heads/$JOB_REF:refs/remotes/origin/$JOB_REF" || sync_fail "git fetch failed"

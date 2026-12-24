@@ -187,6 +187,8 @@ $f = @(& $chk @{ Code = 255; Out = ''; Err = 'ssh: connect to host x port 22: Co
 Assert-True ($f[0].Name -eq 'sshd' -and $f[0].Fix -match 'start sshd') 'checks: sshd that does not answer'
 $f = @(& $chk @{ Code = 255; Out = ''; Err = 'ssh: connect to host x port 22: Connection timed out'; GitCode = 1; GitOut = '' })
 Assert-True ($f[0].Name -eq 'sshd') 'checks: a timeout reads as sshd'
+$f = @(& $chk @{ Code = 255; Out = ''; Err = 'rc: no script on stdin within 30 s'; GitCode = 1; GitOut = '' })
+Assert-True ($f.Count -eq 1 -and $f[0].Text -match 'no script on stdin' -and $f[0].Fix -match 'likely fix: set SshPath .* MQ_SSH') 'checks: a call that sends no script names the ssh setting'
 $f = @(& $chk @{ Code = 1; Out = ''; Err = 'weird failure'; GitCode = 1; GitOut = '' })
 Assert-True ($f[0].Name -eq 'ssh' -and $f[0].Text -match 'exit 1\): weird failure' -and $f[0].Fix -match 'default shell') 'checks: any other failure keeps its text'
 $f = @(& $chk @{ Code = 0; Out = "free_gb=10`n"; Err = ''; GitCode = 0; GitOut = 'git version 2' })
@@ -403,7 +405,7 @@ Write-TestFile $src @"
     Default  = 'builder'
     Machines = @{
         builder = @{
-            Alias = 'bld'; Os = 'windows'; Root = 'C:\mq'; Slots = 1; TestThreads = 6; SyncLimit = 900
+            Alias = 'bld'; SshPath = 'C:\Program Files\Git\usr\bin\ssh.exe'; Os = 'windows'; Root = 'C:\mq'; Slots = 1; TestThreads = 6; SyncLimit = 900
             MaxJobs = 5; KeepFreeGb = 3; MemGb = 20; Threads = 12; BudgetGb = 120
             Classes = @('win-run', 'win')
         }
@@ -426,6 +428,7 @@ Assert-Match (Get-Text (Join-Path $mroot2 'config.psd1')) "Default = 'builder'" 
 $ic = Get-MachinesConfig -Path $mroot2 -Now $now -DispatcherName 'desk'
 $lp = $ic.Machines['builder']; $mc = $ic.Machines['mini-1']
 Assert-True ($ic.Default -eq 'builder' -and $lp.MaxJobs -eq 5 -and $lp.MemGb -eq 20 -and $lp.Threads -eq 12 -and $lp.TestThreads -eq 6 -and $lp.BudgetGb -eq 120 -and @($lp.Errors).Count -eq 0) 'import: the builder keeps its values (MaxJobs wins over Slots)'
+Assert-Equal $lp.SshPath 'C:\Program Files\Git\usr\bin\ssh.exe' 'import: SshPath is kept'
 Assert-Equal $lp.SyncLimit 900 'import: SyncLimit is kept (a key of the format the writer order list did not name)'
 Assert-True ($mc.MaxJobs -eq 2 -and $mc.Os -eq 'macos' -and $mc.Alias -eq 'mini' -and @($mc.Errors).Count -eq 0) 'import: Slots becomes MaxJobs where MaxJobs is not set'
 Assert-True (@($lp.Classes).Count -eq 0 -and @($mc.Classes).Count -eq 0) 'import: the legacy Classes list is dropped'

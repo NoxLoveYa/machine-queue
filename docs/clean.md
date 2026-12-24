@@ -16,7 +16,7 @@ clone that ran a job, and counts the disk budget per clone; `mq clean` judges al
 
 | Under `Root` | Goes when |
 |---|---|
-| `wt/<folder>` with an owner marker | the controller worktree named in the marker is gone; or it was not used for `KeepDays`; or the marked folders together are over `BudgetGb` (least recently used first) |
+| `wt/<folder>` with an owner marker | this controller's only ([below](#one-build-root-several-controllers)): the worktree named in the marker is gone; or it was not used for `KeepDays`; or the marked folders together are over `BudgetGb` (least recently used first) |
 | `wt/.trash-*` | always: what an interrupted delete left |
 | `tmp/*` | older than 1 day |
 | `run/*` | older than 14 days |
@@ -39,7 +39,18 @@ keeps its folder (`[locked]`, `[changed]`, `[busy]`).
 The worker runs it at low priority (Windows: below normal; macOS: `nice` and background I/O). No new delete starts after 25 minutes: the next run takes the
 rest (`[later]`). A folder is renamed to `.trash-*` before it is deleted, so it is never left half there; a folder with an open file stays whole (`[failed]`).
 
-**One build root serves one controller.** A marker holds a path, not a host: a second controller's worktrees would look gone.
+### One build root, several controllers
+
+A marker names the controller that ran the folder's last job (its computer name). `mq clean` deletes a worktree folder only when the marker
+names this controller. Another controller's folder is kept and listed as `belongs to controller <name>`; it still counts towards `BudgetGb`, so
+this controller's folders make room for it. A marker without a name (written by an older `mq`) is judged as this controller's, unless another
+controller's marker is in the same build root: then it is kept until a job runs in that folder again. The dry run says how many there are.
+A second controller that has only unnamed markers cannot be seen: update both before you rely on this. After a controller is renamed, its old
+folders count as another controller's; delete them by hand.
+
+The [automatic prune](config.md#the-automatic-prune) does not read the name: it tells controllers apart by the clone's path only.
+
+Scratch, run folders, caches and tools have no marker and go by their own rules whoever made them.
 
 ### The schedule
 

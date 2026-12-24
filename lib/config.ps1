@@ -5,10 +5,10 @@
 $script:MqNamePattern = '^[a-z][a-z0-9-]{0,31}$'
 
 # The keys of a machine file (lib/machines.ps1 validates them). They live here because the project config's MachineDefaults is checked against them.
-$script:MachineKeys = @('Transport', 'Alias', 'Os', 'Root', 'MaxJobs', 'MemGb', 'Threads', 'KeepFreeGb', 'CargoBuildJobs', 'TestThreads', 'SyncLimit', 'Classes', 'Env',
+$script:MachineKeys = @('Transport', 'Alias', 'SshPath', 'Os', 'Root', 'MaxJobs', 'MemGb', 'Threads', 'KeepFreeGb', 'CargoBuildJobs', 'TestThreads', 'SyncLimit', 'Classes', 'Env',
     'PathAppend', 'Heavy', 'BudgetGb', 'MinFreeGb', 'KeepDays', 'CacheGb', 'Maintenance', 'Enabled', 'DisabledUntil', 'DisabledReason', 'Project')
 # Keys that say which machine this is: a project's MachineDefaults never set them.
-$script:MachineIdentityKeys = @('Transport', 'Alias', 'Os', 'Root', 'Enabled', 'DisabledUntil', 'DisabledReason', 'Project')
+$script:MachineIdentityKeys = @('Transport', 'Alias', 'SshPath', 'Os', 'Root', 'Enabled', 'DisabledUntil', 'DisabledReason', 'Project')
 
 # The names of the runner's own variables (JOB_* in a macOS job file, MQ_* the runner's and the self test's): no variable of a job, a machine or the dispatcher may carry one, on either system.
 # Refused when `-Env` is parsed, when a machine file or the Dispatcher section is validated, and (a backstop) when the job file is made.

@@ -22,7 +22,7 @@ try {
     $sz = Invoke-Agent $m 'prune' ([ordered]@{ KeepB64 = $keepB64; Repo = $repoId; Clone = $cloneDir; Leased = ''; BudgetGb = 0; Apply = 0 }) 120
     $goneMb = if ($sz.Out -match '(?m)^WT\|gone\|(\d+)\|') { [int]$Matches[1] } else { -1 }
     Check "prune: the size walk does not follow a junction (gone is $goneMb MB, not 60)" ($goneMb -ge 0 -and $goneMb -lt 5)
-    Check 'prune: the current worktree has its owner marker (the runner wrote it)' ((Read-File "$root\wt\$wtName\.mq-owner") -match "repo=$repoId")
+    Check 'prune: the current worktree has its owner marker (the runner wrote it, with the controller''s name)' ((Read-File "$root\wt\$wtName\.mq-owner") -match "repo=$repoId" -and (Read-File "$root\wt\$wtName\.mq-owner") -match "(?m)^controller=$([regex]::Escape([Environment]::MachineName))$")
     $r = Invoke-Agent $m 'prune' (Get-PruneVars 0) 120
     Check 'prune (list): gone is stale, bench and other-repo are foreign, nothing deleted' ($r.Code -eq 0 -and (Get-WtLine $r.Out 'gone') -match '\|stale\|0$' -and (Get-WtLine $r.Out 'bench') -match '\|foreign\|0$' -and (Get-WtLine $r.Out 'other-repo') -match '\|foreign\|0$' -and (Test-Path "$root\wt\gone") -and $r.Out -match 'RC-OK pruned')
     $r = Invoke-Agent $m 'prune' (Get-PruneVars 1) 120

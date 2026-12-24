@@ -88,8 +88,18 @@ function Resolve-Machine($cfg, [string]$name) {
     $envMap = [ordered]@{}; $e = & $f 'Env'; if ($e -is [System.Collections.IDictionary]) { foreach ($k in ($e.Keys | Sort-Object)) { $envMap["$k"] = "$($e[$k])" } }
     $heavy = & $f 'Heavy'; if ($heavy -isnot [System.Collections.IDictionary]) { $heavy = @{} }
     $transport = "$(& $f 'Transport')"
+    # Ssh = the ssh program of this machine's calls: MQ_SSH, else the file's SshPath, else '' (`ssh` from PATH)
+    $ssh = ''
+    if ($transport -in '', 'ssh') {
+        $from = 'MQ_SSH'; $ssh = "$env:MQ_SSH"
+        if (-not $ssh) { $from = "machine '$name': SshPath"; $ssh = "$(& $f 'SshPath')" }
+        if ($ssh) {
+            if (-not (Test-Path -LiteralPath $ssh -PathType Leaf)) { throw "$from names no file: $ssh" }
+            $ssh = (Get-Item -LiteralPath $ssh -Force).FullName
+        }
+    }
     $r = [pscustomobject]@{
-        Name = $name; Alias = "$(& $f 'Alias')"; Os = $os; Root = "$(& $f 'Root')".TrimEnd('\', '/')
+        Name = $name; Alias = "$(& $f 'Alias')"; Ssh = $ssh; Os = $os; Root = "$(& $f 'Root')".TrimEnd('\', '/')
         MaxJobs = $maxJobs; Slots = $maxJobs; SlotsLegacy = $legacy
         KeepFreeGb = (& $num (& $f 'KeepFreeGb'))
         MemGb = (& $pos (& $f 'MemGb')); Threads = (& $pos (& $f 'Threads'))
@@ -249,7 +259,7 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
         $o = [ordered]@{
             runId = $j.RunId; root = $m.Root; worktree = $j.Worktree; ref = $j.Ref; commit = $commit; checkout = $checkout; slots = $maxJobs
             interactive = [bool]$j.Interactive; autocrlf = $autocrlf; repoId = "$($j.RepoId)"; ownerPath = "$($j.OwnerPath)"
-            clonePath = "$($j.Clone)"; pollLimit = $pollLimit; slotLimit = $slotLimit; limit = $limit; idleSeconds = $idleSec; idleCpuSeconds = $idleCpu
+            clonePath = "$($j.Clone)"; controller = (Get-ControllerName); pollLimit = $pollLimit; slotLimit = $slotLimit; limit = $limit; idleSeconds = $idleSec; idleCpuSeconds = $idleCpu
             command = @($j.Command | ForEach-Object { "$_" })
         }
         # the command's own environment: the runner sets each variable before it starts the command
@@ -264,7 +274,7 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     $lines = @(
         "JOB_RUN_ID=$(QSh $j.RunId)", "JOB_ROOT=$root", "JOB_WORKTREE=$(QSh $j.Worktree)", "JOB_REF=$(QSh $j.Ref)", "JOB_COMMIT=$(QSh $commit)", "JOB_CHECKOUT=$(QSh $checkout)",
         "JOB_SLOTS=$maxJobs", "JOB_AUTOCRLF=$(QSh $autocrlf)",
-        "JOB_REPO_ID=$(QSh "$($j.RepoId)")", "JOB_OWNER_PATH=$(QSh "$($j.OwnerPath)")", "JOB_CLONE_PATH=$(QSh "$($j.Clone)")",
+        "JOB_REPO_ID=$(QSh "$($j.RepoId)")", "JOB_OWNER_PATH=$(QSh "$($j.OwnerPath)")", "JOB_CLONE_PATH=$(QSh "$($j.Clone)")", "JOB_CONTROLLER=$(QSh (Get-ControllerName))",
         "JOB_POLL_LIMIT=$pollLimit", "JOB_SLOT_LIMIT=$slotLimit", "JOB_LIMIT=$limit", "JOB_IDLE_SECONDS=$idleSec", "JOB_IDLE_CPU=$idleCpuText", "JOB_PREFIX=$(QSh (Get-RemotePrefix))"
     )
     if ($pathAppend.Count) { $lines += "JOB_PATH_APPEND=$(QSh ($pathAppend -join ':'))" }
@@ -283,6 +293,9 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
     $lines += "JOB_CMD=($(($j.Command | ForEach-Object { QSh "$_" }) -join ' '))"
     ($lines -join "`n") + "`n"
 }
+
+# The controller's name, written into the owner marker of a worktree folder: `mq clean` judges only its own controller's folders.
+function Get-ControllerName { [Environment]::MachineName }
 
 # ---- ssh ----
 # Every call ends itself on the machine (measured 2026-12-13, on a Windows worker: a call whose client died, killed by our own timeout or by the keep-alive,
@@ -369,13 +382,19 @@ function Get-RemoteCommand($m, [bool]$long = $false) {
     if ($m.Os -ne 'windows') { return $script:MacCallCommand }
     'powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ' + (Get-BootB64 $long)
 }
+$script:SshOptions = '-o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8'
+# GIT_SSH_COMMAND of a push to a machine: git hands it to a shell, so a path of our own is quoted for it.
+function Get-GitSshCommand($m) {
+    $ssh = if ($m.Ssh) { "'" + $m.Ssh.Replace('\', '/').Replace("'", "'\''") + "'" } else { 'ssh' }
+    "$ssh $script:SshOptions"
+}
 # Program and argument string of one call to a machine. Transport 'local' runs the Windows bootstrap on this machine (tests).
 function Get-CallArgs($m, [bool]$long = $false) {
     $rc = Get-RemoteCommand $m $long
     if ($m.Transport -eq 'local') { $i = $rc.IndexOf(' '); return @{ File = $rc.Substring(0, $i); Args = $rc.Substring($i + 1) } }
     # SSH to a machine on Wi-Fi stalls now and then (a call in four or five, measured 2026-12-13: no answer for 30 s or more): a stalled call
     # is found in 12 s (keep-alive every 4 s, three missed) instead of the config's 30 s, and the caller tries again.
-    @{ File = 'ssh'; Args = "-o BatchMode=yes -o ServerAliveInterval=4 -o ServerAliveCountMax=3 -o ConnectTimeout=8 $($m.Alias) `"$rc`"" }
+    @{ File = $(if ($m.Ssh) { $m.Ssh } else { 'ssh' }); Args = "$script:SshOptions $($m.Alias) `"$rc`"" }
 }
 # The watchdog that goes in front of every script: ends the call's OWN process tree $sec seconds after it started, however the script blocks
 # (a child it waits for, a read, a lock), and exits with 124 (Windows; nothing is written to stderr: see remote/watchdog.ps1). Only
@@ -453,6 +472,7 @@ function Invoke-RemoteText($m, [string]$text, [int]$timeoutSec = 60, [bool]$comm
     if ($open) { return [pscustomobject]@{ Code = 255; Out = ''; Err = 'the output of the call stayed open 5 s after it ended (a process it started holds the pipe)'; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length } }
     # the watchdog writes nothing (a stderr write could block its exit): its exit code says it
     if ($p.ExitCode -eq 124 -and -not $err.Trim()) { $err = 'rc: this call was ended by its watchdog (exit 124)' }
+    if ($err -match 'no script on stdin') { $err = "$($err.TrimEnd())`nrc: $script:SshStallHint" }
     [pscustomobject]@{ Code = $p.ExitCode; Out = $out; Err = $err; Secs = [int]$sw.Elapsed.TotalSeconds; Bytes = $bytes.Length }
 }
 

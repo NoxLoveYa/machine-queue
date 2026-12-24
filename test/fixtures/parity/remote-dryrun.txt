@@ -22,6 +22,7 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "repoId":  "<sha40>",
         "ownerPath":  "<app>",
         "clonePath":  "<app>\\.git",
+        "controller":  "<controller>",
         "pollLimit":  300,
         "slotLimit":  600,
         "limit":  0,
@@ -57,6 +58,7 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
     JOB_REPO_ID='<sha40>'
     JOB_OWNER_PATH='<app>'
     JOB_CLONE_PATH='<app>\.git'
+    JOB_CONTROLLER='<controller>'
     JOB_POLL_LIMIT=300
     JOB_SLOT_LIMIT=600
     JOB_LIMIT=0
@@ -89,6 +91,7 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "repoId":  "<sha40>",
         "ownerPath":  "<app>",
         "clonePath":  "<app>\\.git",
+        "controller":  "<controller>",
         "pollLimit":  300,
         "slotLimit":  600,
         "limit":  0,
@@ -128,6 +131,7 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
     JOB_REPO_ID='<sha40>'
     JOB_OWNER_PATH='<app>'
     JOB_CLONE_PATH='<app>\.git'
+    JOB_CONTROLLER='<controller>'
     JOB_POLL_LIMIT=300
     JOB_SLOT_LIMIT=600
     JOB_LIMIT=0
@@ -160,6 +164,7 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "repoId":  "<sha40>",
         "ownerPath":  "<app>",
         "clonePath":  "<app>\\.git",
+        "controller":  "<controller>",
         "pollLimit":  300,
         "slotLimit":  600,
         "limit":  0,
@@ -199,6 +204,7 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "repoId":  "<sha40>",
         "ownerPath":  "<app>",
         "clonePath":  "<app>\\.git",
+        "controller":  "<controller>",
         "pollLimit":  300,
         "slotLimit":  600,
         "limit":  0,
@@ -234,6 +240,7 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
     JOB_REPO_ID='<sha40>'
     JOB_OWNER_PATH='<app>'
     JOB_CLONE_PATH='<app>\.git'
+    JOB_CONTROLLER='<controller>'
     JOB_POLL_LIMIT=300
     JOB_SLOT_LIMIT=600
     JOB_LIMIT=0
@@ -266,6 +273,7 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "repoId":  "<sha40>",
         "ownerPath":  "<app>",
         "clonePath":  "<app>\\.git",
+        "controller":  "<controller>",
         "pollLimit":  300,
         "slotLimit":  600,
         "limit":  0,
@@ -299,6 +307,7 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
     JOB_REPO_ID='<sha40>'
     JOB_OWNER_PATH='<app>'
     JOB_CLONE_PATH='<app>\.git'
+    JOB_CONTROLLER='<controller>'
     JOB_POLL_LIMIT=300
     JOB_SLOT_LIMIT=600
     JOB_LIMIT=0
@@ -331,6 +340,7 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "repoId":  "<sha40>",
         "ownerPath":  "<app>",
         "clonePath":  "<app>\\.git",
+        "controller":  "<controller>",
         "pollLimit":  300,
         "slotLimit":  600,
         "limit":  0,
@@ -366,6 +376,7 @@ plan for machine 'mini' (macos, transport ssh, alias mini, max jobs 3):
     JOB_REPO_ID='<sha40>'
     JOB_OWNER_PATH='<app>'
     JOB_CLONE_PATH='<app>\.git'
+    JOB_CONTROLLER='<controller>'
     JOB_POLL_LIMIT=300
     JOB_SLOT_LIMIT=600
     JOB_LIMIT=0
@@ -398,6 +409,7 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "repoId":  "<sha40>",
         "ownerPath":  "<app>",
         "clonePath":  "<app>\\.git",
+        "controller":  "<controller>",
         "pollLimit":  300,
         "slotLimit":  600,
         "limit":  0,
@@ -449,6 +461,7 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "repoId":  "<sha40>",
         "ownerPath":  "<app>",
         "clonePath":  "<app>\\.git",
+        "controller":  "<controller>",
         "pollLimit":  300,
         "slotLimit":  600,
         "limit":  0,
@@ -508,6 +521,7 @@ plan for machine 'builder' (windows, transport ssh, alias builder, max jobs 4):
         "repoId":  "<sha40>",
         "ownerPath":  "<app>",
         "clonePath":  "<app>\\.git",
+        "controller":  "<controller>",
         "pollLimit":  300,
         "slotLimit":  600,
         "limit":  0,

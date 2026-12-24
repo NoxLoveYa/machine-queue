@@ -77,14 +77,14 @@ function ConvertFrom-CleanScan([string]$out) {
 }
 
 # ---- the rules ----
-# The owner marker the runner wrote into a worktree folder: @{ Path } or $null when it is not one for THIS folder. A marker with no path, another folder's
+# The owner marker the runner wrote into a worktree folder: @{ Path; Controller ('' in an older one) } or $null when it is not one for THIS folder. A marker with no path, another folder's
 # name (a hand copy, `name=..\..`) or a relative path makes the folder foreign: it is never touched.
 function Read-OwnerMarker([string]$text, [string]$name) {
     $v = @{}
-    foreach ($l in ($text -split "`r?`n")) { if ($l -match '^(repo|path|clone|name)=(.*)$') { $v[$Matches[1]] = $Matches[2].Trim() } }
+    foreach ($l in ($text -split "`r?`n")) { if ($l -match '^(repo|path|clone|name|controller)=(.*)$') { $v[$Matches[1]] = $Matches[2].Trim() } }
     if (-not ($v.repo -and $v.path -and $v.clone -and "$($v.name)" -ceq $name)) { return $null }
     if ($v.path -notmatch '^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { return $null }
-    @{ Path = $v.path }
+    @{ Path = $v.path; Controller = "$($v.controller)" }
 }
 # 'there', 'gone', or 'unknown' when nothing can be concluded: an unplugged drive, a share or a junction's target that is not there, no access.
 function Get-ControllerPathState([string]$path) {
@@ -104,10 +104,14 @@ function Get-ControllerPathState([string]$path) {
 }
 # Sets Why (the reason it goes, '' = it stays) and Note on every item of a scan. $limit: @{ KeepDays; CacheGb; BudgetGb }. $here: the controller's clock in
 # unix seconds; $pathState: path -> 'there' | 'gone' | 'unknown'. Ages are by the worker's own clock.
-function Set-CleanPlan($scan, [hashtable]$limit, [long]$here, [scriptblock]$pathState = { param($p) Get-ControllerPathState $p }) {
+function Set-CleanPlan($scan, [hashtable]$limit, [long]$here, [scriptblock]$pathState = { param($p) Get-ControllerPathState $p }, [string]$controller = (Get-ControllerName)) {
     $skewed = [Math]::Abs([double]($scan.Now - $here)) -gt $script:CleanSkewSec
     $old = { param($item, $days) (-not $skewed) -and ($scan.Now - $item.Used) -gt $days * 86400 }
-    $marked = @()
+    # $marked: every folder with a marker (the budget counts them all); $mine: those a rule may delete. A folder another controller's marker names is
+    # never deleted: its path says nothing about this machine's disk. A marker without a name (an older runner's) is ours unless that build root
+    # shows another controller.
+    $marked = @(); $mine = @(); $unnamed = 0
+    $shared = [bool]@($scan.Items | Where-Object { $_.Kind -eq 'wt' } | ForEach-Object { (Read-OwnerMarker $_.Extra $_.Name).Controller } | Where-Object { $_ -and $_ -ne $controller }).Count
     foreach ($i in $scan.Items) {
         $i.Why = ''; $i.Note = $(if ($i.State) { $i.State } else { '' })
         if ($i.State -eq 'link') { continue }
@@ -117,6 +121,12 @@ function Set-CleanPlan($scan, [hashtable]$limit, [long]$here, [scriptblock]$path
                 $mk = Read-OwnerMarker $i.Extra $i.Name
                 if (-not $mk) { $i.Note = 'foreign'; continue }
                 $marked += $i
+                if ($mk.Controller -and $mk.Controller -ne $controller) { $i.Note = "belongs to controller $($mk.Controller)"; continue }
+                if (-not $mk.Controller) {
+                    $unnamed++
+                    if ($shared) { $i.Note = 'no controller name in its marker, and another controller uses this build root'; continue }
+                }
+                $mine += $i
                 if ($i.State -eq 'locked') { continue }
                 $st = & $pathState $mk.Path
                 if ($st -eq 'gone') { $i.Why = "worktree gone ($($mk.Path))" }
@@ -132,7 +142,7 @@ function Set-CleanPlan($scan, [hashtable]$limit, [long]$here, [scriptblock]$path
     }
     # over the budget (all marked folders of all projects, a locked one counts): the least recently used go first
     $total = [double]0; foreach ($i in $marked) { if (-not $i.Why) { $total += $i.Bytes } }
-    foreach ($i in @($marked | Where-Object { -not $_.Why -and $_.State -ne 'locked' } | Sort-Object Used)) {
+    foreach ($i in @($mine | Where-Object { -not $_.Why -and $_.State -ne 'locked' } | Sort-Object Used)) {
         if ($total -le [double]$limit.BudgetGb * 1GB) { break }
         $i.Why = "over the budget of $($limit.BudgetGb) GB"; $total -= $i.Bytes
     }
@@ -142,7 +152,7 @@ function Set-CleanPlan($scan, [hashtable]$limit, [long]$here, [scriptblock]$path
         if ($total -le [double]$limit.CacheGb * 1GB) { break }
         $i.Why = "caches over $($limit.CacheGb) GB"; $total -= $i.Bytes
     }
-    $scan.Skewed = $skewed
+    $scan.Skewed = $skewed; $scan.Shared = $shared; $scan.Unnamed = $unnamed
 }
 function Get-CleanLimits($machine) {
     @{
@@ -181,6 +191,7 @@ function Invoke-CleanMachine($setup, [string]$jobsDir, $machine, [bool]$apply) {
         if ($null -ne $scan.Free) { $head += "; $(Format-CleanSize $scan.Free) free" }
         Write-Host "$head) $(if ($apply) { 'deleting' } else { 'dry run: -Apply deletes' }):"
         if ($scan.Skewed) { Write-Host '  warning: its clock and this one are more than a day apart: nothing goes because of its age' }
+        if ($scan.Unnamed) { Write-Host "  $($scan.Unnamed) folder(s) with no controller name in the owner marker (an older mq wrote it): $(if ($scan.Shared) { 'kept, another controller uses this build root' } else { 'judged as this controller''s' })" }
         $results = @{}; $free = $scan.Free
         if ($apply -and $go.Count) {
             # trash first (it frees room at once), tools last (they need an idle machine)
@@ -202,8 +213,9 @@ function Invoke-CleanMachine($setup, [string]$jobsDir, $machine, [bool]$apply) {
             Write-Host (Format-CleanRow $i "$($i.Why)$(if ($res) { " [$res]" } elseif ($apply) { ' [no answer]' })")
         }
         $kept = @($scan.Items | Where-Object { -not $_.Why })
-        foreach ($i in @($kept | Where-Object { $_.Note -in 'foreign', 'link', 'unknown path' })) {
-            Write-Host (Format-CleanRow $i "kept: $(@{ foreign = 'foreign (no owner marker), never touched'; link = 'a junction or symlink, never touched'; 'unknown path' = 'unknown: its drive or share is not there' }[$i.Note])")
+        foreach ($i in @($kept | Where-Object { $_.Note -and $_.Note -ne 'locked' })) {
+            $text = @{ foreign = 'foreign (no owner marker), never touched'; link = 'a junction or symlink, never touched'; 'unknown path' = 'unknown: its drive or share is not there' }[$i.Note]
+            Write-Host (Format-CleanRow $i "kept: $(if ($text) { $text } else { $i.Note })")
         }
         $bytes = [double]0; foreach ($i in $go) { $bytes += $i.Bytes }
         $keptBytes = [double]0; foreach ($i in $kept) { $keptBytes += $i.Bytes }

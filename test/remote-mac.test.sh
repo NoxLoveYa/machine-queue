@@ -229,6 +229,7 @@ JOB_CLONE_PATH=''
 JOB_POLL_LIMIT=300
 JOB_SLOT_LIMIT=60
 JOB_PREFIX='zz'
+JOB_CONTROLLER='box-1'
 JOB_PATH_APPEND='~/mq-test-bin:/mq-test-abs'
 JOB_ENV+=(MQ_TEST_ENV='from-job-file')
 JOB_CMD=(bash -c 'i=0; while [ ! -f "\$1/peak" ] && [ \$i -lt 150 ]; do sleep 0.2; i=\$((i + 1)); done; echo "rr=\$MQ_REMOTE_RUN"; echo "env=\$MQ_TEST_ENV"; echo "path=\$PATH"' x '$RD5')
@@ -242,6 +243,7 @@ check "job file: a JOB_ENV line reaches the command" has "$RD5/log" '^env=from-j
 check "job file: PathAppend is appended to PATH, a leading ~/ meaning HOME" bash -c "grep '^path=' '$RD5/log' | grep -qF ':$HOME/mq-test-bin:/mq-test-abs'"
 check "job file: the prefix names the owner marker (.zz-owner, not .mq-owner)" bash -c "[ -f '$K/root/wt/t/.zz-owner' ] && [ ! -e '$K/root/wt/t/.mq-owner' ]"
 peak_ok() { local v; v="$(cat "$RD5/peak" 2>/dev/null)"; case "$v" in ''|*[!0-9]*) return 1 ;; esac; [ "$v" -ge 1 ] && [ "$v" -lt 2048 ]; }
+check "job file: the controller's name is in the owner marker" grep -qx 'controller=box-1' "$K/root/wt/t/.zz-owner"
 check "peak: <run>/peak is a whole number of MB, 1 or more and under 2048 for a small command" peak_ok
 env ACTION=poll ROOT="$K/root" RUN_ID=20261213-120000-abcd OFFSET=0 bash "$REMOTE_DIR/agent.sh" > "$K/poll.out" 2>&1
 poll_peak() { local f; f="$(grep '^RC|' "$K/poll.out" | tail -1 | awk -F'|' '{print $8}')"; [ -n "$f" ] && [ "$f" = "$(cat "$RD5/peak")" ]; }

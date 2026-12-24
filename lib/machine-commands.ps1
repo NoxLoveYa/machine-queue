@@ -105,7 +105,9 @@ function Get-MachineProbeChecks($m, $r, [string]$ToolchainRefusal = '') {
     }
     if ($r.Code -ne 0) {
         $e = "$($r.Err)"
-        if ($e -match 'Could not resolve hostname|Name or service not known|no such host|nodename nor servname') {
+        if ($e -match 'no script on stdin') {
+            $checks += @{ Name = 'ssh'; Ok = $false; Text = "the call to '$alias' sent no script (no script on stdin)"; Fix = $script:SshStallHint }
+        } elseif ($e -match 'Could not resolve hostname|Name or service not known|no such host|nodename nor servname') {
             $checks += @{ Name = 'ssh alias'; Ok = $false; Text = "ssh cannot resolve '$alias'"; Fix = "add a Host $alias entry to ~/.ssh/config with its HostName and User (examples/ssh-config.example), or correct Alias in the machine file" }
         } elseif ($e -match 'Permission denied|publickey|Too many authentication failures') {
             $checks += @{ Name = 'ssh key'; Ok = $false; Text = "the machine refused the key for '$alias'"; Fix = 'add your public key to the account''s authorized_keys on the machine (Windows administrators: C:\ProgramData\ssh\administrators_authorized_keys) and set IdentityFile in the Host entry' }
@@ -201,6 +203,7 @@ function New-MachineFileText([string]$Name, [hashtable]$Set) {
     $line = { param($k, $v, $c) [void]$o.Append("    $($k.PadRight(14)) = $(ConvertTo-PsdValue $v 4)$(if ($c) { "    # $c" })$nl") }
     & $line 'Transport' 'ssh' 'ssh | local | fake'
     & $line 'Alias' $Set.Alias 'a Host of ~/.ssh/config: address, user and key live there'
+    [void]$o.Append("    # SshPath       = 'C:\Program Files\Git\usr\bin\ssh.exe'    # the ssh program (MQ_SSH wins); unset: ssh from PATH$nl")
     & $line 'Os' $Set.Os 'windows | macos'
     & $line 'Root' $Set.Root 'build root on the machine: repo.git, wt\, run\, scratch\'
     [void]$o.Append("$nl    # Capacity. MemGb and Threads win over what the probe reports; without both the machine runs one job at a time.$nl")
@@ -604,7 +607,7 @@ function Invoke-MachineImport($o, [string]$Dir, [datetime]$Now) {
 function New-ImportedMachineText([string]$Name, [hashtable]$M) {
     $o = [System.Text.StringBuilder]::new()
     [void]$o.Append("# Machine '$Name', imported from a legacy machines file (docs/machines.md). The file name is the machine name.`n@{`n")
-    $order = @('Transport', 'Alias', 'Os', 'Root', 'MaxJobs', 'MemGb', 'Threads', 'KeepFreeGb', 'BudgetGb', 'MinFreeGb', 'CargoBuildJobs', 'TestThreads', 'SyncLimit', 'Classes', 'Env', 'PathAppend', 'Heavy', 'Maintenance', 'Project')
+    $order = @('Transport', 'Alias', 'SshPath', 'Os', 'Root', 'MaxJobs', 'MemGb', 'Threads', 'KeepFreeGb', 'BudgetGb', 'MinFreeGb', 'CargoBuildJobs', 'TestThreads', 'SyncLimit', 'Classes', 'Env', 'PathAppend', 'Heavy', 'Maintenance', 'Project')
     foreach ($k in $order) { if ($M.ContainsKey($k)) { [void]$o.Append("    $($k.PadRight(14)) = $(ConvertTo-PsdValue $M[$k] 4)`n") } }
     # every other key of the format the order list does not name (the three state keys have their own block below): none is dropped
     foreach ($k in @($M.Keys | Where-Object { $script:MachineKeys -contains $_ -and $order -notcontains $_ -and $script:StateKeys -notcontains $_ } | Sort-Object)) {

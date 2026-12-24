@@ -961,7 +961,7 @@ try {
     Remove-RunRefs
     [MqJob]::EndSync()      # the sync is over: nothing of it stays in its job (a detached git gc, a child that left its parent)
     # (written after the checkout: a tracked or synced copy of an owner marker, e.g. from a run inside a remote worktree, must not overwrite it)
-    [IO.File]::WriteAllText("$wt\.$prefix-owner", "repo=$($job.repoId)`npath=$($job.ownerPath)`nclone=$($job.clonePath)`nname=$(Split-Path $wt -Leaf)`n")
+    [IO.File]::WriteAllText("$wt\.$prefix-owner", "repo=$($job.repoId)`npath=$($job.ownerPath)`nclone=$($job.clonePath)`nname=$(Split-Path $wt -Leaf)`ncontroller=$($job.controller)`n")
     Test-Abort
     # A watchdog that is gone bounds nothing (no limit, no hang rule, no busy flag, no stop): the command does not start. Infrastructure (exit 3): the job moves to another machine.
     $gone = Get-WatchdogDeath
