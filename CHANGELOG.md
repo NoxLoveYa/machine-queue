@@ -5,6 +5,13 @@ Old and new controllers share workers during an update, so such a change is writ
 
 ## Unreleased
 
+### Fixed
+
+- **PROTOCOL: Git LFS files reach the worker.** The objects a job needs are sent before it starts, only those the worker
+  lacks. An object that was never pulled refuses the job at once (`git lfs pull`), instead of a failed checkout retried
+  three times. The job file has one new optional field (`lfs`, `JOB_LFS`). The automatic prune drops objects no job asked
+  for in 14 days.
+
 ### Changed
 
 - The default ranking lets the jobs of a machine reserve 1.5 times its threads (`Jobs.ThreadOvercommit`), and prefers a
