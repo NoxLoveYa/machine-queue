@@ -11,6 +11,8 @@ Old and new controllers share workers during an update, so such a change is writ
   lacks. An object that was never pulled refuses the job at once (`git lfs pull`), instead of a failed checkout retried
   three times. The job file has one new optional field (`lfs`, `JOB_LFS`). The automatic prune drops objects no job asked
   for in 14 days.
+- Scripts started through `env NAME=value ...` or `nice` no longer share one learned memory figure: each has the history
+  of the program it starts, so a light script does not wait for the room of the heaviest one.
 
 ### Changed
 

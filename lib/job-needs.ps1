@@ -128,6 +128,21 @@ function Read-NeedCommand([string[]]$t) {
     $r
 }
 
+# The words behind `env [-i] [-u NAME] [NAME=value ...]` and `nice [-n N]` (also one behind the other): the program they start. All of $t when nothing is behind them.
+function Skip-NeedPrefix([string[]]$t) {
+    $at = 0
+    while ($at -lt $t.Count) {
+        $i = $at + 1
+        switch -CaseSensitive (Get-NeedLeaf $t[$at]) {
+            'env' { while ($i -lt $t.Count -and $t[$i] -cmatch '^([A-Za-z_][A-Za-z0-9_]*=|-i$|-$|-u$)') { $i += $(if ($t[$i] -ceq '-u') { 2 } else { 1 }) } }
+            'nice' { if ($i -lt $t.Count -and $t[$i] -ceq '-n') { $i += 2 } elseif ($i -lt $t.Count -and $t[$i] -cmatch '^-(n?-?\d+|-adjustment=.*)$') { $i++ } }
+            default { if ($t[$at].StartsWith('-')) { return $t }; return @($t | Select-Object -Skip $at) }      # (an option it does not know: the command stays as it is)
+        }
+        $at = $i
+    }
+    $t
+}
+
 # The keys of a command: @{ Exact; Family }. $Command: the words (a single string is split on blanks). $Class and $Machine: the machine object or its name (only its Os
 # matters, for the case of script paths). $Config: @{ Wrappers (scripts that only run the rest of the line, by file name); Presets; Os (windows lowercases script paths);
 # Worktree (its path) and WorktreeName; Home (the home folder shown as `~`, default $HOME) }. Family '' = none (a command line that is only text has no readable parts).
@@ -173,6 +188,9 @@ function Get-NeedCommandKey($Command, [string]$Class, $Machine, $Config) {
     $w = @($p.Words)
     if ($win) { $w = @($w | ForEach-Object { if ($_ -match $script:NeedScriptPattern) { $_.ToLowerInvariant() } else { $_ } }) }
     $exact = $w -join ' '
+    # the family is the program that runs, not the `env` or `nice` in front of it: else every script a project starts that way shares one history (and the heaviest one's memory)
+    $behind = @(Skip-NeedPrefix $t)
+    if ($behind.Count -lt $t.Count) { return @{ Exact = $exact; Family = (Get-NeedCommandKey $behind $Class $Machine $Config).Family } }
     $scr = if ($p.ScriptAt -ge 0) { $t[$p.ScriptAt] } else { '' }
     if ($scr -and $win) { $scr = $scr.ToLowerInvariant() }
     $family = switch ($p.Kind) {
