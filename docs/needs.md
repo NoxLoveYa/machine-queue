@@ -33,6 +33,7 @@ wrapper script keeps one history.
 (names sorted), the profile `--release` or `--profile <p>`; no features, no filters, nothing after a `--`. `<word>` is only for a subcommand that is not one of cargo's own
 (`nextest`, `xtask`, `miri`, ...): the first word after it that is not a flag, so `cargo nextest run` and `cargo nextest list` are two families. Names sort by ordinal
 comparison, so `-p Foo` and `-p foo` are different. Any other command is the interpreter plus its first script path, or the bare executable.
+Behind `env [-i] [-u NAME] [NAME=value ...]` and `nice [-n N]` the family is the one of the program they start, so two scripts started through `env` do not share a history.
 
 A test filter changes the exact key only (`cargo test -p core --lib probe::` and `... --lib` differ by minutes and gigabytes); `--release` (or `-r`), `--target`,
 `--manifest-path` and `--exclude` change both.
@@ -48,6 +49,7 @@ are in it as written. The store is a file in the jobs folder and is never sent a
 | `run-in-session.ps1 cargo test -p ui --test window` (a configured wrapper) | `cargo test -p ui --test window` | same |
 | `cargo build -r --manifest-path crates\a\Cargo.toml` | `cargo build --release --manifest-path crates/a/Cargo.toml` | `cargo build --manifest-path crates/a/Cargo.toml --release` |
 | `cargo nextest run -p core` | `cargo nextest run -p core` | same (`nextest list` is another family) |
+| `env MODE=fast python3 tools/fit.py --all` | the same words | `python3 tools/fit.py` |
 | `bash -c "make all"` | `bash -c #<12 hex>` | none |
 
 **Fallback chain (used by `Get-NeedEstimate`; the store deletes nothing for its age, so the estimate skips every sample older than `MaxAgeDays` itself; it is per machine, never across machines: a Windows commit and a macOS resident size are different measures):**

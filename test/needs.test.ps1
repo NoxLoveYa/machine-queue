@@ -119,6 +119,12 @@ Check-Key 'cargo: xtask keeps its first word' @('cargo', 'xtask', 'dist', '--rel
 Check-Key 'cargo: a built-in subcommand takes no second word' @('cargo', 'test', 'probe::', '-p', 'core') 'cargo test probe:: -p core' 'cargo test -p core'
 Check-Key 'cargo: package names are compared as they are written (-p Foo is not -p foo)' @('cargo', 'test', '-p', 'foo', '-p', 'Foo') 'cargo test -p foo -p Foo' 'cargo test -p Foo -p foo'
 Check-Key 'cargo: test names sort by ordinal comparison too' @('cargo', 'test', '--test', 'b', '--test', 'A') 'cargo test --test b --test A' 'cargo test --test A --test b'
+# env and nice: the family is the program behind them
+Check-Key 'env: the script behind the variables' @('env', 'A=1', 'B=2', '/opt/bin/python3', 'tools/fit.py', '--x') 'env A=1 B=2 /opt/bin/python3 tools/fit.py --x' 'python3 tools/fit.py' $cfgMac
+Check-Key 'env: its options, and nice behind it' @('env', '-i', '-u', 'HOME', 'A=1', 'nice', '-n', '5', 'python3', 'tools/draw.py') 'env -i -u HOME A=1 nice -n 5 python3 tools/draw.py' 'python3 tools/draw.py' $cfgMac
+Check-Key 'env: cargo behind it has its own family' @('env', 'A=1', 'cargo', 'test', '-p', 'core', '--lib', 'probe::') 'env A=1 cargo test -p core --lib probe::' 'cargo test -p core --lib' $cfgMac
+Check-Key 'env: nothing behind it' @('env', 'A=1') 'env A=1' 'env' $cfgMac
+Check-Key 'env: an option it does not know' @('env', '-S', 'python3 x.py') 'env -S python3 x.py' $null $cfgMac
 # a relative path is not the worktree's name: only an absolute path gets {wt}
 $cfgCore = @{ Os = 'windows'; Presets = @('cargo'); Worktree = 'E:\proj\core' }
 Assert-Equal (Key @('bash', 'crates/core/run.sh') $cfgCore).Exact 'bash crates/core/run.sh' 'key: a relative path keeps the name of a folder that is also the worktree''s name'
