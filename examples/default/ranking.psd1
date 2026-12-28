@@ -8,7 +8,9 @@
 @{
     DefaultClass = 'test'
     # A class reserves more threads than its jobs use on average, so the jobs of a machine may reserve 1.5 times its threads. Memory and a full CPU still hold a job back.
-    Jobs    = @{ ThreadOvercommit = 1.5 }
+    # MemOvercommit is the same for memory: a job reserves the most its command has used, so the jobs that share a machine may reserve 1.5 times its memory. What is really free, less the
+    # reserve, is never overbooked.
+    Jobs    = @{ ThreadOvercommit = 1.5; MemOvercommit = 1.5 }
     # the package caches of a job stay inside the worker's build root
     Env     = @{
         npm_config_cache      = '{root}/cache/npm'

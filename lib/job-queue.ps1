@@ -944,6 +944,8 @@ function Invoke-Admission([hashtable]$c, $ticket, $m, $probe, [object[]]$states,
             # (the self test's fake machines have none, but MQ_FAKE_LEASE_RUN gives them one so that a scripted probe can name the run of a lease)
             $rid0 = ''; try { if ($m.Transport -notin 'self', 'fake' -or ($m.Transport -eq 'fake' -and $env:MQ_FAKE_LEASE_RUN)) { $rid0 = New-RunId } } catch { $rid0 = '' }
             if ($rid0) { $info['run'] = $rid0; $info['cwd'] = "$($c.Top)" }
+            # a job that takes the whole machine says so in an overbooked room: nothing is overbooked beside it (Get-MachineRoom)
+            if ([double](Get-Field $room2 'MemOvercommit') -gt 1 -and (Test-NeedTakesWholeMachine $need $room2)) { $info['whole'] = $true }
             $lease = Open-Lease $dir $m.Name (Get-MachineCap $m) $info
             # (still under the lock: the next dispatcher must not count this job as waiting as well as holding). A ticket that cannot be saved gives the lease
             # back (an open lease with no running job would hold the room for ever). When another process holds the ticket file for a moment (contention) the next poll tries again;

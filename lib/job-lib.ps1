@@ -17,7 +17,7 @@ $script:RankingFileKeys = @('Free', 'Jobs', 'Limit', 'Needs', 'Classes', 'First'
 $script:RankingAddedKeys = @('Classify', 'Presets', 'CargoClasses', 'Cargo', 'Toolchain', 'Hooks', 'ProjectName', 'NeedKey', 'NeedStore', 'FileKeys', 'ShapeProblems', 'EntryOrigin')
 $script:RankingSubKeys = @{
     'Free' = @('MinFreeGb', 'MinFreeMemGb', 'KeepFreeGb', 'OsUseGb', 'OsIdleGb', 'ExclusiveCpuIdle', 'ExclusiveQuietSeconds', 'ExclusiveBackoffSeconds', 'ProbeSeconds', 'IdleCpuTrustSeconds', 'SettleSeconds', 'CpuIdle')
-    'Jobs' = @('BlockedSeconds', 'MaxWaitSeconds', 'HoldSeconds', 'ThreadOvercommit', 'RampSeconds', 'Default', 'ShortJobSeconds', 'JumpBudgetSeconds', 'Heavy', 'Learn', 'Prune')
+    'Jobs' = @('BlockedSeconds', 'MaxWaitSeconds', 'HoldSeconds', 'ThreadOvercommit', 'MemOvercommit', 'RampSeconds', 'Default', 'ShortJobSeconds', 'JumpBudgetSeconds', 'Heavy', 'Learn', 'Prune')
     'Limit' = @('Factor', 'PlusSeconds', 'ColdFactor')
     'Jobs.Default' = @('MemGb', 'Threads', 'Share')
     'Jobs.Heavy' = @('MemGb', 'Threads')
@@ -27,7 +27,7 @@ $script:RankingSubKeys = @{
 function Get-RankingDefaults {
     @{
         Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; OsUseGb = 1; OsIdleGb = @{ macos = 8; windows = 6 }; ExclusiveCpuIdle = 30; ExclusiveQuietSeconds = 600; ExclusiveBackoffSeconds = 1800; ProbeSeconds = 30 }
-        Jobs = @{ HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Threads = 2 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300 }
+        Jobs = @{ HoldSeconds = 120; ThreadOvercommit = 1.0; MemOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Threads = 2 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300 }
         Limit = @{ Factor = 3; PlusSeconds = 120; ColdFactor = 2 }
         Needs = @{}; Classes = @{}; First = @(); Unforced = @(); DefaultClass = ''; FallbackSeconds = 180
     }
@@ -199,7 +199,7 @@ function Get-RankingNumberWarnings($Ranking) {
     if ($Ranking -isnot [hashtable]) { return $w }
     $bad = { param($path, $v, $dflt) if ($null -ne $v) { $d = ConvertTo-OptionalNumber $v; if ($null -eq $d -or [double]::IsNaN($d) -or [double]::IsInfinity($d)) { "ranking: $path = '$v' is not a number: the default ($dflt) applies" } } }
     foreach ($spec in @(@('Free', 'MinFreeGb', '20'), @('Free', 'MinFreeMemGb', '8'), @('Free', 'OsUseGb', '1'), @('Free', 'ProbeSeconds', '30'), @('Free', 'ExclusiveCpuIdle', '30'), @('Free', 'ExclusiveQuietSeconds', '600'), @('Free', 'ExclusiveBackoffSeconds', '1800'),
-            @('Jobs', 'HoldSeconds', '120'), @('Jobs', 'RampSeconds', '120'), @('Jobs', 'ThreadOvercommit', '1'), @('Jobs', 'ShortJobSeconds', '120'), @('Jobs', 'JumpBudgetSeconds', '300'), @('Jobs', 'BlockedSeconds', '1800'), @('Jobs', 'MaxWaitSeconds', '21600'),
+            @('Jobs', 'HoldSeconds', '120'), @('Jobs', 'RampSeconds', '120'), @('Jobs', 'ThreadOvercommit', '1'), @('Jobs', 'MemOvercommit', '1'), @('Jobs', 'ShortJobSeconds', '120'), @('Jobs', 'JumpBudgetSeconds', '300'), @('Jobs', 'BlockedSeconds', '1800'), @('Jobs', 'MaxWaitSeconds', '21600'),
             @('Limit', 'Factor', '3'), @('Limit', 'PlusSeconds', '120'), @('Limit', 'ColdFactor', '2'))) {
         $sec = $Ranking[$spec[0]]
         if ($sec -is [hashtable]) { $w += @(& $bad "$($spec[0]).$($spec[1])" $sec[$spec[1]] $spec[2]) }
@@ -227,6 +227,14 @@ function Get-RankingNumberWarnings($Ranking) {
             if ($null -ne $v -and -not [double]::IsNaN($v) -and -not [double]::IsInfinity($v) -and ($v -lt $spec[1] -or $v -gt 86400)) { $w += "ranking: Free.$($spec[0]) = '$($f[$spec[0]])' is out of range ($($spec[1]) to 86400): the default ($($spec[2])) applies" }
         }
         foreach ($k in 'IdleCpuTrustSeconds', 'SettleSeconds') { if ($f.ContainsKey($k)) { $w += "ranking: Free.$k is ignored (an exclusive class holds a drained machine for Free.ExclusiveQuietSeconds, then backs off for Free.ExclusiveBackoffSeconds): remove it" } }
+    }
+    # the memory overcommit (Get-MemOvercommit): 1 to 3
+    if ($Ranking.Jobs -is [hashtable]) {
+        $v = ConvertTo-OptionalNumber $Ranking.Jobs.MemOvercommit
+        if ($null -ne $v -and -not [double]::IsNaN($v) -and -not [double]::IsInfinity($v)) {
+            if ($v -lt 1) { $w += "ranking: Jobs.MemOvercommit = '$($Ranking.Jobs.MemOvercommit)' is under 1: the default (1) applies" }
+            elseif ($v -gt 3) { $w += "ranking: Jobs.MemOvercommit = '$($Ranking.Jobs.MemOvercommit)' is over 3: 3 applies" }
+        }
     }
     # the dispatcher's numbers (Penalty and SplitWaitMinutes, or the old DesktopPenalty and DesktopWaitMinutes) and the numbers of a class entry that go to the runner
     if ($Ranking.Dispatcher -is [hashtable]) {
@@ -987,6 +995,13 @@ function Update-ThreadSpec($spec, $entry) {
     $spec
 }
 function Get-SpecThreads($spec, $cap) { if ($cap.Cpus) { Get-ThreadShare $(if ($null -ne $spec.Share) { $spec.Share } else { 0.0 }) $cap $spec.Threads } else { 0 } }
+# Jobs.MemOvercommit (default 1 = off): how many times the memory of a machine the jobs that share it may reserve together (Get-MachineRoom). A value that is no number or under 1 is 1,
+# one over 3 is 3 (Get-RankingNumberWarnings says so).
+function Get-MemOvercommit($Ranking) {
+    $v = $null; if ($Ranking -is [hashtable] -and $Ranking.Jobs -is [hashtable]) { $v = ConvertTo-OptionalNumber $Ranking.Jobs.MemOvercommit }
+    if ($null -eq $v -or [double]::IsNaN($v) -or [double]::IsInfinity($v) -or $v -lt 1) { return 1.0 }
+    [Math]::Min(3.0, [double]$v)
+}
 function Get-ThreadLimit($cap, $Ranking) {
     $over = 1.0; if ($Ranking.Jobs) { $over = [Math]::Min(1000.0, [Math]::Max(0.0, (ConvertTo-NumberOrDefault $Ranking.Jobs.ThreadOvercommit 1.0))) }
     [Math]::Max(1, [int][Math]::Floor([int]$cap.Cpus * $over + 1e-9))
@@ -1155,7 +1170,7 @@ function Get-EffectiveReservation([double]$mem, [int]$thr, $U, [bool]$learned, $
 # $leases: Get-HeldLeases (memGb, threads, exclusive, admitted (UTC ticks), run, from); a lease without them (an older queue version) counts as its class's need, Default without a class.
 # Returns @{ MemGb; Threads; Jobs; Cap; Exclusive; Orphans; Known; MemFreeGb; Capacity; ThreadLimit; EmptyMemGb; EmptyThreads; Admitted; AdmitLimit; CpuPct; CpuFullPct; MemPressure } where
 # MemGb and Threads are the room left ($null = not limited, the capacity is unknown); EmptyMemGb and EmptyThreads are the room with none of our leases there (what the hold may
-# count on); Admitted is the number of leases admitted after the probe started (AdmitLimit, Jobs.Learn.AdmitPerProbe, is what one probe may admit; Test-JobFits).
+# count on; never overbooked: a job alone on the machine has only its real memory); MemOvercommit is the factor this room was made with (1 = none, see below); Admitted is the number of leases admitted after the probe started (AdmitLimit, Jobs.Learn.AdmitPerProbe, is what one probe may admit; Test-JobFits).
 # Section 5.2 of the plan, the ledger term against the probe term and the commit term:
 #   headroom(L) = U ? max(0, eff.mem - U.mem) : (L ramping ? R.mem : 0)       what L may still claim beyond what the probe saw
 #   ledger  = MemTotal   - KeepFree - sum eff.mem - the orphans' reservations
@@ -1163,6 +1178,14 @@ function Get-EffectiveReservation([double]$mem, [int]$thr, $U, [bool]$learned, $
 #   commit  = CommitFree - KeepFree - sum unseen R.mem - sum seen headroom     (Windows, when the probe has commit_free_gb)
 #   mem room = min of them; thread room = floor(Cpus x ThreadOvercommit) - sum eff.thr - the orphans' threads - foreign, foreign = what the CPU does beyond the threads the
 #   probe explains (a seen job: its 30 s cores, else its reservation; the orphans').
+# Memory overcommit (f = Get-MemOvercommit, Jobs.MemOvercommit; 1 = the formulas above): reservations overstate what jobs use, so jobs that SHARE a machine may reserve more than it has:
+#   ledger  = (MemTotal - KeepFree - OsUse - heavy) x f - sum eff.mem - the orphans' reservations
+#   probe   = MemFree    - KeepFree - sum unseen R.mem - sum unmeasured headroom - sum measured headroom / f
+#   commit  = likewise from CommitFree; with a fixed page file (a hard limit) measured headroom is not divided
+# What is free now, less KeepFree, is never multiplied: a new job's whole need has to fit it. Only the headroom of a lease the probe shows a line of (measured) is divided: one it has no
+# line of yet (unmeasured) and the unseen ones count in full, so a burst of starts cannot overfill the machine before a probe sees it. f is 1 where the probe cannot vouch for the running
+# jobs: no MemFreeGb, a lease it has no line of and that counts nothing in the probe term (no run id, or Live = $false, past the ramp), and while a job that took the whole machine runs
+# (its lease's `whole`, or a reservation of the empty machine's room or more): nothing joins it that would not have joined it without overcommit.
 # eff = Get-EffectiveReservation: a running job's reservation corrected by what the probe measured of its run (matched by the lease's run). Without Runs, eff = R and every
 # decision is the one before the learning briefs. A job admitted less than Get-RampSeconds before the probe started has not reached its peak when the probe looks: with no
 # line of its run it counts as unseen in the probe term (its full reservation comes off the probe's free memory as well). Leases admitted after the probe started (unseen)
@@ -1206,6 +1229,7 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
         [pscustomobject]@{
             Mem = $memN; Thr = $thrN; Grant = $grantN; EffMem = $eff.Mem; EffThr = $eff.Thr; U = $u; RunId = $rid; Learned = $learnedL; Known = (Test-NeedKnown (Get-MachineProp $l 'from') (Get-MachineProp $l 'runs'))
             Excl = $excl; Adm = $adm; Closed = (ConvertTo-OptionalTicks (Get-MachineProp $l 'closed'))
+            Whole = (Test-LeaseTookWholeMachine $l $memN $cap)
         } }
     $rows = @($leases | ForEach-Object { & $row $_ })
     $seen = @($rows | Where-Object { $_.Adm -le $probeStart }); $unseen = @($rows | Where-Object { $_.Adm -gt $probeStart })
@@ -1250,16 +1274,30 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
     # what each seen job may still claim beyond what the probe saw of it. A lease with no line yet counts its whole reservation while it is young (RampSeconds), and for as long as its run has
     # not started: a run id is in the lease from the admission, the probe's `run=` line comes only once the run is going (a run that syncs, waits for its folder or for a slot, up to 600 s each,
     # uses nothing yet but is going to). Only a lease with no run id (an older queue version's) is counted at 0 after the ramp.
-    $headroom = 0.0; foreach ($r in $seen) { $headroom += $(if ($r.U) { [Math]::Max(0.0, $r.EffMem - [double]$r.U.MemMb / 1024.0) } elseif ($r.Adm -gt $rampFrom -or ($learn.Live -and $r.RunId)) { $r.Mem } else { 0.0 }) }
+    # (measured: what a job with a line may still claim; unmeasured: a job with none, counted in full; uncounted: one with none that counts nothing here)
+    $measured = 0.0; $unmeasured = 0.0; $uncounted = 0
+    foreach ($r in $seen) {
+        if ($r.U) { $measured += [Math]::Max(0.0, $r.EffMem - [double]$r.U.MemMb / 1024.0) }
+        elseif ($r.Adm -gt $rampFrom -or ($learn.Live -and $r.RunId)) { $unmeasured += $r.Mem }
+        else { $uncounted++ }
+    }
     $unseenMem = (& $sum $unseen 'Mem')
+    $over = Get-MemOvercommit $Ranking
+    if ($null -eq $room.MemFreeGb -or $uncounted -or @($rows | Where-Object { $_.Whole }).Count) { $over = 1.0 }
+    $room.MemOvercommit = $over
     $terms = @()
     # (the ledger's room leaves the OS margin too: its empty value is Get-EmptyRoomGb, so a job beside a lease cut to that room finds none left)
     $osUse = Get-OsUseGb $Ranking
-    if ($null -ne $cap.MemGb) { $terms += ([double]$cap.MemGb - $cap.KeepFreeGb - $osUse - (& $sum $rows 'EffMem') - $orphMem - $gh.MemGb) }
-    if ($null -ne $room.MemFreeGb) { $terms += ($room.MemFreeGb - $cap.KeepFreeGb - $unseenMem - $headroom) }
+    # (the heavy run's reserve comes off before the multiplication: it stays that many GB of real memory)
+    if ($null -ne $cap.MemGb) { $terms += (([double]$cap.MemGb - $cap.KeepFreeGb - $osUse - $gh.MemGb) * $over - (& $sum $rows 'EffMem') - $orphMem) }
+    if ($null -ne $room.MemFreeGb) { $terms += ($room.MemFreeGb - $cap.KeepFreeGb - $unseenMem - $unmeasured - $measured / $over) }
     $commitFree = $null; if ($probeTerms) { $commitFree = ConvertTo-BoundedNumber (Get-MachineProp $probe 'CommitFreeGb') 0 1e6 }
     $commitTerm = $null; $otherTerms = @($terms)
-    if ($null -ne $commitFree) { $commitTerm = [double]($commitFree - $cap.KeepFreeGb - $unseenMem - $headroom); $terms += $commitTerm }
+    if ($null -ne $commitFree) {
+        # a fixed page file makes the commit limit hard: what the running jobs may still claim of it is not overbooked
+        $commitOver = if ("$(Get-MachineProp $probe 'CommitGrowable')" -in '0', 'False') { 1.0 } else { $over }
+        $commitTerm = [double]($commitFree - $cap.KeepFreeGb - $unseenMem - $unmeasured - $measured / $commitOver); $terms += $commitTerm
+    }
     if ($terms.Count) { $room.MemGb = [double]($terms | Measure-Object -Minimum).Minimum }
     # the commit term alone is the shortest: a job that does not fit is short of commit (Test-JobFits says so), not of memory
     $room.CommitLimited = ($null -ne $commitTerm) -and ($otherTerms.Count -gt 0) -and ($commitTerm -lt [double]($otherTerms | Measure-Object -Minimum).Minimum - 1e-9)
@@ -1290,6 +1328,13 @@ function Get-MachineRoom($probe, [object[]]$leases, $m, $Ranking, [object[]]$clo
     }
     $room.Known = ($null -ne $room.MemGb) -or ($null -ne $room.Threads)
     $room
+}
+# Was the job of lease $l admitted as one that takes the whole machine? Its `whole` (written when the room was overbooked, Get-MachineRoom), or a reservation of $memGb that is the room of an
+# empty machine or more (a need Get-JobNeed cut to it). Nothing is overbooked beside such a job.
+function Test-LeaseTookWholeMachine($l, $memGb, $cap) {
+    if ((Get-MachineProp $l 'whole') -eq $true) { return $true }
+    $e = ConvertTo-BoundedNumber (Get-Field $cap 'EmptyRoomGb') 0 1e6
+    [bool]($null -ne $e -and $null -ne $memGb -and [double]$memGb -ge $e - 1e-9)
 }
 # Does $need take the whole machine here? An exclusive or Whole need does. So does a need the machine could not hold even with none of our jobs ($room.EmptyMemGb, when known) when what is
 # missing is what an IDLE OS uses: the probe shows the OS using more than Free.OsUseGb, so the room Get-JobNeed cut the need to is not there. The shortfall of EmptyMemGb against the empty room
@@ -1938,6 +1983,7 @@ function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durati
         $ln = & $needOf $cls
         $lm = ConvertTo-BoundedNumber (Get-MachineProp $l 'memGb') 0 1e6; $lt = ConvertTo-BoundedNumber (Get-MachineProp $l 'threads') 0 4096; $lx = Get-MachineProp $l 'exclusive'
         $need = @{ MemGb = $(if ($null -ne $lm) { $lm } else { $ln.MemGb }); Threads = $(if ($null -ne $lt) { [int]$lt } else { $ln.Threads }); Exclusive = $(if ($null -ne $lx) { [bool]$lx } else { [bool]$ln.Exclusive }); Whole = [bool]$ln.Whole }
+        if (Test-LeaseTookWholeMachine $l $need.MemGb $cap) { $need.Whole = $true }
         $ll = ConvertTo-BoundedNumber (Get-MachineProp $l 'limit') 0 1e9
         [void]$run.Add(@{ End = (Get-RemainingSeconds (& $statsOf $cls "$(Get-MachineProp $l 'command')") $el $(if ($null -ne $ll) { [double]$ll } else { 0.0 })); Need = $need })
     }
@@ -1965,11 +2011,14 @@ function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durati
     # (the stand-ins are the orphans: Orphan marks them, the simulated room counts those still there)
     if ($room) { for ($i = $leases.Count; $i -lt [int]$room.Jobs; $i++) { [void]$run.Add(@{ End = 60.0 + 0.5 * [double](& $statsOf "$($ticket.Class)").Median; Need = (& $needOf ''); Orphan = $true }) } }
     $cap1 = if ($room) { [int]$room.Cap } else { 1 }
+    # (memory overcommit: a running job takes 1/f of its reservation off the simulated room, as the probe term counts a measured job; none while one that took the whole machine runs)
+    $over = if ($room -and $null -ne (Get-Field $room 'MemFreeGb')) { Get-MemOvercommit $Ranking } else { 1.0 }
     $roomAt = {
         $mem = $null; $thr = $null; $ex = $false
         if ($room -and $null -ne $room.EmptyMemGb) { $mem = [double]$room.EmptyMemGb }
         if ($room -and $null -ne $room.EmptyThreads) { $thr = [int]$room.EmptyThreads }
-        foreach ($r in $run) { if ($null -ne $mem) { $mem -= [double]$r.Need.MemGb }; if ($null -ne $thr) { $thr -= [int]$r.Need.Threads }; if ($r.Need.Exclusive) { $ex = $true } }
+        $f = $over; foreach ($r in $run) { if ($r.Need.Whole) { $f = 1.0 } }
+        foreach ($r in $run) { if ($null -ne $mem) { $mem -= [double]$r.Need.MemGb / $f }; if ($null -ne $thr) { $thr -= [int]$r.Need.Threads }; if ($r.Need.Exclusive) { $ex = $true } }
         @{ Jobs = $run.Count; Cap = $cap1; Exclusive = $ex; MemGb = $mem; EmptyMemGb = $(if ($room) { $room.EmptyMemGb } else { $null }); EmptyCommitGb = $(if ($room) { Get-Field $room 'EmptyCommitGb' } else { $null }); LeasesNoLine = $(if ($room) { Get-Field $room 'LeasesNoLine' } else { $null }); Capacity = $cap; Orphans = @($run | Where-Object { $_.Orphan }).Count; Threads = $thr; Heavy = [bool]($room -and $room.Heavy) }      # (Capacity, EmptyCommitGb and Orphans: the room the fit reads, as the real one; EmptyMemGb: a need above it waits for the machine to empty, Test-NeedTakesWholeMachine; a running heavy job stays: an exclusive job never starts beside it, so its wait there is infinite)
     }
     $queue = @(@($ahead | Where-Object { $_ }) + @($ticket))
@@ -1987,6 +2036,7 @@ function Get-MachineWaitSeconds($ticket, $s, [object[]]$ahead, $Ranking, $Durati
                     if ($qWhole -and $room -and [int](Get-Field $room 'ClosedAfterProbe') -gt 0) { $pw = 30.0; if ($Ranking.Free -is [hashtable] -and $null -ne (ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds)) { $pw = [double](ConvertTo-OptionalNumber $Ranking.Free.ProbeSeconds) }; return [Math]::Max($t, $pw) }
                     return $t
                 }
+                if ($qWhole) { $need = @{} + $need; $need.Whole = $true }      # (a copy: the need is cached)
                 [void]$run.Add(@{ End = $t + [double](& $statsOf "$($q.Class)" "$(Get-Field $q 'Command')").Median; Need = $need })
             } else { $left += $q; if ($qWhole) { $stop = $true } }
         }
@@ -2186,7 +2236,12 @@ function Get-Assignments([object[]]$tickets, [object[]]$states, $Ranking, $names
                 $need = Get-TicketNeed $t $s.Machine $rank $s.Room.Capacity
                 $s.Room.Jobs = [int]$s.Room.Jobs + 1
                 if ($s.Room.ContainsKey('Admitted') -and -not (Test-NeedKnown $need.From $need.Runs)) { $s.Room.Admitted = [int]$s.Room.Admitted + 1 }      # (one more lease of a size not yet known after the probe: AdmitPerProbe counts it in this round; a job of known size, history of 3 runs or more, does not)
-                if ($null -ne $s.Room.MemGb) { $s.Room.MemGb = [double]$s.Room.MemGb - [double]$need.MemGb }
+                if ($null -ne $s.Room.MemGb) {
+                    $left = [double]$s.Room.MemGb - [double]$need.MemGb
+                    # (an overbooked room: nothing more joins a job that took the whole machine than would without overcommit)
+                    if ([double](Get-Field $s.Room 'MemOvercommit') -gt 1 -and (Test-NeedTakesWholeMachine $need $s.Room)) { $left = [Math]::Min($left, [Math]::Max(0.0, [double]$s.Room.Capacity.EmptyRoomGb - [double]$need.MemGb)) }
+                    $s.Room.MemGb = $left
+                }
                 if ($null -ne $s.Room.Threads) { $s.Room.Threads = [int]$s.Room.Threads - [int]$need.Threads }
                 if ($need.Exclusive) { $s.Room.Exclusive = $true }
             }

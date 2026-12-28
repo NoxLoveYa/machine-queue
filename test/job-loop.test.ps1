@@ -70,6 +70,21 @@ CheckTry "give-up: with an Overflow entry too the job ends once the workers have
     $code -eq 3 -and $script:calls.Count -eq 0 -and @($script:qLines | Where-Object { $_ -match '^job: builder unreachable for 0 s: giving up' }).Count -eq 1
 }
 
+# ---- memory overcommit: the lease of a job that took the whole machine says so (nothing is overbooked beside it) ----
+# 24 GB of a 25 GB empty room, on a probe that shows 22: whole by the probe, not by its size
+$pOc = { $p = & $pUp; $p.MemFreeGb = 28; $p }
+$seeWhole = {
+    param($name, $factor)
+    $oc = Expand-RankingForMachines (Import-Ranking $rankingFile) @($mBuilder)
+    $oc.Needs['prepared'] = @{ MemGb = 24; Share = 0.5 }; $oc.Jobs.MemOvercommit = $factor
+    $script:whole = 'no attempt'
+    [void](& $runLoop $name 'prepared' @($mBuilder) $pOc { $l = @(Get-HeldLeases $script:qDir 'builder')[0]; $script:whole = "$($l.memGb)/$($l.whole)"; @{ Code = 0 } } @{ Ranking = $oc })
+    $script:whole
+}
+CheckTry 'overcommit: a job admitted as whole-machine writes whole on its lease when the room is overbooked, and nothing new without it' {
+    (& $seeWhole 'oc15' 1.5) -eq '24/True' -and (& $seeWhole 'oc10' 1.0) -eq '24/'
+}
+
 # ---- Requeue: the attempt never ran, the job goes back to the queue ----
 $code = & $runLoop 'requeue' 'prepared' @($mBuilder, $mDesk) $pUp (& $giveBack 3)
 $qd = $script:qDir

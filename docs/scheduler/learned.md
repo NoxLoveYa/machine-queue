@@ -10,8 +10,10 @@ The class table is the **first-run guess**. After a command has run on a machine
 
 - Memory: `est` is the **heaviest** usable peak of the window (at most 10 samples, none older than `MaxAgeDays`): a cached and a cold build share a key, and a lower figure (the p90 of ten)
   would reserve for the cached one and let the cold one run out of memory.
-  `MemGb = round_up_0.1(est x (1 + MemMarginPct) + MemPlusGb)`, the margin doubled below 3 samples, at least `MemMinGb`. A heavier run raises it at once; it falls only as the heavy run leaves
-  the window (10 runs, 30 days). A failed or limit run counts only when it raised the peak (the store keeps it only then). A sample dated more than a day ahead of now (a clock that stepped
+  `MemGb = round_up_0.1(est x (1 + MemMarginPct) + MemPlusGb)`, the margin doubled below 3 samples, at least `MemMinGb`. A heavier `ok` run raises it at once; it falls only as the heavy run leaves
+  the window (10 runs, 30 days). **With a usable `ok` run, only the `ok` runs set the memory** (and count for the margin and for `Runs`): one failed run with a high peak does not size the runs that
+  work. An exact key that holds only failed or limit runs falls through to the family when that has 2 `ok` runs. With no `ok` run anywhere the failed and limit ones set it; the store keeps one
+  only when it raised the peak. A sample dated more than a day ahead of now (a clock that stepped
   forward), one older than `MaxAgeDays` and one with a field that is no number are skipped by readers: **the readers' clock is the only clock that decides anything**, and only what they skip.
   **The store's own write counter decides what it keeps, no clock:** every stored sample takes the next number of the store's counter (`seq`, under the lock) as its `n` and its entry as `usedN`;
   the window of an entry keeps the samples with the highest `n`, and the cut to `MaxEntries` / `MaxBytes` keeps the entries of the write first, then those with the highest `usedN`. So a writer
@@ -45,17 +47,33 @@ only the thread room.
 **The room** (`Get-MachineRoom`; without `Runs` every term is the one of the older queue):
 
 ```
-headroom(L) = U ? max(0, eff.mem - U.mem) : ((L ramping or L has a run id) ? R.mem : 0)      (a lease has a run id from its admission, its `run=` line comes once the run is going: a run that syncs or waits for a slot is still to use R)
-ledger      = MemTotal   - KeepFree - sum eff.mem - the orphans' reservations
-probe       = MemFree    - KeepFree - sum unseen R.mem - sum seen headroom
-commit      = CommitFree - KeepFree - sum unseen R.mem - sum seen headroom      (Windows, when the probe has commit_free_gb)
-mem room    = min(ledger, probe, commit)
+measured(L)   = U ? max(0, eff.mem - U.mem) : 0
+unmeasured(L) = (no U, and L ramping or L has a run id) ? R.mem : 0      (a lease has a run id from its admission, its `run=` line comes once the run is going: a run that syncs or waits for a slot is still to use R)
+ledger        = (MemTotal - KeepFree - OsUse - heavy) x f - sum eff.mem - the orphans' reservations
+probe         = MemFree    - KeepFree - sum unseen R.mem - sum unmeasured - sum measured / f
+commit        = CommitFree - KeepFree - sum unseen R.mem - sum unmeasured - sum measured / f      (Windows, when the probe has commit_free_gb)
+mem room      = min(ledger, probe, commit)
+f             = Jobs.MemOvercommit (below)
 explained   = sum over seen leases (U ? U.cores30 : R.thr) + closed-seen threads + the orphans'      (the foreign CPU percent of the hold decision uses max(U.cores30, grant) for seen and closed-seen leases instead)
 foreign     = max(0, round(CpuPct / 100 x Cpus) - explained)
 thread room = floor(Cpus x ThreadOvercommit) - sum eff.thr - the orphans' threads - foreign
 ```
 
 The hold's "empty machine" room uses the same `eff` values.
+
+**Memory overcommit** (`Jobs.MemOvercommit`, `f`; 1 = off, the built-in value; the default ranking has 1.5; at most 3; a value that is no number or under 1 is 1, and `mq job -Status` warns). A job
+reserves the most its command has used, so the jobs of a machine reserve far more than they use together. With `f` over 1 the jobs that share a machine may reserve more than it has:
+
+- **What is free now, less `KeepFree`, is never multiplied.** A new job starts only when its whole need fits it, less what the jobs not yet measured may still claim.
+- Only **measured** headroom is divided. A lease admitted after the probe, or with no `run=` line yet, counts in full, so a burst of starts between two probes cannot overfill the machine.
+- `f` is 1 where the probe cannot vouch for the running jobs: no free-memory figure, a lease with no line that the probe term would count at nothing (no run id, or `Live = $false`, past the ramp),
+  and while a job that **took the whole machine** runs (its lease has `whole = $true`, or reserves the empty machine's room or more).
+- With a **fixed** page file the commit term is not divided: the commit limit is hard there.
+- Not changed by it: what fits an **empty** machine (the hold, `Whole` and `Exclusive` needs, a machine that can never take a class), `KeepFreeGb`, the heavy run's reserve (taken off before the
+  multiplication), the memory pressure gate and the thread room.
+- The wait estimate takes `R / f` of each running job off its simulated room.
+
+The price: if the jobs that were measured low all grow to their reservations at once, they use more than the machine has free, and it pages (or, at the commit limit, allocations fail).
 
 **Orphans** are runs the probe lists (a `run=` line) that no lease, live or just closed, explains. Their count is the larger of the probe's runner count less the seen leases (a lease that
 still syncs has no runner yet, so the count alone is too low) and the lines no lease names less the leases that have no run id (an older queue version's: their line is theirs). An orphan with a
@@ -79,10 +97,10 @@ silence blocks nothing; `CpuFullPct = 0` = off).
 **Knobs** (`Jobs.Learn`, defaults in `Get-LearnConfig`): `Enabled` $true, `Live` $true, `ProbeTerms` $true, `Window` 10, `MaxAgeDays` 30, `MemMarginPct` 20, `MemPlusGb` 0.25, `MemMinGb` 0.5, `CoresMarginPct` 25,
 `FirstRunFloor` 0.5, `AdmitPerProbe` 2, `CpuFullPct` 95. A number that is no number (`'abc'`, a negative one) is ignored: the default applies and `mq job -Status` warns. A flag (`Enabled`, `Live`, `ProbeTerms`)
 follows the rule of every flag of the ranking: the booleans `$true` and `$false` are read as they are; the text `'true'` or `'false'` (any case) is understood too, with a warning that says to write the boolean; any other value (`'no'`, `1`, `0`) counts as false and `mq job -Status` warns. `Live = $false` stops the correction of running jobs and the reading of the probe's `run=` lines (every orphan holds `Jobs.Default`). `ProbeTerms = $false`
-drops the commit term and the memory pressure gate. `RampSeconds` and `ThreadOvercommit` stay in `Jobs`.
+drops the commit term and the memory pressure gate. `RampSeconds`, `ThreadOvercommit` and `MemOvercommit` stay in `Jobs`.
 
 **Rollback to the decisions before the learning briefs** (no code change):
-`Jobs = @{ ...; Learn = @{ Enabled = $false; Live = $false; ProbeTerms = $false; AdmitPerProbe = 0; CpuFullPct = 0 } }`: the class table only, no live correction, no commit term, no pressure gate, no
+`Jobs = @{ ...; MemOvercommit = 1.0; Learn = @{ Enabled = $false; Live = $false; ProbeTerms = $false; AdmitPerProbe = 0; CpuFullPct = 0 } }`: the class table only, no live correction, no commit term, no pressure gate, no
 per-probe limit, no CPU gate. The room then equals the old formulas whatever the probe carries (`test/job.test.ps1`, the rollback checks). `Enabled = $false` alone keeps the live correction and the gates.
 To get the default of a job of unknown size from before the 2-thread rule (half the machine) add `Default = @{ MemGb = 6; Share = 0.5 }` to `Jobs`: `Jobs = @{ Default = @{ MemGb = 6; Share = 0.5 }; Learn = @{ ... } }`.
 

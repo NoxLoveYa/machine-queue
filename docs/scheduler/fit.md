@@ -54,7 +54,8 @@ beside one it keeps **no hold** (`Test-NeedHeldByForeignLoad`: the other jobs fi
   `Exclusive` takes the whole machine. The threads are `Threads` (an absolute count, at most the machine's CPUs) or `Share` (`max(1, floor(Share x CPUs))`); `Threads` wins when both are given, and a later layer
   (Default, `Needs`, the machine's entry) replaces an earlier one. A `Threads` or `Share` that is no number is ignored (the layer below it stands) and `mq job -Status` names it. The built-in `Jobs.Default` is `MemGb = 6; Threads = 2`: a class with no `Needs` entry, and an orphan with no usage sample, reserve 6 GB and 2 threads
   (A correction raises a heavier one at the first probe that sees it). A ranking that sets `Jobs.Default.Share` keeps its old meaning. A light `DefaultClass` is a class with `Threads = 2` in `Needs`. The room is the smaller of the ledger (capacity less KeepFree less every lease at its reservation) and the probe (what is free now, counting the jobs
-  admitted after the probe started). Unknown capacity means one job at a time. `MaxJobs` caps the jobs.
+  admitted after the probe started). `Jobs.MemOvercommit` lets the jobs that share a machine reserve more than it has, never more than is really free for a new one
+  ([the formulas](learned.md#learned-reservations)). Unknown capacity means one job at a time. `MaxJobs` caps the jobs.
 - **Heavy.** A machine's `Heavy` key (`Match`, `Ignore`, `MemGb`, `Threads`, `StateGlob`) names a long run the queue leaves room for. The probe's `heavy` field says it is there (any value but empty, `0`, `no`,
   `none`, `false`); `heavy_heap` and `heavy_cpu` give what it really uses. Its memory and threads are reserved in the room (`Get-HeavyReserve`: the probe's values, then the machine's `Heavy.MemGb` /
   `Threads`, then `Jobs.Heavy`, then 8 GB and 4 threads), and only a job that needs the whole machine waits for it.

@@ -3329,4 +3329,77 @@ CheckTry 'free (MA 4): a Free.CpuIdle key in a ranking file still loads, is igno
     $w = @(Get-RankingWarnings $rkCI @($bldM, $miniM) | Where-Object { $_ -match 'CpuIdle' })
     $w.Count -eq 1 -and (Get-MachineFree ([pscustomobject]@{ Ok = $true; Rustc = 'R'; FreeGb = 100; CpuPct = 90; Busy = 'none'; Ac = 'yes' }) 'R' 0 $rkCI (Get-Date)).Free -and -not (Get-RankingDefaults).Free.ContainsKey('CpuIdle') -and @(Get-RankingWarnings $ranking @($bldM, $miniM) | Where-Object { $_ -match 'CpuIdle' }).Count -eq 0 }
 
+# ---- memory overcommit (Jobs.MemOvercommit) ----
+# A 31.8 GB worker: 27 GB for the queue, 3 kept free, 1 for the OS (an empty machine has 23). Three learned jobs reserve 21.2 GB, use 7.5 and 16.9 GB is free.
+$ocM = & $dyn 'builder' 27 16 3 4
+$ocR = { param($f) $r = @{} + $ranking; $r.Jobs = @{} + $ranking.Jobs; if ($null -ne $f) { $r.Jobs.MemOvercommit = $f }; $r }
+$ocL = @((& $ll 11 2 $old200 'r1' 'history' $false 3), (& $ll 7.8 2 $old200 'r2' 'history' $false 3), (& $ll 2.4 2 $old200 'r3' 'history' $false 3))
+$ocRuns = @((& $ru 'r1' 3994 3994 1 300), (& $ru 'r2' 2765 2765 1 300), (& $ru 'r3' 921 921 1 300))
+$ocP = { param([hashtable]$o = @{}) $b = @{ MemFreeGb = 16.9; Runners = 3; Runs = $ocRuns }; foreach ($k in $o.Keys) { $b[$k] = $o[$k] }; & $lp $b }
+$ocRoom = { param($f, $probe = (& $ocP), $leases = $ocL, $rk = $null) if (-not $rk) { $rk = & $ocR $f }; Get-MachineRoom $probe $leases $ocM $rk }
+$ocNeed = { param($gb) @{ MemGb = $gb; Threads = 1; Exclusive = $false; Whole = $false; From = 'class'; Runs = 0 } }
+$ocUsed = (3994 + 2765 + 921) / 1024.0; $ocHead = 21.2 - $ocUsed
+CheckTry 'overcommit: absent, 1, 0.5 and text decide as before: the probe term 16.9 - 3 - headroom (21.2 - 7.5) is under the ledger 1.8, a 4 GB job is refused' {
+    $ok = $true
+    foreach ($f in $null, 1.0, 0.5, 'x') { $r = & $ocRoom $f; $ok = $ok -and (& $near $r.MemGb (16.9 - 3 - $ocHead)) -and $r.MemOvercommit -eq 1 -and -not (Test-JobFits (& $ocNeed 4) $r).Fits }
+    $ok }
+CheckTry 'overcommit 1.5: the same machine admits a 4 GB job (13.9 - headroom / 1.5), refuses 6 with the number it compared, and the empty room stays the real one' {
+    $a = & $ocRoom 1.0; $r = & $ocRoom 1.5
+    (& $near $r.MemGb (13.9 - $ocHead / 1.5)) -and (Test-JobFits (& $ocNeed 4) $r).Fits -and (Test-JobFits (& $ocNeed 6) $r).Why -eq 'full: 4.8 GB free, needs 6' -and $r.EmptyMemGb -eq $a.EmptyMemGb -and $r.EmptyMemGb -eq 23 }
+CheckTry 'overcommit: what is really free is never multiplied: at factor 3 the room stays under free - KeepFree, and at 5 GB free a 4 GB job is refused' {
+    $r = & $ocRoom 3.0; $s = & $ocRoom 3.0 (& $ocP @{ MemFreeGb = 5 })
+    $r.MemGb -le 13.9 -and -not (Test-JobFits (& $ocNeed 4) $s).Fits -and -not (Test-JobFits (& $ocNeed 14) $r).Fits }
+CheckTry 'overcommit: a burst cannot overfill: unseen leases and seen ones with no run line yet count in full, so of 8 GB jobs on 29 GB free three are admitted, not the fourth' {
+    $ok = $true
+    foreach ($adm in ($T0 + 5 * $S10), $old200) {
+        $held = @(1..3 | ForEach-Object { & $ll 8 1 $adm "b$_" 'history' $false 3 })
+        $r = & $ocRoom 1.5 (& $lp @{ MemFreeGb = 29; Runners = 0 }) $held
+        $ok = $ok -and (& $near $r.MemGb 2) -and -not (Test-JobFits (& $ocNeed 8) $r).Fits
+    }
+    $ok }
+CheckTry 'overcommit: off where the probe cannot vouch for the running jobs: no free-memory figure, a lease counted at nothing (no run id, past the ramp), Live = $false' {
+    $live = & $ocR 1.5; $live.Jobs.Learn = @{ Live = $false }
+    $a = Get-MachineRoom ([pscustomobject]@{ Ok = $true; CpuPct = 0; Runners = 0; ProbeStart = $T0 }) @() $ocM (& $ocR 1.5)
+    $b = & $ocRoom 1.5 (& $ocP) (@($ocL) + @(& $ll 1 1 $old200 ''))
+    $c = & $ocRoom 1.5 (& $ocP) $ocL $live
+    $a.MemOvercommit -eq 1 -and $a.MemGb -eq 23 -and $b.MemOvercommit -eq 1 -and $c.MemOvercommit -eq 1 }
+CheckTry 'overcommit: nothing more joins a job that took the whole machine: one reserving the empty room, or one whose lease says so' {
+    $p = & $lp @{ MemFreeGb = 24; Runners = 1; Runs = @(& $ru 'w' 2048 2048 1 300) }
+    $a = & $ocRoom 1.5 $p @(& $ll 23 2 $old200 'w' 'history' $false 3)
+    $l = & $ll 19 2 $old200 'w' 'history' $false 3; $l | Add-Member -NotePropertyName whole -NotePropertyValue $true
+    $b = & $ocRoom 1.5 $p @($l)
+    $a.MemOvercommit -eq 1 -and $a.MemGb -le 0 -and $b.MemOvercommit -eq 1 -and (& $near $b.MemGb 4) }
+CheckTry 'overcommit: exclusive and whole-machine needs still wait for the empty machine, and a class the machine can never hold is refused with the same text' {
+    $r = & $ocRoom 1.5; $gate = Get-JobNeed 'gate' $ocM (& $ocR 1.5)
+    $big = & $ocR 1.5; $big.Needs = @{} + $ranking.Needs; $big.Needs['big'] = @{ MemGb = 30; Share = 0.5 }
+    $plain = & $ocR 1.0; $plain.Needs = $big.Needs
+    $why = Get-MemoryRefusal 'big' $ocM $big $r.Capacity
+    (Test-JobFits $gate $r).Why -eq 'waits for the machine to empty' -and (Test-JobFits (Get-JobNeed 'big' $ocM $big $r.Capacity) $r).Why -eq 'waits for the machine to empty' -and $why -and $why -eq (Get-MemoryRefusal 'big' $ocM $plain $r.Capacity) }
+CheckTry 'overcommit: a fixed page file''s commit is not overbooked (16.9 GB of commit free refuses what the growable one admits)' {
+    $g = & $ocRoom 1.5 (& $ocP @{ CommitFreeGb = 16.9; CommitGrowable = '1' }); $f = & $ocRoom 1.5 (& $ocP @{ CommitFreeGb = 16.9; CommitGrowable = '0' })
+    (& $near $g.MemGb (13.9 - $ocHead / 1.5)) -and (& $near $f.MemGb (13.9 - $ocHead)) -and $f.CommitLimited }
+CheckTry 'overcommit: the heavy run''s reserve stays real memory: (27 - 3 - 1 - 8) x 1.5 = 22.5, not 23 x 1.5 - 8' {
+    $r = & $ocRoom 1.5 (& $lp @{ MemFreeGb = 29; Heavy = '1' }) @()
+    $r.Heavy -and (& $near $r.MemGb 22.5) }
+CheckTry 'overcommit: in one round nothing is placed beside a whole-machine job the same round placed' {
+    $rk = & $ocR 1.5; $rk.Needs = @{} + $ranking.Needs; $rk.Needs['portable'] = @{ MemGb = 23; Share = 0.25 }
+    $st = & $stateOf $ocM (& $lp @{ MemFreeGb = 29 }); $st.Room = Get-MachineRoom (& $lp @{ MemFreeGb = 29 }) @() $ocM $rk
+    $small = & $ocR 1.5; $small.Needs = $rk.Needs
+    $tk = @((& $tkAt 'big' 1 'w1' 'portable'), (& $tkAt 'small' 2 'w2' 'shell-test'))
+    $rk.Classes = @{} + $ranking.Classes; $rk.Classes['shell-test'] = @{ builder = @{ Run = 20; Sync = 3; MemGb = 1 } }
+    $a = Get-AssignMap $tk @($st) $rk
+    $a['big'] -eq 'builder' -and -not $a.ContainsKey('small') }
+CheckTry 'overcommit: the wait estimate overbooks running jobs too: a 4 GB job beside 21 GB reserved starts at once at 1.5, only after one ends at 1.0' {
+    $held = @([pscustomobject]@{ class = 'test'; command = 'x'; admitted = $T0; memGb = 21.0; threads = 2; exclusive = $false })
+    $w = foreach ($f in 1.0, 1.5) {
+        $rk = & $ocR $f; $rk.Needs = @{} + $ranking.Needs; $rk.Needs['portable'] = @{ MemGb = 4; Share = 0.1 }
+        $st = [pscustomobject]@{ Name = 'builder'; Machine = $ocM; Leases = $held; Room = (Get-MachineRoom (& $lp @{ MemFreeGb = 29 }) @() $ocM $rk) }
+        $st.Room.Jobs = 1
+        Get-MachineWaitSeconds (& $tkAt 'q' 1 'w9' 'portable') $st @() $rk $null (& $nowAt 0)
+    }
+    $w[0] -gt 0 -and $w[1] -eq 0 }
+CheckTry 'overcommit: a value under 1, over 3 or no number warns; over 3 reads as 3' {
+    $w = { param($v) @(Get-RankingWarnings (& $ocR $v) @() | Where-Object { $_ -match 'MemOvercommit' }) -join ' ' }
+    (& $w 0.5) -match 'under 1' -and (& $w 9) -match 'over 3' -and (& $w 'lots') -match 'is not a number' -and -not (& $w 1.5) -and (Get-MemOvercommit (& $ocR 9)) -eq 3 }
+
 Complete-Tests

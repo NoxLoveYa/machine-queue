@@ -28,6 +28,7 @@
 
     # HoldSeconds: a ticket that fits nowhere and has waited that long holds its first-choice machine: later tickets are not admitted there.
     # ThreadOvercommit: the threads the jobs of a machine may reserve together = floor(logical CPUs x this). RampSeconds: a job admitted less than this before a probe
+    # MemOvercommit (1 = off, at most 3): how many times its memory the jobs that share a machine may reserve together; what is really free, less KeepFreeGb, is never overbooked (docs/scheduler/learned.md).
     # started has not reached its peak memory in that probe. Default: the need of a class with no entry in Needs, and of a run no lease knows (an orphan with no usage sample):
     # MemGb and Threads (an absolute count, at most the machine's CPUs; Share, a fraction of the CPUs, is the other form and Threads wins when both are given). Without either: 2 threads.
     # ShortJobSeconds, JumpBudgetSeconds: a machine held for a waiting exclusive job still takes a non-exclusive job whose median there is under ShortJobSeconds, until such
@@ -43,7 +44,7 @@
     #   Learn = @{ Enabled = $true; Live = $true; ProbeTerms = $true; Window = 10; MaxAgeDays = 30; MemMarginPct = 20; MemPlusGb = 0.25; MemMinGb = 0.5; CoresMarginPct = 25; FirstRunFloor = 0.5; AdmitPerProbe = 2; CpuFullPct = 95 }
     # BlockedSeconds: a job that waits only for reasons that are not load (every machine it could use unreachable, disk low, a busy flag with an end, on battery, maintenance)
     # gives up (exit 3, infrastructure) after that long; MaxWaitSeconds: no job waits longer in all (a class may have its own, Needs.<class>.MaxWaitSeconds). Defaults 1800 and 21600.
-    Jobs = @{ BlockedSeconds = 1800; MaxWaitSeconds = 21600; HoldSeconds = 120; ThreadOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Threads = 2 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300; Heavy = @{ MemGb = 8; Threads = 4 } }
+    Jobs = @{ BlockedSeconds = 1800; MaxWaitSeconds = 21600; HoldSeconds = 120; ThreadOvercommit = 1.0; MemOvercommit = 1.0; RampSeconds = 120; Default = @{ MemGb = 6; Threads = 2 }; ShortJobSeconds = 120; JumpBudgetSeconds = 300; Heavy = @{ MemGb = 8; Threads = 4 } }
 
     # What one job of a class reserves on a machine: MemGb, Share (the fraction of the machine's logical CPUs: its thread grant) or Threads (an absolute count, at most the
     # machine's CPUs; it wins over Share), Exclusive (the whole machine: nothing else runs there meanwhile, it starts on an empty machine; its MemGb, else Jobs.Default.MemGb, only decides which machines can ever take it: memory less KeepFreeGb must reach it).

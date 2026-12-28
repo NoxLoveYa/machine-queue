@@ -14,6 +14,8 @@ Old and new controllers share workers during an update, so such a change is writ
 
 ### Changed
 
+- Memory nobody uses no longer refuses jobs: the jobs that share a machine may reserve more than it has (`Jobs.MemOvercommit`, 1.5 in the default ranking, off without it), while a new job still has to fit
+  what is really free. A command with an `ok` run is no longer sized by its failed or time-limited runs. An installed copy (`~/.machine-queue/default`) keeps its values: add the key by hand.
 - The default ranking lets the jobs of a machine reserve 1.5 times its threads (`Jobs.ThreadOvercommit`), and prefers a
   macOS worker for the `script` class. An installed copy (`~/.machine-queue/default`) keeps its values: edit it by hand.
 - A command that only starts on Windows (`powershell`, `cmd`, a `.exe`, `.cmd`, `.bat` or `.ps1` file) no longer goes to a
