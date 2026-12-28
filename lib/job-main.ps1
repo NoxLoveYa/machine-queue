@@ -667,6 +667,8 @@ function Invoke-JobMainCore($o) {
     if (-not $info.Class -and -not $ranking.Classes.Count) { Write-JobError 'no class for this command: this repository has no project config with a ranking. `mq init` writes the default one, or give -Class <name> in a project that has classes'; return 1 }
     if (-not $info.Class) { Write-JobError "no class for this command: the project's rules and ranking name none (give -Class <name>; have: $(@($ranking.Classes.Keys | Sort-Object) -join ', '))"; return 1 }
     Write-JobLine "job: class $($info.Class) ($($info.Reason))"
+    # a Windows-only command never goes to a macOS worker while another machine of the class can take it (the ticket carries the class table, so every dispatcher sees the same; a fake machine runs its command here)
+    if (-not $o.Fake) { foreach ($n in @(Get-WindowsOnlyRefused $info.Class $machines $ranking { param($m) Convert-CommandForMachine $o.Command $m $info.Class $Local ([bool]$o.Fake) $ranking })) { $ranking.Classes[$info.Class].Remove($n) } }
     # The class's warning (a hook's: what goes wrong when the job runs off the dispatcher) is said when an attempt starts on a machine that is not the dispatcher
     # (Invoke-JobAttempt), once; a -Plan has no placement and says nothing.
     $S.ClassWarning = "$($info.Warning)"

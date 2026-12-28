@@ -2032,6 +2032,15 @@ function Get-CapableMachines([string]$class, [string[]]$machineNames, $Ranking, 
     if (-not $table) { return @() }
     @($machineNames | Where-Object { $table.ContainsKey($_) -and $exclude -notcontains $_ -and (-not $pinned.Count -or $pinned -contains $_) })
 }
+# The macOS machines that cannot start this command: Windows PowerShell, cmd or a .exe, .cmd, .bat or .ps1 file as machine $m gets it ($CommandOn: the project's hook may have changed it).
+# None when no other machine of the class is left: the job then goes where it was sent.
+function Get-WindowsOnlyRefused([string]$class, [object[]]$Machines, $Ranking, [scriptblock]$CommandOn) {
+    $table = $Ranking.Classes[$class]
+    if (-not $table) { return @() }
+    $mine = @($Machines | Where-Object { $_ -and $table.ContainsKey("$($_.Name)") })
+    $bad = @($mine | Where-Object { $_.Os -eq 'macos' -and "$(@(& $CommandOn $_)[0])" -match '(^|[\\/])(powershell|cmd)$|\.(exe|cmd|bat|ps1)$' } | ForEach-Object { "$($_.Name)" })
+    if ($bad.Count -lt $mine.Count) { $bad } else { @() }
+}
 # The machines a ticket is pinned to (mq job -Machine a,b): the ticket's `Pinned`; none for a ticket without one (an older queue version, tests).
 function Get-TicketPinned($t) { if ($t -and $t.PSObject.Properties['Pinned'] -and $null -ne $t.Pinned) { @(@($t.Pinned) | Where-Object { $_ } | ForEach-Object { "$_" }) } else { @() } }
 

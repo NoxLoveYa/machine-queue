@@ -60,6 +60,13 @@ $mac = [pscustomobject]@{ Name = 'mini'; Os = 'macos'; Classes = @(); Transport 
 $desk = New-DispatcherMachine $r $app
 $r = Expand-RankingForMachines $r @($win, $mac, $desk)
 Assert-Equal @(Get-RankingWarnings $r @($win, $mac, $desk)).Count 0 'the shipped ranking has no warning'
+Assert-Equal (Get-ClassFirstChoice 'script' $r) 'mini' 'script: macOS first'
+$same = { param($m) $script:cmdNow }
+foreach ($c in 'powershell', 'cmd', 'C:\Windows\System32\cmd.exe', 'tools\x.ps1', 'run.cmd', 'app.exe') { $script:cmdNow = @($c, 'a'); Assert-Equal "$(Get-WindowsOnlyRefused 'script' @($win, $mac, $desk) $r $same)" 'mini' "a Windows-only command ($c) leaves the macOS worker out" }
+foreach ($c in 'python', 'node', 'bash', 'pwsh', 'tools/powershell/run.py') { $script:cmdNow = @($c, 'x.ps1'); Assert-Equal @(Get-WindowsOnlyRefused 'script' @($win, $mac, $desk) $r $same).Count 0 "any other command ($c) may run there" }
+$script:cmdNow = @('powershell')
+Assert-Equal @(Get-WindowsOnlyRefused 'script' @($mac) $r $same).Count 0 'a job sent to the macOS worker alone keeps it'
+Assert-Equal @(Get-WindowsOnlyRefused 'script' @($win, $mac) $r { param($m) if ($m.Os -eq 'macos') { 'bash' } else { 'powershell' } }).Count 0 'a command the project changes for macOS keeps it'
 $cases = [ordered]@{
     'cargo build' = 'build'; 'cargo clippy' = 'build'; 'cargo test' = 'test'; 'cargo fmt --check' = 'script'
     'go build ./...' = 'build'; 'go test ./...' = 'test'; 'go vet ./...' = 'script'
