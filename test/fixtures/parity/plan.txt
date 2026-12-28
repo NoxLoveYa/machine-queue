@@ -51,7 +51,7 @@ exit: 0
 args: -- cargo.exe build --target=x86_64-pc-windows-msvc
 job: class build (compile only (build, check, clippy, test --no-run))
   builder  can  cargo.exe build
-  mini     can  cargo.exe xwin build --target=x86_64-pc-windows-msvc
+  mini     cannot  cargo.exe xwin build --target=x86_64-pc-windows-msvc
   desktop  can  cargo.exe build
 exit: 0
 == doc-no-deps ==

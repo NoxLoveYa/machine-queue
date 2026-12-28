@@ -3,6 +3,15 @@
 **PROTOCOL** marks a change to the agent or runner protocol (the run folder files, the poll line, the bootstrap text).
 Old and new controllers share workers during an update, so such a change is written to work both ways.
 
+## Unreleased
+
+### Changed
+
+- The default ranking lets the jobs of a machine reserve 1.5 times its threads (`Jobs.ThreadOvercommit`), and prefers a
+  macOS worker for the `script` class. An installed copy (`~/.machine-queue/default`) keeps its values: edit it by hand.
+- A command that only starts on Windows (`powershell`, `cmd`, a `.exe`, `.cmd`, `.bat` or `.ps1` file) no longer goes to a
+  macOS worker while another machine of its class can take it.
+
 ## 0.2.0 (2026-12-24)
 
 Changes from 0.1.0, as a user of 0.1.0 meets them.
