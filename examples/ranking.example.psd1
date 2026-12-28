@@ -26,9 +26,9 @@
     # an empty machine and then runs (it is `Whole`: no free-memory floor, which a live machine could never show). A class whose table need exceeds memory less KeepFreeGb is refused at once.
     Free = @{ MinFreeGb = 20; MinFreeMemGb = 8; KeepFreeGb = @{ macos = 2; windows = 6 }; OsUseGb = 1; ExclusiveCpuIdle = 30; ProbeSeconds = 30 }
 
+    # MemOvercommit (1 = off, at most 3): how many times its memory the jobs that share a machine may reserve together; what is really free, less KeepFreeGb, is never overbooked (docs/scheduler/learned.md).
     # HoldSeconds: a ticket that fits nowhere and has waited that long holds its first-choice machine: later tickets are not admitted there.
     # ThreadOvercommit: the threads the jobs of a machine may reserve together = floor(logical CPUs x this). RampSeconds: a job admitted less than this before a probe
-    # MemOvercommit (1 = off, at most 3): how many times its memory the jobs that share a machine may reserve together; what is really free, less KeepFreeGb, is never overbooked (docs/scheduler/learned.md).
     # started has not reached its peak memory in that probe. Default: the need of a class with no entry in Needs, and of a run no lease knows (an orphan with no usage sample):
     # MemGb and Threads (an absolute count, at most the machine's CPUs; Share, a fraction of the CPUs, is the other form and Threads wins when both are given). Without either: 2 threads.
     # ShortJobSeconds, JumpBudgetSeconds: a machine held for a waiting exclusive job still takes a non-exclusive job whose median there is under ShortJobSeconds, until such
