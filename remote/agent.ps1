@@ -761,6 +761,17 @@ switch ($Action) {
         }
         $oldRefs = Remove-OldRunRefs ([int]$Apply -eq 1)
         if ([int]$Apply -eq 1) { foreach ($d in Get-ChildItem "$Root\wt" -Directory -Force -Filter '.trash-*' -ErrorAction SilentlyContinue) { & cmd.exe /c rd /s /q "`"$($d.FullName)`"" | Out-Null } }
+        # The Git LFS store (remote/lfs.ps1 stamps every object a sync asks for): an object nobody asked for in 14 days goes (a run fetches within a day of
+        # its sync, and its folder keeps the file), and so does what a transfer that never finished left a day ago.
+        if ([int]$Apply -eq 1) {
+            $cut = [DateTime]::UtcNow.AddDays(-14)
+            foreach ($f in @(Get-ChildItem "$Root\repo.git\lfs\objects" -Recurse -Force -File -ErrorAction SilentlyContinue)) {
+                try { if ([IO.File]::GetLastWriteTimeUtc($f.FullName) -lt $cut) { [IO.File]::Delete($f.FullName) } } catch { }      # (the time is read again here: a sync may have stamped it)
+            }
+            foreach ($d in @(Get-ChildItem "$Root\repo.git\lfs\incoming" -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-1) })) {
+                Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
         $names = $Controller, ("$Controller" -replace '/.*$', '')
         $aged = [long]$KeepSec -gt 0 -and [Math]::Abs([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$CtlNow) -le 86400      # clocks a day apart: nothing goes by age
         $rows = @(foreach ($d in Get-ChildItem "$Root\wt" -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.trash-*' }) {

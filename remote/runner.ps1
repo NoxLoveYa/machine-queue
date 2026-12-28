@@ -872,6 +872,13 @@ function Set-BaseRefs([string]$dir, [string]$sha, [string]$repoRefName) {
 function Clear-Leftovers([string]$dir) {
     [void](Invoke-Logged git @('-C', $dir, 'clean', '-q', '-ffdx', '-e', ".$prefix-owner"))
 }
+# A run with Git LFS files (`lfs` in the job file): the controller put their objects into repo.git's store. The folder's git is told to smudge (also on a worker
+# where `git lfs install` never ran: no pointer file is left in silence) and to take the objects from repo.git, whatever a committed .lfsconfig names.
+function Set-LfsFolder([string]$dir) {
+    if (-not $job.lfs) { return }
+    if ((Invoke-Logged git @('-C', $dir, 'lfs', 'install', '--local', '--skip-repo')) -ne 0) { throw 'git lfs install failed' }
+    [void](Invoke-Logged git @('-C', $dir, 'config', 'lfs.url', ([Uri]"$root\repo.git").AbsoluteUri))
+}
 function Sync-Submodules([string]$dir, [string]$relPrefix) {
     $listed = Invoke-Captured git @('-c', 'core.quotepath=false', '-C', $dir, 'ls-files', '-s', '-z')
     foreach ($entry in ($listed -split "`0" | Where-Object { $_ })) {
@@ -888,6 +895,7 @@ function Sync-Submodules([string]$dir, [string]$relPrefix) {
         if (-not (Test-Path "$sd\.git")) { New-Item -ItemType Directory -Force $sd | Out-Null; [void](Invoke-Logged git @('-C', $sd, 'init', '-q')); [void](Invoke-Logged git @('-C', $sd, 'remote', 'add', 'origin', $repo)) }
         Remove-StaleIndexLock $sd
         [void](Invoke-Logged git @('-C', $sd, 'config', 'core.autocrlf', $job.autocrlf))
+        Set-LfsFolder $sd
         if ((Invoke-Logged git @('-C', $sd, 'fetch', '-q', '--no-recurse-submodules', 'origin', "+refs/heads/${subRef}:refs/remotes/origin/$subRef")) -ne 0) { throw "git fetch of submodule $full failed" }
         if ((Invoke-Logged git @('-C', $sd, 'checkout', '-q', '-f', '--detach', "refs/remotes/origin/$subRef")) -ne 0) { throw "git checkout of submodule $full failed" }
         $subHead = (Invoke-Captured git @('-C', $sd, 'rev-parse', 'HEAD')).Trim().ToLowerInvariant()
@@ -980,6 +988,7 @@ try {
     Write-Owner      # before the fetch: a sync that fails leaves a folder prune knows
     Remove-StaleIndexLock $wt
     [void](Invoke-Logged git @('-C', $wt, 'config', 'core.autocrlf', $job.autocrlf))
+    Set-LfsFolder $wt
     if ((Invoke-Logged git @('-C', $wt, 'fetch', '-q', '--no-recurse-submodules', 'origin', "+refs/heads/${ref}:refs/remotes/origin/$ref")) -ne 0) { throw 'git fetch failed' }
     if ((Invoke-Logged git @('-C', $wt, 'checkout', '-q', '-f', '--detach', "refs/remotes/origin/$ref")) -ne 0) { throw 'git checkout failed' }
     Write-Owner      # again: a tracked copy of a marker (from a run inside a remote worktree) must not stay over it

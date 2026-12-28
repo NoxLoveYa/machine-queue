@@ -273,6 +273,7 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
         # the command's own environment: the runner sets each variable before it starts the command
         if ($envMap.Count) { $o['env'] = $envMap }
         if ($subs.Count) { $o['subs'] = $subs }
+        if ($j.Contains('Lfs') -and $j.Lfs) { $o['lfs'] = $true }
         if ($pathAppend.Count) { $o['pathAppend'] = $pathAppend }
         $o['prefix'] = Get-RemotePrefix
         foreach ($k in $script:RunnerHooks.Keys) { $h = Get-TestHook $script:RunnerHooks[$k]; if ($h) { $o[$k] = [int]$h } }
@@ -286,6 +287,7 @@ function New-JobFile($m, [System.Collections.IDictionary]$j) {
         "JOB_POLL_LIMIT=$pollLimit", "JOB_SLOT_LIMIT=$slotLimit", "JOB_LIMIT=$limit", "JOB_IDLE_SECONDS=$idleSec", "JOB_IDLE_CPU=$idleCpuText", "JOB_PREFIX=$(QSh (Get-RemotePrefix))"
     )
     if ($pathAppend.Count) { $lines += "JOB_PATH_APPEND=$(QSh ($pathAppend -join ':'))" }
+    if ($j.Contains('Lfs') -and $j.Lfs) { $lines += 'JOB_LFS=1' }
     foreach ($k in $subs.Keys) { if ("$k" -cmatch '^[0-9a-f]{16}$' -and "$($subs[$k])" -cmatch '^[0-9a-f]{40}$') { $lines += "JOB_SUBS+=($k=$($subs[$k]))" } }
     foreach ($k in $script:RunnerHooks.Keys) { $h = Get-TestHook $script:RunnerHooks[$k]; if ($h) { $lines += ('JOB_' + ($k -creplace '([a-z])([A-Z])', '$1_$2').ToUpperInvariant() + '=' + [int]$h) } }
     # macOS: the variables are `JOB_ENV+=(NAME=value)` lines, which the runner hands to `env` for the command alone (an `export` line would also change the runner's own

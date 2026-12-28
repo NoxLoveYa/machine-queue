@@ -626,6 +626,12 @@ EOF
     [ "${APPLY:-0}" = 1 ] && [ -s "$DELFILE" ] && OLD_REFS="$(delete_refs "$DELFILE" refs/heads/wip-run refs/heads/wipsub-run refs/heads/wip refs/heads/wipsub)"
     rm -f "$DELFILE"
   fi
+  # The Git LFS store (remote/lfs.sh stamps every object a sync asks for): an object nobody asked for in 14 days goes (a run fetches within a day of
+  # its sync, and its folder keeps the file), and so does what a transfer that never finished left a day ago.
+  if [ "${APPLY:-0}" = 1 ] && [ -d "$ROOT/repo.git/lfs" ]; then
+    find "$ROOT/repo.git/lfs/objects" -type f -mmin +20160 -delete 2>/dev/null
+    find "$ROOT/repo.git/lfs/incoming" -mindepth 1 -maxdepth 1 -type d -mmin +1440 -exec rm -rf {} + 2>/dev/null
+  fi
   KEEPFILE="$(mktemp)"
   printf %s "$KEEP_B64" | base64 -D | tr 'A-Z' 'a-z' | tr -d '\r' > "$KEEPFILE"
   if [ ! -s "$KEEPFILE" ] || [ -z "$REPO" ]; then rm -f "$KEEPFILE"; echo 'RC-FAIL no worktree list or repository id: nothing is ours to judge'; exit 3; fi

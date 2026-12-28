@@ -45,6 +45,7 @@
 # Dot-source this file for Invoke-RemoteMain; run it as a script (powershell -File lib\remote-main.ps1 <args>) and it runs the command itself.
 
 . (Join-Path $PSScriptRoot 'remote-lib.ps1')
+. (Join-Path $PSScriptRoot 'remote-lfs.ps1')
 
 # Seconds a run may stay in `syncing` before the poller stops it: the machine's own `SyncLimit` (machine file), else the class's (the limits file's `Classes` row), else
 # MQ_REMOTE_SYNC_LIMIT, else 600. A value that is not a whole number of at least 1 is skipped (0 would stop every run at its first poll).
@@ -391,6 +392,10 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
             Exit-With 0
         }
 
+        # The Git LFS objects the pushed commits name (none for a repository that uses no LFS): sent to a machine before anything is pushed or started there.
+        $lfs = $null
+        try { $lfs = Get-LfsObjects $pushItems } catch { Fail $_.Exception.Message 1 }
+
         # ---- the job journal: a direct run, one nobody gave a -Journal id, owns an entry; the queue's runs are its entries ----
         $jClass = ''; $jRank = $null
         if ($journaling -and -not $JournalId) {
@@ -410,11 +415,18 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 if ($r.Code -ne 0 -or $r.Out -notmatch 'RC-OK busy=(.*)') { Write-Host "remote: $($m.Name): cannot reach or prepare (exit $($r.Code)) $($r.Out.Trim()) $($r.Err.Trim())"; continue }
                 $busy = $Matches[1].Trim()
                 if ($busy -ne 'none' -and -not $IgnoreBusy) { Write-Host "remote: $($m.Name) is flagged busy ($busy); -IgnoreBusy overrides"; continue }
+                if ($lfs.Count) {
+                    $lr = Sync-LfsObjects $m $lfs
+                    if ($lr.Refusal) { Fail $lr.Refusal 1 }
+                    if ($lr.Why) { Write-Host "remote: $($m.Name): $($lr.Why)"; continue }
+                }
                 # A run id that another job took on this machine (two controllers drew one: `start` answers `RC-FAIL run id taken by another job`) is replaced by a new one and the
                 # push and the start are made again, up to 4 times; a run id the caller gave (-RunId, the queue's lease) cannot be replaced.
                 for ($idTry = 1; $idTry -le 4; $idTry++) {
                 $pushed = $false
                 $env:GIT_SSH_COMMAND = Get-GitSshCommand $m
+                # git-lfs's own pre-push hook must not upload to the machine (its objects went above; over this URL it cannot); every other hook runs as before
+                $env:GIT_LFS_SKIP_PUSH = '1'
                 # SSH to a machine stalls now and then (a call in four or five): a push that stalls or fails is tried again (the same commit, the same ref: idempotent)
                 # before the machine counts as one that did not take the job.
                 for ($pushTry = 1; $pushTry -le 3 -and -not $pushed; $pushTry++) {
@@ -437,7 +449,7 @@ function Invoke-RemoteMain([string[]]$ArgList = @()) {
                 }
                 if (-not $pushed) { continue machines }
                 # (a backstop: a job file that cannot be made is a refusal with a result file, never an exception that leaves none)
-                try { $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $name; Ref = $ref; Commit = $commit; Subs = $subMap; Checkout = (& $checkoutOf $m); Command = $Command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone; Interactive = ($Interactive -and $m.Os -eq 'windows'); PollLimit = [Math]::Max(300, $Lost + 120); Env = $EnvPairs; Threads = $Threads; Limit = $Limit; IdleSeconds = $IdleLimit; IdleCpu = $IdleCpu }) } catch { Fail $_.Exception.Message 1 }
+                try { $job = New-JobFile $m ([ordered]@{ RunId = $runId; Worktree = $name; Ref = $ref; Commit = $commit; Subs = $subMap; Checkout = (& $checkoutOf $m); Command = $Command; RepoId = $repoId; OwnerPath = $owner; Clone = $clone; Interactive = ($Interactive -and $m.Os -eq 'windows'); PollLimit = [Math]::Max(300, $Lost + 120); Env = $EnvPairs; Threads = $Threads; Limit = $Limit; IdleSeconds = $IdleLimit; IdleCpu = $IdleCpu; Lfs = [bool]$lfs.Count }) } catch { Fail $_.Exception.Message 1 }
                 $b64 = { param($t) [Convert]::ToBase64String($utf8.GetBytes($t)) }
                 # A Windows worker keeps the runner text by its hash (Root\bin\runner-<sha>.ps1): the first call carries only the hash, the size of a poll, and the runner (comments out, gzip: the call is 43.5 KB) goes
                 # only when the worker answers RC-NEED-RUNNER. macOS: the runner travels in every start, as base64 of its bytes.

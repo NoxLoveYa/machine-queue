@@ -24,6 +24,22 @@ the batch after 30 s, the first one ended stops the rest, also of the next delet
 for its per-run folder between its push and its fetch, so 24 hours cannot delete a ref a waiting run still wants. Test hook: `testHoldSync` / `JOB_TEST_HOLD_SYNC` keeps a run pushed and
 started but not fetched until `<run folder>/sync-go` exists (60 s at most).
 
+## Git LFS
+
+A push sends LFS pointer files, not their content. So before anything is pushed or started, `lib/remote-lfs.ps1` puts the objects the sync commits name (the worktree's and each submodule's) into the store of
+the machine's bare repository, `<root>/repo.git/lfs/objects/<aa>/<bb>/<oid>`; the checkout takes them from there. The machine needs git-lfs, and so does the controller.
+
+- **A repository without LFS** (no `.gitattributes` in the commit says `filter=lfs`) costs one `git grep` and no call.
+- **One call** asks the machine which objects it lacks (`remote/lfs.{ps1,sh}`; one per 1000 objects). Only those travel, as one tar stream into `tar -xf -` over the push's ssh program and options, into a
+  folder of this sync's own under `repo.git/lfs/incoming/`. A second call moves a file into the store only when its SHA-256 is its name (a rename, so a parallel run sees it whole or not at all). Three tries;
+  what arrived whole is not sent again. Each try is ended after the push's bound (300 s; `MQ_PUSH_LIMIT_SECONDS`) plus a second per MB.
+- **Never pulled.** An object that neither the controller nor the machine has stops the command with exit 1 before anything starts: `git lfs pull`, then run again. Another machine is not tried. What the
+  committed `.lfsconfig` leaves out (`lfs.fetchexclude`, `lfs.fetchinclude`) is not needed and stays a pointer file.
+- **On the machine** (a job file with `lfs`, `JOB_LFS=1` on macOS), before each checkout, submodules included, the runner runs `git lfs install --local --skip-repo` in the folder (no pointer file is left
+  in silence) and sets its `lfs.url` to `repo.git`, over any server a committed `.lfsconfig` names.
+- **The push** sets `GIT_LFS_SKIP_PUSH=1`: git-lfs's own `pre-push` hook uploads nothing to the machine. Your other `pre-push` hooks run as before.
+- **The store** is shared by every project of the build root and pruned by age ([clean.md](../clean.md#the-automatic-prune)).
+
 ## The negotiation refs
 
 The run's refs are deleted, so `repo.git` would advertise nothing: the next push sends the whole history again and the next fetch into a folder with a detached `HEAD` receives it again

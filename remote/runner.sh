@@ -12,6 +12,7 @@ RUNDIR="$1"
 [ -f "$RUNDIR/job.sh" ] || exit 3
 JOB_ENV=()
 JOB_SUBS=()      # `key=sha` of every submodule the controller pushed for this run (M2); an older controller lists none
+JOB_LFS=         # 1 = the pushed commits name Git LFS objects (they are in repo.git's store)
 . "$RUNDIR/job.sh"
 exec >>"$RUNDIR/log" 2>&1
 # EVERY start time and process list is read through this: `ps -o lstart` follows TZ and LC_* (another zone is another text, a Japanese locale has 4 words), and a start
@@ -652,6 +653,13 @@ drop_index_lock() {
     rm -f "$l" && log "removed a stale $l (no git that could hold it is alive)"
   else log "$l stays: a live git may hold it"; fi
 }
+# A run with Git LFS files (JOB_LFS): the controller put their objects into repo.git's store. The folder's git is told to smudge (also on a worker where
+# `git lfs install` never ran: no pointer file is left in silence) and to take the objects from repo.git, whatever a committed .lfsconfig names.
+set_lfs_folder() {
+  [ -n "$JOB_LFS" ] || return 0
+  git -C "$1" lfs install --local --skip-repo || fail 'git lfs install failed'
+  git -C "$1" config lfs.url "file://$(printf %s "$JOB_ROOT/repo.git" | sed 's/%/%25/g; s/ /%20/g')"
+}
 sync_subs() {
   local dir="$1" pre="$2" listed line want path full ref have sd key sent sub_head
   listed="$(git -c core.quotepath=false -C "$dir" ls-files -s 2>/dev/null | grep '^160000 ')"
@@ -668,6 +676,7 @@ sync_subs() {
     if [ ! -d "$sd/.git" ]; then mkdir -p "$sd"; git init -q "$sd" && git -C "$sd" remote add origin "$JOB_ROOT/repo.git" || fail "git init of submodule $full failed"; fi
     drop_index_lock "$sd"
     git -C "$sd" config core.autocrlf "$JOB_AUTOCRLF"
+    set_lfs_folder "$sd"
     check_poller
     run_sync git -C "$sd" fetch -q --no-recurse-submodules origin "+refs/heads/$ref:refs/remotes/origin/$ref" || sync_fail "git fetch of submodule $full failed"
     run_sync git -C "$sd" checkout -q -f --detach "refs/remotes/origin/$ref" || sync_fail "git checkout of submodule $full failed"
@@ -736,6 +745,7 @@ write_owner() { printf 'repo=%s\npath=%s\nclone=%s\nname=%s\ncontroller=%s\n' "$
 write_owner
 drop_index_lock "$WT"
 git -C "$WT" config core.autocrlf "$JOB_AUTOCRLF"
+set_lfs_folder "$WT"
 check_poller
 run_sync git -C "$WT" fetch -q --no-recurse-submodules origin "+refs/heads/$JOB_REF:refs/remotes/origin/$JOB_REF" || sync_fail "git fetch failed"
 run_sync git -C "$WT" checkout -q -f --detach "refs/remotes/origin/$JOB_REF" || sync_fail "git checkout failed"
