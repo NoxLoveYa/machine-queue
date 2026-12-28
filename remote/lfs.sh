@@ -31,4 +31,6 @@ for oid in $OIDS; do
 done
 if [ -n "$missing" ]; then mkdir -p "$in"; else rm -rf "$in"; fi
 if git lfs version >/dev/null 2>&1; then echo 'LFS|yes'; else echo 'LFS|no'; fi
+# a git-lfs that `mq tool` installed is renewed, as the runner does for a command's own program (its record's write time is its last use: docs/clean.md)
+[ -d "$ROOT/tools" ] && grep -lxF -- 'bin=git-lfs' "$ROOT/tools"/* 2>/dev/null | while IFS= read -r f; do touch "$f"; done
 echo 'RC-OK'
