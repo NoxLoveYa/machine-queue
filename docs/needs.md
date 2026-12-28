@@ -51,7 +51,8 @@ are in it as written. The store is a file in the jobs folder and is never sent a
 | `bash -c "make all"` | `bash -c #<12 hex>` | none |
 
 **Fallback chain (used by `Get-NeedEstimate`; the store deletes nothing for its age, so the estimate skips every sample older than `MaxAgeDays` itself; it is per machine, never across machines: a Windows commit and a macOS resident size are different measures):**
-the exact key with 1 usable sample, then the family with 2, then the class table.
+the exact key with 1 usable sample, then the family with 2, then the class table. An exact key with no `ok` sample gives way to a family that has 2 of them; where `ok` samples are there, only they set the memory
+([learned reservations](scheduler/learned.md#learned-reservations)).
 
 ## The store
 

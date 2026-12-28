@@ -569,14 +569,14 @@ $ft = Get-NeedEstimate $famTwo 'builder' $ek $null $nowE
 Assert-True ($ft -and $ft.Match -eq 'family' -and $ft.Runs -eq 2) 'chain: ... with 2 it is the estimate (match family)'
 Assert-True ($null -eq (Get-NeedEstimate (New-EstStore (New-Series @(800, 900)) 'exact' 'cargo test -p core --lib' 'mini') 'builder' $ek $null $nowE)) 'chain: never across machines (the mini''s samples say nothing of the builder)'
 Assert-True ($null -eq (Get-NeedEstimate (New-EstStore (New-Series @(800))) 'builder' @{ Exact = 'cargo test -p other'; Family = '' } $null $nowE)) 'chain: another key, no family: the class table'
-# through the store file: a failed short run does not lower it, a failed heavy one raises it
+# through the store file: beside an ok run, a failed run neither lowers it nor raises it
 $dE = New-TestRoot
 [void](Add-NeedSample $dE (New-S @{ Now = ($t0 + 1000); PeakMb = 1000 }))
 $beforeE = Gb (Get-NeedEstimate (Read-NeedStore $dE) 'builder' $ek $null $nowE)
 Assert-True (-not (Add-NeedSample $dE (New-S @{ Now = ($t0 + 2000); Outcome = 'failed'; PeakMb = 300; Sec = 6 }))) 'estimate: a failed short run (300 MB in 6 s) is not stored'
 Assert-Equal (Gb (Get-NeedEstimate (Read-NeedStore $dE) 'builder' $ek $null $nowE)) $beforeE 'estimate: so it does not lower the estimate'
 [void](Add-NeedSample $dE (New-S @{ Now = ($t0 + 3000); Outcome = 'failed'; PeakMb = 3000; Sec = 20 }))
-Assert-Equal (Gb (Get-NeedEstimate (Read-NeedStore $dE) 'builder' $ek $null $nowE)) 4.4 'estimate: a failed heavy run (3000 MB) raises it (3000 / 1024 x 1.4 + 0.25 = 4.35, up to 4.4)'
+Assert-Equal (Gb (Get-NeedEstimate (Read-NeedStore $dE) 'builder' $ek $null $nowE)) $beforeE 'estimate: a failed heavy run (3000 MB) does not raise it: the key has an ok run'
 
 # Get-JobNeed with an estimate: the cap, the floor, the grant
 $est = { param($gb, $cores = 2, $runs = 7) @{ From = 'history'; Match = 'exact'; Runs = $runs; MemGb = $gb; Cores = $cores } }
@@ -645,6 +645,17 @@ Assert-True ($null -eq $rkQ.NeedStore) 'queue: no store file: none'
 $eF1 = Est @(New-Smp 50 1.0 ($t0 + 1000) 'failed' 3)
 Assert-True ($eF1.Runs -eq 1 -and $eF1.OkRuns -eq 0 -and (Est (New-Series @(900))).OkRuns -eq 1 -and (Est @((New-Smp 900 1.0 ($t0 + 1000) 'ok'), (New-Smp 2000 1.0 ($t0 + 2000) 'failed' 20))).OkRuns -eq 1) 'estimate: OkRuns counts the usable samples whose outcome is ok'
 $nF1 = Get-JobNeed 'test' $mBuilder $rk $null $eF1
+# one failed run of 7.7 GB and later ok runs of 0.9: only the ok runs size the command (and count for the small-sample margin)
+$eOk = Est @((New-Smp 7885 1.0 ($t0 + 1000) 'failed' 20), (New-Smp 900 1.0 ($t0 + 2000)), (New-Smp 7000 1.0 ($t0 + 3000) 'limit'))
+Assert-Equal "$($eOk.Runs)/$($eOk.OkRuns)/$(Gb $eOk)" '1/1/1.5' 'estimate: an ok run displaces a failed and a limit peak; one counting sample keeps the doubled margin (900 / 1024 x 1.4 + 0.25, up to 1.5)'
+$famOk = @{ machine = 'builder'; kind = 'family'; key = $ek.Family; class = 'unit'; used = $t0; samples = @((New-Smp 900 1.0 ($t0 + 1000)), (New-Smp 1000 1.0 ($t0 + 2000))) }
+$exFail = @{ machine = 'builder'; kind = 'exact'; key = $ek.Exact; class = 'unit'; used = $t0; samples = @((New-Smp 7885 1.0 ($t0 + 3000) 'failed' 20)) }
+$fall = { param($fam) Get-NeedEstimate (@{ schema = 'job-needs/1'; entries = @($exFail, $fam) } | ConvertTo-Json -Depth 6 | ConvertFrom-Json) 'builder' $ek $null $nowE }
+$eFam = & $fall $famOk
+Assert-Equal "$($eFam.Match)/$($eFam.Runs)" 'family/2' 'estimate: an exact key with only failed runs falls through to a family with 2 ok runs'
+$famOk.samples = @((New-Smp 900 1.0 ($t0 + 1000)))
+$eFam = & $fall $famOk
+Assert-Equal "$($eFam.Match)/$($eFam.OkRuns)/$($eFam.PeakMb)" 'exact/0/7885' 'estimate: a family with 1 ok run is not enough: the failed exact run stands, as before'
 Assert-True ($nF1.MemGb -eq 6 -and $nF1.Threads -eq 8 -and $nF1.Grant -eq 8 -and $nF1.From -eq 'class' -and -not $nF1.Whole) 'need: a failed 3 s / 50 MB first sample leaves the reservation at the class table (6 GB, 8 threads, from class), not the 0.5 GB the sample alone gives'
 $nF2 = Get-JobNeed 'test' $mBuilder $rk $null (Est @(New-Smp 9000 1.0 ($t0 + 1000) 'failed' 20))
 Assert-True ($nF2.MemGb -eq 12.6 -and $nF2.Threads -eq 8 -and $nF2.From -eq 'history') 'need: a failed sample heavier than the table still raises it (9000 / 1024 x 1.4 + 0.25 = 12.55, up to 12.6 GB); the threads stay the table''s'

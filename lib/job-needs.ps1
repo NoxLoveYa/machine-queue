@@ -705,12 +705,14 @@ function Get-NeedPercentile([double[]]$values, [double]$p) {
 }
 # The estimate of one command on one machine, from the store (the file as Read-NeedStore returns it). $Key: @{ Exact; Family }. It is per machine (a Windows commit and a macOS
 # resident size are different measures). The exact key counts with 1 usable sample, the family key with 2; none of them: $null, the class table applies.
-#   memory: est = the heaviest peak of the usable samples (at most Window, none older than MaxAgeDays): a cached and a cold run share a key, and a lower figure (the p90 of ten)
+#   outcomes: with a usable `ok` sample, only the `ok` samples set the memory figure (a failed or limit run's peak says nothing of a run that works). An exact key that holds none falls through
+#           to the family when that has 2 `ok` samples; with no `ok` sample anywhere the failed and limit ones count.
+#   memory: est = the heaviest peak of the samples that count (at most Window, none older than MaxAgeDays): a cached and a cold run share a key, and a lower figure (the p90 of ten)
 #           would reserve for the cached one and let the cold one run out of memory; it lowers only as the heavy run leaves the window.
-#           MemGb = round_up_0.1(est x (1 + MemMarginPct, doubled below 3 samples) + MemPlusGb), at least MemMinGb.
+#           MemGb = round_up_0.1(est x (1 + MemMarginPct, doubled below 3 samples that count) + MemPlusGb), at least MemMinGb.
 #   cores: ceil(p75 of avgCores x (1 + CoresMarginPct)), at least 1, over the samples that measured cores; 0 = none did (the grant stands).
 # The cap (a need above an empty machine becomes Whole) and the grant are Get-JobNeed's. Returns @{ From = 'history'; Match; Runs; OkRuns; MemGb; Cores; PeakMb } or $null.
-# OkRuns = the usable samples whose outcome is `ok`: with none (only a failed or limit run is stored), Get-JobNeed never reserves below the class table (a test that fails in 3 s
+# Runs = the samples that set the memory figure. OkRuns = the usable samples whose outcome is `ok`: with none (only a failed or limit run is stored), Get-JobNeed never reserves below the class table (a test that fails in 3 s
 # says nothing of the build that follows).
 function Get-NeedEstimate($Store, [string]$Machine, $Key, $Learn = $null, [long]$Now = 0) {
     if (-not $Store -or -not $Key) { return $null }
@@ -725,19 +727,26 @@ function Get-NeedEstimate($Store, [string]$Machine, $Key, $Learn = $null, [long]
         if ($s.Count -ge $min) { return @{ Match = $kind; Samples = $s } }
         $null
     }
+    $okOf = { param($set) @($set | Where-Object { $_.outcome -ceq 'ok' }) }
     $hit = & $pick 'exact' (Get-Field $Key 'Exact') 1
     if (-not $hit) { $hit = & $pick 'family' (Get-Field $Key 'Family') 2 }
+    elseif (-not @(& $okOf $hit.Samples).Count) {
+        $fam = & $pick 'family' (Get-Field $Key 'Family') 2
+        if ($fam -and @(& $okOf $fam.Samples).Count -ge 2) { $hit = $fam }
+    }
     if (-not $hit) { return $null }
-    $s = @($hit.Samples); $n = $s.Count
-    $est = [double]($s | ForEach-Object { $_.peakMemMb } | Measure-Object -Maximum).Maximum
+    $s = @($hit.Samples)
+    $ok = @(& $okOf $s)
+    $counted = @(if ($ok.Count) { $ok } else { $s })      # (@(): an `if` unrolls a list of one, which has no Count in Windows PowerShell)
+    $n = $counted.Count
+    $est = [double]($counted | ForEach-Object { $_.peakMemMb } | Measure-Object -Maximum).Maximum
     $margin = [double]$Learn.MemMarginPct / 100.0; if ($n -lt 3) { $margin *= 2 }
     $gb = $est / 1024.0 * (1.0 + $margin) + [double]$Learn.MemPlusGb
     $gb = [Math]::Max([Math]::Ceiling($gb * 10 - 1e-9) / 10.0, [double]$Learn.MemMinGb)
     $measured = @($s | Where-Object { [double]$_.avgCores -gt 0 -or [double]$_.peakCores -gt 0 -or [double]$_.cpuSec -gt 0 })
     $cores = 0
     if ($measured.Count) { $cores = [Math]::Max(1, [int][Math]::Ceiling((Get-NeedPercentile @($measured | ForEach-Object { [double]$_.avgCores }) 0.75) * (1.0 + [double]$Learn.CoresMarginPct / 100.0) - 1e-9)) }
-    $okRuns = @($s | Where-Object { $_.outcome -ceq 'ok' }).Count
-    @{ From = 'history'; Match = $hit.Match; Runs = $n; OkRuns = $okRuns; MemGb = $gb; Cores = $cores; PeakMb = $est }
+    @{ From = 'history'; Match = $hit.Match; Runs = $n; OkRuns = $ok.Count; MemGb = $gb; Cores = $cores; PeakMb = $est }
 }
 # The estimate of ticket $t on machine $m (Get-TicketNeed's): its learning key against Ranking.NeedStore, nothing for a machine that is not measured (the dispatcher), for an exclusive
 # class (the whole machine, the gate's timing stays as measured) or with Jobs.Learn.Enabled = $false. Cached per store, machine, key and class: the store object changes only
